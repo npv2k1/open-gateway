@@ -1,0 +1,29 @@
+{
+  "Route Configuration": {
+    "prefix": "route",
+    "body": [
+      "[[routes]]",
+      "name = \"${1:api-v1}\"",
+      "path = \"${2:/api/v1/*}\"",
+      "target = \"${3:http://localhost:3001}\"",
+      "strip_prefix = ${4:true}",
+      "methods = [${5:\"GET\", \"POST\"}]",
+      "api_key_pool = \"${6:default}\"",
+      "description = \"${7:API v1 routes}\"",
+      "enabled = ${8:true}"
+    ],
+    "description": "Add a new route configuration"
+  },
+  "API Key Pool Configuration": {
+    "prefix": "apipool",
+    "body": [
+      "[api_key_pools.${1:default}]",
+      "strategy = \"${2|round_robin,random,weight|}\"",
+      "${3|header_name = \"X-API-Key\",query_param_name = \"api_key\"|}",
+      "keys = [",
+      "    { key = \"${4:api-key-1}\", weight = ${5:1}, enabled = ${6:true} }${7:,}",
+      "]"
+    ],
+    "description": "Add a new API key pool configuration"
+  }
+}
