@@ -7,7 +7,7 @@
 //! - Support for both HTTP and HTTPS targets
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::RouteConfig;
+use crate::config::{ProtocolType, RouteConfig};
 use crate::metrics::GatewayMetrics;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
@@ -51,6 +51,10 @@ pub struct ProxyRoute {
     pub headers: HashMap<String, String>,
     /// Route description
     pub description: Option<String>,
+    /// Protocol type (HTTP, MCP, etc.)
+    pub protocol: ProtocolType,
+    /// Route-specific timeout
+    pub timeout: Option<Duration>,
 }
 
 impl ProxyRoute {
@@ -182,6 +186,8 @@ impl ProxyService {
                     api_key_selector,
                     headers: route.headers.clone(),
                     description: route.description.clone(),
+                    protocol: route.protocol,
+                    timeout: route.timeout_seconds.map(Duration::from_secs),
                 }
             })
             .collect()
@@ -286,6 +292,19 @@ impl ProxyService {
                 }
             }
 
+            // For MCP protocol, ensure Accept header includes text/event-stream
+            if route.protocol == ProtocolType::Mcp {
+                if let Ok(header_value) = "text/event-stream, application/json, */*"
+                    .parse::<axum::http::header::HeaderValue>()
+                {
+                    headers.insert(axum::http::header::ACCEPT, header_value);
+                }
+                // Keep connections alive for streaming
+                if let Ok(header_value) = "keep-alive".parse::<axum::http::header::HeaderValue>() {
+                    headers.insert(axum::http::header::CONNECTION, header_value);
+                }
+            }
+
             // Inject API key as header if configured (only when query_param_name is NOT set)
             if let Some(selector) = api_key_selector {
                 // Only inject as header if query_param_name is not set
@@ -331,38 +350,41 @@ impl ProxyService {
             )
         })?;
 
+        // Determine the timeout to use (route-specific or global)
+        let timeout = route.timeout.unwrap_or(self.request_timeout);
+
         // Send request
-        let response =
-            match tokio::time::timeout(self.request_timeout, self.client.request(new_req)).await {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => {
-                    self.metrics
-                        .record_request(&method, &path, 502, start.elapsed());
-                    warn!(
-                        "Proxy request failed: method={} path={} target={} error={}",
-                        method, path, target_url, e
-                    );
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("Failed to forward request: {}", e),
-                    ));
-                }
-                Err(_) => {
-                    self.metrics
-                        .record_request(&method, &path, 504, start.elapsed());
-                    warn!(
-                        "Proxy request timed out: method={} path={} target={} timeout_ms={}",
+        let response = match tokio::time::timeout(timeout, self.client.request(new_req)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                self.metrics
+                    .record_request(&method, &path, 502, start.elapsed());
+                warn!(
+                    "Proxy request failed: method={} path={} target={} error={}",
+                    method, path, target_url, e
+                );
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to forward request: {}", e),
+                ));
+            }
+            Err(_) => {
+                self.metrics
+                    .record_request(&method, &path, 504, start.elapsed());
+                warn!(
+                        "Proxy request timed out: method={} path={} target={} timeout_ms={} protocol={:?}",
                         method,
                         path,
                         target_url,
-                        self.request_timeout.as_millis()
+                        timeout.as_millis(),
+                        route.protocol
                     );
-                    return Err((
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "Upstream request timed out".to_string(),
-                    ));
-                }
-            };
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Upstream request timed out".to_string(),
+                ));
+            }
+        };
 
         let status = response.status().as_u16();
         self.metrics
@@ -376,35 +398,40 @@ impl ProxyService {
             self.metrics.record_api_key_usage(key, route_name);
         }
 
+        // For MCP/SSE or other streaming protocols, return response without buffering body
+        if route.protocol == ProtocolType::Mcp {
+            let (parts, body) = response.into_parts();
+            // Convert hyper::body::Incoming to axum::body::Body for streaming
+            let body_stream = http_body_util::BodyExt::boxed(body);
+            let response = Response::from_parts(parts, Body::new(body_stream));
+            return Ok(response);
+        }
+
         // Convert response body
         let (parts, body) = response.into_parts();
-        let body_bytes = match tokio::time::timeout(
-            self.request_timeout,
-            http_body_util::BodyExt::collect(body),
-        )
-        .await
-        {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(e)) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("Failed to read response body: {}", e),
-                ));
-            }
-            Err(_) => {
-                warn!(
-                    "Proxy response timed out: method={} path={} target={} timeout_ms={}",
-                    method,
-                    path,
-                    target_url,
-                    self.request_timeout.as_millis()
-                );
-                return Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Upstream response timed out".to_string(),
-                ));
-            }
-        };
+        let body_bytes =
+            match tokio::time::timeout(timeout, http_body_util::BodyExt::collect(body)).await {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(e)) => {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to read response body: {}", e),
+                    ));
+                }
+                Err(_) => {
+                    warn!(
+                        "Proxy response timed out: method={} path={} target={} timeout_ms={}",
+                        method,
+                        path,
+                        target_url,
+                        timeout.as_millis()
+                    );
+                    return Err((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Upstream response timed out".to_string(),
+                    ));
+                }
+            };
 
         let response = Response::from_parts(parts, Body::from(body_bytes));
 
@@ -463,6 +490,8 @@ mod tests {
             api_key_selector: None,
             headers: HashMap::new(),
             description: Some("Test route".to_string()),
+            protocol: ProtocolType::Http,
+            timeout: None,
         }
     }
 

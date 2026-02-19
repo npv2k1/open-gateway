@@ -62,6 +62,17 @@ fn default_header_name() -> String {
     "Authorization".to_string()
 }
 
+/// Protocol type for the route
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolType {
+    /// Standard HTTP/REST protocol
+    #[default]
+    Http,
+    /// Model Context Protocol (MCP) with SSE streaming
+    Mcp,
+}
+
 /// Route configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -88,6 +99,12 @@ pub struct RouteConfig {
     /// Whether the route is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Protocol type for this route
+    #[serde(default)]
+    pub protocol: ProtocolType,
+    /// Route-specific timeout in seconds (overrides server timeout if set)
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
 /// Server configuration
