@@ -255,12 +255,9 @@ impl Default for AdminConfig {
 /// Main gateway configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayConfig {
-    /// Single server configuration (for backward compatibility)
+    /// Server configuration
     #[serde(default)]
     pub server: ServerConfig,
-    /// Multiple servers configuration
-    #[serde(default)]
-    pub servers: Vec<ServerConfig>,
     /// Metrics configuration
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -320,22 +317,20 @@ impl GatewayConfig {
             }
         }
 
-        // Check that servers reference valid routes
-        for server in &self.servers {
-            for route_ref in &server.routes {
-                let route_exists = self.routes.iter().any(|r| {
-                    r.name.as_ref().map(|n| n == route_ref).unwrap_or(false) || r.path == *route_ref
-                });
-                if !route_exists {
-                    anyhow::bail!(
-                        "Server '{}' references unknown route '{}'",
-                        server
-                            .name
-                            .as_deref()
-                            .unwrap_or(&format!("{}:{}", server.host, server.port)),
-                        route_ref
-                    );
-                }
+        // Check that server references valid routes
+        for route_ref in &self.server.routes {
+            let route_exists = self.routes.iter().any(|r| {
+                r.name.as_ref().map(|n| n == route_ref).unwrap_or(false) || r.path == *route_ref
+            });
+            if !route_exists {
+                anyhow::bail!(
+                    "Server '{}' references unknown route '{}'",
+                    self.server
+                        .name
+                        .as_deref()
+                        .unwrap_or(&format!("{}:{}", self.server.host, self.server.port)),
+                    route_ref
+                );
             }
         }
 
@@ -357,13 +352,9 @@ impl GatewayConfig {
         self.routes.iter().filter(|r| r.enabled).collect()
     }
 
-    /// Get all configured servers (returns either `servers` list or a single-item list with `server`)
-    pub fn get_servers(&self) -> Vec<&ServerConfig> {
-        if !self.servers.is_empty() {
-            self.servers.iter().collect()
-        } else {
-            vec![&self.server]
-        }
+    /// Get the configured server
+    pub fn get_server(&self) -> &ServerConfig {
+        &self.server
     }
 
     /// Get routes for a specific server
@@ -461,71 +452,9 @@ api_key_pool = "nonexistent"
     }
 
     #[test]
-    fn test_multiple_servers_config() {
-        let toml = r#"
-[metrics]
-enabled = true
-path = "/metrics"
-
-[health]
-enabled = true
-path = "/health"
-
-[[servers]]
-name = "api-server"
-host = "0.0.0.0"
-port = 8080
-routes = ["api-v1"]
-
-[[servers]]
-name = "admin-server"
-host = "0.0.0.0"
-port = 9090
-routes = ["admin"]
-
-[[routes]]
-name = "api-v1"
-path = "/api/v1/*"
-target = "http://localhost:3001"
-strip_prefix = true
-description = "API v1 routes"
-enabled = true
-
-[[routes]]
-name = "admin"
-path = "/admin/*"
-target = "http://localhost:3002"
-strip_prefix = true
-description = "Admin routes"
-enabled = true
-"#;
-
-        let config = GatewayConfig::parse(toml).unwrap();
-        assert_eq!(config.servers.len(), 2);
-        assert_eq!(config.servers[0].name, Some("api-server".to_string()));
-        assert_eq!(config.servers[0].port, 8080);
-        assert_eq!(config.servers[1].name, Some("admin-server".to_string()));
-        assert_eq!(config.servers[1].port, 9090);
-        assert_eq!(config.routes.len(), 2);
-
-        // Test get_servers
-        let servers = config.get_servers();
-        assert_eq!(servers.len(), 2);
-
-        // Test routes_for_server
-        let api_routes = config.routes_for_server(&config.servers[0]);
-        assert_eq!(api_routes.len(), 1);
-        assert_eq!(api_routes[0].path, "/api/v1/*");
-
-        let admin_routes = config.routes_for_server(&config.servers[1]);
-        assert_eq!(admin_routes.len(), 1);
-        assert_eq!(admin_routes[0].path, "/admin/*");
-    }
-
-    #[test]
     fn test_server_with_all_routes() {
         let toml = r#"
-[[servers]]
+[server]
 name = "main-server"
 host = "0.0.0.0"
 port = 8080
@@ -541,14 +470,14 @@ target = "http://localhost:3002"
 "#;
 
         let config = GatewayConfig::parse(toml).unwrap();
-        let routes = config.routes_for_server(&config.servers[0]);
+        let routes = config.routes_for_server(&config.server);
         assert_eq!(routes.len(), 2);
     }
 
     #[test]
     fn test_invalid_server_route_reference() {
         let toml = r#"
-[[servers]]
+[server]
 name = "main-server"
 host = "0.0.0.0"
 port = 8080
@@ -562,26 +491,6 @@ target = "http://localhost:3001"
 
         let result = GatewayConfig::parse(toml);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_backward_compatibility_single_server() {
-        let toml = r#"
-[server]
-host = "127.0.0.1"
-port = 3000
-
-[[routes]]
-path = "/api/*"
-target = "http://localhost:8081"
-"#;
-
-        let config = GatewayConfig::parse(toml).unwrap();
-        // Should fall back to single server config
-        let servers = config.get_servers();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].host, "127.0.0.1");
-        assert_eq!(servers[0].port, 3000);
     }
 
     #[test]

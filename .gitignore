@@ -29,3 +29,6 @@ data/
 result
 result-*
 .direnv/
+
+# gateway config file
+config.toml

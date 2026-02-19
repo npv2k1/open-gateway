@@ -352,26 +352,18 @@ impl MonitorApp {
             Line::from(""),
         ];
 
-        // Display all servers
-        let servers = self.config.get_servers();
+        // Display server
+        let server = self.config.get_server();
         health_text.push(Line::from(vec![
-            Span::styled("Servers: ", Style::default().fg(Color::Gray)),
+            Span::styled("Server: ", Style::default().fg(Color::Gray)),
             Span::styled(
-                format!("{}", servers.len()),
+                server
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", server.host, server.port)),
                 Style::default().fg(Color::Cyan),
             ),
         ]));
-        for server in servers {
-            let name = server
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
-            health_text.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(name, Style::default().fg(Color::White)),
-            ]));
-        }
-
         health_text.push(Line::from(""));
         health_text.push(Line::from(vec![
             Span::styled("Metrics: ", Style::default().fg(Color::Gray)),
@@ -485,28 +477,26 @@ impl MonitorApp {
 
     fn render_config(&self, f: &mut Frame, area: Rect) {
         let mut config_text = vec![Line::from(Span::styled(
-            "Servers Configuration",
+            "Server Configuration",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ))];
 
-        // Display all servers
-        let servers = self.config.get_servers();
-        for server in servers {
-            let name = server
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
-            let route_count = self.config.routes_for_server(server).len();
-            config_text.push(Line::from(format!("  {}:", name)));
-            config_text.push(Line::from(format!(
-                "    Address: {}:{}",
-                server.host, server.port
-            )));
-            config_text.push(Line::from(format!("    Timeout: {}s", server.timeout)));
-            config_text.push(Line::from(format!("    Routes: {}", route_count)));
-        }
+        // Display server
+        let server = self.config.get_server();
+        let name = server
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
+        let route_count = self.config.routes_for_server(server).len();
+        config_text.push(Line::from(format!("  {}:", name)));
+        config_text.push(Line::from(format!(
+            "    Address: {}:{}",
+            server.host, server.port
+        )));
+        config_text.push(Line::from(format!("    Timeout: {}s", server.timeout)));
+        config_text.push(Line::from(format!("    Routes: {}", route_count)));
 
         config_text.push(Line::from(""));
         config_text.push(Line::from(Span::styled(

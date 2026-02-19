@@ -17,7 +17,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use tower_http::cors::{Any, CorsLayer};
 use clap::{Parser, Subcommand};
 use notify::{Event, RecursiveMode, Watcher};
 use open_gateway::{
@@ -34,6 +33,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -275,7 +275,7 @@ async fn watch_config_file(config_path: &str, shutdown_tx: watch::Sender<bool>) 
 async fn run_servers(
     config_path: &str,
     shutdown_tx: watch::Sender<bool>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // Load configuration
     let config = GatewayConfig::from_file(config_path)?;
@@ -294,9 +294,9 @@ async fn run_servers(
     // Create shared health checker
     let health = Arc::new(HealthChecker::new());
 
-    // Get all servers to start
-    let servers = config.get_servers();
-    info!("Starting {} server(s)", servers.len());
+    // Get the server to start
+    let server = config.get_server();
+    info!("Starting gateway server");
     info!("Routes configured: {}", config.routes.len());
     info!("API key pools configured: {}", config.api_key_pools.len());
     if config.master_access_token.enabled {
@@ -306,133 +306,99 @@ async fn run_servers(
         );
     }
 
-    // Spawn a task for each server
-    let mut handles = Vec::new();
+    // Get routes for this server
+    let server_routes: Vec<_> = config
+        .routes_for_server(server)
+        .into_iter()
+        .cloned()
+        .collect();
 
-    for server in servers {
-        // Get routes for this server
-        let server_routes: Vec<_> = config
-            .routes_for_server(server)
-            .into_iter()
-            .cloned()
-            .collect();
+    let proxy_routes = ProxyService::routes_from_config(&server_routes, &api_key_selectors);
+    let proxy = Arc::new(ProxyService::new(proxy_routes, metrics.clone()));
 
-        let proxy_routes = ProxyService::routes_from_config(&server_routes, &api_key_selectors);
-        let proxy = Arc::new(ProxyService::new(proxy_routes, metrics.clone()));
+    // Create app state for this server
+    let state = AppState {
+        proxy,
+        metrics: metrics.clone(),
+        health: health.clone(),
+        master_access_token: config.master_access_token.clone(),
+        config: config.clone(),
+        config_path: config_path.to_string(),
+        reload_tx: shutdown_tx.clone(),
+    };
 
-        // Create app state for this server
-        let state = AppState {
-            proxy,
-            metrics: metrics.clone(),
-            health: health.clone(),
-            master_access_token: config.master_access_token.clone(),
-            config: config.clone(),
-            config_path: config_path.to_string(),
-            reload_tx: shutdown_tx.clone(),
-        };
+    // Build router with master access token guard middleware
+    let app = Router::new()
+        .route(&config.health.path, get(health_handler))
+        .route(&config.metrics.path, get(metrics_handler));
 
-        // Build router with master access token guard middleware
-        let app = Router::new()
-            .route(&config.health.path, get(health_handler))
-            .route(&config.metrics.path, get(metrics_handler));
+    // Add admin routes if enabled
+    let app = if config.admin.enabled {
+        app.route(&config.admin.path, get(get_config_handler))
+            .route(&config.admin.path, post(update_config_handler))
+    } else {
+        app
+    };
 
-        // Add admin routes if enabled
-        let app = if config.admin.enabled {
-            app.route(&config.admin.path, get(get_config_handler))
-                .route(&config.admin.path, post(update_config_handler))
-        } else {
-            app
-        };
+    let app = app
+        .fallback(proxy_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            master_access_token_guard,
+        ))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
 
-        let app = app
-            .fallback(proxy_handler)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                master_access_token_guard,
-            ))
-            .layer(
-                CorsLayer::new()
-                    .allow_origin(Any)
-                    .allow_methods(Any)
-                    .allow_headers(Any),
-            )
-            .layer(TraceLayer::new_for_http())
-            .with_state(state);
+    // Get server address
+    let addr: SocketAddr = GatewayConfig::server_addr_for(server).parse()?;
+    let server_name = server
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
 
-        // Get server address
-        let addr: SocketAddr = GatewayConfig::server_addr_for(server).parse()?;
-        let server_name = server
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
+    info!(
+        "Starting server '{}' on {} with {} route(s)",
+        server_name,
+        addr,
+        server_routes.len()
+    );
 
-        info!(
-            "Starting server '{}' on {} with {} route(s)",
-            server_name,
-            addr,
-            server_routes.len()
-        );
-
-        if config.health.enabled {
-            info!("  Health endpoint at {}", config.health.path);
-        }
-        if config.metrics.enabled {
-            info!("  Metrics endpoint at {}", config.metrics.path);
-        }
-
-        // Spawn the server task with graceful shutdown support
-        let server_shutdown_rx = shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
-            let socket = tokio::net::TcpSocket::new_v4()?;
-            #[cfg(not(windows))]
-            socket.set_reuseaddr(true)?;
-            #[cfg(not(windows))]
-            socket.set_reuseport(true)?;
-            socket.bind(addr)?;
-            let listener = socket.listen(1024)?;
-
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(async move {
-                    let mut rx = server_shutdown_rx;
-                    // Initial check in case it's already true
-                    if *rx.borrow() {
-                        return;
-                    }
-                    while rx.changed().await.is_ok() {
-                        if *rx.borrow() {
-                            break;
-                        }
-                    }
-                })
-                .await?;
-            Ok::<(), anyhow::Error>(())
-        });
-        handles.push(handle);
+    if config.health.enabled {
+        info!("  Health endpoint at {}", config.health.path);
+    }
+    if config.metrics.enabled {
+        info!("  Metrics endpoint at {}", config.metrics.path);
     }
 
-    // Wait for shutdown signal or server error
-    tokio::select! {
-        _ = async {
-            loop {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-                if *shutdown_rx.borrow() {
+    // Run the server with graceful shutdown support
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    #[cfg(not(windows))]
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    let listener = socket.listen(1024)?;
+
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(async move {
+            let mut rx = shutdown_rx;
+            // Initial check in case it's already true
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
                     break;
                 }
             }
-        } => {
-            info!("Shutdown signal received, stopping servers...");
-        }
-        result = async {
-            for handle in handles {
-                handle.await??;
-            }
-            Ok::<(), anyhow::Error>(())
-        } => {
-            return result;
-        }
-    }
+        })
+        .await?;
 
     Ok(())
 }
@@ -472,20 +438,17 @@ fn validate_config(config_path: &str) -> anyhow::Result<()> {
             println!("✓ Configuration is valid!");
             println!();
 
-            // Display servers
-            let servers = config.get_servers();
-            println!("Servers: {}", servers.len());
-            for server in &servers {
-                let name = server
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
-                let route_count = config.routes_for_server(server).len();
-                println!(
-                    "  {} ({}:{}) - {} route(s)",
-                    name, server.host, server.port, route_count
-                );
-            }
+            // Display server
+            let server = config.get_server();
+            let name = server
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
+            let route_count = config.routes_for_server(server).len();
+            println!(
+                "Server: {} ({}:{}) - {} route(s)",
+                name, server.host, server.port, route_count
+            );
             println!();
 
             println!("Routes: {}", config.routes.len());
@@ -531,36 +494,16 @@ fn validate_config(config_path: &str) -> anyhow::Result<()> {
 /// Generate sample configuration file
 fn generate_sample_config(output_path: &str) -> anyhow::Result<()> {
     let sample_config = r#"# Open Gateway Configuration
-# This configuration shows both single-server (backward compatible) and
-# multi-server configurations. Use either `[server]` OR `[[servers]]`.
-#
 # Features:
 # - HTTP and HTTPS target support
 # - Hot reload: use `--watch` flag to auto-reload on config changes
 
-# Option 1: Single server configuration (backward compatible)
-# [server]
-# host = "0.0.0.0"
-# port = 8080
-# timeout = 30
-
-# Option 2: Multiple servers configuration
-# Each server can have its own routes. If no routes are specified,
-# all enabled routes are used for that server.
-
-[[servers]]
-name = "api-server"
+[server]
+name = "api-gateway"
 host = "0.0.0.0"
 port = 8080
 timeout = 30
-routes = ["api-v1", "api-v2"]  # Reference routes by name or path
-
-[[servers]]
-name = "admin-server"
-host = "0.0.0.0"
-port = 9090
-timeout = 30
-# No routes specified - uses all enabled routes
+# routes = ["api-v1", "api-v2"]  # Optional: Reference routes by name or path. If not set, all enabled routes are used.
 
 [metrics]
 enabled = true
@@ -574,7 +517,6 @@ path = "/health"
 # When enabled, all requests must include a valid token in the specified header
 # to access the gateway. This protects the gateway from unauthorized access.
 # NOTE: This applies to ALL endpoints including /health and /metrics.
-# For internal monitoring without authentication, use a separate server instance.
 [master_access_token]
 enabled = false  # Set to true to enable the guard
 header_name = "Authorization"  # Header name to check for the token
@@ -604,14 +546,6 @@ strip_prefix = true
 description = "API v2 routes (HTTPS)"
 enabled = true
 
-[[routes]]
-name = "admin"
-path = "/admin/*"
-target = "http://localhost:4000"
-strip_prefix = true
-description = "Admin routes"
-enabled = true
-
 # API Key Pools
 # API keys can be injected as headers (header_name) or query parameters (query_param_name)
 [api_key_pools.default]
@@ -621,23 +555,6 @@ keys = [
     { key = "api-key-1", weight = 1, enabled = true },
     { key = "api-key-2", weight = 2, enabled = true },
     { key = "api-key-3", weight = 1, enabled = true },
-]
-
-[api_key_pools.openai]
-strategy = "weight"
-header_name = "Authorization"
-keys = [
-    { key = "Bearer sk-key-1", weight = 3, enabled = true },
-    { key = "Bearer sk-key-2", weight = 1, enabled = true },
-]
-
-# Example: Inject API key as query parameter instead of header
-[api_key_pools.query_key]
-strategy = "round_robin"
-query_param_name = "api_key"  # Inject API key as query parameter: ?api_key=...
-keys = [
-    { key = "key-1", weight = 1, enabled = true },
-    { key = "key-2", weight = 1, enabled = true },
 ]
 "#;
 
