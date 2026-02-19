@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -64,7 +65,12 @@ pub async fn run_servers(
         .collect();
 
     let proxy_routes = ProxyService::routes_from_config(&server_routes, &api_key_selectors);
-    let proxy = Arc::new(ProxyService::new(proxy_routes, metrics.clone()));
+    let request_timeout = Duration::from_secs(config.server.timeout);
+    let proxy = Arc::new(ProxyService::new(
+        proxy_routes,
+        metrics.clone(),
+        request_timeout,
+    ));
 
     // Create app state for this server
     let state = AppState {
@@ -187,6 +193,8 @@ pub async fn watch_config_file(config_path: &str, shutdown_tx: watch::Sender<boo
 
     info!("Watching {} for changes", config_path);
 
+    let mut last_reload = Instant::now() - Duration::from_secs(1);
+
     while let Some(result) = rx.recv().await {
         match result {
             Ok(event) => {
@@ -201,10 +209,14 @@ pub async fn watch_config_file(config_path: &str, shutdown_tx: watch::Sender<boo
                 if is_config_file {
                     match event.kind {
                         notify::EventKind::Modify(_) | notify::EventKind::Create(_) => {
+                            if last_reload.elapsed() < Duration::from_millis(500) {
+                                continue;
+                            }
                             // Validate new config before triggering reload
                             match GatewayConfig::from_file(config_path) {
                                 Ok(_) => {
                                     info!("Config file changed, triggering reload...");
+                                    last_reload = Instant::now();
                                     let _ = shutdown_tx.send(true);
                                 }
                                 Err(e) => {

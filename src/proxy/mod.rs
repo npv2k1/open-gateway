@@ -16,6 +16,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 use tracing::warn;
 
@@ -28,6 +29,7 @@ pub struct ProxyService {
     >,
     routes: Vec<ProxyRoute>,
     metrics: Arc<GatewayMetrics>,
+    request_timeout: Duration,
 }
 
 /// A compiled proxy route with its selector
@@ -133,7 +135,11 @@ impl ProxyRoute {
 
 impl ProxyService {
     /// Create a new proxy service with support for both HTTP and HTTPS targets
-    pub fn new(routes: Vec<ProxyRoute>, metrics: Arc<GatewayMetrics>) -> Self {
+    pub fn new(
+        routes: Vec<ProxyRoute>,
+        metrics: Arc<GatewayMetrics>,
+        request_timeout: Duration,
+    ) -> Self {
         // Create HTTPS connector with native roots
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_native_roots()
@@ -149,6 +155,7 @@ impl ProxyService {
             client,
             routes,
             metrics,
+            request_timeout,
         }
     }
 
@@ -325,14 +332,37 @@ impl ProxyService {
         })?;
 
         // Send request
-        let response = self.client.request(new_req).await.map_err(|e| {
-            self.metrics
-                .record_request(&method, &path, 502, start.elapsed());
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to forward request: {}", e),
-            )
-        })?;
+        let response =
+            match tokio::time::timeout(self.request_timeout, self.client.request(new_req)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    self.metrics
+                        .record_request(&method, &path, 502, start.elapsed());
+                    warn!(
+                        "Proxy request failed: method={} path={} target={} error={}",
+                        method, path, target_url, e
+                    );
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to forward request: {}", e),
+                    ));
+                }
+                Err(_) => {
+                    self.metrics
+                        .record_request(&method, &path, 504, start.elapsed());
+                    warn!(
+                        "Proxy request timed out: method={} path={} target={} timeout_ms={}",
+                        method,
+                        path,
+                        target_url,
+                        self.request_timeout.as_millis()
+                    );
+                    return Err((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Upstream request timed out".to_string(),
+                    ));
+                }
+            };
 
         let status = response.status().as_u16();
         self.metrics
@@ -348,12 +378,30 @@ impl ProxyService {
 
         // Convert response body
         let (parts, body) = response.into_parts();
-        let body_bytes = match http_body_util::BodyExt::collect(body).await {
-            Ok(collected) => collected.to_bytes(),
-            Err(e) => {
+        let body_bytes = match tokio::time::timeout(
+            self.request_timeout,
+            http_body_util::BodyExt::collect(body),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) => {
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("Failed to read response body: {}", e),
+                ));
+            }
+            Err(_) => {
+                warn!(
+                    "Proxy response timed out: method={} path={} target={} timeout_ms={}",
+                    method,
+                    path,
+                    target_url,
+                    self.request_timeout.as_millis()
+                );
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Upstream response timed out".to_string(),
                 ));
             }
         };
