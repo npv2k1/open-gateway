@@ -228,6 +228,30 @@ impl MasterAccessTokenConfig {
     }
 }
 
+/// Admin API configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConfig {
+    /// Whether admin API is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Path for admin API (e.g., "/admin/config")
+    #[serde(default = "default_admin_path")]
+    pub path: String,
+}
+
+fn default_admin_path() -> String {
+    "/admin/config".to_string()
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_admin_path(),
+        }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -243,6 +267,9 @@ pub struct GatewayConfig {
     /// Health check configuration
     #[serde(default)]
     pub health: HealthConfig,
+    /// Admin API configuration
+    #[serde(default)]
+    pub admin: AdminConfig,
     /// Master access token guard configuration
     #[serde(default)]
     pub master_access_token: MasterAccessTokenConfig,

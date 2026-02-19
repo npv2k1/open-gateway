@@ -14,9 +14,10 @@ use axum::{
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
+use tower_http::cors::{Any, CorsLayer};
 use clap::{Parser, Subcommand};
 use notify::{Event, RecursiveMode, Watcher};
 use open_gateway::{
@@ -84,8 +85,9 @@ struct AppState {
     metrics: Arc<GatewayMetrics>,
     health: Arc<HealthChecker>,
     master_access_token: MasterAccessTokenConfig,
-    #[allow(dead_code)]
     config: GatewayConfig,
+    config_path: String,
+    reload_tx: watch::Sender<bool>,
 }
 
 /// Master access token guard middleware
@@ -162,16 +164,14 @@ async fn start_server(config_path: &str, watch_config: bool) -> anyhow::Result<(
     loop {
         let mut shutdown_rx = shutdown_tx.subscribe();
 
-        match run_servers(&config_path_owned, shutdown_rx.clone()).await {
+        match run_servers(&config_path_owned, shutdown_tx.clone(), shutdown_rx.clone()).await {
             Ok(()) => {
-                if watch_config {
-                    // Check if we got a shutdown signal (config changed)
-                    if *shutdown_rx.borrow() {
-                        info!("Config changed, reloading servers...");
-                        // Reset the shutdown signal for the next iteration
-                        let _ = shutdown_tx.send(false);
-                        continue;
-                    }
+                // Check if we got a shutdown signal (config changed via file watch or API)
+                if *shutdown_rx.borrow() {
+                    info!("Config changed, reloading servers...");
+                    // Reset the shutdown signal for the next iteration
+                    let _ = shutdown_tx.send(false);
+                    continue;
                 }
                 break;
             }
@@ -202,7 +202,11 @@ async fn start_server(config_path: &str, watch_config: bool) -> anyhow::Result<(
 /// Watch config file for changes and trigger reload
 async fn watch_config_file(config_path: &str, shutdown_tx: watch::Sender<bool>) {
     let path = Path::new(config_path);
-    let parent_dir = path.parent().unwrap_or(Path::new("."));
+    let parent_dir = match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => Path::new("."),
+    };
     let config_file_name = path
         .file_name()
         .and_then(|f| f.to_str())
@@ -270,6 +274,7 @@ async fn watch_config_file(config_path: &str, shutdown_tx: watch::Sender<bool>) 
 /// Run all servers from configuration
 async fn run_servers(
     config_path: &str,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // Load configuration
@@ -322,17 +327,35 @@ async fn run_servers(
             health: health.clone(),
             master_access_token: config.master_access_token.clone(),
             config: config.clone(),
+            config_path: config_path.to_string(),
+            reload_tx: shutdown_tx.clone(),
         };
 
         // Build router with master access token guard middleware
         let app = Router::new()
             .route(&config.health.path, get(health_handler))
-            .route(&config.metrics.path, get(metrics_handler))
+            .route(&config.metrics.path, get(metrics_handler));
+
+        // Add admin routes if enabled
+        let app = if config.admin.enabled {
+            app.route(&config.admin.path, get(get_config_handler))
+                .route(&config.admin.path, post(update_config_handler))
+        } else {
+            app
+        };
+
+        let app = app
             .fallback(proxy_handler)
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 master_access_token_guard,
             ))
+            .layer(
+                CorsLayer::new()
+                    .allow_origin(Any)
+                    .allow_methods(Any)
+                    .allow_headers(Any),
+            )
             .layer(TraceLayer::new_for_http())
             .with_state(state);
 
@@ -360,14 +383,22 @@ async fn run_servers(
         // Spawn the server task with graceful shutdown support
         let server_shutdown_rx = shutdown_rx.clone();
         let handle = tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            #[cfg(not(windows))]
+            socket.set_reuseport(true)?;
+            socket.bind(addr)?;
+            let listener = socket.listen(1024)?;
+
             axum::serve(listener, app.into_make_service())
                 .with_graceful_shutdown(async move {
                     let mut rx = server_shutdown_rx;
-                    loop {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
+                    // Initial check in case it's already true
+                    if *rx.borrow() {
+                        return;
+                    }
+                    while rx.changed().await.is_ok() {
                         if *rx.borrow() {
                             break;
                         }
@@ -632,6 +663,51 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     let output = state.metrics.prometheus_output();
     (StatusCode::OK, output)
+}
+
+/// Get current configuration
+async fn get_config_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.config)
+}
+
+/// Update configuration
+async fn update_config_handler(
+    State(state): State<AppState>,
+    Json(new_config): Json<GatewayConfig>,
+) -> impl IntoResponse {
+    // Validate new config
+    if let Err(e) = new_config.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid configuration: {}", e),
+        )
+            .into_response();
+    }
+
+    // Save to file
+    let toml_string = match toml::to_string_pretty(&new_config) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to serialize configuration: {}", e),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(e) = std::fs::write(&state.config_path, toml_string) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to write configuration file: {}", e),
+        )
+            .into_response();
+    }
+
+    info!("Configuration updated via API, triggering reload...");
+    let _ = state.reload_tx.send(true);
+
+    (StatusCode::OK, "Configuration updated and reload triggered").into_response()
 }
 
 /// Proxy handler - forwards requests to target services
