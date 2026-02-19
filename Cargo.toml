@@ -15,7 +15,7 @@ path = "src/main.rs"
 # Web framework
 axum = "0.7"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 hyper = { version = "1.5", features = ["full"] }
 hyper-util = { version = "0.1", features = [
   "client-legacy",

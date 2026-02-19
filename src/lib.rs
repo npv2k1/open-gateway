@@ -16,6 +16,7 @@ pub mod health;
 pub mod metrics;
 pub mod proxy;
 pub mod server;
+pub mod static_files;
 pub mod tui;
 
 pub use config::GatewayConfig;

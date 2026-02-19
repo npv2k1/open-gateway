@@ -252,6 +252,21 @@ impl Default for AdminConfig {
     }
 }
 
+/// Static files configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticFilesConfig {
+    /// Whether static files are enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// URL path to serve (e.g., "/admin")
+    pub path: String,
+    /// Assets directory to serve from
+    pub assets: String,
+    /// Rewrite missing paths to index.html for SPA
+    #[serde(default)]
+    pub rewrite: bool,
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -270,6 +285,9 @@ pub struct GatewayConfig {
     /// Master access token guard configuration
     #[serde(default)]
     pub master_access_token: MasterAccessTokenConfig,
+    /// Static files configuration
+    #[serde(default)]
+    pub static_files: Vec<StaticFilesConfig>,
     /// Route configurations
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
@@ -337,6 +355,22 @@ impl GatewayConfig {
         // Validate master access token configuration
         if self.master_access_token.enabled && self.master_access_token.tokens.is_empty() {
             anyhow::bail!("Master access token guard is enabled but no tokens are configured");
+        }
+
+        // Validate static file configuration
+        for static_file in &self.static_files {
+            if !static_file.enabled {
+                continue;
+            }
+            if static_file.path.is_empty() || !static_file.path.starts_with('/') {
+                anyhow::bail!(
+                    "Static file path must start with '/' but got '{}'",
+                    static_file.path
+                );
+            }
+            if static_file.assets.trim().is_empty() {
+                anyhow::bail!("Static file assets path cannot be empty");
+            }
         }
 
         Ok(())
@@ -413,6 +447,12 @@ path = "/metrics"
 enabled = true
 path = "/health"
 
+[[static_files]]
+enabled = true
+path = "/admin"
+assets = "frontend/dist"
+rewrite = true
+
 [[routes]]
 path = "/api/*"
 target = "http://localhost:8081"
@@ -433,6 +473,8 @@ keys = [
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 3000);
         assert_eq!(config.routes.len(), 1);
+        assert_eq!(config.static_files.len(), 1);
+        assert_eq!(config.static_files[0].path, "/admin");
         assert_eq!(config.routes[0].path, "/api/*");
         assert!(config.api_key_pools.contains_key("default"));
         assert_eq!(config.api_key_pools["default"].keys.len(), 2);

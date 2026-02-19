@@ -4,9 +4,8 @@ use axum::{
     Router,
 };
 use notify::{RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -20,6 +19,7 @@ use crate::handlers::*;
 use crate::health::HealthChecker;
 use crate::metrics::GatewayMetrics;
 use crate::proxy::ProxyService;
+use crate::static_files::add_static_file_routes;
 use crate::AppState;
 
 /// Run all servers from configuration
@@ -94,6 +94,9 @@ pub async fn run_servers(
             .route(&config.admin.path, get(get_config_handler))
             .route(&config.admin.path, post(update_config_handler));
     }
+
+    // Add static file routes if enabled
+    app = add_static_file_routes(app, &config.static_files);
 
     let app = app
         .fallback(proxy_handler)
