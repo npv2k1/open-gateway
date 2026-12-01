@@ -127,6 +127,37 @@ pub fn validate_config(config_path: &str) -> anyhow::Result<()> {
                     "disabled".to_string()
                 }
             );
+            println!();
+
+            println!(
+                "LLM Router: {} (prefix: {}, {} provider(s), {} model(s), db: {})",
+                if config.llm.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                config.llm.base_path(),
+                config.llm.providers.len(),
+                config.llm.models.len(),
+                config.llm.db_path
+            );
+            for (name, provider) in &config.llm.providers {
+                let status = if provider.enabled { "✓" } else { "✗" };
+                println!(
+                    "  {} [{}] ({:?}) → {}",
+                    status, name, provider.format, provider.base_url
+                );
+            }
+            for model in &config.llm.models {
+                let status = if model.enabled { "✓" } else { "✗" };
+                println!(
+                    "  {} model '{}' ({:?}, {} target(s))",
+                    status,
+                    model.id,
+                    model.strategy,
+                    model.targets.len()
+                );
+            }
             Ok(())
         }
         Err(e) => {
@@ -158,6 +189,18 @@ path = "/metrics"
 [health]
 enabled = true
 path = "/health"
+
+# Admin API: read (GET) and replace (POST, JSON) the configuration.
+# Required for editing from the web UI. Protect it with the master access token.
+[admin]
+enabled = false
+path = "/admin/config"
+
+# Built-in web UI (dashboard + config editor), served at `path`.
+# The page itself loads without a token; its API calls send the master token you enter in the UI.
+[ui]
+enabled = false
+path = "/_gateway"
 
 # Master Access Token Guard Configuration
 # When enabled, all requests must include a valid token in the specified header
@@ -202,6 +245,34 @@ keys = [
     { key = "api-key-2", weight = 2, enabled = true },
     { key = "api-key-3", weight = 1, enabled = true },
 ]
+
+# LLM Model Router (9Router / LiteLLM style)
+[llm]
+enabled = false
+path_prefix = "/v1"
+db_path = "./open-gateway.db"
+default_timeout_seconds = 120
+default_cooldown_seconds = 60
+default_max_retries = 3
+
+# [llm.providers.openai]
+# format = "openai"
+# base_url = "https://api.openai.com/v1"
+# api_key = "sk-..."
+
+# [llm.providers.anthropic]
+# format = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key = "sk-ant-..."
+
+# [[llm.models]]
+# id = "smart-coding"
+# aliases = ["claude-sonnet", "gpt-4o"]
+# strategy = "priority"
+# targets = [
+#   { provider = "anthropic", model = "claude-3-5-sonnet-latest", priority = 1, weight = 1, input_cost_per_million = 3.0, output_cost_per_million = 15.0, enabled = true },
+#   { provider = "openai", model = "gpt-4o", priority = 2, weight = 1, input_cost_per_million = 2.5, output_cost_per_million = 10.0, enabled = true },
+# ]
 "#;
 
     std::fs::write(output_path, sample_config)?;

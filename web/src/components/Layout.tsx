@@ -1,0 +1,364 @@
+import React, { useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bot,
+  Boxes,
+  Box,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Cpu,
+  KeyRound,
+  Layers,
+  Lock,
+  Moon,
+  Network,
+  Play,
+  Plug,
+  Puzzle,
+  RotateCcw,
+  Save,
+  Settings,
+  ShieldAlert,
+  Sun,
+  Terminal,
+  Workflow,
+  X,
+} from 'lucide-react';
+import type { UiStatus } from '../types';
+
+export type NavTab =
+  | 'overview'
+  | 'providers'
+  | 'models'
+  | 'virtual-keys'
+  | 'simulator'
+  | 'playground'
+  | 'sandboxes'
+  | 'sandbox-playground'
+  | 'sandbox-providers'
+  | 'mcp'
+  | 'tasks'
+  | 'usage'
+  | 'plugins'
+  | 'routes'
+  | 'key-pools'
+  | 'settings'
+  | 'raw';
+
+interface NavGroup {
+  label: string;
+  items: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'OVERVIEW',
+    items: [{ id: 'overview', label: 'Workspace Dashboard', icon: Activity }],
+  },
+  {
+    label: 'AI GATEWAY',
+    items: [
+      { id: 'providers', label: 'LLM Providers', icon: Cpu },
+      { id: 'models', label: 'Models & Combos', icon: Layers },
+      { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
+      { id: 'playground', label: 'Playground', icon: Play },
+      { id: 'simulator', label: 'Request Simulator', icon: Activity },
+      { id: 'mcp', label: 'MCP Gateway', icon: Plug },
+      { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
+      { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+    ],
+  },
+  {
+    label: 'SANDBOX',
+    items: [
+      { id: 'sandbox-providers', label: 'Providers', icon: KeyRound },
+      { id: 'sandboxes', label: 'Sandboxes', icon: Box },
+      { id: 'sandbox-playground', label: 'Sandbox Playground', icon: Terminal },
+    ],
+  },
+  {
+    label: 'API GATEWAY',
+    items: [
+      { id: 'routes', label: 'Gateway Routes', icon: Network },
+      { id: 'plugins', label: 'Plugins', icon: Puzzle },
+      { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
+    ],
+  },
+  {
+    label: 'CONFIGURATION',
+    items: [
+      { id: 'settings', label: 'Gateway Settings', icon: Settings },
+      { id: 'raw', label: 'Declarative Config', icon: Code2 },
+    ],
+  },
+];
+
+function fmtUptime(s: number) {
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+}
+
+export function Layout({
+  activeTab,
+  onNavigate,
+  status,
+  authError,
+  dirty,
+  saving,
+  darkMode,
+  onToggleDark,
+  onOpenToken,
+  onDiscard,
+  onSave,
+  toastMessage,
+  onClearToast,
+  children,
+}: {
+  activeTab: NavTab;
+  onNavigate: (tab: NavTab) => void;
+  status: UiStatus | null;
+  authError: boolean;
+  dirty: boolean;
+  saving: boolean;
+  darkMode: boolean;
+  onToggleDark: () => void;
+  onOpenToken: () => void;
+  onDiscard: () => void;
+  onSave: () => void;
+  toastMessage: string | null;
+  onClearToast: () => void;
+  children: React.ReactNode;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+
+  const currentLabel =
+    NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Dashboard';
+
+  const healthText = authError ? 'unauthorized' : status ? status.health : 'connecting';
+  const healthColor =
+    healthText === 'healthy'
+      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+      : healthText === 'unauthorized'
+        ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/60 dark:text-red-300 dark:border-red-800'
+        : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800';
+
+  return (
+    <div className="min-h-screen flex bg-[#F4F6FA] dark:bg-[#0B111E] text-slate-900 dark:text-slate-100">
+      {/* Kong Manager Left Navy Sidebar */}
+      <aside
+        className={`${
+          collapsed ? 'w-[68px]' : 'w-60'
+        } shrink-0 bg-[#0B172D] text-slate-300 flex flex-col border-r border-slate-800/80 transition-all duration-200 sticky top-0 h-screen select-none`}
+      >
+        <div className="h-14 px-4 flex items-center justify-between border-b border-white/10">
+          <div className="flex items-center gap-2.5 overflow-hidden">
+            <div className="w-8 h-8 rounded-lg bg-[#1155CB] flex items-center justify-center shrink-0 shadow-sm">
+              <Bot className="w-4.5 h-4.5 text-white" />
+            </div>
+            {!collapsed && (
+              <div className="leading-tight truncate">
+                <div className="text-sm font-semibold text-white tracking-tight">Open Gateway</div>
+                <div className="text-[11px] text-slate-400 font-mono">
+                  {status ? `v${status.version}` : 'control plane'}
+                </div>
+              </div>
+            )}
+          </div>
+          <button
+            onClick={() => setCollapsed((v) => !v)}
+            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label}>
+              {!collapsed && (
+                <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
+                  {group.label}
+                </div>
+              )}
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => onNavigate(item.id)}
+                      title={collapsed ? item.label : undefined}
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                        active
+                          ? 'bg-[#1155CB] text-white shadow-sm'
+                          : 'text-slate-300 hover:bg-[#142544] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!collapsed && <span className="truncate">{item.label}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        {!collapsed && status && (
+          <div className="p-3 border-t border-white/10 text-[11px] text-slate-400 space-y-1">
+            <div className="flex items-center justify-between">
+              <span>Server</span>
+              <span className="font-mono text-slate-200">
+                {status.server.host}:{status.server.port}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Uptime</span>
+              <span className="text-slate-200">{fmtUptime(status.uptime_seconds)}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>LLM Router</span>
+              <span className={status.llm.enabled ? 'text-emerald-400' : 'text-slate-500'}>
+                {status.llm.enabled ? status.llm.path_prefix : 'disabled'}
+              </span>
+            </div>
+          </div>
+        )}
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+              {status?.server.name || 'default'}
+            </span>
+            <span className="text-slate-300 dark:text-slate-600">/</span>
+            <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+              {currentLabel}
+            </h1>
+            {dirty && (
+              <span className="ml-2 px-2 py-0.5 text-[11px] font-medium rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800">
+                Unsaved draft
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${healthColor}`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  healthText === 'healthy'
+                    ? 'bg-emerald-500'
+                    : healthText === 'unauthorized'
+                      ? 'bg-red-500'
+                      : 'bg-amber-500'
+                }`}
+              />
+              {healthText}
+            </span>
+
+            <button
+              onClick={onOpenToken}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1155CB] transition-colors"
+            >
+              <Lock className="w-3.5 h-3.5 text-slate-500" />
+              Access Token
+            </button>
+
+            <button
+              onClick={onToggleDark}
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-[#1155CB]"
+              title="Toggle theme"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 max-w-[1400px] w-full mx-auto pb-24 space-y-5">
+          {authError && (
+            <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/80 flex items-center justify-between gap-4 text-sm text-red-700 dark:text-red-300">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  Master access token required or rejected (401). Set your token to view live
+                  analytics and manage configuration.
+                </span>
+              </div>
+              <button
+                onClick={onOpenToken}
+                className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 shrink-0"
+              >
+                Set Token
+              </button>
+            </div>
+          )}
+
+          {status &&
+            status.endpoints.admin.enabled &&
+            !status.endpoints.master_access_token_enabled && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  Admin API is enabled without a Master Access Token guard. Enable{' '}
+                  <code className="font-mono">[master_access_token]</code> in Settings before
+                  exposing to untrusted networks.
+                </span>
+              </div>
+            )}
+
+          {children}
+        </main>
+      </div>
+
+      {/* Bottom Sticky Save & Reload Bar */}
+      {dirty && (
+        <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-6 py-3 flex items-center justify-between gap-4 shadow-lg">
+          <div className="text-sm">
+            <span className="font-semibold text-slate-900 dark:text-white">Unsaved changes</span>
+            <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
+              Applies in-place with zero downtime (restarts listener only if host/port changes).
+            </span>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              onClick={onDiscard}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Discard
+            </button>
+            <button
+              onClick={onSave}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white shadow-sm disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              Review changes
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toastMessage && (
+        <div className="fixed right-5 bottom-20 z-50 bg-slate-900 dark:bg-slate-800 text-white text-xs px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-3 max-w-md">
+          <span>{toastMessage}</span>
+          <button onClick={onClearToast} className="text-slate-400 hover:text-white">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

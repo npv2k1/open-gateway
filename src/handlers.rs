@@ -1,13 +1,15 @@
-use crate::config::GatewayConfig;
+use crate::config::{preview, GatewayConfig};
+use crate::server::ReloadOutcome;
 use crate::AppState;
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
+use serde_json::json;
 use tracing::info;
 
 /// Health check handler
@@ -29,14 +31,90 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     (StatusCode::OK, output)
 }
 
-/// Get current configuration
-pub async fn get_config_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.config)
+// Serialize disk snapshots, saves and watcher reloads across inner-router swaps.
+pub(crate) static CONFIG_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn current_config(state: &AppState) -> Result<GatewayConfig, Response> {
+    match std::fs::read_to_string(&state.config_path) {
+        Ok(contents) => GatewayConfig::parse(&contents)
+            .map_err(|_| (StatusCode::CONFLICT, "The configuration on disk is invalid").into_response()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(state.config.clone()),
+        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Unable to read configuration").into_response()),
+    }
 }
 
-/// Update configuration
+fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
+    if let Some(expected) = headers.get(header::IF_MATCH) {
+        if expected.as_bytes() != preview::revision(current).as_bytes() {
+            return Err((StatusCode::CONFLICT, "Configuration changed. Reload and review your edits.").into_response());
+        }
+    }
+    Ok(())
+}
+
+pub async fn get_config_handler(State(state): State<AppState>) -> Response {
+    let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    match current_config(&state) {
+        Ok(config) => {
+            let revision = HeaderValue::from_str(&preview::revision(&config)).unwrap();
+            ([(header::ETAG, revision)], Json(config)).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+pub async fn preview_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    candidate: Result<Json<GatewayConfig>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(candidate)) = candidate else {
+        return (StatusCode::BAD_REQUEST, "Invalid configuration JSON or field type").into_response();
+    };
+    if let Err(e) = candidate.validate() {
+        // Validation messages for upstream URLs can contain embedded credentials.
+        let message = e.to_string();
+        let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
+        return (StatusCode::BAD_REQUEST, safe.to_owned()).into_response();
+    }
+    let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    let current = match current_config(&state) {
+        Ok(config) => config,
+        Err(response) => return response,
+    };
+    if let Err(response) = check_revision(&headers, &current) {
+        return response;
+    }
+    Json(preview::compare(&current, &candidate)).into_response()
+}
+
+/// Atomically write config file via temp file + rename in the same directory
+fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
+    let target = std::path::Path::new(path);
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml"),
+        std::process::id()
+    );
+    let tmp_path = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+    std::fs::write(&tmp_path, contents)?;
+    if let Err(error) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Update configuration with zero-downtime in-place router hot-swap
 pub async fn update_config_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(new_config): Json<GatewayConfig>,
 ) -> impl IntoResponse {
     // Validate new config
@@ -48,7 +126,7 @@ pub async fn update_config_handler(
             .into_response();
     }
 
-    // Save to file
+    // Serialize to TOML
     let toml_string = match toml::to_string_pretty(&new_config) {
         Ok(s) => s,
         Err(e) => {
@@ -60,7 +138,55 @@ pub async fn update_config_handler(
         }
     };
 
-    if let Err(e) = std::fs::write(&state.config_path, toml_string) {
+    let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    if headers.contains_key(header::IF_MATCH) {
+        let current = match current_config(&state) {
+            Ok(config) => config,
+            Err(response) => return response,
+        };
+        if let Err(response) = check_revision(&headers, &current) {
+            return response;
+        }
+    }
+    if let Some(ref live) = state.live {
+        match live.apply_config_locked(new_config, Some(&toml_string), || {
+            atomic_write_file(&state.config_path, &toml_string)
+        }) {
+            Ok(ReloadOutcome::HotSwapped) => {
+                info!("Configuration updated via API and hot-swapped with zero downtime");
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "mode": "hot_swapped",
+                        "message": "Configuration applied with zero downtime"
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(ReloadOutcome::ListenerRestartScheduled) => {
+                info!("Configuration updated via API; listener restart scheduled for new host/port");
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "mode": "listener_restart",
+                        "message": "Configuration saved; restarting listener on new host/port"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to apply configuration: {}", e),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Err(e) = atomic_write_file(&state.config_path, &toml_string) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to write configuration file: {}", e),
@@ -71,7 +197,15 @@ pub async fn update_config_handler(
     info!("Configuration updated via API, triggering reload...");
     let _ = state.reload_tx.send(true);
 
-    (StatusCode::OK, "Configuration updated and reload triggered").into_response()
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "mode": "reload_signaled",
+            "message": "Configuration updated and reload triggered"
+        })),
+    )
+        .into_response()
 }
 
 /// Proxy handler - forwards requests to target services
@@ -88,8 +222,19 @@ pub async fn master_access_token_guard(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // If guard is not enabled, pass through
-    if !state.master_access_token.enabled {
+    // If guard is not enabled, pass through.
+    // The web UI HTML/assets carry no data and are served without a token so the
+    // browser can load them; the UI then sends the token on its API calls.
+    // LLM endpoints handle their own authentication (supporting both Virtual API Keys
+    // and the Master Access Token).
+    let path = req.uri().path();
+    if !state.master_access_token.enabled
+        || (req.method() == axum::http::Method::GET
+            && crate::ui::is_ui_asset(&state.config, path))
+        || crate::llm::is_llm_path(&state.config, path)
+        || crate::mcp::is_mcp_path(&state.config, path)
+        || crate::tasks::is_task_path(&state.config, path)
+    {
         return next.run(req).await;
     }
 

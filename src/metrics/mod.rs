@@ -9,11 +9,16 @@
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
 };
+use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Number of recent requests kept in memory for the web UI
+const RECENT_REQUESTS_CAPACITY: usize = 100;
 
 /// Gateway metrics collector
 #[derive(Clone)]
@@ -23,9 +28,50 @@ pub struct GatewayMetrics {
     request_latency: HistogramVec,
     active_connections: GaugeVec,
     api_key_usage_counter: CounterVec,
+    llm_requests_counter: CounterVec,
+    llm_tokens_counter: CounterVec,
+    llm_fallbacks_counter: CounterVec,
     // Simple counters for TUI display
     total_requests: Arc<AtomicU64>,
     total_errors: Arc<AtomicU64>,
+    // In-memory aggregates for the web UI
+    path_stats: Arc<Mutex<HashMap<String, PathStats>>>,
+    recent_requests: Arc<Mutex<VecDeque<RecentRequest>>>,
+}
+
+/// Aggregated statistics for one method + normalized path
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PathStats {
+    pub method: String,
+    pub path: String,
+    pub requests: u64,
+    pub errors: u64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub total_latency_ms: f64,
+    pub max_latency_ms: f64,
+}
+
+/// A single recently handled request
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentRequest {
+    pub timestamp: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub latency_ms: f64,
+}
+
+/// Detailed metrics for the web UI
+#[derive(Debug, Clone, Serialize)]
+pub struct DetailedMetrics {
+    pub total_requests: u64,
+    pub total_errors: u64,
+    pub error_rate: f64,
+    pub paths: Vec<PathStats>,
+    pub recent_requests: Vec<RecentRequest>,
 }
 
 impl GatewayMetrics {
@@ -58,10 +104,40 @@ impl GatewayMetrics {
         .expect("Failed to create active connections gauge");
 
         let api_key_usage_counter = CounterVec::new(
-            Opts::new("gateway_api_key_usage_total", "Total number of requests per API key"),
+            Opts::new(
+                "gateway_api_key_usage_total",
+                "Total number of requests per API key",
+            ),
             &["api_key", "route"],
         )
         .expect("Failed to create API key usage counter");
+
+        let llm_requests_counter = CounterVec::new(
+            Opts::new(
+                "gateway_llm_requests_total",
+                "Total number of LLM router requests",
+            ),
+            &["model", "provider", "status"],
+        )
+        .expect("Failed to create LLM requests counter");
+
+        let llm_tokens_counter = CounterVec::new(
+            Opts::new(
+                "gateway_llm_tokens_total",
+                "Total number of LLM tokens processed",
+            ),
+            &["model", "provider", "type"],
+        )
+        .expect("Failed to create LLM tokens counter");
+
+        let llm_fallbacks_counter = CounterVec::new(
+            Opts::new(
+                "gateway_llm_fallbacks_total",
+                "Total number of LLM requests that triggered fallback",
+            ),
+            &["model", "provider"],
+        )
+        .expect("Failed to create LLM fallbacks counter");
 
         registry
             .register(Box::new(request_counter.clone()))
@@ -75,6 +151,15 @@ impl GatewayMetrics {
         registry
             .register(Box::new(api_key_usage_counter.clone()))
             .expect("Failed to register API key usage counter");
+        registry
+            .register(Box::new(llm_requests_counter.clone()))
+            .expect("Failed to register LLM requests counter");
+        registry
+            .register(Box::new(llm_tokens_counter.clone()))
+            .expect("Failed to register LLM tokens counter");
+        registry
+            .register(Box::new(llm_fallbacks_counter.clone()))
+            .expect("Failed to register LLM fallbacks counter");
 
         Self {
             registry,
@@ -82,8 +167,15 @@ impl GatewayMetrics {
             request_latency,
             active_connections,
             api_key_usage_counter,
+            llm_requests_counter,
+            llm_tokens_counter,
+            llm_fallbacks_counter,
             total_requests: Arc::new(AtomicU64::new(0)),
             total_errors: Arc::new(AtomicU64::new(0)),
+            path_stats: Arc::new(Mutex::new(HashMap::new())),
+            recent_requests: Arc::new(Mutex::new(VecDeque::with_capacity(
+                RECENT_REQUESTS_CAPACITY,
+            ))),
         }
     }
 
@@ -107,6 +199,46 @@ impl GatewayMetrics {
         if status >= 400 {
             self.total_errors.fetch_add(1, Ordering::Relaxed);
         }
+
+        let latency_ms = latency.as_secs_f64() * 1000.0;
+
+        if let Ok(mut stats) = self.path_stats.lock() {
+            let entry = stats
+                .entry(format!("{} {}", method, normalized_path))
+                .or_insert_with(|| PathStats {
+                    method: method.to_string(),
+                    path: normalized_path.clone(),
+                    ..Default::default()
+                });
+            entry.requests += 1;
+            if status >= 400 {
+                entry.errors += 1;
+            }
+            match status {
+                200..=299 => entry.status_2xx += 1,
+                300..=399 => entry.status_3xx += 1,
+                400..=499 => entry.status_4xx += 1,
+                500..=599 => entry.status_5xx += 1,
+                _ => {}
+            }
+            entry.total_latency_ms += latency_ms;
+            if latency_ms > entry.max_latency_ms {
+                entry.max_latency_ms = latency_ms;
+            }
+        }
+
+        if let Ok(mut recent) = self.recent_requests.lock() {
+            if recent.len() >= RECENT_REQUESTS_CAPACITY {
+                recent.pop_front();
+            }
+            recent.push_back(RecentRequest {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                method: method.to_string(),
+                path: normalized_path,
+                status,
+                latency_ms,
+            });
+        }
     }
 
     /// Increment active connections for a route
@@ -127,6 +259,37 @@ impl GatewayMetrics {
         self.api_key_usage_counter
             .with_label_values(&[&api_key_hash, &normalized_route])
             .inc();
+    }
+
+    /// Record LLM router request, token counts, and fallback occurrences
+    pub fn record_llm_usage(
+        &self,
+        model: &str,
+        provider: &str,
+        status: u16,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        had_fallback: bool,
+    ) {
+        let status_str = status.to_string();
+        self.llm_requests_counter
+            .with_label_values(&[model, provider, &status_str])
+            .inc();
+        if prompt_tokens > 0 {
+            self.llm_tokens_counter
+                .with_label_values(&[model, provider, "prompt"])
+                .inc_by(prompt_tokens as f64);
+        }
+        if completion_tokens > 0 {
+            self.llm_tokens_counter
+                .with_label_values(&[model, provider, "completion"])
+                .inc_by(completion_tokens as f64);
+        }
+        if had_fallback {
+            self.llm_fallbacks_counter
+                .with_label_values(&[model, provider])
+                .inc();
+        }
     }
 
     /// Hash an API key to protect credentials in metrics
@@ -196,6 +359,33 @@ impl GatewayMetrics {
             total_requests: self.total_requests(),
             total_errors: self.total_errors(),
             error_rate: self.error_rate(),
+        }
+    }
+}
+
+impl GatewayMetrics {
+    /// Get detailed metrics (per-path aggregates and recent requests) for the web UI.
+    /// Paths are sorted by request count (descending); recent requests are newest first.
+    pub fn detailed(&self) -> DetailedMetrics {
+        let mut paths: Vec<PathStats> = self
+            .path_stats
+            .lock()
+            .map(|s| s.values().cloned().collect())
+            .unwrap_or_default();
+        paths.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.path.cmp(&b.path)));
+
+        let recent_requests: Vec<RecentRequest> = self
+            .recent_requests
+            .lock()
+            .map(|r| r.iter().rev().cloned().collect())
+            .unwrap_or_default();
+
+        DetailedMetrics {
+            total_requests: self.total_requests(),
+            total_errors: self.total_errors(),
+            error_rate: self.error_rate(),
+            paths,
+            recent_requests,
         }
     }
 }
@@ -310,5 +500,43 @@ mod tests {
 
         // Test that hash format is correct
         assert!(hash1.starts_with("key_"));
+    }
+
+    #[test]
+    fn test_detailed_metrics() {
+        let metrics = GatewayMetrics::new();
+        metrics.record_request("GET", "/api/users/1", 200, Duration::from_millis(10));
+        metrics.record_request("GET", "/api/users/2", 503, Duration::from_millis(30));
+        metrics.record_request("POST", "/api/users", 201, Duration::from_millis(5));
+
+        let detailed = metrics.detailed();
+        assert_eq!(detailed.total_requests, 3);
+        assert_eq!(detailed.total_errors, 1);
+        assert_eq!(detailed.paths.len(), 2);
+
+        let users = &detailed.paths[0];
+        assert_eq!(users.method, "GET");
+        assert_eq!(users.path, "/api/users/:id");
+        assert_eq!(users.requests, 2);
+        assert_eq!(users.errors, 1);
+        assert_eq!(users.status_2xx, 1);
+        assert_eq!(users.status_5xx, 1);
+        assert!(users.max_latency_ms >= 30.0);
+
+        // Newest first
+        assert_eq!(detailed.recent_requests.len(), 3);
+        assert_eq!(detailed.recent_requests[0].method, "POST");
+    }
+
+    #[test]
+    fn test_recent_requests_capacity() {
+        let metrics = GatewayMetrics::new();
+        for _ in 0..(RECENT_REQUESTS_CAPACITY + 20) {
+            metrics.record_request("GET", "/", 200, Duration::from_millis(1));
+        }
+        assert_eq!(
+            metrics.detailed().recent_requests.len(),
+            RECENT_REQUESTS_CAPACITY
+        );
     }
 }

@@ -1,5 +1,13 @@
-# Multi-stage build for minimal final image
-FROM rust:1.89-slim-bookworm AS builder
+# Stage 1: Build Kong-style React + Vite dashboard
+FROM oven/bun:1 AS web-builder
+WORKDIR /app/web
+COPY web/package.json web/bun.lock* ./
+RUN bun install --frozen-lockfile || bun install
+COPY web ./
+RUN bun run build
+
+# Stage 2: Build Rust gateway binary (embeds web/dist)
+FROM rust:1-slim-bookworm AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -7,47 +15,46 @@ RUN apt-get update && apt-get install -y \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a new empty project
 WORKDIR /app
 
 # Copy manifests
 COPY Cargo.toml Cargo.lock ./
 
-# Copy source code
+# Copy source code and built frontend dist
 COPY src ./src
+COPY --from=web-builder /app/web/dist ./web/dist
 
 # Build the application in release mode
 RUN cargo build --release
 
-# Runtime stage
+# Stage 3: Minimal production runtime
 FROM debian:bookworm-slim
 
-# Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
+    python3-venv \
     libssl3 \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a non-root user
+RUN python3 -m venv /opt/sandbox && /opt/sandbox/bin/pip install --no-cache-dir e2b==2.67.1
+ENV OPEN_GATEWAY_SANDBOX_PYTHON=/opt/sandbox/bin/python
+
+# Non-root user matching typical host UID 1000 for seamless volume permissions
 RUN useradd -m -u 1000 appuser
 
 WORKDIR /app
 
-# Copy the binary from builder
 COPY --from=builder /app/target/release/open-gateway /usr/local/bin/open-gateway
 
-# Change ownership
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /app/config /app/data && chown -R appuser:appuser /app
 
-# Switch to non-root user
 USER appuser
 
-# Create config directory
-RUN mkdir -p /app/config
-
-# Expose the gateway port
 EXPOSE 8080
 
-# Set the default command
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/_gateway/ >/dev/null || exit 1
+
 ENTRYPOINT ["open-gateway"]
-CMD ["--help"]
+CMD ["start", "-c", "/app/config/config.toml", "--watch"]

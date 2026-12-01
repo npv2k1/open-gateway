@@ -7,17 +7,25 @@
 //! - Health checks
 //! - TUI monitoring
 //! - Master access token guard for gateway protection
+//! - Built-in web UI
 
 pub mod api_key;
 pub mod cli;
 pub mod config;
 pub mod handlers;
 pub mod health;
+pub mod llm;
+pub mod mcp;
 pub mod metrics;
+pub mod plugins;
 pub mod proxy;
+pub mod sandbox;
 pub mod server;
 pub mod static_files;
+pub mod storage;
+pub mod tasks;
 pub mod tui;
+pub mod ui;
 
 pub use config::GatewayConfig;
 pub use config::MasterAccessTokenConfig;
@@ -35,6 +43,11 @@ pub struct AppState {
     pub config: GatewayConfig,
     pub config_path: String,
     pub reload_tx: watch::Sender<bool>,
+    pub storage: Arc<storage::Storage>,
+    pub llm: Arc<llm::LlmRouter>,
+    pub mcp: Arc<mcp::McpGateway>,
+    pub tasks: Arc<tasks::TaskGateway>,
+    pub live: Option<Arc<server::LiveGateway>>,
 }
 
 /// Application result type

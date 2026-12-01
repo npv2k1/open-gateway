@@ -1,0 +1,517 @@
+//! Model target selection, fallback chain ordering, and circuit-breaker cooldowns
+
+use crate::config::{LlmConfig, LlmModelConfig, LlmModelTarget, LlmRoutingStrategy};
+use rand::Rng;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+/// Resolved target deployment selected for an attempt
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    pub provider: String,
+    pub model: String,
+    pub priority: u32,
+    pub weight: u32,
+    pub input_cost_per_million: f64,
+    pub output_cost_per_million: f64,
+    pub supports_vision: bool,
+    pub supports_audio: bool,
+}
+
+/// Ordered candidate targets and fallback settings for a single request
+#[derive(Debug, Clone)]
+pub struct ResolvedRoute {
+    pub virtual_model_id: String,
+    pub targets: Vec<ResolvedTarget>,
+    pub vision_fallback_model: Option<String>,
+    pub audio_fallback_model: Option<String>,
+    pub vision_bridge_prompt: Option<String>,
+    pub audio_bridge_prompt: Option<String>,
+    pub cooldown_seconds: u64,
+    pub max_retries: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TargetRuntimeState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_error: Option<String>,
+    last_status: Option<u16>,
+    total_requests: u64,
+    total_failures: u64,
+}
+
+/// Serializable target health snapshot for the dashboard API
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetHealthSnapshot {
+    pub model_id: String,
+    pub provider: String,
+    pub target_model: String,
+    pub priority: u32,
+    pub healthy: bool,
+    pub cooldown_remaining_secs: u64,
+    pub consecutive_failures: u32,
+    pub total_requests: u64,
+    pub total_failures: u64,
+    pub last_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+
+/// Selector managing virtual model resolution, strategies, and per-target cooldowns
+pub struct LlmSelector {
+    config: LlmConfig,
+    rr_counters: HashMap<String, AtomicUsize>,
+    states: RwLock<HashMap<(String, String), TargetRuntimeState>>,
+}
+
+impl LlmSelector {
+    /// Create a new selector from `LlmConfig`
+    pub fn new(config: LlmConfig) -> Self {
+        let mut rr_counters = HashMap::new();
+        for m in &config.models {
+            rr_counters.insert(m.id.clone(), AtomicUsize::new(0));
+        }
+        Self {
+            config,
+            rr_counters,
+            states: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Resolve a requested model string (ID, alias, or `provider/model`) into ordered candidate targets
+    pub fn resolve_targets(&self, requested_model: &str) -> anyhow::Result<ResolvedRoute> {
+        let req = requested_model.trim();
+        if req.is_empty() {
+            anyhow::bail!("Model cannot be empty");
+        }
+
+        if let Some(model_cfg) = self.find_model_config(req) {
+            let candidates: Vec<LlmModelTarget> = model_cfg
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.enabled
+                        && self
+                            .config
+                            .providers
+                            .get(&t.provider)
+                            .map(|p| p.enabled)
+                            .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+
+            if candidates.is_empty() {
+                let mut disabled_providers: Vec<String> = model_cfg
+                    .targets
+                    .iter()
+                    .filter(|t| t.enabled)
+                    .filter_map(|t| {
+                        let p = self.config.providers.get(&t.provider)?;
+                        (!p.enabled).then(|| t.provider.clone())
+                    })
+                    .collect();
+                disabled_providers.sort();
+                disabled_providers.dedup();
+
+                if !disabled_providers.is_empty() {
+                    anyhow::bail!(
+                        "Model '{}' has no active targets: provider(s) [{}] are disabled — enable the provider first",
+                        model_cfg.id,
+                        disabled_providers.join(", ")
+                    );
+                }
+                anyhow::bail!("Model '{}' has no enabled targets", model_cfg.id);
+            }
+
+            let ordered = self.order_candidates(model_cfg, candidates);
+            let targets = ordered
+                .into_iter()
+                .map(|t| ResolvedTarget {
+                    provider: t.provider,
+                    model: t.model,
+                    priority: t.priority,
+                    weight: t.weight,
+                    input_cost_per_million: t.input_cost_per_million,
+                    output_cost_per_million: t.output_cost_per_million,
+                    supports_vision: t.supports_vision,
+                    supports_audio: t.supports_audio,
+                })
+                .collect();
+
+            return Ok(ResolvedRoute {
+                virtual_model_id: model_cfg.id.clone(),
+                targets,
+                vision_fallback_model: model_cfg.vision_fallback_model.clone(),
+                audio_fallback_model: model_cfg.audio_fallback_model.clone(),
+                vision_bridge_prompt: model_cfg.vision_bridge_prompt.clone(),
+                audio_bridge_prompt: model_cfg.audio_bridge_prompt.clone(),
+                cooldown_seconds: model_cfg
+                    .cooldown_seconds
+                    .unwrap_or(self.config.default_cooldown_seconds),
+                max_retries: model_cfg
+                    .max_retries
+                    .unwrap_or(self.config.default_max_retries),
+            });
+        }
+
+        // Direct `provider/model` passthrough syntax (LiteLLM / 9Router style)
+        if let Some((provider_name, upstream_model)) = req.split_once('/') {
+            if let Some(provider) = self.config.providers.get(provider_name) {
+                if !provider.enabled {
+                    anyhow::bail!("Provider '{}' is disabled", provider_name);
+                }
+                if upstream_model.trim().is_empty() {
+                    anyhow::bail!("Upstream model missing in '{}'", req);
+                }
+                return Ok(ResolvedRoute {
+                    virtual_model_id: req.to_string(),
+                    targets: vec![ResolvedTarget {
+                        provider: provider_name.to_string(),
+                        model: upstream_model.to_string(),
+                        priority: 1,
+                        weight: 1,
+                        input_cost_per_million: 0.0,
+                        output_cost_per_million: 0.0,
+                        supports_vision: true,
+                        supports_audio: provider.format == crate::config::ProviderFormat::Gemini,
+                    }],
+                    vision_fallback_model: None,
+                    audio_fallback_model: None,
+                    vision_bridge_prompt: None,
+                    audio_bridge_prompt: None,
+                    cooldown_seconds: self.config.default_cooldown_seconds,
+                    max_retries: 0,
+                });
+            }
+        }
+
+        anyhow::bail!("Unknown model '{}'", requested_model)
+    }
+
+    fn find_model_config(&self, requested: &str) -> Option<&LlmModelConfig> {
+        self.config.models.iter().find(|m| {
+            m.enabled
+                && (m.id == requested || m.aliases.iter().any(|alias| alias == requested))
+        })
+    }
+
+    fn order_candidates(
+        &self,
+        model_cfg: &LlmModelConfig,
+        mut candidates: Vec<LlmModelTarget>,
+    ) -> Vec<LlmModelTarget> {
+        let now = Instant::now();
+        let states = self.states.read().ok();
+
+        let cooldown_at = |provider: &str, model: &str| -> Option<Instant> {
+            states
+                .as_ref()
+                .and_then(|s| s.get(&(provider.to_string(), model.to_string())))
+                .and_then(|st| st.cooldown_until)
+                .filter(|until| *until > now)
+        };
+
+        let mut healthy: Vec<LlmModelTarget> = Vec::new();
+        let mut cooled: Vec<(LlmModelTarget, Instant)> = Vec::new();
+
+        for c in candidates.drain(..) {
+            if let Some(until) = cooldown_at(&c.provider, &c.model) {
+                cooled.push((c, until));
+            } else {
+                healthy.push(c);
+            }
+        }
+
+        match model_cfg.strategy {
+            LlmRoutingStrategy::Priority => {
+                healthy.sort_by_key(|t| t.priority);
+            }
+            LlmRoutingStrategy::RoundRobin => {
+                if !healthy.is_empty() {
+                    let idx = self
+                        .rr_counters
+                        .get(&model_cfg.id)
+                        .map(|c| c.fetch_add(1, Ordering::Relaxed) % healthy.len())
+                        .unwrap_or(0);
+                    healthy.rotate_left(idx);
+                }
+            }
+            LlmRoutingStrategy::Weighted => {
+                healthy = weighted_order(healthy);
+            }
+            LlmRoutingStrategy::Random => {
+                let mut rng = rand::thread_rng();
+                for i in (1..healthy.len()).rev() {
+                    let j = rng.gen_range(0..=i);
+                    healthy.swap(i, j);
+                }
+            }
+        }
+
+        // Graceful fallback: if all targets are in cooldown, try earliest-expiring cooled targets last
+        cooled.sort_by_key(|(_, until)| *until);
+        healthy.extend(cooled.into_iter().map(|(t, _)| t));
+        healthy
+    }
+
+    /// Record a successful upstream call for `(provider, model)`
+    pub fn record_success(&self, provider: &str, model: &str) {
+        if let Ok(mut states) = self.states.write() {
+            let entry = states
+                .entry((provider.to_string(), model.to_string()))
+                .or_default();
+            entry.consecutive_failures = 0;
+            entry.cooldown_until = None;
+            entry.last_error = None;
+            entry.last_status = Some(200);
+            entry.total_requests += 1;
+        }
+    }
+
+    /// Record a failed upstream call and put `(provider, model)` into cooldown
+    pub fn record_failure(
+        &self,
+        provider: &str,
+        model: &str,
+        status: Option<u16>,
+        error: String,
+        cooldown_secs: u64,
+    ) {
+        if let Ok(mut states) = self.states.write() {
+            let entry = states
+                .entry((provider.to_string(), model.to_string()))
+                .or_default();
+            entry.consecutive_failures += 1;
+            entry.total_requests += 1;
+            entry.total_failures += 1;
+            entry.last_status = status;
+            entry.last_error = Some(error);
+            if cooldown_secs > 0 {
+                entry.cooldown_until = Some(Instant::now() + Duration::from_secs(cooldown_secs));
+            }
+        }
+    }
+
+    /// Clear cooldown state for a specific `(provider, model)` or all targets
+    pub fn reset_cooldown(&self, provider: Option<&str>, model: Option<&str>) {
+        if let Ok(mut states) = self.states.write() {
+            for ((p, m), st) in states.iter_mut() {
+                let match_p = provider.map(|x| x == p).unwrap_or(true);
+                let match_m = model.map(|x| x == m).unwrap_or(true);
+                if match_p && match_m {
+                    st.cooldown_until = None;
+                    st.consecutive_failures = 0;
+                }
+            }
+        }
+    }
+
+    /// Count how many configured targets are currently in cooldown
+    pub fn active_cooldown_count(&self) -> usize {
+        let now = Instant::now();
+        self.states
+            .read()
+            .map(|states| {
+                states
+                    .values()
+                    .filter(|st| st.cooldown_until.map(|u| u > now).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Return health snapshot for all configured model targets
+    pub fn health_snapshot(&self) -> Vec<TargetHealthSnapshot> {
+        let now = Instant::now();
+        let states = self.states.read().ok();
+        let mut out = Vec::new();
+
+        for m in &self.config.models {
+            for t in &m.targets {
+                let st = states
+                    .as_ref()
+                    .and_then(|s| s.get(&(t.provider.clone(), t.model.clone())));
+                let remaining = st
+                    .and_then(|s| s.cooldown_until)
+                    .and_then(|u| u.checked_duration_since(now))
+                    .map(|d| d.as_secs().max(1))
+                    .unwrap_or(0);
+
+                out.push(TargetHealthSnapshot {
+                    model_id: m.id.clone(),
+                    provider: t.provider.clone(),
+                    target_model: t.model.clone(),
+                    priority: t.priority,
+                    healthy: remaining == 0,
+                    cooldown_remaining_secs: remaining,
+                    consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
+                    total_requests: st.map(|s| s.total_requests).unwrap_or(0),
+                    total_failures: st.map(|s| s.total_failures).unwrap_or(0),
+                    last_status: st.and_then(|s| s.last_status),
+                    last_error: st.and_then(|s| s.last_error.clone()),
+                });
+            }
+        }
+
+        out
+    }
+}
+
+fn weighted_order(mut candidates: Vec<LlmModelTarget>) -> Vec<LlmModelTarget> {
+    let mut rng = rand::thread_rng();
+    let mut ordered = Vec::with_capacity(candidates.len());
+    while !candidates.is_empty() {
+        let total_w: u32 = candidates.iter().map(|c| c.weight.max(1)).sum();
+        let pick = rng.gen_range(0..total_w);
+        let mut acc = 0u32;
+        let mut chosen_idx = 0;
+        for (i, c) in candidates.iter().enumerate() {
+            acc += c.weight.max(1);
+            if pick < acc {
+                chosen_idx = i;
+                break;
+            }
+        }
+        ordered.push(candidates.remove(chosen_idx));
+    }
+    ordered
+}
+
+/// Whether an upstream HTTP status should trigger fallback to the next target
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 401 | 403 | 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LlmProviderConfig, ProviderFormat};
+
+    fn test_llm_config(strategy: LlmRoutingStrategy) -> LlmConfig {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "p1".to_string(),
+            LlmProviderConfig {
+                format: ProviderFormat::Openai,
+                base_url: "https://p1.example.com/v1".to_string(),
+                api_key: Some("k1".to_string()),
+                api_keys: vec![],
+                key_strategy: Default::default(),
+                api_key_pool: None,
+                headers: HashMap::new(),
+                timeout_seconds: None,
+                description: None,
+                enabled: true,
+            },
+        );
+        providers.insert(
+            "p2".to_string(),
+            LlmProviderConfig {
+                format: ProviderFormat::Anthropic,
+                base_url: "https://p2.example.com".to_string(),
+                api_key: Some("k2".to_string()),
+                api_keys: vec![],
+                key_strategy: Default::default(),
+                api_key_pool: None,
+                headers: HashMap::new(),
+                timeout_seconds: None,
+                description: None,
+                enabled: true,
+            },
+        );
+
+        LlmConfig {
+            enabled: true,
+            providers,
+            models: vec![LlmModelConfig {
+                id: "combo".to_string(),
+                aliases: vec!["gpt-alias".to_string()],
+                strategy,
+                targets: vec![
+                    LlmModelTarget {
+                        provider: "p2".to_string(),
+                        model: "claude-sonnet".to_string(),
+                        priority: 2,
+                        weight: 1,
+                        input_cost_per_million: 3.0,
+                        output_cost_per_million: 15.0,
+                        supports_vision: true,
+                        supports_audio: false,
+                        enabled: true,
+                    },
+                    LlmModelTarget {
+                        provider: "p1".to_string(),
+                        model: "gpt-4o".to_string(),
+                        priority: 1,
+                        weight: 2,
+                        input_cost_per_million: 2.5,
+                        output_cost_per_million: 10.0,
+                        supports_vision: true,
+                        supports_audio: false,
+                        enabled: true,
+                    },
+                ],
+                vision_fallback_model: None,
+                audio_fallback_model: None,
+                vision_bridge_prompt: None,
+                audio_bridge_prompt: None,
+                cooldown_seconds: Some(30),
+                max_retries: Some(2),
+                description: None,
+                enabled: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_priority_and_cooldown_fallback() {
+        let selector = LlmSelector::new(test_llm_config(LlmRoutingStrategy::Priority));
+        let route = selector.resolve_targets("gpt-alias").unwrap();
+        assert_eq!(route.virtual_model_id, "combo");
+        assert_eq!(route.targets[0].provider, "p1");
+        assert_eq!(route.targets[1].provider, "p2");
+
+        // Cool down p1/gpt-4o -> p2 should move to first place
+        selector.record_failure("p1", "gpt-4o", Some(429), "rate limit".into(), 30);
+        let route2 = selector.resolve_targets("combo").unwrap();
+        assert_eq!(route2.targets[0].provider, "p2");
+        assert_eq!(route2.targets[1].provider, "p1");
+        assert_eq!(selector.active_cooldown_count(), 1);
+
+        // Reset cooldown -> p1 back first
+        selector.reset_cooldown(Some("p1"), None);
+        let route3 = selector.resolve_targets("combo").unwrap();
+        assert_eq!(route3.targets[0].provider, "p1");
+        assert_eq!(selector.active_cooldown_count(), 0);
+    }
+
+    #[test]
+    fn test_round_robin_and_provider_slash_model() {
+        let selector = LlmSelector::new(test_llm_config(LlmRoutingStrategy::RoundRobin));
+        let r1 = selector.resolve_targets("combo").unwrap();
+        let r2 = selector.resolve_targets("combo").unwrap();
+        assert_ne!(r1.targets[0].provider, r2.targets[0].provider);
+
+        let direct = selector.resolve_targets("p1/gpt-4o-mini").unwrap();
+        assert_eq!(direct.targets.len(), 1);
+        assert_eq!(direct.targets[0].provider, "p1");
+        assert_eq!(direct.targets[0].model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn test_disabled_provider_diagnostic_message() {
+        let mut cfg = test_llm_config(LlmRoutingStrategy::Priority);
+        cfg.providers.get_mut("p1").unwrap().enabled = false;
+        cfg.providers.get_mut("p2").unwrap().enabled = false;
+        let selector = LlmSelector::new(cfg);
+
+        let err = selector.resolve_targets("combo").unwrap_err().to_string();
+        assert!(err.contains("p1") && err.contains("p2"), "err={}", err);
+        assert!(err.contains("disabled"));
+    }
+}

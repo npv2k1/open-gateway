@@ -17,6 +17,32 @@ A simple and fast API gateway service with API key management and TUI monitoring
 - 🌐 **Multiple Servers**: Run multiple gateway servers on different ports, each with its own routes
 - 🔒 **HTTP/HTTPS Support**: Proxy to both HTTP and HTTPS backend targets
 - 🔄 **Hot Reload**: Automatically reload configuration on file changes
+- 🌍 **Kong-Style Web Dashboard**: Embedded React + Vite + Tailwind control plane (via `rust-embed`) with Providers, Models & Fallback Chains, Virtual Keys, Playground, SQLite Usage Analytics, Gateway Routes, and Declarative Config
+- 🤖 **LLM Model Router (9Router / LiteLLM style)**:
+  - Unified OpenAI-compatible (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`) and Anthropic-compatible (`/v1/messages`) endpoints with SSE streaming
+  - Cross-format translation between OpenAI, Anthropic, and Google Gemini
+  - Multi-tier fallback chains (`priority`, `round_robin`, `weighted`, `random`) with automatic circuit-breaker cooldowns
+  - SQLite persistence for Virtual API Keys (`sk-og-...` with USD budgets, model ACLs, RPM/TPM caps) and request/token/cost audit logs
+
+### Reverse proxy plugins
+
+Open **API Gateway → Plugins**, select a route, and add, edit, reorder, or remove plugins. Use **Review changes** to validate and apply the draft. In TOML, add `[[routes.plugins]]` entries beneath an HTTP or MCP reverse proxy route. The gateway runs these Rust modules in declaration order after matching the route and before selecting upstream credentials. The first rejection ends the request.
+
+| Plugin | Configuration | Behavior |
+| --- | --- | --- |
+| `key-auth` | `key_hashes` array of SHA-256 hex digests | Requires one matching `X-API-Key` header, removes it before forwarding, and returns 401 on failure. Generate the digest of a high-entropy client key with `printf %s "$CLIENT_KEY" \| sha256sum`. |
+| `rate-limiting` | Positive integers `requests` and `window_seconds` | Returns 429 when the route’s fixed-window quota is exhausted. All clients share one counter per route per gateway process. Reloading the router resets the counter. |
+| `request-termination` | `message` string | Returns 503 with the configured plain-text body. |
+
+See [config.example.toml](config.example.toml) for a complete route example. To add a built-in plugin, implement `AccessPlugin` in `src/plugins/`, register its typed configuration in `PluginConfig`, and rebuild the gateway.
+
+### Reviewing dashboard changes
+
+Open the configuration review to validate a draft and see affected routes and models. Save & Reload applies the reviewed revision. If another editor saves first, the dashboard keeps your draft so you can review it against the latest configuration. API clients can read the ETag from the configuration endpoint, POST a candidate to its `/preview` subpath, and send the ETag in `If-Match` when saving. A stale revision returns HTTP 409.
+
+### Virtual key budgets for chat
+
+For priced chat requests with an explicit `max_tokens` or `max_completion_tokens`, the gateway reserves estimated USD before calling each target. The estimate uses serialized input size and the requested output limit. A competing request receives HTTP 429 if the available budget cannot cover its estimate. When usage arrives, the gateway charges the reported cost and releases the reservation. This includes streaming responses. Actual cost can exceed the estimate. Requests without an explicit output cap keep the existing spend check.
 
 ## Installation
 
@@ -168,6 +194,38 @@ Use `[[servers]]` to configure multiple servers. Each server can have its own se
 
 **Note:** If `routes` is not specified or empty, the server will use all enabled routes.
 
+#### Web UI
+
+A dashboard and configuration editor is built into the binary (no extra files to deploy).
+
+```toml
+[ui]
+enabled = true
+path = "/_gateway"      # open http://localhost:8080/_gateway/
+
+[admin]                 # needed to edit config from the UI (read-only without it)
+enabled = true
+path = "/admin/config"
+
+[master_access_token]   # strongly recommended when admin is enabled
+enabled = true
+tokens = ["Bearer change-me"]
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `enabled` | Serve the web UI | `false` |
+| `path` | Mount path (cannot be `/`) | `/_gateway` |
+
+The UI shows live request counts, error rate, requests/second, traffic per path and recent requests
+(`GET {path}/api/status`, no secrets in the response). With the Admin API enabled you can add, edit,
+enable/disable and delete routes, manage API key pools and keys, change server/endpoint/token
+settings, or edit the raw JSON config. **Save** writes the TOML config file and reloads the gateway.
+
+When the master access token guard is on, the page itself loads without a token; click
+**Access token** and enter the full header value (for example `Bearer change-me`). It is kept in the
+browser's localStorage and sent on every API call. Metrics shown are in-memory and reset on reload.
+
 #### Routes
 
 | Option | Description | Required |
@@ -287,3 +345,5 @@ This project is licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
 
 at your option.
+
+The [admin sandbox API and Playground](docs/SANDBOX.md) support isolated E2B shell sessions.

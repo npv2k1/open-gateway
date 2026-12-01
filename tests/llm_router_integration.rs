@@ -1,0 +1,1099 @@
+//! End-to-end integration tests for the LLM Model Router, cross-format translation,
+//! fallback chains, Virtual API Keys, SQLite usage logging, and embedded UI routes.
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+    middleware,
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
+use http_body_util::BodyExt;
+use open_gateway::{
+    api_key::create_selector,
+    config::{
+        GatewayConfig, LlmConfig, LlmModelConfig, LlmModelTarget, LlmProviderConfig,
+        LlmRoutingStrategy, MasterAccessTokenConfig, ProviderFormat,
+    },
+    handlers::master_access_token_guard,
+    health::HealthChecker,
+    llm::{add_llm_routes, LlmRouter},
+    mcp::{add_mcp_routes, McpGateway},
+    metrics::GatewayMetrics,
+    proxy::ProxyService,
+    storage::Storage,
+    tasks::{add_task_routes, TaskGateway},
+    ui::add_ui_routes,
+    AppState,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+async fn spawn_mock_server(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{}", addr)
+}
+
+fn build_test_router(
+    llm_cfg: LlmConfig,
+    master: MasterAccessTokenConfig,
+) -> (Router, Arc<Storage>) {
+    let mut cfg = GatewayConfig::default();
+    cfg.ui.enabled = true;
+    cfg.ui.path = "/_gateway".to_string();
+    cfg.admin.enabled = true;
+    cfg.master_access_token = master.clone();
+    cfg.llm = llm_cfg.clone();
+
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let metrics = Arc::new(GatewayMetrics::new());
+    let health = Arc::new(HealthChecker::new());
+    let llm = Arc::new(LlmRouter::new(
+        llm_cfg.clone(),
+        HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
+    let mcp = Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new()));
+    let tasks = Arc::new(TaskGateway::new(
+        cfg.tasks.clone(),
+        llm_cfg,
+        HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
+    let (reload_tx, _) = watch::channel(false);
+    let proxy = Arc::new(ProxyService::new(
+        ProxyService::routes_from_config(&[], &HashMap::new()),
+        metrics.clone(),
+        std::time::Duration::from_secs(10),
+    ));
+
+    let state = AppState {
+        proxy,
+        metrics,
+        health,
+        master_access_token: master,
+        config: cfg.clone(),
+        config_path: "test.toml".to_string(),
+        reload_tx,
+        storage: storage.clone(),
+        llm,
+        mcp,
+        tasks,
+        live: None,
+    };
+
+    let mut app = Router::new();
+    app = add_llm_routes(app, &cfg);
+    app = add_mcp_routes(app, &cfg);
+    app = add_task_routes(app, &cfg);
+    app = add_ui_routes(app, &cfg);
+    let app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            master_access_token_guard,
+        ))
+        .with_state(state);
+
+    let _ = create_selector;
+    (app, storage)
+}
+
+#[tokio::test]
+async fn test_llm_fallback_cross_format_and_virtual_keys() {
+    // 1. Mock Tier 1 (OpenAI) that always returns 429 rate limit
+    let tier1_url = spawn_mock_server(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": {"message": "rate limit hit"}})),
+            )
+        }),
+    ))
+    .await;
+
+    // 2. Mock Tier 2 (Anthropic) handling both non-streaming and streaming
+    let tier2_url = spawn_mock_server(Router::new().route(
+        "/v1/messages",
+        post(|Json(body): Json<Value>| async move {
+            let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if stream {
+                let sse = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic!\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            } else {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "msg_test_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Fallback succeeded!"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 100, "output_tokens": 50}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+
+    // 3. Mock OpenAI provider for Anthropic ingress test + Gemini mock
+    let oa_ok_url = spawn_mock_server(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "id": "chatcmpl-ok",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "From OpenAI"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+            }))
+        }),
+    ))
+    .await;
+
+    let gemini_url = spawn_mock_server(Router::new().route(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        post(|| async {
+            Json(json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Hello from Gemini"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 6, "totalTokenCount": 18}
+            }))
+        }),
+    ))
+    .await;
+
+    let mut providers = HashMap::new();
+    providers.insert(
+        "tier1_oa".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Openai,
+            base_url: format!("{}/v1", tier1_url),
+            api_key: Some("k1".into()),
+            api_keys: vec![],
+            key_strategy: Default::default(),
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+    providers.insert(
+        "tier2_ant".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Anthropic,
+            base_url: tier2_url,
+            api_key: Some("k2".into()),
+            api_keys: vec![],
+            key_strategy: Default::default(),
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+    providers.insert(
+        "oa_direct".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Openai,
+            base_url: format!("{}/v1", oa_ok_url),
+            api_key: Some("k3".into()),
+            api_keys: vec![],
+            key_strategy: Default::default(),
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+    providers.insert(
+        "gem".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Gemini,
+            base_url: gemini_url,
+            api_key: Some("k4".into()),
+            api_keys: vec![],
+            key_strategy: Default::default(),
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+
+    let llm_cfg = LlmConfig {
+        enabled: true,
+        path_prefix: "/v1".to_string(),
+        db_path: ":memory:".to_string(),
+        default_timeout_seconds: 10,
+        default_cooldown_seconds: 60,
+        default_max_retries: 3,
+        default_vision_fallback_model: None,
+        default_audio_fallback_model: None,
+        providers,
+        models: vec![
+            LlmModelConfig {
+                id: "smart-combo".to_string(),
+                aliases: vec!["gpt-4o".to_string()],
+                strategy: LlmRoutingStrategy::Priority,
+                targets: vec![
+                    LlmModelTarget {
+                        provider: "tier1_oa".to_string(),
+                        model: "gpt-4o".to_string(),
+                        priority: 1,
+                        weight: 1,
+                        input_cost_per_million: 2.5,
+                        output_cost_per_million: 10.0,
+                        supports_vision: true,
+                        supports_audio: false,
+                        enabled: true,
+                    },
+                    LlmModelTarget {
+                        provider: "tier2_ant".to_string(),
+                        model: "claude-3-5-sonnet-latest".to_string(),
+                        priority: 2,
+                        weight: 1,
+                        input_cost_per_million: 1000.0,
+                        output_cost_per_million: 1000.0,
+                        supports_vision: true,
+                        supports_audio: false,
+                        enabled: true,
+                    },
+                ],
+                vision_fallback_model: None,
+                audio_fallback_model: None,
+                vision_bridge_prompt: None,
+                audio_bridge_prompt: None,
+                cooldown_seconds: None,
+                max_retries: None,
+                description: None,
+                enabled: true,
+            },
+            LlmModelConfig {
+                id: "claude-via-oa".to_string(),
+                aliases: vec![],
+                strategy: LlmRoutingStrategy::Priority,
+                targets: vec![LlmModelTarget {
+                    provider: "oa_direct".to_string(),
+                    model: "gpt-4o-mini".to_string(),
+                    priority: 1,
+                    weight: 1,
+                    input_cost_per_million: 1.0,
+                    output_cost_per_million: 2.0,
+                    supports_vision: true,
+                    supports_audio: false,
+                    enabled: true,
+                }],
+                vision_fallback_model: None,
+                audio_fallback_model: None,
+                vision_bridge_prompt: None,
+                audio_bridge_prompt: None,
+                cooldown_seconds: None,
+                max_retries: None,
+                description: None,
+                enabled: true,
+            },
+            LlmModelConfig {
+                id: "gem-flash".to_string(),
+                aliases: vec![],
+                strategy: LlmRoutingStrategy::Priority,
+                targets: vec![LlmModelTarget {
+                    provider: "gem".to_string(),
+                    model: "gemini-2.5-flash".to_string(),
+                    priority: 1,
+                    weight: 1,
+                    input_cost_per_million: 0.1,
+                    output_cost_per_million: 0.4,
+                    supports_vision: true,
+                    supports_audio: true,
+                    enabled: true,
+                }],
+                vision_fallback_model: None,
+                audio_fallback_model: None,
+                vision_bridge_prompt: None,
+                audio_bridge_prompt: None,
+                cooldown_seconds: None,
+                max_retries: None,
+                description: None,
+                enabled: true,
+            },
+        ],
+    };
+
+    let master = MasterAccessTokenConfig {
+        enabled: true,
+        header_name: "Authorization".to_string(),
+        tokens: vec!["Bearer master-secret".to_string()],
+    };
+
+    let (app, storage) = build_test_router(llm_cfg, master);
+
+    // Create a Virtual API Key restricted to `smart-combo` and budget $0.05
+    let create_req = Request::builder()
+        .method(Method::POST)
+        .uri("/_gateway/api/llm/keys")
+        .header("Authorization", "Bearer master-secret")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "name": "test-client",
+                "allowed_models": ["smart-combo"],
+                "max_budget_usd": 0.05
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let create_resp = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created_json: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let vkey = created_json["raw_key"].as_str().unwrap().to_string();
+    assert!(vkey.starts_with("sk-og-"));
+
+    // A. Missing token -> 401
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // B. GET /v1/models with Virtual Key -> only shows allowed model `smart-combo`
+    let models_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .header("Authorization", format!("Bearer {}", vkey))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json: Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(models_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models_json["data"][0]["id"], "smart-combo");
+
+    // C. Disallowed model -> 403
+    let forbidden_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("Authorization", format!("Bearer {}", vkey))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "gem-flash", "messages": [{"role":"user","content":"hi"}]})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+    // D. POST /v1/chat/completions on `smart-combo`: Tier 1 returns 429 -> falls back to Tier 2 Anthropic!
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("Authorization", format!("Bearer {}", vkey))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "smart-combo",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        chat_resp.headers().get("x-open-gateway-provider").unwrap(),
+        "tier2_ant"
+    );
+    assert_eq!(
+        chat_resp.headers().get("x-open-gateway-fallbacks").unwrap(),
+        "1"
+    );
+    let request_id = chat_resp.headers()["x-open-gateway-request-id"].to_str().unwrap();
+    let attempts_uri = format!("/_gateway/api/llm/logs/{request_id}/attempts");
+    let attempts_resp = app.clone().oneshot(
+        Request::builder().uri(&attempts_uri)
+            .header("Authorization", "Bearer master-secret")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(attempts_resp.status(), StatusCode::OK);
+    let attempts_json: Value = serde_json::from_slice(
+        &attempts_resp.into_body().collect().await.unwrap().to_bytes()
+    ).unwrap();
+    let attempts = attempts_json["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    for (index, (provider, status)) in [("tier1_oa", 429), ("tier2_ant", 200)].iter().enumerate() {
+        let attempt = &attempts[index];
+        assert_eq!(attempt["request_id"], request_id);
+        assert_eq!(attempt["ordinal"], index + 1);
+        assert_eq!(attempt["provider"], *provider);
+        assert_eq!(attempt["status_code"], *status);
+        assert!(attempt["latency_ms"].as_f64().unwrap() >= 0.0);
+    }
+    let chat_json: Value =
+        serde_json::from_slice(&chat_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        "Fallback succeeded!"
+    );
+
+    // E. Because Tier 2 cost was $0.15 > $0.05 budget, next request with that Virtual Key is rejected with 429!
+    let over_budget_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("Authorization", format!("Bearer {}", vkey))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "smart-combo",
+                        "messages": [{"role": "user", "content": "hello again"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_budget_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // F. A bounded stream settles the provider's final usage on the virtual key.
+    let stream_key = storage.create_virtual_key(serde_json::from_value(json!({
+        "name":"stream-budget","max_budget_usd":10.0
+    })).unwrap()).unwrap();
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("Authorization", format!("Bearer {}", stream_key.raw_key))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "smart-combo",
+                        "stream": true,
+                        "max_tokens": 100,
+                        "messages": [{"role": "user", "content": "stream test"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let stream_id = stream_resp.headers()["x-open-gateway-request-id"].to_str().unwrap().to_owned();
+    let stream_text =
+        String::from_utf8(stream_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(stream_text.contains("chat.completion.chunk"));
+    assert!(stream_text.contains("Anthropic!"));
+    assert!(stream_text.contains("[DONE]"));
+
+    let stream_attempts = storage.query_provider_attempts(&stream_id).unwrap();
+    let last_attempt = stream_attempts.last().unwrap();
+    assert_eq!(last_attempt.provider, "tier2_ant");
+    assert_eq!(last_attempt.outcome, "success");
+
+    let stream_spend = storage.get_virtual_key(&stream_key.record.id).unwrap().unwrap().spend_usd;
+    assert!((stream_spend - 0.015).abs() < 1e-9);
+
+    // G. Anthropic ingress `/v1/messages` -> OpenAI upstream
+    let ant_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", "Bearer master-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "claude-via-oa",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ant_resp.status(), StatusCode::OK);
+    let ant_json: Value =
+        serde_json::from_slice(&ant_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ant_json["type"], "message");
+    assert_eq!(ant_json["content"][0]["text"], "From OpenAI");
+
+    // H. Gemini provider translation
+    let gem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("Authorization", "Bearer master-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gem-flash",
+                        "messages": [{"role": "user", "content": "hi gemini"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gem_resp.status(), StatusCode::OK);
+    let gem_json: Value =
+        serde_json::from_slice(&gem_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        gem_json["choices"][0]["message"]["content"],
+        "Hello from Gemini"
+    );
+
+    // I. Embedded UI page loads without token & injects base path, and usage summary has records
+    let ui_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/_gateway/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html =
+        String::from_utf8(ui_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(ui_html.contains("window.__OPEN_GATEWAY_BASE__ = \"/_gateway\";"));
+
+    let summary = storage.get_usage_summary(24).unwrap();
+    assert!(summary.total_requests >= 3);
+    assert!(summary.fallback_requests >= 1);
+}
+
+#[tokio::test]
+async fn test_provider_multi_key_load_balancing_and_failover() {
+    use axum::http::HeaderMap;
+    use open_gateway::config::{ApiKeyStrategy, ProviderApiKeyConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let key1_rate_limited = Arc::new(AtomicBool::new(false));
+    let flag = key1_rate_limited.clone();
+
+    let mock_url = spawn_mock_server(Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap| {
+            let rate_limit = flag.load(Ordering::Relaxed);
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-multi-1" && rate_limit {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {"message": "key 1 rate limited"}})),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "chatcmpl-mk",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": format!("served by {}", auth)},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                }))
+                .into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let mut providers = HashMap::new();
+    providers.insert(
+        "oa_multi".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Openai,
+            base_url: format!("{}/v1", mock_url),
+            api_key: None,
+            api_keys: vec![
+                ProviderApiKeyConfig {
+                    label: Some("acct-a".into()),
+                    key: "sk-multi-1".into(),
+                    weight: 1,
+                    enabled: true,
+                },
+                ProviderApiKeyConfig {
+                    label: Some("acct-b".into()),
+                    key: "sk-multi-2".into(),
+                    weight: 1,
+                    enabled: true,
+                },
+            ],
+            key_strategy: ApiKeyStrategy::RoundRobin,
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+
+    let llm_cfg = LlmConfig {
+        enabled: true,
+        path_prefix: "/v1".to_string(),
+        db_path: ":memory:".to_string(),
+        default_timeout_seconds: 10,
+        default_cooldown_seconds: 60,
+        default_max_retries: 2,
+        default_vision_fallback_model: None,
+        default_audio_fallback_model: None,
+        providers,
+        models: vec![LlmModelConfig {
+            id: "multi-model".to_string(),
+            aliases: vec![],
+            strategy: LlmRoutingStrategy::Priority,
+            targets: vec![LlmModelTarget {
+                provider: "oa_multi".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                priority: 1,
+                weight: 1,
+                input_cost_per_million: 0.15,
+                output_cost_per_million: 0.6,
+                supports_vision: true,
+                supports_audio: false,
+                enabled: true,
+            }],
+            vision_fallback_model: None,
+            audio_fallback_model: None,
+            vision_bridge_prompt: None,
+            audio_bridge_prompt: None,
+            cooldown_seconds: None,
+            max_retries: None,
+            description: None,
+            enabled: true,
+        }],
+    };
+
+    let (app, _) = build_test_router(llm_cfg, MasterAccessTokenConfig::default());
+
+    let send_chat = || async {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"model": "multi-model", "messages": [{"role":"user","content":"hi"}]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+
+    // 1. Round-robin alternates acct-a -> acct-b
+    let r1 = send_chat().await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-open-gateway-key-label").unwrap(), "acct-a");
+
+    let r2 = send_chat().await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get("x-open-gateway-key-label").unwrap(), "acct-b");
+
+    // 2. When acct-a hits 429, it automatically fails over to acct-b on the same provider and cools down acct-a!
+    key1_rate_limited.store(true, Ordering::Relaxed);
+    let r3 = send_chat().await;
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers().get("x-open-gateway-key-label").unwrap(), "acct-b");
+
+    // 3. Subsequent calls skip cooled-down acct-a and go straight to acct-b
+    let r4 = send_chat().await;
+    assert_eq!(r4.status(), StatusCode::OK);
+    assert_eq!(r4.headers().get("x-open-gateway-key-label").unwrap(), "acct-b");
+
+    // 4. Health API reports acct-a in cooldown and acct-b healthy (without exposing raw secret)
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/_gateway/api/llm/provider-keys/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_json: Value =
+        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let arr = health_json.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["label"], "acct-a");
+    assert_eq!(arr[0]["healthy"], false);
+    assert_eq!(arr[1]["label"], "acct-b");
+    assert_eq!(arr[1]["healthy"], true);
+}
+
+#[tokio::test]
+async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use open_gateway::config::{ApiKeyStrategy, ProviderApiKeyConfig};
+    use open_gateway::server::LiveGateway;
+    use tokio::sync::Notify;
+
+    let chunk1_sent = Arc::new(Notify::new());
+    let chunk1_sent_srv = chunk1_sent.clone();
+
+    let slow_mock_url = spawn_mock_server(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let notify = chunk1_sent_srv.clone();
+            async move {
+                let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                if stream {
+                    let s = async_stream_body(notify);
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(s)
+                        .unwrap()
+                } else {
+                    Json(json!({
+                        "id": "chatcmpl-v2",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "v2 ready"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    fn async_stream_body(notify: Arc<Notify>) -> Body {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        tokio::spawn(async move {
+            let c1 = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part1-\"}}]}\n\n";
+            let _ = tx.send(Ok(Bytes::from(c1))).await;
+            notify.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let c2 = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part2\"}}]}\n\ndata: [DONE]\n\n";
+            let _ = tx.send(Ok(Bytes::from(c2))).await;
+        });
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+    }
+
+    let tmp_cfg = tempfile::NamedTempFile::new().unwrap();
+    let cfg_path = tmp_cfg.path().to_string_lossy().to_string();
+
+    let mut providers = HashMap::new();
+    providers.insert(
+        "mock".to_string(),
+        LlmProviderConfig {
+            format: ProviderFormat::Openai,
+            base_url: format!("{}/v1", slow_mock_url),
+            api_key: None,
+            api_keys: vec![ProviderApiKeyConfig {
+                label: Some("k1".into()),
+                key: "sk-test".into(),
+                weight: 1,
+                enabled: true,
+            }],
+            key_strategy: ApiKeyStrategy::RoundRobin,
+            api_key_pool: None,
+            headers: HashMap::new(),
+            timeout_seconds: Some(5),
+            description: None,
+            enabled: true,
+        },
+    );
+
+    let mut initial_cfg = GatewayConfig::default();
+    initial_cfg.admin.enabled = true;
+    initial_cfg.llm = LlmConfig {
+        enabled: true,
+        path_prefix: "/v1".to_string(),
+        db_path: ":memory:".to_string(),
+        default_timeout_seconds: 10,
+        default_cooldown_seconds: 60,
+        default_max_retries: 1,
+        default_vision_fallback_model: None,
+        default_audio_fallback_model: None,
+        providers,
+        models: vec![LlmModelConfig {
+            id: "model-v1".to_string(),
+            aliases: vec![],
+            strategy: LlmRoutingStrategy::Priority,
+            targets: vec![LlmModelTarget {
+                provider: "mock".to_string(),
+                model: "gpt-v1".to_string(),
+                priority: 1,
+                weight: 1,
+                input_cost_per_million: 0.0,
+                output_cost_per_million: 0.0,
+                supports_vision: true,
+                supports_audio: false,
+                enabled: true,
+            }],
+            vision_fallback_model: None,
+            audio_fallback_model: None,
+            vision_bridge_prompt: None,
+            audio_bridge_prompt: None,
+            cooldown_seconds: None,
+            max_retries: None,
+            description: None,
+            enabled: true,
+        }],
+    };
+
+    std::fs::write(&cfg_path, toml::to_string_pretty(&initial_cfg).unwrap()).unwrap();
+
+    let (restart_tx, mut restart_rx) = watch::channel(false);
+    let live = LiveGateway::new(cfg_path, initial_cfg.clone(), None, restart_tx).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, live.outer_router().into_make_service())
+            .await
+            .unwrap();
+    });
+    let gw_url = format!("http://{}", addr);
+    let client = reqwest::Client::new();
+
+    // 1. Start slow SSE stream on model-v1 and wait until chunk 1 arrives
+    let stream_resp = client
+        .post(format!("{}/v1/chat/completions", gw_url))
+        .json(&json!({
+            "model": "model-v1",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+    chunk1_sent.notified().await;
+
+    // 2. While stream is in-flight, update config via POST /admin/config adding model-v2
+    let mut updated_cfg = initial_cfg.clone();
+    updated_cfg.llm.models.push(LlmModelConfig {
+        id: "model-v2".to_string(),
+        aliases: vec![],
+        strategy: LlmRoutingStrategy::Priority,
+        targets: vec![LlmModelTarget {
+            provider: "mock".to_string(),
+            model: "gpt-v2".to_string(),
+            priority: 1,
+            weight: 1,
+            input_cost_per_million: 0.0,
+            output_cost_per_million: 0.0,
+            supports_vision: true,
+            supports_audio: false,
+            enabled: true,
+        }],
+        vision_fallback_model: None,
+        audio_fallback_model: None,
+        vision_bridge_prompt: None,
+        audio_bridge_prompt: None,
+        cooldown_seconds: None,
+        max_retries: None,
+        description: None,
+        enabled: true,
+    });
+
+    let save_resp = client
+        .post(format!("{}/admin/config", gw_url))
+        .json(&updated_cfg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
+    let save_json: Value = save_resp.json().await.unwrap();
+    assert_eq!(save_json["mode"], "hot_swapped");
+    // Listener restart must NOT have been triggered!
+    assert!(!*restart_rx.borrow_and_update());
+
+    // 3. New model-v2 is immediately active with zero downtime
+    let v2_resp = client
+        .post(format!("{}/v1/chat/completions", gw_url))
+        .json(&json!({
+            "model": "model-v2",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2_resp.status(), reqwest::StatusCode::OK);
+    let v2_json: Value = v2_resp.json().await.unwrap();
+    assert_eq!(v2_json["choices"][0]["message"]["content"], "v2 ready");
+
+    // 4. Original in-flight SSE stream finishes cleanly with both part1 and part2!
+    let mut full_stream = String::new();
+    let mut byte_stream = stream_resp.bytes_stream();
+    while let Some(chunk) = byte_stream.next().await {
+        full_stream.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    assert!(full_stream.contains("part1-"), "stream={}", full_stream);
+    assert!(full_stream.contains("part2"), "stream={}", full_stream);
+    assert!(full_stream.contains("[DONE]"), "stream={}", full_stream);
+}
+
+
+#[tokio::test]
+async fn bounded_chats_cannot_reserve_the_same_budget_twice() {
+    use tokio::sync::Notify;
+    use tokio::time::{timeout, Duration};
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let upstream = spawn_mock_server(Router::new().route("/chat/completions", post({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Json(json!({
+                    "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}
+                }))
+            }
+        }
+    }))).await;
+    let llm: LlmConfig = serde_json::from_value(json!({
+        "enabled":true, "providers":{"mock":{"base_url":upstream}},
+        "models":[{"id":"paid","targets":[{"provider":"mock","model":"paid",
+            "output_cost_per_million":1000.0, "input_cost_per_million":0.01}]}]
+    }))
+    .unwrap();
+    let master: MasterAccessTokenConfig = serde_json::from_value(json!({
+        "enabled":true,"tokens":["Bearer admin"]
+    }))
+    .unwrap();
+    let (app, storage) = build_test_router(llm, master);
+    let key = storage
+        .create_virtual_key(
+            serde_json::from_value(json!({
+                "name":"budget-test", "max_budget_usd":0.11
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let send = || {
+        app.clone().oneshot(
+            Request::post("/v1/chat/completions")
+                .header("authorization", format!("Bearer {}", key.raw_key))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model":"paid","max_tokens":100,
+            "messages":[{"role":"user","content":"hi"}]})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let first = tokio::spawn(send());
+    timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    let competing = timeout(Duration::from_secs(3), send())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(competing.status(), StatusCode::TOO_MANY_REQUESTS);
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+    let spent = storage
+        .get_virtual_key(&key.record.id)
+        .unwrap()
+        .unwrap()
+        .spend_usd;
+    assert!((spent - 0.00200001).abs() < 1e-9);
+    release.notify_one();
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+}

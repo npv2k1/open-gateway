@@ -18,6 +18,18 @@ path = "/metrics"
 enabled = true
 path = "/health"
 
+# Admin API: read (GET) and replace (POST, JSON) the configuration.
+# Required for editing from the web UI. Protect it with the master access token.
+[admin]
+enabled = false
+path = "/admin/config"
+
+# Built-in web UI (dashboard + config editor), served at `path`.
+# The page itself loads without a token; its API calls send the master token you enter in the UI.
+[ui]
+enabled = false
+path = "/_gateway"
+
 # Master Access Token Guard Configuration
 # When enabled, all requests must include a valid token in the specified header
 # to access the gateway. This protects the gateway from unauthorized access.
@@ -42,6 +54,20 @@ methods = ["GET", "POST", "PUT", "DELETE"]
 api_key_pool = "default"
 description = "API v1 routes"
 enabled = true
+
+# Optional access plugins for api-v1, evaluated in declaration order.
+# [[routes.plugins]]
+# name = "key-auth"
+# key_hashes = ["<64 hexadecimal characters from SHA-256 of a client key>"]
+#
+# [[routes.plugins]]
+# name = "rate-limiting"
+# requests = 60
+# window_seconds = 60
+#
+# [[routes.plugins]]
+# name = "request-termination"
+# message = "Temporarily closed for maintenance"
 
 [[routes]]
 name = "api-v2"
@@ -86,3 +112,123 @@ keys = [
     { key = "key-1", weight = 1, enabled = true },
     { key = "key-2", weight = 1, enabled = true },
 ]
+
+# LLM Model Router (9Router / LiteLLM style)
+[llm]
+enabled = true
+path_prefix = "/v1"
+db_path = "./open-gateway.db"
+default_timeout_seconds = 120
+default_cooldown_seconds = 60
+default_max_retries = 3
+
+[llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+key_strategy = "weight"
+api_keys = [
+    { label = "primary", key = "$OPENAI_API_KEY", weight = 3, enabled = true },
+    { label = "backup", key = "$OPENAI_API_KEY_BACKUP", weight = 1, enabled = true },
+]
+description = "OpenAI API (multi-key weighted load balancing)"
+enabled = true
+
+[llm.providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "$ANTHROPIC_API_KEY"
+description = "Anthropic Claude API"
+enabled = true
+
+[llm.providers.gemini]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key = "$GEMINI_API_KEY"
+description = "Google Gemini API"
+enabled = true
+
+[llm.providers.deepseek]
+format = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key = "$DEEPSEEK_API_KEY"
+description = "DeepSeek-V3 & R1"
+enabled = true
+
+[llm.providers.openrouter]
+format = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key = "$OPENROUTER_API_KEY"
+description = "OpenRouter aggregator"
+enabled = true
+
+[llm.providers.openrouter.headers]
+HTTP-Referer = "https://open-gateway.local"
+X-Title = "Open Gateway"
+
+[llm.providers.groq]
+format = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key = "$GROQ_API_KEY"
+description = "Groq fast inference"
+enabled = true
+
+[llm.providers.xai]
+format = "openai"
+base_url = "https://api.x.ai/v1"
+api_key = "$XAI_API_KEY"
+description = "xAI Grok"
+enabled = false
+
+[llm.providers.qwen]
+format = "openai"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+api_key = "$DASHSCOPE_API_KEY"
+description = "Alibaba Qwen"
+enabled = false
+
+[llm.providers.mistral]
+format = "openai"
+base_url = "https://api.mistral.ai/v1"
+api_key = "$MISTRAL_API_KEY"
+description = "Mistral / Codestral"
+enabled = false
+
+[llm.providers.ollama]
+format = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+description = "Local Ollama fallback"
+enabled = true
+
+[[llm.models]]
+id = "smart-coding"
+aliases = ["claude-sonnet", "gpt-4o"]
+strategy = "priority"
+description = "Tier 1 Anthropic -> Tier 2 OpenAI -> Tier 3 Local Ollama"
+enabled = true
+
+[[llm.models.targets]]
+provider = "anthropic"
+model = "claude-3-5-sonnet-latest"
+priority = 1
+weight = 1
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+enabled = true
+
+[[llm.models.targets]]
+provider = "openai"
+model = "gpt-4o"
+priority = 2
+weight = 1
+input_cost_per_million = 2.5
+output_cost_per_million = 10.0
+enabled = true
+
+[[llm.models.targets]]
+provider = "ollama"
+model = "qwen2.5-coder:14b"
+priority = 3
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+enabled = true

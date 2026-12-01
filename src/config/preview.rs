@@ -1,0 +1,225 @@
+//! Configuration comparison for dashboard previews. Values are used for comparison
+//! only. The response contains resource identifiers and change kinds.
+use super::GatewayConfig;
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn revision(config: &GatewayConfig) -> String {
+    let mut value = serde_json::json!(config);
+    value.sort_all_objects();
+    format!("\"{:x}\"", Sha256::digest(value.to_string().as_bytes()))
+}
+
+#[derive(Debug, Serialize)]
+pub struct Change {
+    section: &'static str,
+    name: String,
+    action: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    pub revision: String,
+    changes: Vec<Change>,
+    impacted_routes: BTreeSet<String>,
+    impacted_models: BTreeSet<String>,
+}
+
+type Resources = BTreeMap<(&'static str, String), Value>;
+
+fn resources(config: &GatewayConfig) -> Resources {
+    let root = serde_json::json!(config);
+    let mut items = Resources::new();
+    for section in [
+        "server",
+        "health",
+        "metrics",
+        "admin",
+        "ui",
+        "master_access_token",
+        "static_files",
+        "tasks",
+        "mcp",
+    ] {
+        items.insert((section, section.to_owned()), root[section].clone());
+    }
+    for (section, values) in [
+        ("api_key_pools", &root["api_key_pools"]),
+        ("providers", &root["llm"]["providers"]),
+    ] {
+        for (name, value) in values.as_object().unwrap() {
+            items.insert((section, name.clone()), value.clone());
+        }
+    }
+    // Keep duplicate route paths together and retain their relative precedence.
+    for (index, route) in config.routes.iter().enumerate() {
+        let group = items
+            .entry(("routes", route.path.clone()))
+            .or_insert_with(|| Value::Array(Vec::new()));
+        group
+            .as_array_mut()
+            .unwrap()
+            .push(root["routes"][index].clone());
+    }
+    for (index, model) in config.llm.models.iter().enumerate() {
+        items.insert(
+            ("models", model.id.clone()),
+            root["llm"]["models"][index].clone(),
+        );
+    }
+    let mut llm_settings = root["llm"].clone();
+    let settings = llm_settings.as_object_mut().unwrap();
+    settings.remove("providers");
+    settings.remove("models");
+    items.insert(("llm", "settings".into()), llm_settings);
+    items
+}
+
+pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
+    let before = resources(old);
+    let after = resources(new);
+    let mut changes = Vec::new();
+    let mut routes = BTreeSet::new();
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    let mut pools = BTreeSet::new();
+    let mut all_models = false;
+    let mut all_routes = false;
+    for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let (section, name) = key;
+        let action = match (before.get(key), after.get(key)) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(_), Some(_)) => "modified",
+            (None, _) => "added",
+            _ => "removed",
+        };
+        changes.push(Change {
+            section,
+            name: name.clone(),
+            action,
+        });
+        match *section {
+            "routes" => {
+                routes.insert(name.clone());
+            }
+            "models" => {
+                models.insert(name.clone());
+            }
+            "providers" => {
+                providers.insert(name.clone());
+            }
+            "api_key_pools" => {
+                pools.insert(name.clone());
+            }
+            "llm" => all_models = true,
+            "server" | "master_access_token" => {
+                all_models = true;
+                all_routes = true;
+            }
+            _ => {}
+        }
+    }
+    // Route precedence and duplicate model aliases can depend on declaration order.
+    // Compare only resources present on both sides so additions remain additions.
+    for (section, old_order, new_order, impacted) in [
+        (
+            "routes",
+            old.routes.iter().map(|r| &r.path).collect::<Vec<_>>(),
+            new.routes.iter().map(|r| &r.path).collect::<Vec<_>>(),
+            &mut routes,
+        ),
+        (
+            "models",
+            old.llm.models.iter().map(|m| &m.id).collect(),
+            new.llm.models.iter().map(|m| &m.id).collect(),
+            &mut models,
+        ),
+    ] {
+        let retained_old: Vec<_> = old_order
+            .into_iter()
+            .filter(|id| after.contains_key(&(section, (*id).clone())))
+            .collect();
+        let retained_new: Vec<_> = new_order
+            .into_iter()
+            .filter(|id| before.contains_key(&(section, (*id).clone())))
+            .collect();
+        if retained_old != retained_new {
+            changes.push(Change {
+                section,
+                name: "declaration order".into(),
+                action: "modified",
+            });
+            impacted.extend(retained_old.into_iter().chain(retained_new).cloned());
+        }
+    }
+    for config in [old, new] {
+        for (name, provider) in &config.llm.providers {
+            if provider
+                .api_key_pool
+                .as_ref()
+                .is_some_and(|p| pools.contains(p))
+            {
+                providers.insert(name.clone());
+            }
+        }
+        for route in &config.routes {
+            if all_routes
+                || route
+                    .api_key_pool
+                    .as_ref()
+                    .is_some_and(|p| pools.contains(p))
+            {
+                routes.insert(route.path.clone());
+            }
+        }
+    }
+    for model in old.llm.models.iter().chain(&new.llm.models) {
+        if all_models
+            || model
+                .targets
+                .iter()
+                .any(|t| providers.contains(&t.provider))
+        {
+            models.insert(model.id.clone());
+        }
+    }
+    // Bridge helpers resolve a virtual model/alias or a direct provider/model.
+    let mut affected_helpers = models.clone();
+    for config in [old, new] {
+        for model in &config.llm.models {
+            if models.contains(&model.id) {
+                affected_helpers.extend(model.aliases.iter().cloned());
+            }
+        }
+    }
+    for config in [old, new] {
+        for model in &config.llm.models {
+            let helpers = [
+                model
+                    .vision_fallback_model
+                    .as_ref()
+                    .or(config.llm.default_vision_fallback_model.as_ref()),
+                model
+                    .audio_fallback_model
+                    .as_ref()
+                    .or(config.llm.default_audio_fallback_model.as_ref()),
+            ];
+            if helpers.into_iter().flatten().any(|name| {
+                affected_helpers.contains(name)
+                    || name
+                        .split_once('/')
+                        .is_some_and(|(p, _)| providers.contains(p))
+            }) {
+                models.insert(model.id.clone());
+            }
+        }
+    }
+    Preview {
+        revision: revision(old),
+        changes,
+        impacted_routes: routes,
+        impacted_models: models,
+    }
+}

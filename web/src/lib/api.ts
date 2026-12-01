@@ -1,0 +1,227 @@
+import type {
+  CatalogProvider,
+  ConfigPreview,
+  CreatedVirtualKey,
+  DiscoverModelsResult,
+  GatewayConfig,
+  McpKeyHealthSnapshot,
+  McpServerConfig,
+  McpServerInspectResult,
+  McpToolCallResult,
+  McpToolsSnapshot,
+  ProviderAttempt,
+  ProviderKeyHealthSnapshot,
+  ProviderTestResult,
+  TargetHealthSnapshot,
+  TaskPreset,
+  TaskTargetHealthSnapshot,
+  UiStatus,
+  UsageLogPage,
+  UsageSummary,
+  VirtualKeyRecord,
+} from '../types';
+
+declare global {
+  interface Window {
+    __OPEN_GATEWAY_BASE__?: string;
+  }
+}
+
+export const LS_TOKEN = 'open-gateway.token';
+export const LS_HEADER = 'open-gateway.header';
+
+export function getBasePath(): string {
+  if (typeof window !== 'undefined' && window.__OPEN_GATEWAY_BASE__) {
+    return window.__OPEN_GATEWAY_BASE__.replace(/\/+$/, '');
+  }
+  return '/_gateway';
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = localStorage.getItem(LS_TOKEN);
+  if (!token) return {};
+  const header = localStorage.getItem(LS_HEADER) || 'Authorization';
+  return { [header]: token };
+}
+
+export class ApiAuthError extends Error {
+  constructor() {
+    super('Unauthorized: valid access token required');
+  }
+}
+
+export class ConfigConflictError extends Error {}
+
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, {
+    ...init,
+    cache: 'no-store',
+    headers: {
+      ...(init?.headers || {}),
+      ...getAuthHeaders(),
+    },
+  });
+  if (res.status === 401) {
+    throw new ApiAuthError();
+  }
+  if (res.status === 409) throw new ConfigConflictError(await res.text());
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  return (await (await request(url, init)).json()) as T;
+}
+
+export const api = {
+  getStatus: () => requestJson<UiStatus>(`${getBasePath()}/api/status`),
+  getConfig: async (adminPath: string) => {
+    const res = await request(adminPath);
+    return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag') };
+  },
+  previewConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
+    requestJson<ConfigPreview>(`${adminPath.replace(/\/+$/, '')}/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'If-Match': revision },
+      body: JSON.stringify(cfg),
+    }),
+  saveConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
+    requestJson<{ ok?: boolean; mode?: string; message?: string }>(adminPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'If-Match': revision },
+      body: JSON.stringify(cfg),
+    }),
+  getLlmHealth: () =>
+    requestJson<TargetHealthSnapshot[]>(`${getBasePath()}/api/llm/health`),
+  getProviderKeyHealth: () =>
+    requestJson<ProviderKeyHealthSnapshot[]>(`${getBasePath()}/api/llm/provider-keys/health`),
+  getCatalog: () =>
+    requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`),
+  discoverModels: (provider: string) =>
+    requestJson<DiscoverModelsResult>(`${getBasePath()}/api/llm/providers/discover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    }),
+  resetCooldown: (provider?: string, model?: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/cooldown/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: provider || null, model: model || null }),
+    }),
+  testProvider: (provider: string) =>
+    requestJson<ProviderTestResult>(`${getBasePath()}/api/llm/providers/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    }),
+  getUsageSummary: (hours = 24) =>
+    requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`),
+  getUsageLogs: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    return requestJson<UsageLogPage>(`${getBasePath()}/api/llm/logs?${qs.toString()}`);
+  },
+  exportUsageLogsCsv: async (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const res = await request(`${getBasePath()}/api/llm/logs/export.csv?${qs.toString()}`);
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const filename = /filename="([^"]+)"/.exec(disposition)?.[1] || 'llm-usage.csv';
+    return { blob: await res.blob(), filename };
+  },
+  getProviderAttempts: (requestId: string, signal: AbortSignal) =>
+    requestJson<{ attempts: ProviderAttempt[] }>(
+      `${getBasePath()}/api/llm/logs/${encodeURIComponent(requestId)}/attempts`,
+      { signal },
+    ),
+  listVirtualKeys: () =>
+    requestJson<VirtualKeyRecord[]>(`${getBasePath()}/api/llm/keys`),
+  createVirtualKey: (payload: {
+    name: string;
+    allowed_models: string[];
+    max_budget_usd: number | null;
+    rpm_limit: number | null;
+    tpm_limit: number | null;
+    enabled: boolean;
+  }) =>
+    requestJson<CreatedVirtualKey>(`${getBasePath()}/api/llm/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateVirtualKey: (
+    id: string,
+    payload: {
+      name?: string;
+      allowed_models?: string[];
+      max_budget_usd?: number | null;
+      rpm_limit?: number | null;
+      tpm_limit?: number | null;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<VirtualKeyRecord>(`${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  resetVirtualKeySpend: (id: string) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}/reset-spend`,
+      { method: 'POST' },
+    ),
+  deleteVirtualKey: (id: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getMcpTools: () =>
+    requestJson<McpToolsSnapshot>(`${getBasePath()}/api/mcp/tools`),
+  inspectMcpServer: (server: string, config?: McpServerConfig) =>
+    requestJson<McpServerInspectResult>(`${getBasePath()}/api/mcp/servers/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server, config: config || null }),
+    }),
+  getMcpKeyHealth: () =>
+    requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`),
+  resetMcpKeyCooldown: (server?: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/mcp/keys/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server: server || null }),
+    }),
+  callMcpTool: (
+    name: string,
+    argumentsObj: unknown,
+    opts?: { server?: string; original_tool?: string; config?: McpServerConfig },
+  ) =>
+    requestJson<McpToolCallResult>(`${getBasePath()}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        arguments: argumentsObj,
+        server: opts?.server || null,
+        original_tool: opts?.original_tool || null,
+        config: opts?.config || null,
+      }),
+    }),
+  getTaskPresets: () =>
+    requestJson<TaskPreset[]>(`${getBasePath()}/api/tasks/presets`),
+  getTaskHealth: () =>
+    requestJson<TaskTargetHealthSnapshot[]>(`${getBasePath()}/api/tasks/health`),
+  resetTaskCooldown: (taskId?: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/tasks/cooldown/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId || null }),
+    }),
+};

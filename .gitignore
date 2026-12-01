@@ -32,3 +32,13 @@ result-*
 
 # gateway config file
 config.toml
+
+# Web UI build artifacts
+web/node_modules
+web/dist
+*.db-shm
+*.db-wal
+*.reservations.lock
+*.sqlite-*
+*.sqlite.keys
+*.sqlite.keys-*

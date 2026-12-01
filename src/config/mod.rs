@@ -2,6 +2,8 @@
 //!
 //! This module handles loading and parsing configuration from TOML files.
 
+pub(crate) mod preview;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -76,6 +78,9 @@ pub enum ProtocolType {
 /// Route configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
+    /// Ordered access plugins for this proxy route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<crate::plugins::PluginConfig>,
     /// Route name (optional, for referencing from servers)
     #[serde(default)]
     pub name: Option<String>,
@@ -269,6 +274,37 @@ impl Default for AdminConfig {
     }
 }
 
+/// Built-in web UI configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Whether the built-in web UI is enabled
+    #[serde(default)]
+    pub enabled: bool,
+    /// URL path to serve the UI at (e.g., "/_gateway")
+    #[serde(default = "default_ui_path")]
+    pub path: String,
+}
+
+fn default_ui_path() -> String {
+    "/_gateway".to_string()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_ui_path(),
+        }
+    }
+}
+
+impl UiConfig {
+    /// Mount path without a trailing slash (e.g., "/_gateway")
+    pub fn base_path(&self) -> String {
+        self.path.trim_end_matches('/').to_string()
+    }
+}
+
 /// Static files configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticFilesConfig {
@@ -282,6 +318,559 @@ pub struct StaticFilesConfig {
     /// Rewrite missing paths to index.html for SPA
     #[serde(default)]
     pub rewrite: bool,
+}
+
+/// Wire format supported by an upstream LLM provider
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFormat {
+    /// OpenAI-compatible API (`/chat/completions`, `/embeddings`, `/models`)
+    #[default]
+    Openai,
+    /// Anthropic Messages API (`/v1/messages`)
+    Anthropic,
+    /// Google Gemini API (`/v1beta/models/{model}:generateContent`)
+    Gemini,
+    /// TypeSafe AI Jev System One structured decision API (`/v1/systemone`)
+    Jev,
+}
+
+/// Routing strategy across a virtual model's target deployments
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmRoutingStrategy {
+    /// Ordered by `priority` ascending (lowest number = highest tier), falling back down the chain
+    #[default]
+    Priority,
+    /// Rotate across healthy targets in round-robin order
+    RoundRobin,
+    /// Weighted random across healthy targets
+    Weighted,
+    /// Uniform random across healthy targets
+    Random,
+}
+
+/// Inline API key entry for an LLM provider
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderApiKeyConfig {
+    /// Optional human-readable label (e.g., "team-a", "tier1-key")
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Literal API key or `$ENV_VAR` / `${ENV_VAR}` reference
+    pub key: String,
+    /// Relative weight when `key_strategy = "weight"`
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Whether this key is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Upstream LLM provider configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmProviderConfig {
+    /// Upstream wire format
+    #[serde(default)]
+    pub format: ProviderFormat,
+    /// Base URL (e.g., "https://api.openai.com/v1" or "https://api.anthropic.com")
+    pub base_url: String,
+    /// Single API key (optional if `api_keys` or `api_key_pool` is used, or keyless local server like Ollama)
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Multiple inline API keys for per-provider load balancing and failover
+    #[serde(default)]
+    pub api_keys: Vec<ProviderApiKeyConfig>,
+    /// Load-balancing strategy across `api_keys` (`round_robin`, `random`, `weight`)
+    #[serde(default)]
+    pub key_strategy: ApiKeyStrategy,
+    /// Reference to `[api_key_pools.<name>]` for key rotation
+    #[serde(default)]
+    pub api_key_pool: Option<String>,
+    /// Extra headers added when calling this provider
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Optional per-provider timeout override in seconds
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// Optional human description
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether provider is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Single upstream deployment target for a virtual model / combo
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmModelTarget {
+    /// Provider key in `[llm.providers.<name>]`
+    pub provider: String,
+    /// Upstream model identifier sent to that provider
+    pub model: String,
+    /// Tier priority (1 = primary, 2 = secondary fallback, etc.)
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    /// Weight for `weighted` routing strategy
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Estimated USD cost per 1M input/prompt tokens
+    #[serde(default)]
+    pub input_cost_per_million: f64,
+    /// Estimated USD cost per 1M output/completion tokens
+    #[serde(default)]
+    pub output_cost_per_million: f64,
+    /// Whether this target natively supports image/vision inputs
+    #[serde(default = "default_enabled")]
+    pub supports_vision: bool,
+    /// Whether this target natively supports audio inputs
+    #[serde(default)]
+    pub supports_audio: bool,
+    /// Whether this target is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_priority() -> u32 {
+    1
+}
+
+/// Virtual model / combo route configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmModelConfig {
+    /// Public model ID exposed in `/v1/models` and matched by requests
+    pub id: String,
+    /// Optional model aliases that also resolve to this model
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Load-balancing / fallback strategy across `targets`
+    #[serde(default)]
+    pub strategy: LlmRoutingStrategy,
+    /// Candidate upstream provider+model targets
+    #[serde(default)]
+    pub targets: Vec<LlmModelTarget>,
+    /// Fallback/sidecar model to preprocess images when primary target lacks vision support
+    #[serde(default)]
+    pub vision_fallback_model: Option<String>,
+    /// Fallback/sidecar model to preprocess audio when primary target lacks audio support
+    #[serde(default)]
+    pub audio_fallback_model: Option<String>,
+    /// Optional custom system/extraction prompt for the vision bridge helper
+    #[serde(default)]
+    pub vision_bridge_prompt: Option<String>,
+    /// Optional custom transcription/analysis prompt for the audio bridge helper
+    #[serde(default)]
+    pub audio_bridge_prompt: Option<String>,
+    /// Cooldown override in seconds after a target failure
+    #[serde(default)]
+    pub cooldown_seconds: Option<u64>,
+    /// Max fallback retries override for this model
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Optional description
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether this virtual model is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_llm_path_prefix() -> String {
+    "/v1".to_string()
+}
+
+fn default_llm_db_path() -> String {
+    "./open-gateway.db".to_string()
+}
+
+fn default_llm_timeout() -> u64 {
+    120
+}
+
+fn default_llm_cooldown() -> u64 {
+    60
+}
+
+fn default_llm_max_retries() -> u32 {
+    3
+}
+
+/// LLM Router module configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    /// Whether the LLM Router API endpoints are mounted
+    #[serde(default)]
+    pub enabled: bool,
+    /// Mount prefix for OpenAI/Anthropic compatible endpoints (default: "/v1")
+    #[serde(default = "default_llm_path_prefix")]
+    pub path_prefix: String,
+    /// SQLite database path for virtual keys and usage logs
+    #[serde(default = "default_llm_db_path")]
+    pub db_path: String,
+    /// Default upstream timeout in seconds
+    #[serde(default = "default_llm_timeout")]
+    pub default_timeout_seconds: u64,
+    /// Default cooldown in seconds for failing targets
+    #[serde(default = "default_llm_cooldown")]
+    pub default_cooldown_seconds: u64,
+    /// Default max fallback retries per request
+    #[serde(default = "default_llm_max_retries")]
+    pub default_max_retries: u32,
+    /// Global default vision fallback helper model (`model_id` or `provider/model`)
+    #[serde(default)]
+    pub default_vision_fallback_model: Option<String>,
+    /// Global default audio fallback helper model (`model_id` or `provider/model`)
+    #[serde(default)]
+    pub default_audio_fallback_model: Option<String>,
+    /// Configured upstream LLM providers keyed by name
+    #[serde(default)]
+    pub providers: HashMap<String, LlmProviderConfig>,
+    /// Configured virtual models / combo fallback chains
+    #[serde(default)]
+    pub models: Vec<LlmModelConfig>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path_prefix: default_llm_path_prefix(),
+            db_path: default_llm_db_path(),
+            default_timeout_seconds: default_llm_timeout(),
+            default_cooldown_seconds: default_llm_cooldown(),
+            default_max_retries: default_llm_max_retries(),
+            default_vision_fallback_model: None,
+            default_audio_fallback_model: None,
+            providers: HashMap::new(),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Mount prefix without a trailing slash (e.g., "/v1")
+    pub fn base_path(&self) -> String {
+        self.path_prefix.trim_end_matches('/').to_string()
+    }
+}
+
+fn default_mcp_path() -> String {
+    "/mcp".to_string()
+}
+
+fn default_mcp_server_name() -> String {
+    "open-gateway-mcp".to_string()
+}
+
+fn default_mcp_server_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn default_mcp_timeout() -> u64 {
+    60
+}
+
+fn default_mcp_cooldown() -> u64 {
+    60
+}
+
+fn default_mcp_auth_header() -> String {
+    "Authorization".to_string()
+}
+
+fn default_mcp_auth_prefix() -> String {
+    "Bearer ".to_string()
+}
+
+/// Upstream MCP server configuration for the MCP Gateway module
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// Upstream MCP JSON-RPC HTTP/SSE endpoint URL
+    pub url: String,
+    /// Auth header name injected for this server (default: "Authorization")
+    #[serde(default = "default_mcp_auth_header")]
+    pub auth_header: String,
+    /// Prefix prepended to the resolved key (default: "Bearer ")
+    #[serde(default = "default_mcp_auth_prefix")]
+    pub auth_prefix: String,
+    /// Single API key (literal or `$ENV_VAR`)
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Inline multi-key list for load balancing & failover
+    #[serde(default)]
+    pub api_keys: Vec<ProviderApiKeyConfig>,
+    /// Selection strategy across `api_keys`
+    #[serde(default)]
+    pub key_strategy: ApiKeyStrategy,
+    /// Reference to `[api_key_pools.<name>]`
+    #[serde(default)]
+    pub api_key_pool: Option<String>,
+    /// Additional static HTTP headers forwarded upstream
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Optional tool prefix when aggregating (defaults to server key; `""` means no prefix)
+    #[serde(default)]
+    pub tool_prefix: Option<String>,
+    /// Optional allow-list of upstream tool names (supports trailing `*` wildcard)
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Optional deny-list of upstream tool names (supports trailing `*` wildcard)
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    /// Optional per-server request timeout override in seconds
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// Optional human-readable description
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether this MCP server is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Unified MCP Gateway module configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGatewayConfig {
+    /// Whether the unified MCP gateway endpoint is enabled
+    #[serde(default)]
+    pub enabled: bool,
+    /// Endpoint path (default: "/mcp")
+    #[serde(default = "default_mcp_path")]
+    pub path: String,
+    /// Server name returned in MCP `initialize` response
+    #[serde(default = "default_mcp_server_name")]
+    pub server_name: String,
+    /// Server version returned in MCP `initialize` response
+    #[serde(default = "default_mcp_server_version")]
+    pub server_version: String,
+    /// Default upstream timeout in seconds
+    #[serde(default = "default_mcp_timeout")]
+    pub default_timeout_seconds: u64,
+    /// Default cooldown seconds for failing MCP keys
+    #[serde(default = "default_mcp_cooldown")]
+    pub default_cooldown_seconds: u64,
+    /// Configured upstream MCP servers keyed by server name
+    #[serde(default)]
+    pub servers: HashMap<String, McpServerConfig>,
+}
+
+impl Default for McpGatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_mcp_path(),
+            server_name: default_mcp_server_name(),
+            server_version: default_mcp_server_version(),
+            default_timeout_seconds: default_mcp_timeout(),
+            default_cooldown_seconds: default_mcp_cooldown(),
+            servers: HashMap::new(),
+        }
+    }
+}
+
+impl McpGatewayConfig {
+    /// Mount path without a trailing slash (e.g., "/mcp")
+    pub fn base_path(&self) -> String {
+        self.path.trim_end_matches('/').to_string()
+    }
+}
+
+/// Canonical task type exposed by the Task Gateway
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskType {
+    TextToAudio,
+    AudioToText,
+    TextToImage,
+    ImageToText,
+    Embedding,
+    Rerank,
+    JevDecision,
+    #[default]
+    Custom,
+}
+
+/// Provider-specific adapter for a task target
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAdapter {
+    OpenaiTts,
+    ElevenlabsTts,
+    GeminiTts,
+    OpenaiStt,
+    DeepgramStt,
+    GeminiStt,
+    OpenaiImage,
+    GeminiImage,
+    OpenaiEmbedding,
+    GeminiEmbedding,
+    CohereRerank,
+    JinaRerank,
+    JevSystemone,
+    #[default]
+    Template,
+}
+
+/// Output representation preference for task targets
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutputMode {
+    #[default]
+    Auto,
+    Json,
+    BinaryBase64,
+    BinaryRaw,
+}
+
+/// Single upstream provider target & parameter mapping inside a Task Pipeline
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTargetConfig {
+    /// Optional provider reference in `[llm.providers.<name>]`
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Standalone base/full URL if `provider` is omitted
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional single API key for standalone target
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional inline multi-key list for standalone target
+    #[serde(default)]
+    pub api_keys: Vec<ProviderApiKeyConfig>,
+    /// Key load-balancing strategy for standalone `api_keys`
+    #[serde(default)]
+    pub key_strategy: ApiKeyStrategy,
+    /// Optional API key pool name for standalone target
+    #[serde(default)]
+    pub api_key_pool: Option<String>,
+    /// Optional auth header override (defaults to Authorization)
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    /// Optional auth prefix override (defaults to `Bearer `)
+    #[serde(default)]
+    pub auth_prefix: Option<String>,
+    /// Upstream protocol adapter
+    #[serde(default)]
+    pub adapter: TaskAdapter,
+    /// Upstream model identifier
+    #[serde(default)]
+    pub model: String,
+    /// Tier priority (1 = primary)
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    /// Relative weight for weighted routing
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Optional HTTP method override (for `template` adapter; defaults to POST)
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional endpoint path appended to base URL (supports `{{...}}` placeholders)
+    #[serde(default)]
+    pub endpoint_path: Option<String>,
+    /// Extra static HTTP headers sent to upstream
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Default/static upstream parameter overrides injected by adapter or `{{param.*}}`
+    #[serde(default)]
+    pub static_params: HashMap<String, serde_json::Value>,
+    /// Per-field value translation map (e.g., `voice`: `{ "narrator": "alloy" }`)
+    #[serde(default)]
+    pub param_value_map: HashMap<String, HashMap<String, String>>,
+    /// Declarative JSON request template (`adapter = "template"`)
+    #[serde(default)]
+    pub request_template: Option<serde_json::Value>,
+    /// Output mapping: `canonical_field -> "dot.path"` (`adapter = "template"`)
+    #[serde(default)]
+    pub response_map: HashMap<String, String>,
+    /// Output serialization mode
+    #[serde(default)]
+    pub output_mode: TaskOutputMode,
+    /// Per-target timeout override in seconds
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// Whether this target is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Configured canonical AI Task Pipeline
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPipelineConfig {
+    /// Public task ID mounted at `/v1/tasks/{id}`
+    pub id: String,
+    /// Canonical task category
+    #[serde(default)]
+    pub task_type: TaskType,
+    /// Optional human description
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Target selection strategy across `targets`
+    #[serde(default)]
+    pub strategy: LlmRoutingStrategy,
+    /// Optional canonical JSON schema describing expected input fields
+    #[serde(default)]
+    pub input_schema: Option<serde_json::Value>,
+    /// Optional canonical JSON schema describing normalized output fields
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    /// Upstream targets & parameter mappings
+    #[serde(default)]
+    pub targets: Vec<TaskTargetConfig>,
+    /// Per-task failure cooldown override in seconds
+    #[serde(default)]
+    pub cooldown_seconds: Option<u64>,
+    /// Max retries across targets
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Whether this task is enabled
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_tasks_path_prefix() -> String {
+    "/v1/tasks".to_string()
+}
+
+/// Task-based Unified AI Gateway configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskGatewayConfig {
+    /// Whether unified task endpoints are enabled
+    #[serde(default)]
+    pub enabled: bool,
+    /// Mount prefix (default: "/v1/tasks")
+    #[serde(default = "default_tasks_path_prefix")]
+    pub path_prefix: String,
+    /// Default upstream timeout in seconds
+    #[serde(default = "default_llm_timeout")]
+    pub default_timeout_seconds: u64,
+    /// Default cooldown seconds for failing task targets
+    #[serde(default = "default_llm_cooldown")]
+    pub default_cooldown_seconds: u64,
+    /// Default max fallback retries per task call
+    #[serde(default = "default_llm_max_retries")]
+    pub default_max_retries: u32,
+    /// Configured task pipelines
+    #[serde(default)]
+    pub pipelines: Vec<TaskPipelineConfig>,
+}
+
+impl Default for TaskGatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path_prefix: default_tasks_path_prefix(),
+            default_timeout_seconds: default_llm_timeout(),
+            default_cooldown_seconds: default_llm_cooldown(),
+            default_max_retries: default_llm_max_retries(),
+            pipelines: Vec::new(),
+        }
+    }
+}
+
+impl TaskGatewayConfig {
+    /// Mount prefix without a trailing slash (e.g., "/v1/tasks")
+    pub fn base_path(&self) -> String {
+        self.path_prefix.trim_end_matches('/').to_string()
+    }
 }
 
 /// Main gateway configuration
@@ -302,6 +891,9 @@ pub struct GatewayConfig {
     /// Master access token guard configuration
     #[serde(default)]
     pub master_access_token: MasterAccessTokenConfig,
+    /// Built-in web UI configuration
+    #[serde(default)]
+    pub ui: UiConfig,
     /// Static files configuration
     #[serde(default)]
     pub static_files: Vec<StaticFilesConfig>,
@@ -311,6 +903,15 @@ pub struct GatewayConfig {
     /// API key pools
     #[serde(default)]
     pub api_key_pools: HashMap<String, ApiKeyPool>,
+    /// LLM Model Router configuration
+    #[serde(default)]
+    pub llm: LlmConfig,
+    /// MCP Gateway module configuration
+    #[serde(default)]
+    pub mcp: McpGatewayConfig,
+    /// Task-based Gateway module configuration
+    #[serde(default)]
+    pub tasks: TaskGatewayConfig,
 }
 
 impl GatewayConfig {
@@ -333,6 +934,9 @@ impl GatewayConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         // Check that all routes reference valid API key pools
         for route in &self.routes {
+            for plugin in &route.plugins {
+                plugin.validate().map_err(|err| anyhow::anyhow!("Route '{}': {}", route.path, err))?;
+            }
             if let Some(pool_name) = &route.api_key_pool {
                 if !self.api_key_pools.contains_key(pool_name) {
                     anyhow::bail!(
@@ -374,6 +978,17 @@ impl GatewayConfig {
             anyhow::bail!("Master access token guard is enabled but no tokens are configured");
         }
 
+        // Validate web UI configuration
+        if self.ui.enabled {
+            let base = self.ui.base_path();
+            if !self.ui.path.starts_with('/') || base.is_empty() {
+                anyhow::bail!(
+                    "UI path must start with '/' and cannot be the root path, got '{}'",
+                    self.ui.path
+                );
+            }
+        }
+
         // Validate static file configuration
         for static_file in &self.static_files {
             if !static_file.enabled {
@@ -387,6 +1002,193 @@ impl GatewayConfig {
             }
             if static_file.assets.trim().is_empty() {
                 anyhow::bail!("Static file assets path cannot be empty");
+            }
+        }
+
+        // Validate LLM router configuration
+        if self.llm.enabled {
+            let base = self.llm.base_path();
+            if !self.llm.path_prefix.starts_with('/') || base.is_empty() {
+                anyhow::bail!(
+                    "LLM path_prefix must start with '/' and cannot be the root path, got '{}'",
+                    self.llm.path_prefix
+                );
+            }
+        }
+
+        for (name, provider) in &self.llm.providers {
+            let url = provider.base_url.trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                anyhow::bail!(
+                    "LLM provider '{}' base_url must start with http:// or https://, got '{}'",
+                    name,
+                    provider.base_url
+                );
+            }
+            if let Some(pool_name) = &provider.api_key_pool {
+                if !self.api_key_pools.contains_key(pool_name) {
+                    anyhow::bail!(
+                        "LLM provider '{}' references unknown API key pool '{}'",
+                        name,
+                        pool_name
+                    );
+                }
+            }
+            if !provider.api_keys.is_empty() {
+                for (idx, k) in provider.api_keys.iter().enumerate() {
+                    if k.key.trim().is_empty() {
+                        anyhow::bail!(
+                            "LLM provider '{}' api_keys[{}] key cannot be empty",
+                            name,
+                            idx
+                        );
+                    }
+                }
+                if provider.enabled && !provider.api_keys.iter().any(|k| k.enabled) {
+                    anyhow::bail!(
+                        "LLM provider '{}' has api_keys configured but none are enabled",
+                        name
+                    );
+                }
+            }
+        }
+
+        let mut seen_models = std::collections::HashSet::new();
+        for model in &self.llm.models {
+            let id = model.id.trim();
+            if id.is_empty() {
+                anyhow::bail!("LLM model id cannot be empty");
+            }
+            if !seen_models.insert(id.to_string()) {
+                anyhow::bail!("Duplicate LLM model id '{}'", id);
+            }
+            for target in &model.targets {
+                if !self.llm.providers.contains_key(&target.provider) {
+                    anyhow::bail!(
+                        "LLM model '{}' target references unknown provider '{}'",
+                        model.id,
+                        target.provider
+                    );
+                }
+            }
+        }
+
+        // Validate MCP gateway configuration
+        if self.mcp.enabled {
+            let base = self.mcp.base_path();
+            if !self.mcp.path.starts_with('/') || base.is_empty() {
+                anyhow::bail!(
+                    "MCP path must start with '/' and cannot be root, got '{}'",
+                    self.mcp.path
+                );
+            }
+        }
+
+        for (name, server) in &self.mcp.servers {
+            let url = server.url.trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                anyhow::bail!(
+                    "MCP server '{}' url must start with http:// or https://, got '{}'",
+                    name,
+                    server.url
+                );
+            }
+            if let Some(pool_name) = &server.api_key_pool {
+                if !self.api_key_pools.contains_key(pool_name) {
+                    anyhow::bail!(
+                        "MCP server '{}' references unknown API key pool '{}'",
+                        name,
+                        pool_name
+                    );
+                }
+            }
+            if !server.api_keys.is_empty() {
+                for (idx, k) in server.api_keys.iter().enumerate() {
+                    if k.key.trim().is_empty() {
+                        anyhow::bail!(
+                            "MCP server '{}' api_keys[{}] key cannot be empty",
+                            name,
+                            idx
+                        );
+                    }
+                }
+                if server.enabled && !server.api_keys.iter().any(|k| k.enabled) {
+                    anyhow::bail!(
+                        "MCP server '{}' has api_keys configured but none are enabled",
+                        name
+                    );
+                }
+            }
+        }
+
+        // Validate Task gateway configuration
+        if self.tasks.enabled {
+            let base = self.tasks.base_path();
+            if !self.tasks.path_prefix.starts_with('/') || base.is_empty() {
+                anyhow::bail!(
+                    "Tasks path_prefix must start with '/' and cannot be root, got '{}'",
+                    self.tasks.path_prefix
+                );
+            }
+        }
+
+        let mut seen_tasks = std::collections::HashSet::new();
+        for pipeline in &self.tasks.pipelines {
+            let id = pipeline.id.trim();
+            if id.is_empty() {
+                anyhow::bail!("Task pipeline id cannot be empty");
+            }
+            if !seen_tasks.insert(id.to_string()) {
+                anyhow::bail!("Duplicate task pipeline id '{}'", id);
+            }
+            for (idx, target) in pipeline.targets.iter().enumerate() {
+                if let Some(ref prov) = target.provider {
+                    if !self.llm.providers.contains_key(prov) {
+                        anyhow::bail!(
+                            "Task '{}' target[{}] references unknown LLM provider '{}'",
+                            pipeline.id,
+                            idx,
+                            prov
+                        );
+                    }
+                } else if let Some(ref url) = target.url {
+                    let trimmed = url.trim();
+                    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                        anyhow::bail!(
+                            "Task '{}' target[{}] url must start with http:// or https://, got '{}'",
+                            pipeline.id,
+                            idx,
+                            url
+                        );
+                    }
+                } else {
+                    anyhow::bail!(
+                        "Task '{}' target[{}] must specify either 'provider' or 'url'",
+                        pipeline.id,
+                        idx
+                    );
+                }
+
+                if let Some(ref pool_name) = target.api_key_pool {
+                    if !self.api_key_pools.contains_key(pool_name) {
+                        anyhow::bail!(
+                            "Task '{}' target[{}] references unknown API key pool '{}'",
+                            pipeline.id,
+                            idx,
+                            pool_name
+                        );
+                    }
+                }
+                for (k_idx, k) in target.api_keys.iter().enumerate() {
+                    if k.key.trim().is_empty() {
+                        anyhow::bail!(
+                            "Task '{}' target[{}] api_keys[{}] key cannot be empty",
+                            pipeline.id,
+                            idx,
+                            k_idx
+                        );
+                    }
+                }
             }
         }
 
@@ -641,5 +1443,250 @@ target = "http://localhost:8081"
         // Should deny access even with any token
         assert!(!config.validate_token("any-token"));
         assert!(!config.validate_token(""));
+    }
+
+    #[test]
+    fn test_ui_config_defaults_and_parse() {
+        let config = GatewayConfig::default();
+        assert!(!config.ui.enabled);
+        assert_eq!(config.ui.path, "/_gateway");
+
+        let config = GatewayConfig::parse(
+            r#"
+[ui]
+enabled = true
+path = "/console/"
+"#,
+        )
+        .unwrap();
+        assert!(config.ui.enabled);
+        assert_eq!(config.ui.base_path(), "/console");
+    }
+
+    #[test]
+    fn test_ui_config_rejects_root_path() {
+        let result = GatewayConfig::parse(
+            r#"
+[ui]
+enabled = true
+path = "/"
+"#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_llm_config_parse_and_validate() {
+        let toml = r#"
+[llm]
+enabled = true
+path_prefix = "/v1/"
+db_path = "./test.db"
+
+[llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_pool = "openai_pool"
+
+[llm.providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "sk-ant-test"
+
+[[llm.models]]
+id = "smart-coding"
+aliases = ["claude-sonnet", "gpt-4o"]
+strategy = "priority"
+
+[[llm.models.targets]]
+provider = "anthropic"
+model = "claude-3-5-sonnet-latest"
+priority = 1
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+
+[[llm.models.targets]]
+provider = "openai"
+model = "gpt-4o"
+priority = 2
+input_cost_per_million = 2.5
+output_cost_per_million = 10.0
+
+[api_key_pools.openai_pool]
+strategy = "round_robin"
+keys = [{ key = "sk-1", weight = 1, enabled = true }]
+"#;
+
+        let config = GatewayConfig::parse(toml).unwrap();
+        assert!(config.llm.enabled);
+        assert_eq!(config.llm.base_path(), "/v1");
+        assert_eq!(config.llm.providers.len(), 2);
+        assert_eq!(config.llm.models.len(), 1);
+        assert_eq!(config.llm.models[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn test_llm_config_rejects_unknown_provider_and_pool() {
+        let bad_pool = r#"
+[llm]
+enabled = true
+
+[llm.providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_pool = "missing_pool"
+"#;
+        assert!(GatewayConfig::parse(bad_pool).is_err());
+
+        let bad_provider = r#"
+[llm]
+enabled = true
+
+[[llm.models]]
+id = "my-model"
+
+[[llm.models.targets]]
+provider = "missing_provider"
+model = "gpt-4o"
+"#;
+        assert!(GatewayConfig::parse(bad_provider).is_err());
+
+        let bad_prefix = r#"
+[llm]
+enabled = true
+path_prefix = "/"
+"#;
+        assert!(GatewayConfig::parse(bad_prefix).is_err());
+    }
+
+    #[test]
+    fn test_llm_provider_multi_keys_parse_and_validate() {
+        let ok_toml = r#"
+[llm]
+enabled = true
+
+[llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+key_strategy = "weight"
+api_keys = [
+    { label = "primary", key = "sk-key-1", weight = 3, enabled = true },
+    { label = "backup", key = "$OPENAI_KEY_2", weight = 1, enabled = true },
+]
+"#;
+        let cfg = GatewayConfig::parse(ok_toml).unwrap();
+        assert_eq!(cfg.llm.providers["openai"].api_keys.len(), 2);
+        assert_eq!(
+            cfg.llm.providers["openai"].key_strategy,
+            ApiKeyStrategy::Weight
+        );
+
+        let empty_key = r#"
+[llm]
+enabled = true
+
+[llm.providers.openai]
+base_url = "https://api.openai.com/v1"
+api_keys = [{ key = "  ", weight = 1, enabled = true }]
+"#;
+        assert!(GatewayConfig::parse(empty_key).is_err());
+
+        let all_disabled = r#"
+[llm]
+enabled = true
+
+[llm.providers.openai]
+base_url = "https://api.openai.com/v1"
+enabled = true
+api_keys = [{ key = "sk-1", weight = 1, enabled = false }]
+"#;
+        assert!(GatewayConfig::parse(all_disabled).is_err());
+    }
+
+    #[test]
+    fn test_jev_multimodal_mcp_and_tasks_config_parse_and_validate() {
+        let toml = r#"
+[llm]
+enabled = true
+default_vision_fallback_model = "vision-helper"
+default_audio_fallback_model = "audio-helper"
+
+[llm.providers.typesafe]
+format = "jev"
+base_url = "https://api.typesafe.ai"
+api_key = "jv_live_test"
+
+[llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+api_key = "sk-test"
+
+[[llm.models]]
+id = "reasoning-combo"
+vision_fallback_model = "vision-helper"
+audio_fallback_model = "audio-helper"
+
+[[llm.models.targets]]
+provider = "openai"
+model = "gpt-4o"
+supports_vision = false
+supports_audio = false
+
+[mcp]
+enabled = true
+path = "/mcp"
+
+[mcp.servers.github]
+url = "https://mcp.example.com/mcp"
+key_strategy = "round_robin"
+api_keys = [
+  { label = "k1", key = "ghp_1", weight = 1, enabled = true },
+  { label = "k2", key = "ghp_2", weight = 2, enabled = true },
+]
+tool_prefix = "gh"
+denied_tools = ["delete_*"]
+
+[tasks]
+enabled = true
+path_prefix = "/v1/tasks"
+
+[[tasks.pipelines]]
+id = "tts"
+task_type = "text_to_audio"
+strategy = "priority"
+
+[[tasks.pipelines.targets]]
+provider = "openai"
+adapter = "openai_tts"
+model = "gpt-4o-mini-tts"
+priority = 1
+param_value_map = { voice = { narrator = "alloy" } }
+"#;
+        let cfg = GatewayConfig::parse(toml).unwrap();
+        assert_eq!(cfg.llm.providers["typesafe"].format, ProviderFormat::Jev);
+        assert!(!cfg.llm.models[0].targets[0].supports_vision);
+        assert!(!cfg.llm.models[0].targets[0].supports_audio);
+        assert!(cfg.mcp.enabled);
+        assert_eq!(cfg.mcp.servers["github"].api_keys.len(), 2);
+        assert!(cfg.tasks.enabled);
+        assert_eq!(cfg.tasks.pipelines[0].task_type, TaskType::TextToAudio);
+
+        let bad_mcp = r#"
+[mcp]
+enabled = true
+[mcp.servers.bad]
+url = "ftp://invalid"
+"#;
+        assert!(GatewayConfig::parse(bad_mcp).is_err());
+
+        let bad_task = r#"
+[tasks]
+enabled = true
+[[tasks.pipelines]]
+id = "broken"
+[[tasks.pipelines.targets]]
+adapter = "template"
+model = "m1"
+"#;
+        assert!(GatewayConfig::parse(bad_task).is_err());
     }
 }

@@ -10,7 +10,8 @@
 
 use clap::Parser;
 use open_gateway::cli::{Cli, Commands, generate_sample_config, start_monitor, validate_config};
-use open_gateway::server::{run_servers, watch_config_file};
+use open_gateway::server::{run_servers, watch_config_file, SharedLiveGateway};
+use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -37,8 +38,9 @@ async fn start_server(config_path: &str, watch_config: bool) -> anyhow::Result<(
         .finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
-    // Create a channel for shutdown signaling
+    // Create a channel for shutdown signaling and a shared slot for zero-downtime hot-swap
     let (shutdown_tx, _) = watch::channel(false);
+    let live_slot: SharedLiveGateway = Arc::new(RwLock::new(None));
 
     // Start config file watcher if enabled
     let config_path_owned = config_path.to_string();
@@ -47,27 +49,45 @@ async fn start_server(config_path: &str, watch_config: bool) -> anyhow::Result<(
     if watch_config {
         info!("Hot reload enabled - watching {} for changes", config_path);
         let config_path_for_watcher = config_path_owned.clone();
+        let live_slot_for_watcher = live_slot.clone();
         tokio::spawn(async move {
-            watch_config_file(&config_path_for_watcher, shutdown_tx_clone).await;
+            watch_config_file(
+                &config_path_for_watcher,
+                shutdown_tx_clone,
+                live_slot_for_watcher,
+            )
+            .await;
         });
     }
 
-    // Run server loop (restarts on config change when watch is enabled)
+    // Run server loop (only restarts listener on host/port change or error recovery)
     loop {
         let mut shutdown_rx = shutdown_tx.subscribe();
 
-        match run_servers(&config_path_owned, shutdown_tx.clone(), shutdown_rx.clone()).await {
+        match run_servers(
+            &config_path_owned,
+            shutdown_tx.clone(),
+            shutdown_rx.clone(),
+            live_slot.clone(),
+        )
+        .await
+        {
             Ok(()) => {
-                // Check if we got a shutdown signal (config changed via file watch or API)
+                if let Ok(mut slot) = live_slot.write() {
+                    *slot = None;
+                }
+                // Check if we got a shutdown signal (listener address changed)
                 if *shutdown_rx.borrow() {
-                    info!("Config changed, reloading servers...");
-                    // Reset the shutdown signal for the next iteration
+                    info!("Listener restarting with updated configuration...");
                     let _ = shutdown_tx.send(false);
                     continue;
                 }
                 break;
             }
             Err(e) => {
+                if let Ok(mut slot) = live_slot.write() {
+                    *slot = None;
+                }
                 error!("Server error: {}", e);
                 if watch_config {
                     warn!("Waiting for config change to retry...");

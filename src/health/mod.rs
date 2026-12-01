@@ -42,6 +42,7 @@ pub struct HealthResponse {
 #[derive(Clone)]
 pub struct HealthChecker {
     start_time: Instant,
+    started_at: chrono::DateTime<chrono::Utc>,
     ready: Arc<AtomicBool>,
     version: String,
 }
@@ -51,9 +52,17 @@ impl HealthChecker {
     pub fn new() -> Self {
         Self {
             start_time: Instant::now(),
+            started_at: chrono::Utc::now(),
             ready: Arc::new(AtomicBool::new(true)),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// When this checker (i.e. this server instance) was started, RFC 3339 with nanoseconds.
+    /// Changes on every config reload.
+    pub fn started_at(&self) -> String {
+        self.started_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
     }
 
     /// Get liveness status (always healthy if the service is running)

@@ -1,0 +1,2131 @@
+//! LLM Model Router module
+//!
+//! Provides unified OpenAI-compatible (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`)
+//! and Anthropic-compatible (`/v1/messages`) endpoints with:
+//! - Multi-provider adapters & cross-format translation (OpenAI, Anthropic, Gemini)
+//! - Multi-tier fallback chains & load-balancing strategies
+//! - Per-target circuit-breaker cooldowns
+//! - Virtual API Keys with budgets, model ACLs, RPM/TPM rate limits
+//! - Persistent SQLite usage logging & cost calculation
+
+pub mod catalog;
+pub mod jev;
+pub mod key_balancer;
+pub mod multimodal;
+pub mod selector;
+pub mod streaming;
+pub mod translate;
+pub mod types;
+
+use crate::api_key::SharedApiKeySelector;
+use crate::config::{
+    GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig, ProviderFormat,
+};
+mod shop;
+use crate::metrics::GatewayMetrics;
+use crate::storage::{NewProviderAttempt, NewUsageLog, Storage, VirtualKeyRecord};
+use crate::AppState;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jev::{
+    build_jev_upstream_url, jev_request_to_llm_chat, llm_chat_text_to_jev_response,
+    normalize_jev_response, validate_jev_request,
+};
+use key_balancer::{ProviderKeyBalancer, ProviderKeyHealthSnapshot, ResolvedProviderKey};
+use multimodal::{
+    build_audio_bridge_request, build_vision_bridge_request, detect_modalities,
+    extract_assistant_text_from_openai_resp, rewrite_request_with_bridge_context,
+};
+use selector::{is_retryable_status, LlmSelector, ResolvedTarget, TargetHealthSnapshot};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use streaming::{spawn_sse_stream, StreamLogContext};
+use tracing::{info, warn};
+use translate::{
+    gemini_embedding_to_openai, maybe_encode_openai_embeddings_base64,
+    openai_embedding_to_gemini_payload, translate_chat_request, translate_chat_response,
+};
+use types::{
+    estimate_cost_usd, format_error_response, openai_error_response, AuthenticatedClient,
+    IngressFormat, ProviderTestResult, RateLimiterMap, UsageInfo,
+};
+
+/// Records one provider/key attempt, including cancellation while awaiting the upstream.
+pub(crate) struct ProviderAttempt {
+    storage: Arc<Storage>,
+    record: NewProviderAttempt,
+    started_at: Instant,
+}
+
+impl ProviderAttempt {
+    fn new(storage: Arc<Storage>, request_id: &str, ordinal: u32, target: &ResolvedTarget) -> Self {
+        Self {
+            storage,
+            started_at: Instant::now(),
+            record: NewProviderAttempt {
+                request_id: request_id.to_owned(),
+                ordinal,
+                provider: target.provider.clone(),
+                model: target.model.clone(),
+                outcome: "cancelled".to_owned(),
+                status_code: None,
+                latency_ms: 0.0,
+            },
+        }
+    }
+
+    fn finish(mut self, outcome: &str) {
+        self.record.outcome = outcome.to_owned();
+    }
+}
+
+impl Drop for ProviderAttempt {
+    fn drop(&mut self) {
+        self.record.latency_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        if self.storage.insert_provider_attempt(&self.record).is_err() {
+            warn!(request_id = %self.record.request_id, ordinal = self.record.ordinal,
+                "Failed to store provider attempt");
+        }
+    }
+}
+
+/// The hold follows ownership of the request, including the detached SSE task.
+struct BudgetReservation {
+    storage: Arc<Storage>,
+    request_id: String,
+    actual_cost: f64,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if let Err(error) = self.storage.settle_budget(&self.request_id, self.actual_cost) {
+            warn!(request_id = %self.request_id, %error, "Failed to settle budget reservation");
+        }
+    }
+}
+
+fn record_spend(
+    storage: &Storage,
+    key_id: &str,
+    cost: f64,
+    reservation: Option<BudgetReservation>,
+) {
+    if let Some(mut hold) = reservation {
+        hold.actual_cost = cost;
+    } else if cost > 0.0 {
+        let _ = storage.record_virtual_key_spend(key_id, cost);
+    }
+}
+
+/// Core LLM Router service
+#[derive(Clone)]
+pub struct LlmRouter {
+    shop: Option<shop::Shop>,
+    config: LlmConfig,
+    api_key_selectors: HashMap<String, SharedApiKeySelector>,
+    selector: Arc<LlmSelector>,
+    key_balancer: Arc<ProviderKeyBalancer>,
+    storage: Arc<Storage>,
+    metrics: Arc<GatewayMetrics>,
+    client: reqwest::Client,
+    rate_limiter: RateLimiterMap,
+}
+
+impl LlmRouter {
+    /// Construct a new LLM router instance
+    pub fn new(
+        config: LlmConfig,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Self {
+        let key_balancer = Arc::new(ProviderKeyBalancer::new(&config));
+        let selector = Arc::new(LlmSelector::new(config.clone()));
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            shop: shop::Shop::configured(storage.clone()),
+            config,
+            api_key_selectors,
+            selector,
+            key_balancer,
+            storage,
+            metrics,
+            client,
+            rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn selector(&self) -> &Arc<LlmSelector> {
+        &self.selector
+    }
+
+    pub fn config(&self) -> &LlmConfig {
+        &self.config
+    }
+
+    pub fn key_balancer(&self) -> &Arc<ProviderKeyBalancer> {
+        &self.key_balancer
+    }
+
+    pub fn api_key_selectors(&self) -> &HashMap<String, SharedApiKeySelector> {
+        &self.api_key_selectors
+    }
+
+    pub fn active_cooldown_count(&self) -> usize {
+        self.selector.active_cooldown_count()
+    }
+
+    pub fn health_snapshot(&self) -> Vec<TargetHealthSnapshot> {
+        self.selector.health_snapshot()
+    }
+
+    pub fn provider_key_health_snapshot(&self) -> Vec<ProviderKeyHealthSnapshot> {
+        self.key_balancer.health_snapshot(&self.config)
+    }
+
+    pub fn reset_cooldown(&self, provider: Option<&str>, model: Option<&str>) {
+        self.selector.reset_cooldown(provider, model);
+        self.key_balancer.reset_cooldown(provider);
+    }
+
+    /// Build upstream endpoint URL and apply provider-specific auth + headers for a specific key
+    fn build_upstream_request(
+        &self,
+        provider: &LlmProviderConfig,
+        key: &ResolvedProviderKey,
+        endpoint: UpstreamEndpoint,
+        upstream_model: &str,
+        stream: bool,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let base = provider.base_url.trim_end_matches('/');
+        let api_key = &key.secret;
+        let pool_header_name = &key.header_name;
+        let pool_query_param = &key.query_param_name;
+
+        let mut url = match (provider.format, endpoint) {
+            (ProviderFormat::Openai, UpstreamEndpoint::Chat) => {
+                format!("{}/chat/completions", base)
+            }
+            (ProviderFormat::Openai, UpstreamEndpoint::Embeddings) => {
+                format!("{}/embeddings", base)
+            }
+            (ProviderFormat::Openai, UpstreamEndpoint::Models) => format!("{}/models", base),
+            (ProviderFormat::Anthropic, UpstreamEndpoint::Chat) => {
+                if base.ends_with("/v1") {
+                    format!("{}/messages", base)
+                } else {
+                    format!("{}/v1/messages", base)
+                }
+            }
+            (ProviderFormat::Anthropic, UpstreamEndpoint::Models) => {
+                if base.ends_with("/v1") {
+                    format!("{}/models", base)
+                } else {
+                    format!("{}/v1/models", base)
+                }
+            }
+            (ProviderFormat::Anthropic, UpstreamEndpoint::Embeddings) => {
+                anyhow::bail!("Anthropic provider does not support embeddings endpoint");
+            }
+            (ProviderFormat::Gemini, UpstreamEndpoint::Chat) => {
+                let action = if stream {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                };
+                if base.contains("/v1beta") || base.contains("/v1") {
+                    format!("{}/models/{}:{}", base, upstream_model, action)
+                } else {
+                    format!("{}/v1beta/models/{}:{}", base, upstream_model, action)
+                }
+            }
+            (ProviderFormat::Gemini, UpstreamEndpoint::Embeddings) => {
+                if base.contains("/v1beta") || base.contains("/v1") {
+                    format!("{}/models/{}:embedContent", base, upstream_model)
+                } else {
+                    format!("{}/v1beta/models/{}:embedContent", base, upstream_model)
+                }
+            }
+            (ProviderFormat::Gemini, UpstreamEndpoint::EmbeddingsBatch) => {
+                if base.contains("/v1beta") || base.contains("/v1") {
+                    format!("{}/models/{}:batchEmbedContents", base, upstream_model)
+                } else {
+                    format!("{}/v1beta/models/{}:batchEmbedContents", base, upstream_model)
+                }
+            }
+            (ProviderFormat::Openai, UpstreamEndpoint::EmbeddingsBatch) => {
+                format!("{}/embeddings", base)
+            }
+            (ProviderFormat::Anthropic, UpstreamEndpoint::EmbeddingsBatch) => {
+                anyhow::bail!("Anthropic provider does not support embeddings endpoint");
+            }
+            (ProviderFormat::Gemini, UpstreamEndpoint::Models) => {
+                if base.contains("/v1beta") || base.contains("/v1") {
+                    format!("{}/models", base)
+                } else {
+                    format!("{}/v1beta/models", base)
+                }
+            }
+            (ProviderFormat::Jev, UpstreamEndpoint::Jev) => build_jev_upstream_url(base),
+            (ProviderFormat::Jev, UpstreamEndpoint::Models) => {
+                if base.ends_with("/v1") {
+                    format!("{}/models", base)
+                } else {
+                    format!("{}/v1/models", base)
+                }
+            }
+            (ProviderFormat::Jev, _) => {
+                anyhow::bail!("Jev provider only supports /v1/jev/decide or /v1/systemone")
+            }
+            (_, UpstreamEndpoint::Jev) => {
+                anyhow::bail!("Internal Jev endpoint requires chat fallback translation")
+            }
+        };
+
+        if let (Some(qp), Some(ref key)) = (&pool_query_param, &api_key) {
+            let encoded =
+                percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            if url.contains('?') {
+                url.push_str(&format!("&{}={}", qp, encoded));
+            } else {
+                url.push_str(&format!("?{}={}", qp, encoded));
+            }
+        }
+
+        let method = match endpoint {
+            UpstreamEndpoint::Models => reqwest::Method::GET,
+            _ => reqwest::Method::POST,
+        };
+        let mut req = self.client.request(method, &url);
+
+        if pool_query_param.is_none() {
+            if let Some(ref key) = api_key {
+                match provider.format {
+                    ProviderFormat::Openai | ProviderFormat::Jev => {
+                        let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
+                        let val = if header_name.eq_ignore_ascii_case("authorization")
+                            && !key.to_ascii_lowercase().starts_with("bearer ")
+                        {
+                            format!("Bearer {}", key)
+                        } else {
+                            key.clone()
+                        };
+                        req = req.header(header_name, val);
+                    }
+                    ProviderFormat::Anthropic => {
+                        let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
+                        req = req.header(header_name, key.as_str());
+                    }
+                    ProviderFormat::Gemini => {
+                        let header_name = pool_header_name.as_deref().unwrap_or("x-goog-api-key");
+                        req = req.header(header_name, key.as_str());
+                    }
+                }
+            }
+        }
+
+        if provider.format == ProviderFormat::Anthropic
+            && !provider
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("anthropic-version"))
+        {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+
+        for (k, v) in &provider.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+
+        let timeout_secs = provider
+            .timeout_seconds
+            .unwrap_or(self.config.default_timeout_seconds);
+        req = req.timeout(Duration::from_secs(timeout_secs.max(1)));
+
+        Ok(req)
+    }
+
+    /// Authenticate an incoming LLM request and enforce Virtual Key budget + RPM/TPM limits
+    pub fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+    ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
+        let auth_header = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let x_api_key = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+
+        let raw_token = if let Some(stripped) = auth_header
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_header.strip_prefix("bearer "))
+        {
+            stripped.trim()
+        } else if !auth_header.is_empty() {
+            auth_header
+        } else {
+            x_api_key
+        };
+
+        // 1. Check Virtual API Key in SQLite
+        if !raw_token.is_empty() {
+            if let Ok(Some(vk)) = self.storage.get_virtual_key_by_raw(raw_token) {
+                if !vk.enabled {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "authentication_error",
+                        "Virtual API key is disabled".to_string(),
+                    ));
+                }
+                if let Some(ref exp) = vk.expires_at {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                        if dt < chrono::Utc::now() {
+                            return Err((
+                                StatusCode::UNAUTHORIZED,
+                                "authentication_error",
+                                "Virtual API key has expired".to_string(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(budget) = vk.max_budget_usd {
+                    if vk.spend_usd >= budget {
+                        return Err((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate_limit_error",
+                            format!(
+                                "Virtual API key budget exceeded (${:.4} / ${:.4})",
+                                vk.spend_usd, budget
+                            ),
+                        ));
+                    }
+                }
+                self.check_and_record_rpm_tpm(&vk)?;
+                return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
+            }
+        }
+
+        // 2. Reject unrecognised `sk-og-...` tokens immediately
+        if raw_token.starts_with("sk-og-") {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid virtual API key".to_string(),
+            ));
+        }
+
+        // 3. Check Master Access Token if enabled
+        if master.enabled || self.shop.is_some() {
+            let header_val = headers
+                .get(&master.header_name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let valid = master.validate_token(header_val)
+                || (!raw_token.is_empty()
+                    && (master.validate_token(raw_token)
+                        || master.validate_token(&format!("Bearer {}", raw_token))));
+            if master.enabled && valid {
+                return Ok(AuthenticatedClient::Master);
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key / access token".to_string(),
+            ));
+        }
+
+        Ok(AuthenticatedClient::Anonymous)
+    }
+
+    fn check_and_record_rpm_tpm(
+        &self,
+        vk: &VirtualKeyRecord,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        if vk.rpm_limit.is_none() && vk.tpm_limit.is_none() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let cutoff = now - Duration::from_secs(60);
+        let mut guard = self.rate_limiter.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Rate limiter lock poisoned".to_string(),
+            )
+        })?;
+        let entries = guard.entry(vk.id.clone()).or_default();
+        while entries.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
+            entries.pop_front();
+        }
+        if let Some(rpm) = vk.rpm_limit {
+            if entries.len() >= rpm as usize {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    format!("RPM limit ({}) exceeded for key '{}'", rpm, vk.name),
+                ));
+            }
+        }
+        if let Some(tpm) = vk.tpm_limit {
+            let current_tokens: u64 = entries.iter().map(|(_, toks)| *toks).sum();
+            if current_tokens >= tpm {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    format!("TPM limit ({}) exceeded for key '{}'", tpm, vk.name),
+                ));
+            }
+        }
+        entries.push_back((now, 0));
+        Ok(())
+    }
+
+    fn check_model_acl(
+        &self,
+        client: &AuthenticatedClient,
+        requested_model: &str,
+        resolved_model_id: &str,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        if let Some(vk) = client.virtual_key() {
+            if !vk.allowed_models.is_empty()
+                && !vk
+                    .allowed_models
+                    .iter()
+                    .any(|m| m == "*" || m == requested_model || m == resolved_model_id)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    format!(
+                        "Virtual key '{}' is not permitted to access model '{}'",
+                        vk.name, requested_model
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute chat completion / messages request with fallback across tiers and modality bridging
+    pub async fn execute_chat(
+        &self,
+        ingress: IngressFormat,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
+        let client = match self.authenticate(headers, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                return format_error_response(ingress, status, err_type, &msg);
+            }
+        };
+        self.execute_chat_inner(ingress, client, req_body, true, None).await
+    }
+
+    /// Execute an internal non-streaming OpenAI helper chat call (no recursion into modality bridge)
+    pub async fn call_helper_chat(&self, helper_model: &str, mut req_body: Value) -> anyhow::Result<Value> {
+        if let Some(obj) = req_body.as_object_mut() {
+            obj.insert("model".to_string(), json!(helper_model));
+            obj.insert("stream".to_string(), json!(false));
+        }
+        let future = Box::pin(self.execute_chat_inner(
+            IngressFormat::OpenAi,
+            AuthenticatedClient::Master,
+            req_body,
+            false,
+            None,
+        ));
+        let resp = future.await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed reading helper response body: {}", e))?;
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow::anyhow!("Helper model returned invalid JSON: {}", e))?;
+        if !status.is_success() {
+            let msg = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Helper model call failed");
+            anyhow::bail!("HTTP {}: {}", status.as_u16(), msg);
+        }
+        Ok(parsed)
+    }
+
+    fn reserve_chat_budget(
+        &self,
+        client: &AuthenticatedClient,
+        request_id: &str,
+        request: &Value,
+        payload: &Value,
+        target: &ResolvedTarget,
+    ) -> Result<Option<BudgetReservation>, (StatusCode, &'static str, &'static str)> {
+        let Some(key) = client.virtual_key().filter(|key| key.max_budget_usd.is_some()) else {
+            return Ok(None);
+        };
+        let Some(output_cap) = ["max_tokens", "max_completion_tokens"]
+            .iter().filter_map(|field| request[*field].as_u64()).max()
+        else {
+            return Ok(None);
+        };
+        if target.input_cost_per_million == 0.0 && target.output_cost_per_million == 0.0 {
+            return Ok(None);
+        }
+        // Serialized bytes approximate prompt tokens conservatively for text-only payloads.
+        let prompt = payload.to_string().len() as u64;
+        let choices = request["n"].as_u64().unwrap_or(1).max(1);
+        let estimate = estimate_cost_usd(
+            UsageInfo {
+                prompt_tokens: prompt,
+                completion_tokens: output_cap.saturating_mul(choices),
+                total_tokens: 0,
+            },
+            target.input_cost_per_million,
+            target.output_cost_per_million,
+        );
+        match self.storage.reserve_budget(request_id, &key.id, estimate) {
+            Ok(true) => Ok(Some(BudgetReservation {
+                storage: self.storage.clone(),
+                request_id: request_id.to_owned(),
+                actual_cost: 0.0,
+            })),
+            Ok(false) => Err((StatusCode::TOO_MANY_REQUESTS, "rate_limit_error",
+                "Insufficient virtual API key budget for the requested token limit")),
+            Err(error) => {
+                warn!(%request_id, %error, "Budget reservation failed");
+                Err((StatusCode::INTERNAL_SERVER_ERROR, "gateway_error", "Budget reservation failed"))
+            }
+        }
+    }
+
+    async fn execute_chat_inner(
+        &self,
+        ingress: IngressFormat,
+        client: AuthenticatedClient,
+        req_body: Value,
+        allow_modality_bridge: bool,
+        mut shop_hold: Option<shop::Hold>,
+    ) -> Response {
+        let started_at = Instant::now();
+        let request_id = shop_hold.as_ref().map(|h| h.id.clone()).unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
+
+        let requested_model = req_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if requested_model.is_empty() {
+            return format_error_response(
+                ingress,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Missing required field 'model'",
+            );
+        }
+
+        let route = match self.selector.resolve_targets(&requested_model) {
+            Ok(r) => r,
+            Err(e) => {
+                return format_error_response(
+                    ingress,
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &e.to_string(),
+                );
+            }
+        };
+
+        if let Err((status, err_type, msg)) =
+            self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
+        {
+            return format_error_response(ingress, status, err_type, &msg);
+        }
+
+        let modalities = detect_modalities(ingress, &req_body);
+        let stream = req_body
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
+        let mut ordinal = 0;
+        let mut last_status = StatusCode::BAD_GATEWAY;
+        let mut last_error = String::from("No upstream targets succeeded");
+        let mut last_provider = String::new();
+        let mut last_model = String::new();
+
+        // Cache bridged modality descriptions within this request so failovers don't re-call helpers
+        let mut cached_vision_text: Option<String> = None;
+        let mut cached_audio_text: Option<String> = None;
+
+        for (attempt_idx, target) in route.targets.iter().enumerate() {
+            if attempt_idx >= max_attempts && !last_provider.is_empty() {
+                break;
+            }
+            let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
+                continue;
+            };
+            if provider_cfg.format == ProviderFormat::Jev {
+                continue;
+            }
+
+            let need_vision_bridge = modalities.has_image && !target.supports_vision;
+            let need_audio_bridge = modalities.has_audio && !target.supports_audio;
+            let mut bridge_tags: Vec<String> = Vec::new();
+            let mut effective_req_body = req_body.clone();
+
+            if (need_vision_bridge || need_audio_bridge) && allow_modality_bridge {
+                let vision_helper = route
+                    .vision_fallback_model
+                    .as_deref()
+                    .or(self.config.default_vision_fallback_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let audio_helper = route
+                    .audio_fallback_model
+                    .as_deref()
+                    .or(self.config.default_audio_fallback_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let missing_vision_helper = need_vision_bridge && vision_helper.is_none();
+                let missing_audio_helper = need_audio_bridge && audio_helper.is_none();
+
+                if missing_vision_helper || missing_audio_helper {
+                    // Check if any remaining target natively supports the missing modality
+                    let later_capable = route.targets.iter().skip(attempt_idx + 1).any(|later| {
+                        (!modalities.has_image || later.supports_vision || vision_helper.is_some())
+                            && (!modalities.has_audio
+                                || later.supports_audio
+                                || audio_helper.is_some())
+                    });
+                    if later_capable {
+                        continue;
+                    }
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = format!(
+                        "Model '{}' target '{}:{}' lacks native {} support and no fallback helper model is configured",
+                        requested_model,
+                        target.provider,
+                        target.model,
+                        if missing_vision_helper && missing_audio_helper {
+                            "vision/audio"
+                        } else if missing_vision_helper {
+                            "vision"
+                        } else {
+                            "audio"
+                        }
+                    );
+                    continue;
+                }
+
+                if need_vision_bridge {
+                    if let Some(ref helper) = vision_helper {
+                        if cached_vision_text.is_none() {
+                            let helper_req = build_vision_bridge_request(
+                                helper,
+                                &modalities.images,
+                                &modalities.text_summary,
+                                route.vision_bridge_prompt.as_deref(),
+                            );
+                            match self.call_helper_chat(helper, helper_req).await {
+                                Ok(resp_json) => {
+                                    cached_vision_text =
+                                        Some(extract_assistant_text_from_openai_resp(&resp_json));
+                                }
+                                Err(e) => {
+                                    last_status = StatusCode::BAD_GATEWAY;
+                                    last_error =
+                                        format!("Vision fallback helper '{}' failed: {}", helper, e);
+                                    continue;
+                                }
+                            }
+                        }
+                        bridge_tags.push(format!("vision={}", helper));
+                    }
+                }
+
+                if need_audio_bridge {
+                    if let Some(ref helper) = audio_helper {
+                        if cached_audio_text.is_none() {
+                            let helper_req = build_audio_bridge_request(
+                                helper,
+                                &modalities.audios,
+                                &modalities.text_summary,
+                                route.audio_bridge_prompt.as_deref(),
+                            );
+                            match self.call_helper_chat(helper, helper_req).await {
+                                Ok(resp_json) => {
+                                    cached_audio_text =
+                                        Some(extract_assistant_text_from_openai_resp(&resp_json));
+                                }
+                                Err(e) => {
+                                    last_status = StatusCode::BAD_GATEWAY;
+                                    last_error =
+                                        format!("Audio fallback helper '{}' failed: {}", helper, e);
+                                    continue;
+                                }
+                            }
+                        }
+                        bridge_tags.push(format!("audio={}", helper));
+                    }
+                }
+
+                effective_req_body = rewrite_request_with_bridge_context(
+                    ingress,
+                    &req_body,
+                    need_vision_bridge,
+                    if need_vision_bridge {
+                        cached_vision_text.as_deref()
+                    } else {
+                        None
+                    },
+                    need_audio_bridge,
+                    if need_audio_bridge {
+                        cached_audio_text.as_deref()
+                    } else {
+                        None
+                    },
+                );
+            }
+
+            let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
+
+            last_provider = target.provider.clone();
+            last_model = target.model.clone();
+
+            let upstream_payload = match translate_chat_request(
+                ingress,
+                provider_cfg.format,
+                &effective_req_body,
+                &target.model,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return format_error_response(
+                        ingress,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        &format!("Failed to translate request: {}", e),
+                    );
+                }
+            };
+
+            let reservation = match self.reserve_chat_budget(
+                &client, &request_id, &req_body, &upstream_payload, target,
+            ) {
+                Ok(hold) => hold,
+                Err((status, kind, message)) => return format_error_response(ingress, status, kind, message),
+            };
+
+            let candidate_keys = self.key_balancer.candidate_keys(
+                &target.provider,
+                provider_cfg,
+                &self.api_key_selectors,
+            );
+            let mut provider_had_retryable_failure = false;
+
+            for key in &candidate_keys {
+                ordinal += 1;
+                let mut attempt = ProviderAttempt::new(self.storage.clone(), &request_id, ordinal, target);
+                let req_builder = match self.build_upstream_request(
+                    provider_cfg,
+                    key,
+                    UpstreamEndpoint::Chat,
+                    &target.model,
+                    stream,
+                ) {
+                    Ok(b) => b.json(&upstream_payload),
+                    Err(e) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        attempt.finish("build_error");
+                        last_error = e.to_string();
+                        self.key_balancer.record_failure(
+                            &target.provider,
+                            key.key_index,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                };
+
+                let upstream_resp = match req_builder.send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let is_timeout = e.is_timeout();
+                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        last_status = if is_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        last_error = e.to_string();
+                        warn!(
+                            "LLM target {}:{} (key={}) failed (attempt {}): {}",
+                            target.provider,
+                            target.model,
+                            key.label,
+                            attempt_idx + 1,
+                            last_error
+                        );
+                        self.key_balancer.record_failure(
+                            &target.provider,
+                            key.key_index,
+                            Some(last_status.as_u16()),
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                };
+
+                let status = upstream_resp.status();
+                let status_code = status.as_u16();
+                attempt.record.status_code = Some(status_code);
+
+                if status.is_success() {
+                    self.selector.record_success(&target.provider, &target.model);
+                    self.key_balancer.record_success(&target.provider, key.key_index);
+                    if let Some(ref secret) = key.secret {
+                        self.metrics.record_api_key_usage(secret, &target.provider);
+                    }
+                    let fallback_count = attempt_idx as u32;
+                    let key_label_opt = key.key_index.map(|_| key.label.as_str());
+
+                    if stream {
+                        let body = spawn_sse_stream(
+                            upstream_resp,
+                            provider_cfg.format,
+                            attempt,
+                            reservation,
+                            shop_hold.take(),
+                            StreamLogContext {
+                                request_id: request_id.clone(),
+                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                                ingress_format: ingress,
+                                requested_model: requested_model.clone(),
+                                resolved_provider: target.provider.clone(),
+                                resolved_model: target.model.clone(),
+                                fallback_count,
+                                status_code,
+                                input_cost_per_million: target.input_cost_per_million,
+                                output_cost_per_million: target.output_cost_per_million,
+                                started_at,
+                                storage: self.storage.clone(),
+                                metrics: self.metrics.clone(),
+                                rate_limiter: self.rate_limiter.clone(),
+                            },
+                        );
+                        let mut resp = Response::new(body);
+                        *resp.status_mut() = StatusCode::OK;
+                        let hdrs = resp.headers_mut();
+                        hdrs.insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                        );
+                        hdrs.insert(
+                            axum::http::header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache"),
+                        );
+                        attach_gateway_headers(
+                            hdrs,
+                            &request_id,
+                            &target.provider,
+                            &target.model,
+                            fallback_count,
+                            key_label_opt,
+                        );
+                        if let Some(ref b) = bridge_header {
+                            if let Ok(v) = HeaderValue::from_str(b) {
+                                hdrs.insert(
+                                    HeaderName::from_static("x-open-gateway-modality-bridge"),
+                                    v,
+                                );
+                            }
+                        }
+                        return resp;
+                    }
+
+                    // Non-streaming JSON response
+                    let raw_text = match upstream_resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            last_status = StatusCode::BAD_GATEWAY;
+                            attempt.finish("body_error");
+                            last_error = format!("Failed reading upstream body: {}", e);
+                            provider_had_retryable_failure = true;
+                            continue;
+                        }
+                    };
+                    let parsed: Value = match serde_json::from_str(&raw_text) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_status = StatusCode::BAD_GATEWAY;
+                            attempt.finish("invalid_json");
+                            last_error = format!("Upstream returned invalid JSON: {}", e);
+                            provider_had_retryable_failure = true;
+                            continue;
+                        }
+                    };
+
+                    let (translated, usage) = translate_chat_response(
+                        ingress,
+                        provider_cfg.format,
+                        &parsed,
+                        &requested_model,
+                    );
+                    attempt.finish("success");
+                    let usage = usage.normalize();
+                    let cost_usd = estimate_cost_usd(
+                        usage,
+                        target.input_cost_per_million,
+                        target.output_cost_per_million,
+                    );
+
+                    self.record_completed_usage(
+                        &client,
+                        reservation,
+                        NewUsageLog {
+                            request_id: request_id.clone(),
+                            virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                            virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                            ingress_format: ingress.as_str().to_string(),
+                            requested_model: requested_model.clone(),
+                            resolved_provider: target.provider.clone(),
+                            resolved_model: target.model.clone(),
+                            fallback_count,
+                            stream: false,
+                            status_code,
+                            prompt_tokens: usage.prompt_tokens,
+                            completion_tokens: usage.completion_tokens,
+                            total_tokens: usage.total_tokens,
+                            cost_usd,
+                            latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                            ttft_ms: None,
+                            error_message: None,
+                        },
+                    );
+
+                    if let Some(h) = &shop_hold { h.finish(usage,false).await; }
+                    let mut resp = (StatusCode::OK, Json(translated)).into_response();
+                    attach_gateway_headers(
+                        resp.headers_mut(),
+                        &request_id,
+                        &target.provider,
+                        &target.model,
+                        fallback_count,
+                        key_label_opt,
+                    );
+                    if let Some(ref b) = bridge_header {
+                        if let Ok(v) = HeaderValue::from_str(b) {
+                            resp.headers_mut().insert(
+                                HeaderName::from_static("x-open-gateway-modality-bridge"),
+                                v,
+                            );
+                        }
+                    }
+                    return resp;
+                }
+
+                let err_body = upstream_resp.text().await.unwrap_or_default();
+                last_status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+                last_error = truncate_error(&err_body);
+
+                let retryable = is_retryable_status(status_code);
+                attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                if retryable {
+                    warn!(
+                        "LLM target {}:{} (key={}) returned retryable HTTP {} (attempt {}): {}",
+                        target.provider,
+                        target.model,
+                        key.label,
+                        status_code,
+                        attempt_idx + 1,
+                        last_error
+                    );
+                    self.key_balancer.record_failure(
+                        &target.provider,
+                        key.key_index,
+                        Some(status_code),
+                        last_error.clone(),
+                        route.cooldown_seconds,
+                    );
+                    provider_had_retryable_failure = true;
+                    continue;
+                }
+
+                // Non-retryable 4xx error — log & propagate immediately
+                self.record_completed_usage(
+                    &client,
+                    reservation,
+                    NewUsageLog {
+                        request_id: request_id.clone(),
+                        virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                        virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                        ingress_format: ingress.as_str().to_string(),
+                        requested_model: requested_model.clone(),
+                        resolved_provider: target.provider.clone(),
+                        resolved_model: target.model.clone(),
+                        fallback_count: attempt_idx as u32,
+                        stream: false,
+                        status_code,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        cost_usd: 0.0,
+                        latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                        ttft_ms: None,
+                        error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
+                    },
+                );
+                if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
+                let mut response = format_error_response(ingress, last_status, "upstream_error", &last_error);
+                attach_gateway_headers(response.headers_mut(), &request_id, &target.provider, &target.model, attempt_idx as u32, None);
+                return response;
+            }
+
+            if provider_had_retryable_failure {
+                self.selector.record_failure(
+                    &target.provider,
+                    &target.model,
+                    Some(last_status.as_u16()),
+                    last_error.clone(),
+                    route.cooldown_seconds,
+                );
+            }
+        }
+
+        // All attempts exhausted
+        let fallback_count = max_attempts.saturating_sub(1) as u32;
+        self.record_completed_usage(
+            &client,
+            None,
+            NewUsageLog {
+                request_id: request_id.clone(),
+                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                ingress_format: ingress.as_str().to_string(),
+                requested_model: requested_model.clone(),
+                resolved_provider: last_provider,
+                resolved_model: last_model,
+                fallback_count,
+                stream,
+                status_code: last_status.as_u16(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                ttft_ms: None,
+                error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
+            },
+        );
+
+        if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
+        let mut resp =
+            format_error_response(ingress, last_status, "upstream_error", &last_error);
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
+        }
+        resp
+    }
+
+    /// Execute `/v1/embeddings` request with fallback
+    pub async fn execute_embeddings(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
+        let started_at = Instant::now();
+        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+
+        let client = match self.authenticate(headers, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                return openai_error_response(status, err_type, &msg);
+            }
+        };
+
+        let requested_model = req_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if requested_model.is_empty() {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Missing required field 'model'",
+            );
+        }
+
+        let route = match self.selector.resolve_targets(&requested_model) {
+            Ok(r) => r,
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &e.to_string(),
+                );
+            }
+        };
+
+        if let Err((status, err_type, msg)) =
+            self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
+        {
+            return openai_error_response(status, err_type, &msg);
+        }
+
+        let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
+        let mut last_status = StatusCode::BAD_GATEWAY;
+        let mut last_error = String::from("No embedding targets succeeded");
+
+        let encoding_format = req_body
+            .get("encoding_format")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        for (attempt_idx, target) in route.targets.iter().take(max_attempts).enumerate() {
+            let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
+                continue;
+            };
+            if matches!(
+                provider_cfg.format,
+                ProviderFormat::Anthropic | ProviderFormat::Jev
+            ) {
+                continue;
+            }
+
+            let mut upstream_endpoint = UpstreamEndpoint::Embeddings;
+            let payload = match provider_cfg.format {
+                ProviderFormat::Openai => {
+                    let mut p = req_body.clone();
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.insert("model".to_string(), json!(target.model));
+                    }
+                    p
+                }
+                ProviderFormat::Gemini => {
+                    match openai_embedding_to_gemini_payload(&req_body, &target.model) {
+                        Ok((p, is_batch)) => {
+                            if is_batch {
+                                upstream_endpoint = UpstreamEndpoint::EmbeddingsBatch;
+                            }
+                            p
+                        }
+                        Err(e) => {
+                            return openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request_error",
+                                &e.to_string(),
+                            );
+                        }
+                    }
+                }
+                ProviderFormat::Anthropic | ProviderFormat::Jev => continue,
+            };
+
+            let candidate_keys = self.key_balancer.candidate_keys(
+                &target.provider,
+                provider_cfg,
+                &self.api_key_selectors,
+            );
+            let mut provider_had_retryable_failure = false;
+
+            for key in &candidate_keys {
+                let req_builder = match self.build_upstream_request(
+                    provider_cfg,
+                    key,
+                    upstream_endpoint,
+                    &target.model,
+                    false,
+                ) {
+                    Ok(b) => b.json(&payload),
+                    Err(e) => {
+                        last_error = e.to_string();
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                };
+
+                match req_builder.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let status_code = resp.status().as_u16();
+                        self.selector.record_success(&target.provider, &target.model);
+                        self.key_balancer.record_success(&target.provider, key.key_index);
+                        if let Some(ref secret) = key.secret {
+                            self.metrics.record_api_key_usage(secret, &target.provider);
+                        }
+                        let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        let (out, usage): (Value, UsageInfo) = match provider_cfg.format {
+                            ProviderFormat::Gemini => gemini_embedding_to_openai(
+                                &parsed,
+                                &requested_model,
+                                encoding_format.as_deref(),
+                            ),
+                            _ => {
+                                let mut p = parsed;
+                                if let Some(obj) = p.as_object_mut() {
+                                    obj.insert("model".to_string(), json!(requested_model));
+                                }
+                                maybe_encode_openai_embeddings_base64(
+                                    &mut p,
+                                    encoding_format.as_deref(),
+                                );
+                                let u = translate::extract_openai_usage(&p);
+                                (p, u)
+                            }
+                        };
+                        let cost_usd = estimate_cost_usd(
+                            usage,
+                            target.input_cost_per_million,
+                            target.output_cost_per_million,
+                        );
+                        self.record_completed_usage(
+                            &client,
+                            None,
+                            NewUsageLog {
+                                request_id: request_id.clone(),
+                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                                ingress_format: "openai_embeddings".to_string(),
+                                requested_model: requested_model.clone(),
+                                resolved_provider: target.provider.clone(),
+                                resolved_model: target.model.clone(),
+                                fallback_count: attempt_idx as u32,
+                                stream: false,
+                                status_code,
+                                prompt_tokens: usage.prompt_tokens,
+                                completion_tokens: 0,
+                                total_tokens: usage.total_tokens,
+                                cost_usd,
+                                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                                ttft_ms: None,
+                                error_message: None,
+                            },
+                        );
+                        let mut http_resp = (StatusCode::OK, Json(out)).into_response();
+                        attach_gateway_headers(
+                            http_resp.headers_mut(),
+                            &request_id,
+                            &target.provider,
+                            &target.model,
+                            attempt_idx as u32,
+                            key.key_index.map(|_| key.label.as_str()),
+                        );
+                        return http_resp;
+                    }
+                    Ok(resp) => {
+                        let sc = resp.status().as_u16();
+                        last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
+                        last_error = truncate_error(&resp.text().await.unwrap_or_default());
+                        if is_retryable_status(sc) {
+                            self.key_balancer.record_failure(
+                                &target.provider,
+                                key.key_index,
+                                Some(sc),
+                                last_error.clone(),
+                                route.cooldown_seconds,
+                            );
+                            provider_had_retryable_failure = true;
+                            continue;
+                        }
+                        return openai_error_response(last_status, "upstream_error", &last_error);
+                    }
+                    Err(e) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        last_error = e.to_string();
+                        self.key_balancer.record_failure(
+                            &target.provider,
+                            key.key_index,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                    }
+                }
+            }
+
+            if provider_had_retryable_failure {
+                self.selector.record_failure(
+                    &target.provider,
+                    &target.model,
+                    Some(last_status.as_u16()),
+                    last_error.clone(),
+                    route.cooldown_seconds,
+                );
+            }
+        }
+
+        openai_error_response(last_status, "upstream_error", &last_error)
+    }
+
+    /// Execute a Jev ("System One") structured decision request (`/v1/jev/decide` or `/v1/systemone`).
+    /// Routes directly to `ProviderFormat::Jev` upstreams or emulates cleanly on LLM fallback targets.
+    pub async fn execute_jev(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
+        let started_at = Instant::now();
+        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+
+        let client = match self.authenticate(headers, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                return openai_error_response(status, err_type, &msg);
+            }
+        };
+
+        if let Err(e) = validate_jev_request(&req_body) {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e.to_string(),
+            );
+        }
+
+        let requested_model = req_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let route = match self.selector.resolve_targets(&requested_model) {
+            Ok(r) => r,
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &e.to_string(),
+                );
+            }
+        };
+
+        if let Err((status, err_type, msg)) =
+            self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
+        {
+            return openai_error_response(status, err_type, &msg);
+        }
+
+        let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
+        let mut last_status = StatusCode::BAD_GATEWAY;
+        let mut last_error = String::from("No Jev targets succeeded");
+
+        for (attempt_idx, target) in route.targets.iter().take(max_attempts).enumerate() {
+            let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
+                continue;
+            };
+
+            let (endpoint, payload) = if provider_cfg.format == ProviderFormat::Jev {
+                let mut p = req_body.clone();
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("model".to_string(), json!(target.model));
+                }
+                (UpstreamEndpoint::Jev, p)
+            } else {
+                let chat_ir = jev_request_to_llm_chat(&req_body, &target.model);
+                match translate_chat_request(
+                    IngressFormat::OpenAi,
+                    provider_cfg.format,
+                    &chat_ir,
+                    &target.model,
+                ) {
+                    Ok(p) => (UpstreamEndpoint::Chat, p),
+                    Err(e) => {
+                        last_error = e.to_string();
+                        continue;
+                    }
+                }
+            };
+
+            let candidate_keys = self.key_balancer.candidate_keys(
+                &target.provider,
+                provider_cfg,
+                &self.api_key_selectors,
+            );
+            let mut provider_had_retryable_failure = false;
+
+            for key in &candidate_keys {
+                let req_builder = match self.build_upstream_request(
+                    provider_cfg,
+                    key,
+                    endpoint,
+                    &target.model,
+                    false,
+                ) {
+                    Ok(b) => b.json(&payload),
+                    Err(e) => {
+                        last_error = e.to_string();
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                };
+
+                match req_builder.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let status_code = resp.status().as_u16();
+                        let parsed: Value = match resp.json().await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                last_error = format!("Invalid Jev JSON response: {}", e);
+                                provider_had_retryable_failure = true;
+                                continue;
+                            }
+                        };
+
+                        let (out, usage) = if provider_cfg.format == ProviderFormat::Jev {
+                            normalize_jev_response(&parsed, &requested_model)
+                        } else {
+                            let (oa_resp, u) = translate_chat_response(
+                                IngressFormat::OpenAi,
+                                provider_cfg.format,
+                                &parsed,
+                                &requested_model,
+                            );
+                            let txt = extract_assistant_text_from_openai_resp(&oa_resp);
+                            match llm_chat_text_to_jev_response(
+                                &txt,
+                                &req_body,
+                                &requested_model,
+                                u,
+                            ) {
+                                Ok(v) => (v, u),
+                                Err(e) => {
+                                    last_error = e.to_string();
+                                    provider_had_retryable_failure = true;
+                                    continue;
+                                }
+                            }
+                        };
+
+                        self.selector.record_success(&target.provider, &target.model);
+                        self.key_balancer.record_success(&target.provider, key.key_index);
+                        if let Some(ref secret) = key.secret {
+                            self.metrics.record_api_key_usage(secret, &target.provider);
+                        }
+
+                        let usage = usage.normalize();
+                        let cost_usd = estimate_cost_usd(
+                            usage,
+                            target.input_cost_per_million,
+                            target.output_cost_per_million,
+                        );
+                        self.record_completed_usage(
+                            &client,
+                            None,
+                            NewUsageLog {
+                                request_id: request_id.clone(),
+                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                                ingress_format: "jev_systemone".to_string(),
+                                requested_model: requested_model.clone(),
+                                resolved_provider: target.provider.clone(),
+                                resolved_model: target.model.clone(),
+                                fallback_count: attempt_idx as u32,
+                                stream: false,
+                                status_code,
+                                prompt_tokens: usage.prompt_tokens,
+                                completion_tokens: usage.completion_tokens,
+                                total_tokens: usage.total_tokens,
+                                cost_usd,
+                                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                                ttft_ms: None,
+                                error_message: None,
+                            },
+                        );
+
+                        let mut http_resp = (StatusCode::OK, Json(out)).into_response();
+                        attach_gateway_headers(
+                            http_resp.headers_mut(),
+                            &request_id,
+                            &target.provider,
+                            &target.model,
+                            attempt_idx as u32,
+                            key.key_index.map(|_| key.label.as_str()),
+                        );
+                        return http_resp;
+                    }
+                    Ok(resp) => {
+                        let sc = resp.status().as_u16();
+                        last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
+                        last_error = truncate_error(&resp.text().await.unwrap_or_default());
+                        if is_retryable_status(sc) {
+                            self.key_balancer.record_failure(
+                                &target.provider,
+                                key.key_index,
+                                Some(sc),
+                                last_error.clone(),
+                                route.cooldown_seconds,
+                            );
+                            provider_had_retryable_failure = true;
+                            continue;
+                        }
+                        return openai_error_response(last_status, "upstream_error", &last_error);
+                    }
+                    Err(e) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        last_error = e.to_string();
+                        self.key_balancer.record_failure(
+                            &target.provider,
+                            key.key_index,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                    }
+                }
+            }
+
+            if provider_had_retryable_failure {
+                self.selector.record_failure(
+                    &target.provider,
+                    &target.model,
+                    Some(last_status.as_u16()),
+                    last_error.clone(),
+                    route.cooldown_seconds,
+                );
+            }
+        }
+
+        openai_error_response(last_status, "upstream_error", &last_error)
+    }
+
+    /// Return OpenAI-compatible `/v1/models` list
+    pub fn list_models_response(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+    ) -> Response {
+        let client = match self.authenticate(headers, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                return openai_error_response(status, err_type, &msg);
+            }
+        };
+
+        let mut data: Vec<Value> = Vec::new();
+        for m in self.config.models.iter().filter(|m| m.enabled) {
+            if let Some(vk) = client.virtual_key() {
+                if !vk.allowed_models.is_empty()
+                    && !vk.allowed_models.iter().any(|a| a == "*" || a == &m.id)
+                {
+                    continue;
+                }
+            }
+            let owners: Vec<&str> = m
+                .targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.provider.as_str())
+                .collect();
+            data.push(json!({
+                "id": m.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": owners.first().copied().unwrap_or("open-gateway"),
+                "aliases": m.aliases,
+                "providers": owners,
+            }));
+        }
+
+        Json(json!({
+            "object": "list",
+            "data": data
+        }))
+        .into_response()
+    }
+
+    /// Discover available model IDs from a configured provider (live `/models` with catalog fallback)
+    pub async fn discover_provider_models(&self, provider_name: &str) -> DiscoverModelsResult {
+        let Some(provider_cfg) = self.config.providers.get(provider_name) else {
+            let fallback = catalog::catalog_models_for_provider(provider_name, "");
+            return DiscoverModelsResult {
+                provider: provider_name.to_string(),
+                source: "catalog".to_string(),
+                models: fallback,
+                error: Some(format!(
+                    "Provider '{}' not found in active saved config",
+                    provider_name
+                )),
+            };
+        };
+
+        let catalog_models =
+            catalog::catalog_models_for_provider(provider_name, &provider_cfg.base_url);
+
+        let keys = self.key_balancer.candidate_keys(
+            provider_name,
+            provider_cfg,
+            &self.api_key_selectors,
+        );
+        let first_key = &keys[0];
+
+        let req = match self.build_upstream_request(
+            provider_cfg,
+            first_key,
+            UpstreamEndpoint::Models,
+            "list",
+            false,
+        ) {
+            Ok(r) => r.timeout(Duration::from_secs(10)),
+            Err(e) => {
+                return DiscoverModelsResult {
+                    provider: provider_name.to_string(),
+                    source: "catalog".to_string(),
+                    models: catalog_models,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                let mut models: Vec<String> = Vec::new();
+                if let Some(arr) = parsed.get("data").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(Value::as_str) {
+                            models.push(id.to_string());
+                        }
+                    }
+                } else if let Some(arr) = parsed.get("models").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(name) = item.get("name").and_then(Value::as_str) {
+                            models.push(name.strip_prefix("models/").unwrap_or(name).to_string());
+                        }
+                    }
+                }
+
+                if models.is_empty() {
+                    DiscoverModelsResult {
+                        provider: provider_name.to_string(),
+                        source: "catalog".to_string(),
+                        models: catalog_models,
+                        error: Some("Upstream returned empty model list".to_string()),
+                    }
+                } else {
+                    models.sort();
+                    models.dedup();
+                    DiscoverModelsResult {
+                        provider: provider_name.to_string(),
+                        source: "live".to_string(),
+                        models,
+                        error: None,
+                    }
+                }
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let body = truncate_error(&resp.text().await.unwrap_or_default());
+                DiscoverModelsResult {
+                    provider: provider_name.to_string(),
+                    source: "catalog".to_string(),
+                    models: catalog_models,
+                    error: Some(format!("HTTP {}: {}", code, body)),
+                }
+            }
+            Err(e) => DiscoverModelsResult {
+                provider: provider_name.to_string(),
+                source: "catalog".to_string(),
+                models: catalog_models,
+                error: Some(format!("Connection failed: {}", e)),
+            },
+        }
+    }
+
+    /// Probe a configured provider's `/models` endpoint to verify connectivity & auth
+    pub async fn test_provider(&self, provider_name: &str) -> ProviderTestResult {
+        let started = Instant::now();
+        let Some(provider_cfg) = self.config.providers.get(provider_name) else {
+            return ProviderTestResult {
+                provider: provider_name.to_string(),
+                ok: false,
+                status_code: None,
+                latency_ms: 0.0,
+                message: format!("Provider '{}' not found in active config", provider_name),
+            };
+        };
+
+        let keys = self.key_balancer.candidate_keys(
+            provider_name,
+            provider_cfg,
+            &self.api_key_selectors,
+        );
+        let first_key = &keys[0];
+
+        let req = match self.build_upstream_request(
+            provider_cfg,
+            first_key,
+            UpstreamEndpoint::Models,
+            "test",
+            false,
+        ) {
+            Ok(r) => r.timeout(Duration::from_secs(10)),
+            Err(e) => {
+                return ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok: false,
+                    status_code: None,
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    message: e.to_string(),
+                };
+            }
+        };
+
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let ok = resp.status().is_success();
+                let msg = if ok {
+                    format!("Connected (HTTP {})", code)
+                } else {
+                    let body = truncate_error(&resp.text().await.unwrap_or_default());
+                    format!("HTTP {}: {}", code, body)
+                };
+                ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok,
+                    status_code: Some(code),
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    message: msg,
+                }
+            }
+            Err(e) => ProviderTestResult {
+                provider: provider_name.to_string(),
+                ok: false,
+                status_code: None,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                message: format!("Connection failed: {}", e),
+            },
+        }
+    }
+
+    fn record_completed_usage(&self, client: &AuthenticatedClient, reservation: Option<BudgetReservation>, entry: NewUsageLog) {
+        self.metrics.record_llm_usage(
+            &entry.requested_model,
+            &entry.resolved_provider,
+            entry.status_code,
+            entry.prompt_tokens,
+            entry.completion_tokens,
+            entry.fallback_count > 0,
+        );
+
+        if let Some(vk) = client.virtual_key() {
+            record_spend(&self.storage, &vk.id, entry.cost_usd, reservation);
+            if entry.total_tokens > 0 {
+                if let Ok(mut rl) = self.rate_limiter.lock() {
+                    if let Some(q) = rl.get_mut(&vk.id) {
+                        q.push_back((Instant::now(), entry.total_tokens));
+                    }
+                }
+            }
+        }
+
+        let _ = self.storage.insert_usage_log(&entry);
+    }
+
+    /// Expose ordered targets for testing/diagnostics
+    pub fn resolve_targets_for_test(&self, model: &str) -> anyhow::Result<Vec<ResolvedTarget>> {
+        self.selector.resolve_targets(model).map(|r| r.targets)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UpstreamEndpoint {
+    Chat,
+    Embeddings,
+    EmbeddingsBatch,
+    Jev,
+    Models,
+}
+
+fn attach_gateway_headers(
+    headers: &mut HeaderMap,
+    request_id: &str,
+    provider: &str,
+    model: &str,
+    fallbacks: u32,
+    key_label: Option<&str>,
+) {
+    if let Ok(v) = HeaderValue::from_str(request_id) {
+        headers.insert(HeaderName::from_static("x-open-gateway-request-id"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(provider) {
+        headers.insert(HeaderName::from_static("x-open-gateway-provider"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(model) {
+        headers.insert(HeaderName::from_static("x-open-gateway-model"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&fallbacks.to_string()) {
+        headers.insert(HeaderName::from_static("x-open-gateway-fallbacks"), v);
+    }
+    if let Some(label) = key_label {
+        if let Ok(v) = HeaderValue::from_str(label) {
+            headers.insert(HeaderName::from_static("x-open-gateway-key-label"), v);
+        }
+    }
+}
+
+fn truncate_error(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= 500 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", &trimmed[..500])
+    }
+}
+
+/// Mount LLM Router endpoints when `config.llm.enabled` is true
+pub fn add_llm_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
+    if !config.llm.enabled {
+        return app;
+    }
+
+    let prefix = config.llm.base_path();
+    info!("  LLM Router endpoints at {}/*", prefix);
+
+    app.route(&format!("{}/models", prefix), get(models_handler))
+        .route(
+            &format!("{}/chat/completions", prefix),
+            post(chat_completions_handler),
+        )
+        .route(&format!("{}/embeddings", prefix), post(embeddings_handler))
+        .route(&format!("{}/messages", prefix), post(messages_handler))
+        .route(&format!("{}/jev/decide", prefix), post(jev_decide_handler))
+        .route(&format!("{}/systemone", prefix), post(jev_decide_handler))
+}
+
+/// Check if an incoming request path targets the LLM Router endpoints
+pub fn is_llm_path(config: &GatewayConfig, path: &str) -> bool {
+    if !config.llm.enabled {
+        return false;
+    }
+    let prefix = config.llm.base_path();
+    path == format!("{}/models", prefix)
+        || path == format!("{}/chat/completions", prefix)
+        || path == format!("{}/embeddings", prefix)
+        || path == format!("{}/messages", prefix)
+        || path == format!("{}/jev/decide", prefix)
+        || path == format!("{}/systemone", prefix)
+}
+
+async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let (Some(shop),Some(raw)) = (&state.llm.shop,shop::token(&headers)) {
+        return match shop.models(raw).await {
+            Ok(ids) => Json(json!({"object":"list","data":ids.iter().filter(|id|state.llm.selector.resolve_targets(id).is_ok()).map(|id|json!({"object":"model","id":id,"owned_by":"ai-shop"})).collect::<Vec<_>>() })).into_response(),
+            Err(response) => response,
+        };
+    }
+    state
+        .llm
+        .list_models_response(&headers, &state.master_access_token)
+}
+
+async fn chat_completions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON body: {}", e),
+            );
+        }
+    };
+    if let (Some(shop),Some(raw)) = (&state.llm.shop,shop::token(&headers)) {
+        let id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        let mut request = parsed;
+        let hold = match shop.reserve(raw,&id,&mut request).await {
+            Ok(h) => h, Err(response) => return response,
+        };
+        let router = state.llm.clone();
+        return tokio::spawn(async move {
+            router.execute_chat_inner(IngressFormat::OpenAi, AuthenticatedClient::Retail, request, true, Some(hold)).await
+        }).await.unwrap_or_else(|_| openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Request interrupted"));
+    }
+    state
+        .llm
+        .execute_chat(
+            IngressFormat::OpenAi,
+            &headers,
+            &state.master_access_token,
+            parsed,
+        )
+        .await
+}
+
+async fn messages_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return format_error_response(
+                IngressFormat::Anthropic,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON body: {}", e),
+            );
+        }
+    };
+    state
+        .llm
+        .execute_chat(
+            IngressFormat::Anthropic,
+            &headers,
+            &state.master_access_token,
+            parsed,
+        )
+        .await
+}
+
+async fn embeddings_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON body: {}", e),
+            );
+        }
+    };
+    state
+        .llm
+        .execute_embeddings(&headers, &state.master_access_token, parsed)
+        .await
+}
+
+async fn jev_decide_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON body: {}", e),
+            );
+        }
+    };
+    state
+        .llm
+        .execute_jev(&headers, &state.master_access_token, parsed)
+        .await
+}
+
+/// Result of discovering models from an upstream provider
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoverModelsResult {
+    pub provider: String,
+    /// "live" or "catalog"
+    pub source: String,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Resolve literal API keys or `$ENV_VAR` / `${ENV_VAR}` references at runtime
+pub fn resolve_env_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(var_name) = trimmed
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| trimmed.strip_prefix('$'))
+    {
+        let key_name = var_name.trim();
+        if key_name.is_empty()
+            || !key_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Some(trimmed.to_string());
+        }
+        return std::env::var(key_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+    }
+    Some(trimmed.to_string())
+}
+
+/// Helper used by `master_access_token_guard` or tests
+pub fn dummy_body_response() -> Body {
+    Body::empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_env_value() {
+        std::env::set_var("OG_TEST_API_KEY_123", "sk-resolved-secret");
+        assert_eq!(
+            resolve_env_value("$OG_TEST_API_KEY_123"),
+            Some("sk-resolved-secret".to_string())
+        );
+        assert_eq!(
+            resolve_env_value("${OG_TEST_API_KEY_123}"),
+            Some("sk-resolved-secret".to_string())
+        );
+        assert_eq!(resolve_env_value("$OG_MISSING_ENV_VAR_XYZ"), None);
+        assert_eq!(
+            resolve_env_value("sk-literal-value"),
+            Some("sk-literal-value".to_string())
+        );
+        assert_eq!(resolve_env_value("   "), None);
+        std::env::remove_var("OG_TEST_API_KEY_123");
+    }
+}

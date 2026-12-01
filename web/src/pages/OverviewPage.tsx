@@ -1,0 +1,335 @@
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Boxes,
+  CheckCircle2,
+  Cpu,
+  KeyRound,
+  Layers,
+  Network,
+  Plug,
+  RefreshCw,
+  Workflow,
+} from 'lucide-react';
+import { Badge, StatusCodeBadge } from '../components/Badges';
+import { BarSeries, SparklineArea } from '../components/MiniCharts';
+import type { NavTab } from '../components/Layout';
+import type { TargetHealthSnapshot, UiStatus } from '../types';
+
+export function OverviewPage({
+  status,
+  healthSnapshots,
+  rpsSeries,
+  onNavigate,
+  onResetAllCooldowns,
+}: {
+  status: UiStatus | null;
+  healthSnapshots: TargetHealthSnapshot[];
+  rpsSeries: number[];
+  onNavigate: (tab: NavTab) => void;
+  onResetAllCooldowns: () => void;
+}) {
+  if (!status) {
+    return (
+      <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-500">
+        Connecting to Open Gateway control plane…
+      </div>
+    );
+  }
+
+  const u = status.llm.usage_24h;
+  const latestRps = rpsSeries.length ? rpsSeries[rpsSeries.length - 1] : null;
+  const activeRoutes = status.routes.filter((r) => r.active).length;
+
+  const entityCounters: {
+    label: string;
+    value: string | number;
+    sub: string;
+    tab: NavTab;
+    icon: typeof Cpu;
+  }[] = [
+    {
+      label: 'LLM Providers',
+      value: status.llm.providers_count,
+      sub: status.llm.enabled ? `Mounted at ${status.llm.path_prefix}` : 'LLM Router disabled',
+      tab: 'providers',
+      icon: Cpu,
+    },
+    {
+      label: 'Models & Combos',
+      value: status.llm.models_count,
+      sub:
+        status.llm.active_cooldowns > 0
+          ? `${status.llm.active_cooldowns} target(s) in cooldown`
+          : 'All targets healthy',
+      tab: 'models',
+      icon: Layers,
+    },
+    {
+      label: 'Virtual API Keys',
+      value: status.llm.virtual_keys_count,
+      sub: 'SQLite-backed budgets & ACLs',
+      tab: 'virtual-keys',
+      icon: KeyRound,
+    },
+    {
+      label: 'MCP Gateway',
+      value: `${status.mcp?.enabled_servers_count ?? 0}/${status.mcp?.servers_count ?? 0}`,
+      sub: status.mcp?.enabled ? `Unified at ${status.mcp.path}` : 'MCP Gateway disabled',
+      tab: 'mcp',
+      icon: Plug,
+    },
+    {
+      label: 'Task Pipelines',
+      value: `${status.tasks?.enabled_pipelines_count ?? 0}/${status.tasks?.pipelines_count ?? 0}`,
+      sub: status.tasks?.enabled ? `Mounted at ${status.tasks.path_prefix}` : 'Tasks disabled',
+      tab: 'tasks',
+      icon: Workflow,
+    },
+    {
+      label: 'Gateway Routes',
+      value: `${activeRoutes}/${status.routes.length}`,
+      sub: 'Active HTTP / MCP proxies',
+      tab: 'routes',
+      icon: Network,
+    },
+    {
+      label: 'API Key Pools',
+      value: status.api_key_pools.length,
+      sub: `${status.api_key_pools.reduce((a, p) => a + p.keys_enabled, 0)} keys enabled`,
+      tab: 'key-pools',
+      icon: Boxes,
+    },
+  ];
+
+  const kpis = [
+    {
+      label: '24h AI Requests',
+      value: (u?.total_requests ?? 0).toLocaleString(),
+      sub: `${u?.error_requests ?? 0} errors`,
+    },
+    {
+      label: '24h Total Tokens',
+      value: (u?.total_tokens ?? 0).toLocaleString(),
+      sub: `${(u?.prompt_tokens ?? 0).toLocaleString()} in · ${(u?.completion_tokens ?? 0).toLocaleString()} out`,
+    },
+    {
+      label: '24h Est. Cost',
+      value: `$${(u?.total_cost_usd ?? 0).toFixed(4)}`,
+      sub: 'Calculated from target pricing',
+    },
+    {
+      label: 'Fallback Saves',
+      value: (u?.fallback_requests ?? 0).toLocaleString(),
+      sub: 'Auto-rerouted across tiers',
+    },
+    {
+      label: 'Avg Latency / TTFT',
+      value: `${(u?.avg_latency_ms ?? 0).toFixed(0)} ms`,
+      sub: u?.avg_ttft_ms != null ? `TTFT ${u.avg_ttft_ms.toFixed(0)} ms` : 'HTTP Req/s: ' + (latestRps != null ? latestRps.toFixed(2) : '–'),
+    },
+  ];
+
+  return (
+    <div className="space-y-5">
+      {/* Kong Entity Counters */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+        {entityCounters.map((c) => {
+          const Icon = c.icon;
+          return (
+            <button
+              key={c.label}
+              onClick={() => onNavigate(c.tab)}
+              className="group text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
+            >
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-medium">{c.label}</span>
+                <Icon className="w-4 h-4 text-[#1155CB] dark:text-blue-400" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between">
+                <span className="text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+                  {c.value}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-300 group-hover:text-[#1155CB] transition-colors" />
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {c.sub}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 24h AI Gateway KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+        {kpis.map((k) => (
+          <div
+            key={k.label}
+            className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800"
+          >
+            <div className="text-xs text-slate-500 dark:text-slate-400">{k.label}</div>
+            <div className="text-xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+              {k.value}
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">{k.sub}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Charts Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                24h LLM Token Traffic
+              </h2>
+              <p className="text-xs text-slate-500">Hourly token consumption from SQLite</p>
+            </div>
+            <button
+              onClick={() => onNavigate('usage')}
+              className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
+            >
+              View analytics →
+            </button>
+          </div>
+          <BarSeries buckets={u?.timeseries || []} valueKey="tokens" height={110} />
+        </div>
+
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Gateway Live Throughput (req/s)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Total HTTP requests: {status.metrics.total_requests.toLocaleString()} · Error rate:{' '}
+                {status.metrics.error_rate.toFixed(2)}%
+              </p>
+            </div>
+            <Badge tone="blue">
+              <Activity className="w-3 h-3" />
+              {latestRps != null ? `${latestRps.toFixed(2)}/s` : 'live'}
+            </Badge>
+          </div>
+          <SparklineArea values={rpsSeries} height={110} />
+        </div>
+      </div>
+
+      {/* Circuit Breaker / Model Targets Health + Recent HTTP Requests */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold">LLM Target Circuit Breakers</h2>
+              <p className="text-xs text-slate-500">Live cooldown status across model tiers</p>
+            </div>
+            {status.llm.active_cooldowns > 0 && (
+              <button
+                onClick={onResetAllCooldowns}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Reset Cooldowns
+              </button>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            {healthSnapshots.length ? (
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500">
+                  <tr>
+                    <th className="text-left px-4 py-2 font-medium">Virtual Model</th>
+                    <th className="text-left px-4 py-2 font-medium">Target</th>
+                    <th className="text-left px-4 py-2 font-medium">Status</th>
+                    <th className="text-right px-4 py-2 font-medium">Req / Fail</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {healthSnapshots.slice(0, 8).map((h, i) => (
+                    <tr key={`${h.model_id}-${h.provider}-${h.target_model}-${i}`}>
+                      <td className="px-4 py-2.5 font-mono font-medium">{h.model_id}</td>
+                      <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">
+                        {h.provider}/{h.target_model}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {h.healthy ? (
+                          <Badge tone="emerald">
+                            <CheckCircle2 className="w-3 h-3" /> healthy
+                          </Badge>
+                        ) : (
+                          <Badge tone="amber">
+                            <AlertTriangle className="w-3 h-3" /> cooldown {h.cooldown_remaining_secs}s
+                          </Badge>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-slate-500">
+                        {h.total_requests} / {h.total_failures}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <div className="p-6 text-center text-xs text-slate-400">
+                No LLM model targets configured yet.{' '}
+                <button
+                  onClick={() => onNavigate('models')}
+                  className="text-[#1155CB] hover:underline"
+                >
+                  Configure models
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold">Recent Proxy Requests</h2>
+              <p className="text-xs text-slate-500">In-memory gateway HTTP/MCP traffic</p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            {status.metrics.recent_requests.length ? (
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500">
+                  <tr>
+                    <th className="text-left px-4 py-2 font-medium">Time</th>
+                    <th className="text-left px-4 py-2 font-medium">Method</th>
+                    <th className="text-left px-4 py-2 font-medium">Path</th>
+                    <th className="text-left px-4 py-2 font-medium">Status</th>
+                    <th className="text-right px-4 py-2 font-medium">Latency</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {status.metrics.recent_requests.slice(0, 8).map((r, i) => (
+                    <tr key={i}>
+                      <td className="px-4 py-2 text-slate-400 whitespace-nowrap">
+                        {new Date(r.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td className="px-4 py-2 font-mono">{r.method}</td>
+                      <td className="px-4 py-2 font-mono truncate max-w-[180px]">{r.path}</td>
+                      <td className="px-4 py-2">
+                        <StatusCodeBadge code={r.status} />
+                      </td>
+                      <td className="px-4 py-2 text-right tabular-nums">
+                        {r.latency_ms.toFixed(1)} ms
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <div className="p-6 text-center text-xs text-slate-400">
+                No HTTP proxy requests recorded since last reload.
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

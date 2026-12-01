@@ -2,6 +2,9 @@
 target/
 *.db
 *.db-*
+web/node_modules/
+web/dist/
+config.toml
 
 # Git
 .git/

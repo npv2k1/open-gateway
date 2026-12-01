@@ -1,0 +1,1598 @@
+//! Unified MCP Gateway module
+//!
+//! Aggregates multiple upstream MCP HTTP/SSE servers behind a single JSON-RPC 2.0
+//! endpoint (`/mcp`), providing:
+//! - Per-server multi-key load balancing (`round_robin`, `weight`, `random`) & failover
+//! - Parallel `tools/list`, `resources/list`, and `prompts/list` tool/capability merging
+//! - Prefix namespacing & allow/deny tool filtering
+//! - Session initialization & SSE/JSON upstream transport handling
+
+use crate::api_key::SharedApiKeySelector;
+use crate::config::{
+    ApiKeyStrategy, GatewayConfig, McpGatewayConfig, McpServerConfig, ProviderApiKeyConfig,
+};
+use crate::llm::resolve_env_value;
+use crate::llm::selector::is_retryable_status;
+use crate::llm::types::openai_error_response;
+use crate::AppState;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use futures::future::join_all;
+use rand::Rng;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// Resolved credential selected for an upstream MCP server request
+#[derive(Debug, Clone)]
+pub struct ResolvedMcpKey {
+    pub key_index: Option<usize>,
+    pub label: String,
+    pub secret: Option<String>,
+    pub header_name: String,
+    pub header_prefix: String,
+    pub query_param_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct McpKeyRuntimeState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_status: Option<u16>,
+    last_error: Option<String>,
+    total_requests: u64,
+    total_failures: u64,
+}
+
+/// Masked per-key health snapshot for Dashboard diagnostics
+#[derive(Debug, Clone, Serialize)]
+pub struct McpKeyHealthSnapshot {
+    pub server: String,
+    pub key_index: usize,
+    pub label: String,
+    pub key_hint: String,
+    pub weight: u32,
+    pub enabled: bool,
+    pub healthy: bool,
+    pub cooldown_remaining_secs: u64,
+    pub consecutive_failures: u32,
+    pub total_requests: u64,
+    pub total_failures: u64,
+    pub last_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+
+/// Manages per-MCP-server API key rotation and per-key cooldowns
+pub struct McpKeyBalancer {
+    rr_counters: HashMap<String, AtomicUsize>,
+    states: RwLock<HashMap<(String, usize), McpKeyRuntimeState>>,
+}
+
+impl McpKeyBalancer {
+    pub fn new(config: &McpGatewayConfig) -> Self {
+        let mut rr_counters = HashMap::new();
+        for name in config.servers.keys() {
+            rr_counters.insert(name.clone(), AtomicUsize::new(0));
+        }
+        Self {
+            rr_counters,
+            states: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Return ordered candidate keys for `server_name`
+    pub fn candidate_keys(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+        pools: &HashMap<String, SharedApiKeySelector>,
+    ) -> Vec<ResolvedMcpKey> {
+        if !server.api_keys.is_empty() {
+            let now = Instant::now();
+            let states = self.states.read().ok();
+            let mut healthy: Vec<(usize, &ProviderApiKeyConfig, String)> = Vec::new();
+            let mut cooled: Vec<(usize, &ProviderApiKeyConfig, String, Instant)> = Vec::new();
+
+            for (idx, k) in server.api_keys.iter().enumerate() {
+                if !k.enabled {
+                    continue;
+                }
+                let Some(secret) = resolve_env_value(&k.key) else {
+                    continue;
+                };
+                let until = states
+                    .as_ref()
+                    .and_then(|s| s.get(&(server_name.to_string(), idx)))
+                    .and_then(|st| st.cooldown_until)
+                    .filter(|u| *u > now);
+                if let Some(u) = until {
+                    cooled.push((idx, k, secret, u));
+                } else {
+                    healthy.push((idx, k, secret));
+                }
+            }
+
+            if healthy.is_empty() && cooled.is_empty() {
+                return vec![ResolvedMcpKey {
+                    key_index: None,
+                    label: "unresolved".to_string(),
+                    secret: None,
+                    header_name: server.auth_header.clone(),
+                    header_prefix: server.auth_prefix.clone(),
+                    query_param_name: None,
+                }];
+            }
+
+            match server.key_strategy {
+                ApiKeyStrategy::RoundRobin => {
+                    if !healthy.is_empty() {
+                        let offset = self
+                            .rr_counters
+                            .get(server_name)
+                            .map(|c| c.fetch_add(1, Ordering::Relaxed) % healthy.len())
+                            .unwrap_or(0);
+                        healthy.rotate_left(offset);
+                    }
+                }
+                ApiKeyStrategy::Weight => {
+                    healthy = weighted_order_mcp_keys(healthy);
+                }
+                ApiKeyStrategy::Random => {
+                    let mut rng = rand::thread_rng();
+                    for i in (1..healthy.len()).rev() {
+                        let j = rng.gen_range(0..=i);
+                        healthy.swap(i, j);
+                    }
+                }
+            }
+
+            cooled.sort_by_key(|(_, _, _, u)| *u);
+
+            let make_item = |idx: usize, k: &ProviderApiKeyConfig, secret: String| ResolvedMcpKey {
+                key_index: Some(idx),
+                label: key_label(idx, k),
+                secret: Some(secret),
+                header_name: server.auth_header.clone(),
+                header_prefix: server.auth_prefix.clone(),
+                query_param_name: None,
+            };
+
+            let mut out: Vec<ResolvedMcpKey> = healthy
+                .into_iter()
+                .map(|(i, k, s)| make_item(i, k, s))
+                .collect();
+            out.extend(cooled.into_iter().map(|(i, k, s, _)| make_item(i, k, s)));
+            return out;
+        }
+
+        if let Some(pool_name) = &server.api_key_pool {
+            if let Some(sel) = pools.get(pool_name) {
+                let attempts = sel.len().max(1);
+                let mut seen = Vec::with_capacity(attempts);
+                for _ in 0..attempts {
+                    if let Some(raw) = sel.get_key() {
+                        if let Some(secret) = resolve_env_value(raw) {
+                            if !seen
+                                .iter()
+                                .any(|s: &ResolvedMcpKey| s.secret.as_deref() == Some(secret.as_str()))
+                            {
+                                seen.push(ResolvedMcpKey {
+                                    key_index: None,
+                                    label: format!("pool:{}", pool_name),
+                                    secret: Some(secret),
+                                    header_name: sel.header_name.clone(),
+                                    header_prefix: if sel.header_name.eq_ignore_ascii_case("authorization") {
+                                        "Bearer ".to_string()
+                                    } else {
+                                        String::new()
+                                    },
+                                    query_param_name: sel.query_param_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !seen.is_empty() {
+                    return seen;
+                }
+            }
+        }
+
+        let secret = server.api_key.as_deref().and_then(resolve_env_value);
+        vec![ResolvedMcpKey {
+            key_index: None,
+            label: if secret.is_some() {
+                "default".to_string()
+            } else {
+                "keyless".to_string()
+            },
+            secret,
+            header_name: server.auth_header.clone(),
+            header_prefix: server.auth_prefix.clone(),
+            query_param_name: None,
+        }]
+    }
+
+    pub fn record_success(&self, server: &str, key_index: Option<usize>) {
+        let Some(idx) = key_index else {
+            return;
+        };
+        if let Ok(mut states) = self.states.write() {
+            let entry = states.entry((server.to_string(), idx)).or_default();
+            entry.consecutive_failures = 0;
+            entry.cooldown_until = None;
+            entry.last_status = Some(200);
+            entry.last_error = None;
+            entry.total_requests += 1;
+        }
+    }
+
+    pub fn record_failure(
+        &self,
+        server: &str,
+        key_index: Option<usize>,
+        status: Option<u16>,
+        error: String,
+        cooldown_secs: u64,
+    ) {
+        let Some(idx) = key_index else {
+            return;
+        };
+        if let Ok(mut states) = self.states.write() {
+            let entry = states.entry((server.to_string(), idx)).or_default();
+            entry.consecutive_failures += 1;
+            entry.total_requests += 1;
+            entry.total_failures += 1;
+            entry.last_status = status;
+            entry.last_error = Some(error);
+            if cooldown_secs > 0 {
+                entry.cooldown_until = Some(Instant::now() + Duration::from_secs(cooldown_secs));
+            }
+        }
+    }
+
+    pub fn reset_cooldown(&self, server: Option<&str>) {
+        if let Ok(mut states) = self.states.write() {
+            for ((s, _), st) in states.iter_mut() {
+                if server.map(|x| x == s).unwrap_or(true) {
+                    st.cooldown_until = None;
+                    st.consecutive_failures = 0;
+                }
+            }
+        }
+    }
+
+    pub fn health_snapshot(&self, config: &McpGatewayConfig) -> Vec<McpKeyHealthSnapshot> {
+        let now = Instant::now();
+        let states = self.states.read().ok();
+        let mut out = Vec::new();
+        let mut server_names: Vec<&String> = config.servers.keys().collect();
+        server_names.sort();
+
+        for s_name in server_names {
+            let srv = &config.servers[s_name];
+            for (idx, k) in srv.api_keys.iter().enumerate() {
+                let st = states.as_ref().and_then(|s| s.get(&(s_name.clone(), idx)));
+                let remaining = st
+                    .and_then(|s| s.cooldown_until)
+                    .and_then(|u| u.checked_duration_since(now))
+                    .map(|d| d.as_secs().max(1))
+                    .unwrap_or(0);
+                out.push(McpKeyHealthSnapshot {
+                    server: s_name.clone(),
+                    key_index: idx,
+                    label: key_label(idx, k),
+                    key_hint: mask_hint(&k.key),
+                    weight: k.weight,
+                    enabled: k.enabled,
+                    healthy: remaining == 0,
+                    cooldown_remaining_secs: remaining,
+                    consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
+                    total_requests: st.map(|s| s.total_requests).unwrap_or(0),
+                    total_failures: st.map(|s| s.total_failures).unwrap_or(0),
+                    last_status: st.and_then(|s| s.last_status),
+                    last_error: st.and_then(|s| s.last_error.clone()),
+                });
+            }
+        }
+        out
+    }
+}
+
+fn key_label(idx: usize, k: &ProviderApiKeyConfig) -> String {
+    k.label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("key#{}", idx + 1))
+}
+
+fn mask_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('$') {
+        return trimmed.to_string();
+    }
+    if trimmed.len() <= 8 {
+        return "••••".to_string();
+    }
+    format!("{}…{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+}
+
+fn weighted_order_mcp_keys(
+    mut items: Vec<(usize, &ProviderApiKeyConfig, String)>,
+) -> Vec<(usize, &ProviderApiKeyConfig, String)> {
+    let mut rng = rand::thread_rng();
+    let mut ordered = Vec::with_capacity(items.len());
+    while !items.is_empty() {
+        let total_w: u32 = items.iter().map(|(_, k, _)| k.weight.max(1)).sum();
+        let pick = rng.gen_range(0..total_w);
+        let mut acc = 0u32;
+        let mut chosen_idx = 0;
+        for (i, (_, k, _)) in items.iter().enumerate() {
+            acc += k.weight.max(1);
+            if pick < acc {
+                chosen_idx = i;
+                break;
+            }
+        }
+        ordered.push(items.remove(chosen_idx));
+    }
+    ordered
+}
+
+/// Summary status for a single upstream MCP server during tool discovery
+#[derive(Debug, Clone, Serialize)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub tool_prefix: String,
+    pub ok: bool,
+    pub tools_count: usize,
+    pub total_tools_count: usize,
+    pub latency_ms: f64,
+    pub key_label: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Single aggregated tool exposed by the MCP Gateway (Dashboard sees all tools + `enabled` policy flag)
+#[derive(Debug, Clone, Serialize)]
+pub struct AggregatedToolInfo {
+    pub name: String,
+    pub original_name: String,
+    pub server: String,
+    pub enabled: bool,
+    pub description: Option<String>,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// Snapshot returned by `/_gateway/api/mcp/tools`
+#[derive(Debug, Clone, Serialize)]
+pub struct McpToolsSnapshot {
+    pub servers: Vec<McpServerStatus>,
+    pub tools: Vec<AggregatedToolInfo>,
+}
+
+/// Detailed live inspection result returned by `/_gateway/api/mcp/servers/inspect`
+#[derive(Debug, Clone, Serialize)]
+pub struct McpServerInspectResult {
+    pub ok: bool,
+    pub server: String,
+    pub url: String,
+    pub latency_ms: f64,
+    pub key_label: Option<String>,
+    pub protocol_version: Option<String>,
+    pub server_info: Option<Value>,
+    pub capabilities: Option<Value>,
+    pub tools: Vec<AggregatedToolInfo>,
+    pub enabled_tools_count: usize,
+    pub resources_count: usize,
+    pub prompts_count: usize,
+    pub error: Option<String>,
+}
+
+/// Direct tool invocation result for the Dashboard tester
+#[derive(Debug, Clone, Serialize)]
+pub struct McpToolCallResult {
+    pub ok: bool,
+    pub server: String,
+    pub original_tool: String,
+    pub key_label: Option<String>,
+    pub latency_ms: f64,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+/// Core Unified MCP Gateway coordinating key load balancing and tool aggregation
+pub struct McpGateway {
+    config: McpGatewayConfig,
+    api_key_selectors: HashMap<String, SharedApiKeySelector>,
+    key_balancer: Arc<McpKeyBalancer>,
+    client: reqwest::Client,
+    /// `aggregated_tool_name -> (server_name, original_tool_name)`
+    tool_route_cache: RwLock<HashMap<String, (String, String)>>,
+    /// Cached upstream `Mcp-Session-Id` per `(server_name, key_label)`
+    session_ids: RwLock<HashMap<(String, String), String>>,
+}
+
+impl McpGateway {
+    pub fn new(
+        config: McpGatewayConfig,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+    ) -> Self {
+        let key_balancer = Arc::new(McpKeyBalancer::new(&config));
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            config,
+            api_key_selectors,
+            key_balancer,
+            client,
+            tool_route_cache: RwLock::new(HashMap::new()),
+            session_ids: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn key_health_snapshot(&self) -> Vec<McpKeyHealthSnapshot> {
+        self.key_balancer.health_snapshot(&self.config)
+    }
+
+    pub fn reset_key_cooldown(&self, server: Option<&str>) {
+        self.key_balancer.reset_cooldown(server);
+    }
+
+    pub fn effective_prefix(server_name: &str, server: &McpServerConfig) -> String {
+        match &server.tool_prefix {
+            Some(p) => p.trim().to_string(),
+            None => server_name.to_string(),
+        }
+    }
+
+    pub fn namespace_name(prefix: &str, orig: &str) -> String {
+        if prefix.is_empty() {
+            orig.to_string()
+        } else {
+            format!("{}__{}", prefix, orig)
+        }
+    }
+
+    /// Check if `orig_name` passes `allowed_tools` / `denied_tools` wildcard rules
+    pub fn is_tool_allowed(orig_name: &str, server: &McpServerConfig) -> bool {
+        let matches_pat = |pat: &str| {
+            let p = pat.trim();
+            if let Some(stem) = p.strip_suffix('*') {
+                orig_name.starts_with(stem)
+            } else {
+                orig_name == p
+            }
+        };
+
+        if !server.allowed_tools.is_empty() && !server.allowed_tools.iter().any(|p| matches_pat(p))
+        {
+            return false;
+        }
+        if server.denied_tools.iter().any(|p| matches_pat(p)) {
+            return false;
+        }
+        true
+    }
+
+    async fn send_single_rpc(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+        key: &ResolvedMcpKey,
+        rpc_body: &Value,
+        is_notification: bool,
+    ) -> Result<(Value, Option<String>), (Option<u16>, String, bool)> {
+        let mut url = server.url.trim().to_string();
+        if let (Some(qp), Some(ref sec)) = (&key.query_param_name, &key.secret) {
+            let encoded =
+                percent_encoding::utf8_percent_encode(sec, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("{}={}", qp, encoded));
+        }
+
+        let timeout = Duration::from_secs(
+            server
+                .timeout_seconds
+                .unwrap_or(self.config.default_timeout_seconds)
+                .max(1),
+        );
+
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+
+        if key.query_param_name.is_none() {
+            if let Some(ref sec) = key.secret {
+                let val = if key.header_prefix.is_empty()
+                    || sec
+                        .to_ascii_lowercase()
+                        .starts_with(&key.header_prefix.to_ascii_lowercase())
+                {
+                    sec.clone()
+                } else {
+                    format!("{}{}", key.header_prefix, sec)
+                };
+                req = req.header(key.header_name.as_str(), val);
+            }
+        }
+
+        if let Ok(sess_guard) = self.session_ids.read() {
+            if let Some(sid) = sess_guard.get(&(server_name.to_string(), key.label.clone())) {
+                req = req.header("mcp-session-id", sid.as_str());
+            }
+        }
+
+        for (k, v) in &server.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+
+        let resp = req
+            .json(rpc_body)
+            .send()
+            .await
+            .map_err(|e| (None, e.to_string(), true))?;
+
+        let status = resp.status();
+        let sc = status.as_u16();
+        let new_session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| (Some(sc), format!("Failed reading MCP body: {}", e), true))?;
+
+        if let Some(ref sid) = new_session_id {
+            if let Ok(mut guard) = self.session_ids.write() {
+                guard.insert((server_name.to_string(), key.label.clone()), sid.clone());
+            }
+        }
+
+        if !status.is_success() {
+            let retryable = is_retryable_status(sc);
+            return Err((Some(sc), format!("HTTP {}: {}", sc, truncate_msg(&body_text)), retryable));
+        }
+
+        if is_notification || body_text.trim().is_empty() {
+            return Ok((json!({}), new_session_id));
+        }
+
+        let parsed = if content_type.contains("text/event-stream") || body_text.trim_start().starts_with("event:") || body_text.trim_start().starts_with("data:") {
+            extract_json_rpc_from_sse(&body_text).map_err(|e| (Some(sc), e.to_string(), false))?
+        } else {
+            serde_json::from_str::<Value>(&body_text).map_err(|e| {
+                (
+                    Some(sc),
+                    format!("Upstream MCP returned invalid JSON: {}", e),
+                    false,
+                )
+            })?
+        };
+
+        Ok((parsed, new_session_id))
+    }
+
+    /// Call an upstream MCP JSON-RPC method using key load balancing & automatic failover
+    async fn call_upstream_rpc(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(Value, String), String> {
+        let keys =
+            self.key_balancer
+                .candidate_keys(server_name, server, &self.api_key_selectors);
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut rpc = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+        });
+        if let Some(p) = params {
+            rpc["params"] = p;
+        }
+
+        let mut last_err = String::from("No MCP server keys available");
+        for key in &keys {
+            let res = self.send_single_rpc(server_name, server, key, &rpc, false).await;
+            let final_res = match res {
+                Err((Some(400 | 404), _, _)) => {
+                    // Attempt one MCP `initialize` handshake if upstream requires session ID
+                    let init_payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("init-{}", uuid::Uuid::new_v4().simple()),
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {
+                                "name": self.config.server_name,
+                                "version": self.config.server_version
+                            }
+                        }
+                    });
+                    if self
+                        .send_single_rpc(server_name, server, key, &init_payload, false)
+                        .await
+                        .is_ok()
+                    {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized"
+                        });
+                        let _ = self
+                            .send_single_rpc(server_name, server, key, &notif, true)
+                            .await;
+                        self.send_single_rpc(server_name, server, key, &rpc, false).await
+                    } else {
+                        res
+                    }
+                }
+                other => other,
+            };
+
+            match final_res {
+                Ok((parsed, _)) => {
+                    if let Some(err_obj) = parsed.get("error") {
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Upstream MCP JSON-RPC error")
+                            .to_string();
+                        return Err(msg);
+                    }
+                    self.key_balancer.record_success(server_name, key.key_index);
+                    let result_val = parsed.get("result").cloned().unwrap_or_else(|| json!({}));
+                    return Ok((result_val, key.label.clone()));
+                }
+                Err((status_opt, err_msg, retryable)) => {
+                    last_err = err_msg.clone();
+                    if retryable {
+                        warn!(
+                            "MCP server '{}' key '{}' failed ({}), failing over",
+                            server_name, key.label, err_msg
+                        );
+                        self.key_balancer.record_failure(
+                            server_name,
+                            key.key_index,
+                            status_opt,
+                            err_msg,
+                            self.config.default_cooldown_seconds,
+                        );
+                        continue;
+                    }
+                    return Err(err_msg);
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    /// Discover & inspect all tools across all enabled upstream MCP servers in parallel.
+    /// Returns all upstream tools with `enabled` reflecting `allowed_tools` / `denied_tools` policies;
+    /// only enabled tools are cached and exposed on `/mcp`.
+    pub async fn aggregated_tools_snapshot(&self) -> McpToolsSnapshot {
+        let mut server_names: Vec<String> = self.config.servers.keys().cloned().collect();
+        server_names.sort();
+
+        let futures = server_names.into_iter().map(|s_name| {
+            let srv = self.config.servers[&s_name].clone();
+            async move {
+                let prefix = Self::effective_prefix(&s_name, &srv);
+                if !srv.enabled {
+                    return (
+                        McpServerStatus {
+                            name: s_name,
+                            url: srv.url,
+                            enabled: false,
+                            tool_prefix: prefix,
+                            ok: true,
+                            tools_count: 0,
+                            total_tools_count: 0,
+                            latency_ms: 0.0,
+                            key_label: None,
+                            error: Some("Disabled".to_string()),
+                        },
+                        Vec::new(),
+                    );
+                }
+
+                let started = Instant::now();
+                match self
+                    .call_upstream_rpc(&s_name, &srv, "tools/list", Some(json!({})))
+                    .await
+                {
+                    Ok((res_val, key_lbl)) => {
+                        let tools_list = Self::extract_tools_from_result(&s_name, &srv, &prefix, &res_val);
+                        let total_tools_count = tools_list.len();
+                        let enabled_count = tools_list.iter().filter(|t| t.enabled).count();
+                        (
+                            McpServerStatus {
+                                name: s_name,
+                                url: srv.url,
+                                enabled: true,
+                                tool_prefix: prefix,
+                                ok: true,
+                                tools_count: enabled_count,
+                                total_tools_count,
+                                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                key_label: Some(key_lbl),
+                                error: None,
+                            },
+                            tools_list,
+                        )
+                    }
+                    Err(e) => (
+                        McpServerStatus {
+                            name: s_name,
+                            url: srv.url,
+                            enabled: true,
+                            tool_prefix: prefix,
+                            ok: false,
+                            tools_count: 0,
+                            total_tools_count: 0,
+                            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            key_label: None,
+                            error: Some(e),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+        });
+
+        let results = join_all(futures).await;
+        let mut servers = Vec::with_capacity(results.len());
+        let mut tools = Vec::new();
+        let mut new_cache = HashMap::new();
+
+        for (st, srv_tools) in results {
+            servers.push(st);
+            for t in srv_tools {
+                if t.enabled {
+                    new_cache.insert(t.name.clone(), (t.server.clone(), t.original_name.clone()));
+                }
+                tools.push(t);
+            }
+        }
+
+        if let Ok(mut cache) = self.tool_route_cache.write() {
+            *cache = new_cache;
+        }
+
+        McpToolsSnapshot { servers, tools }
+    }
+
+    fn extract_tools_from_result(
+        server_name: &str,
+        srv: &McpServerConfig,
+        prefix: &str,
+        res_val: &Value,
+    ) -> Vec<AggregatedToolInfo> {
+        res_val
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                let orig_name = t.get("name").and_then(Value::as_str)?;
+                let namespaced = Self::namespace_name(prefix, orig_name);
+                Some(AggregatedToolInfo {
+                    name: namespaced,
+                    original_name: orig_name.to_string(),
+                    server: server_name.to_string(),
+                    enabled: Self::is_tool_allowed(orig_name, srv),
+                    description: t
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    input_schema: t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                })
+            })
+            .collect()
+    }
+
+    /// Inspect connectivity, MCP `initialize` handshake, tools, resources, and prompts for one server
+    /// (supports unsaved draft `override_cfg` from the Dashboard drawer).
+    pub async fn inspect_server(
+        &self,
+        server_name: &str,
+        override_cfg: Option<McpServerConfig>,
+    ) -> McpServerInspectResult {
+        let started = Instant::now();
+        let Some(srv) = override_cfg.or_else(|| self.config.servers.get(server_name).cloned())
+        else {
+            return McpServerInspectResult {
+                ok: false,
+                server: server_name.to_string(),
+                url: String::new(),
+                latency_ms: 0.0,
+                key_label: None,
+                protocol_version: None,
+                server_info: None,
+                capabilities: None,
+                tools: Vec::new(),
+                enabled_tools_count: 0,
+                resources_count: 0,
+                prompts_count: 0,
+                error: Some(format!("MCP server '{}' not found", server_name)),
+            };
+        };
+
+        let url = srv.url.trim().to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return McpServerInspectResult {
+                ok: false,
+                server: server_name.to_string(),
+                url,
+                latency_ms: 0.0,
+                key_label: None,
+                protocol_version: None,
+                server_info: None,
+                capabilities: None,
+                tools: Vec::new(),
+                enabled_tools_count: 0,
+                resources_count: 0,
+                prompts_count: 0,
+                error: Some("MCP server URL must start with http:// or https://".to_string()),
+            };
+        }
+
+        // Best-effort MCP initialize handshake (some stateless upstreams skip/reject `initialize`)
+        let init_res = self
+            .call_upstream_rpc(
+                server_name,
+                &srv,
+                "initialize",
+                Some(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": self.config.server_name,
+                        "version": self.config.server_version
+                    }
+                })),
+            )
+            .await;
+
+        let (protocol_version, server_info, capabilities) = match init_res {
+            Ok((v, _)) => (
+                v.get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                v.get("serverInfo").cloned(),
+                v.get("capabilities").cloned(),
+            ),
+            Err(_) => (None, None, None),
+        };
+
+        let prefix = Self::effective_prefix(server_name, &srv);
+        let tools_res = self
+            .call_upstream_rpc(server_name, &srv, "tools/list", Some(json!({})))
+            .await;
+
+        let (ok, key_label, tools, error) = match tools_res {
+            Ok((res_val, kl)) => {
+                let list = Self::extract_tools_from_result(server_name, &srv, &prefix, &res_val);
+                (true, Some(kl), list, None)
+            }
+            Err(e) => (false, None, Vec::new(), Some(e)),
+        };
+
+        let resources_count = if ok {
+            self.call_upstream_rpc(server_name, &srv, "resources/list", Some(json!({})))
+                .await
+                .ok()
+                .and_then(|(v, _)| v.get("resources").and_then(Value::as_array).map(|a| a.len()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let prompts_count = if ok {
+            self.call_upstream_rpc(server_name, &srv, "prompts/list", Some(json!({})))
+                .await
+                .ok()
+                .and_then(|(v, _)| v.get("prompts").and_then(Value::as_array).map(|a| a.len()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let enabled_tools_count = tools.iter().filter(|t| t.enabled).count();
+        McpServerInspectResult {
+            ok,
+            server: server_name.to_string(),
+            url,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            key_label,
+            protocol_version,
+            server_info,
+            capabilities,
+            tools,
+            enabled_tools_count,
+            resources_count,
+            prompts_count,
+            error,
+        }
+    }
+
+    /// Invoke a specific upstream MCP tool directly by server + original tool name
+    /// (also accepts optional unsaved `override_cfg` for testing from the Dashboard UI).
+    pub async fn call_tool_on_server(
+        &self,
+        server_name: &str,
+        original_tool: &str,
+        arguments: Value,
+        override_cfg: Option<McpServerConfig>,
+    ) -> Result<McpToolCallResult, String> {
+        let started = Instant::now();
+        let is_preview = override_cfg.is_some();
+        let srv = override_cfg
+            .or_else(|| self.config.servers.get(server_name).cloned())
+            .ok_or_else(|| format!("MCP server '{}' not found", server_name))?;
+        if !is_preview && !srv.enabled {
+            return Err(format!("MCP server '{}' is disabled", server_name));
+        }
+
+        match self
+            .call_upstream_rpc(
+                server_name,
+                &srv,
+                "tools/call",
+                Some(json!({
+                    "name": original_tool,
+                    "arguments": arguments
+                })),
+            )
+            .await
+        {
+            Ok((res, key_label)) => Ok(McpToolCallResult {
+                ok: true,
+                server: server_name.to_string(),
+                original_tool: original_tool.to_string(),
+                key_label: Some(key_label),
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                result: Some(res),
+                error: None,
+            }),
+            Err(e) => Ok(McpToolCallResult {
+                ok: false,
+                server: server_name.to_string(),
+                original_tool: original_tool.to_string(),
+                key_label: None,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                result: None,
+                error: Some(e),
+            }),
+        }
+    }
+
+    async fn resolve_tool_target(&self, tool_name: &str) -> Result<(String, String), String> {
+        if let Ok(cache) = self.tool_route_cache.read() {
+            if let Some(hit) = cache.get(tool_name) {
+                return Ok(hit.clone());
+            }
+        }
+
+        // Prefix-based resolution: `<prefix>__<original_name>`
+        if let Some((prefix, orig)) = tool_name.split_once("__") {
+            for (s_name, srv) in &self.config.servers {
+                if srv.enabled && Self::effective_prefix(s_name, srv) == prefix {
+                    return Ok((s_name.clone(), orig.to_string()));
+                }
+            }
+        }
+
+        // Refresh tools cache once across upstreams
+        let snap = self.aggregated_tools_snapshot().await;
+        if let Some(t) = snap
+            .tools
+            .into_iter()
+            .find(|t| t.enabled && t.name == tool_name)
+        {
+            return Ok((t.server, t.original_name));
+        }
+
+        Err(format!("Unknown or disabled MCP tool '{}'", tool_name))
+    }
+
+    /// Invoke an aggregated MCP tool directly (used by Dashboard API and JSON-RPC `tools/call`)
+    pub async fn call_tool_direct(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<McpToolCallResult, String> {
+        let started = Instant::now();
+        let (server_name, original_tool) = self.resolve_tool_target(tool_name).await?;
+        let srv = self
+            .config
+            .servers
+            .get(&server_name)
+            .ok_or_else(|| format!("MCP server '{}' not found", server_name))?;
+        if !srv.enabled {
+            return Err(format!("MCP server '{}' is disabled", server_name));
+        }
+        if !Self::is_tool_allowed(&original_tool, srv) {
+            return Err(format!(
+                "Tool '{}' is blocked by policy on MCP server '{}'",
+                original_tool, server_name
+            ));
+        }
+
+        match self
+            .call_upstream_rpc(
+                &server_name,
+                srv,
+                "tools/call",
+                Some(json!({
+                    "name": original_tool,
+                    "arguments": arguments
+                })),
+            )
+            .await
+        {
+            Ok((res, key_label)) => Ok(McpToolCallResult {
+                ok: true,
+                server: server_name,
+                original_tool,
+                key_label: Some(key_label),
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                result: Some(res),
+                error: None,
+            }),
+            Err(e) => Ok(McpToolCallResult {
+                ok: false,
+                server: server_name,
+                original_tool,
+                key_label: None,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                result: None,
+                error: Some(e),
+            }),
+        }
+    }
+
+    async fn aggregate_resources_list(&self) -> Value {
+        let futures = self.config.servers.iter().filter(|(_, s)| s.enabled).map(
+            |(s_name, srv)| async move {
+                let Ok((res, _)) = self
+                    .call_upstream_rpc(s_name, srv, "resources/list", Some(json!({})))
+                    .await
+                else {
+                    return Vec::new();
+                };
+                res.get("resources")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                            item["uri"] = json!(format!("mcp://{}/{}", s_name, uri));
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
+        json!({ "resources": merged })
+    }
+
+    async fn aggregate_prompts_list(&self) -> Value {
+        let futures = self.config.servers.iter().filter(|(_, s)| s.enabled).map(
+            |(s_name, srv)| async move {
+                let prefix = Self::effective_prefix(s_name, srv);
+                let Ok((res, _)) = self
+                    .call_upstream_rpc(s_name, srv, "prompts/list", Some(json!({})))
+                    .await
+                else {
+                    return Vec::new();
+                };
+                res.get("prompts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(name) = item.get("name").and_then(Value::as_str) {
+                            item["name"] = json!(Self::namespace_name(&prefix, name));
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
+        json!({ "prompts": merged })
+    }
+
+    /// Handle incoming MCP JSON-RPC 2.0 request at `/mcp`
+    pub async fn handle_rpc_request(&self, body: Value) -> Response {
+        if let Some(arr) = body.as_array() {
+            let mut responses = Vec::new();
+            for item in arr {
+                if let Some(r) = self.dispatch_single_rpc(item).await.0 {
+                    responses.push(r);
+                }
+            }
+            return (StatusCode::OK, Json(Value::Array(responses))).into_response();
+        }
+
+        let (resp_opt, diag) = self.dispatch_single_rpc(&body).await;
+        match resp_opt {
+            Some(payload) => {
+                let mut http = (StatusCode::OK, Json(payload)).into_response();
+                if let Some((srv, key_lbl)) = diag {
+                    if let Ok(v) = HeaderValue::from_str(&srv) {
+                        http.headers_mut()
+                            .insert(HeaderName::from_static("x-open-gateway-mcp-server"), v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&key_lbl) {
+                        http.headers_mut().insert(
+                            HeaderName::from_static("x-open-gateway-mcp-key-label"),
+                            v,
+                        );
+                    }
+                }
+                http
+            }
+            None => StatusCode::ACCEPTED.into_response(),
+        }
+    }
+
+    async fn dispatch_single_rpc(
+        &self,
+        req: &Value,
+    ) -> (Option<Value>, Option<(String, String)>) {
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // JSON-RPC notification (no id)
+        if id.is_none() || method.starts_with("notifications/") {
+            return (None, None);
+        }
+        let req_id = id.unwrap();
+
+        match method {
+            "initialize" => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {
+                            "tools": { "listChanged": true },
+                            "resources": {},
+                            "prompts": {}
+                        },
+                        "serverInfo": {
+                            "name": self.config.server_name,
+                            "version": self.config.server_version
+                        }
+                    }
+                })),
+                None,
+            ),
+            "ping" => (
+                Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })),
+                None,
+            ),
+            "tools/list" => {
+                let snap = self.aggregated_tools_snapshot().await;
+                let tools_json: Vec<Value> = snap
+                    .tools
+                    .into_iter()
+                    .filter(|t| t.enabled)
+                    .map(|t| {
+                        let mut obj = json!({
+                            "name": t.name,
+                            "inputSchema": t.input_schema
+                        });
+                        if let Some(d) = t.description {
+                            obj["description"] = json!(d);
+                        }
+                        obj
+                    })
+                    .collect();
+                (
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "tools": tools_json }
+                    })),
+                    None,
+                )
+            }
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if tool_name.is_empty() {
+                    return (
+                        Some(jsonrpc_error(req_id, -32602, "Missing required params.name")),
+                        None,
+                    );
+                }
+                match self.call_tool_direct(tool_name, arguments).await {
+                    Ok(call_res) if call_res.ok => {
+                        let diag = (
+                            call_res.server,
+                            call_res.key_label.unwrap_or_else(|| "default".to_string()),
+                        );
+                        (
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": call_res.result.unwrap_or_else(|| json!({}))
+                            })),
+                            Some(diag),
+                        )
+                    }
+                    Ok(call_res) => (
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32000,
+                            &call_res
+                                .error
+                                .unwrap_or_else(|| "MCP upstream call failed".into()),
+                        )),
+                        None,
+                    ),
+                    Err(msg) => (Some(jsonrpc_error(req_id, -32602, &msg)), None),
+                }
+            }
+            "resources/list" => {
+                let result = self.aggregate_resources_list().await;
+                (
+                    Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": result })),
+                    None,
+                )
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let Some(rest) = uri.strip_prefix("mcp://") else {
+                    return (
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "Expected aggregated resource URI mcp://<server>/<uri>",
+                        )),
+                        None,
+                    );
+                };
+                let Some((s_name, orig_uri)) = rest.split_once('/') else {
+                    return (
+                        Some(jsonrpc_error(req_id, -32602, "Malformed aggregated resource URI")),
+                        None,
+                    );
+                };
+                let Some(srv) = self.config.servers.get(s_name).filter(|s| s.enabled) else {
+                    return (
+                        Some(jsonrpc_error(req_id, -32602, "Unknown or disabled MCP server")),
+                        None,
+                    );
+                };
+                match self
+                    .call_upstream_rpc(
+                        s_name,
+                        srv,
+                        "resources/read",
+                        Some(json!({ "uri": orig_uri })),
+                    )
+                    .await
+                {
+                    Ok((res, key_lbl)) => (
+                        Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": res })),
+                        Some((s_name.to_string(), key_lbl)),
+                    ),
+                    Err(e) => (Some(jsonrpc_error(req_id, -32000, &e)), None),
+                }
+            }
+            "prompts/list" => {
+                let result = self.aggregate_prompts_list().await;
+                (
+                    Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": result })),
+                    None,
+                )
+            }
+            "prompts/get" => {
+                let pname = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let mut found: Option<(String, &McpServerConfig, String)> = None;
+                if let Some((prefix, orig)) = pname.split_once("__") {
+                    for (s_name, srv) in &self.config.servers {
+                        if srv.enabled && Self::effective_prefix(s_name, srv) == prefix {
+                            found = Some((s_name.clone(), srv, orig.to_string()));
+                            break;
+                        }
+                    }
+                }
+                let Some((s_name, srv, orig)) = found else {
+                    return (
+                        Some(jsonrpc_error(req_id, -32602, "Unknown aggregated prompt name")),
+                        None,
+                    );
+                };
+                let mut fwd_params = params.clone();
+                fwd_params["name"] = json!(orig);
+                match self
+                    .call_upstream_rpc(&s_name, srv, "prompts/get", Some(fwd_params))
+                    .await
+                {
+                    Ok((res, key_lbl)) => (
+                        Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": res })),
+                        Some((s_name, key_lbl)),
+                    ),
+                    Err(e) => (Some(jsonrpc_error(req_id, -32000, &e)), None),
+                }
+            }
+            other => (
+                Some(jsonrpc_error(
+                    req_id,
+                    -32601,
+                    &format!("Method '{}' not supported", other),
+                )),
+                None,
+            ),
+        }
+    }
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn truncate_msg(s: &str) -> String {
+    let t = s.trim();
+    if t.len() <= 300 {
+        t.to_string()
+    } else {
+        format!("{}…", &t[..300])
+    }
+}
+
+/// Parse an SSE `text/event-stream` response body to extract the JSON-RPC message payload
+pub fn extract_json_rpc_from_sse(sse_text: &str) -> anyhow::Result<Value> {
+    let mut last_json: Option<Value> = None;
+    let mut data_buf = Vec::new();
+
+    for raw_line in sse_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data_buf.is_empty() {
+                let joined = data_buf.join("\n");
+                data_buf.clear();
+                if let Ok(v) = serde_json::from_str::<Value>(joined.trim()) {
+                    if v.get("result").is_some() || v.get("error").is_some() {
+                        return Ok(v);
+                    }
+                    last_json = Some(v);
+                }
+            }
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data_buf.push(d.trim_start().to_string());
+        }
+    }
+
+    if !data_buf.is_empty() {
+        let joined = data_buf.join("\n");
+        if let Ok(v) = serde_json::from_str::<Value>(joined.trim()) {
+            return Ok(v);
+        }
+    }
+
+    last_json.ok_or_else(|| anyhow::anyhow!("No JSON-RPC payload found in MCP SSE stream"))
+}
+
+/// Mount the unified MCP Gateway endpoint when `config.mcp.enabled` is true
+pub fn add_mcp_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
+    if !config.mcp.enabled {
+        return app;
+    }
+    let path = config.mcp.base_path();
+    info!("  MCP Gateway endpoint at {}", path);
+    app.route(&path, get(mcp_info_handler).post(mcp_rpc_handler))
+}
+
+/// Whether an incoming path targets the unified MCP Gateway endpoint
+pub fn is_mcp_path(config: &GatewayConfig, path: &str) -> bool {
+    if !config.mcp.enabled {
+        return false;
+    }
+    path == config.mcp.base_path()
+}
+
+async fn mcp_info_handler(State(state): State<AppState>) -> Response {
+    let mut servers: Vec<Value> = state
+        .config
+        .mcp
+        .servers
+        .iter()
+        .map(|(name, s)| {
+            json!({
+                "name": name,
+                "enabled": s.enabled,
+                "tool_prefix": McpGateway::effective_prefix(name, s),
+                "keys_count": s.api_keys.len().max(usize::from(s.api_key.is_some())),
+            })
+        })
+        .collect();
+    servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+    Json(json!({
+        "name": state.config.mcp.server_name,
+        "version": state.config.mcp.server_version,
+        "protocol": "mcp-jsonrpc-2.0",
+        "endpoint": state.config.mcp.base_path(),
+        "servers": servers
+    }))
+    .into_response()
+}
+
+async fn mcp_rpc_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err((status, err_type, msg)) = state
+        .llm
+        .authenticate(&headers, &state.master_access_token)
+    {
+        return openai_error_response(status, err_type, &msg);
+    }
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(Value::Null, -32700, &format!("Parse error: {}", e))),
+            )
+                .into_response();
+        }
+    };
+
+    state.mcp.handle_rpc_request(parsed).await
+}
+
+/// Keep unused `Body` import satisfied if needed in tests
+#[allow(dead_code)]
+fn _unused_body_check() -> Body {
+    Body::empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mcp_tool_filtering_and_prefix() {
+        let srv = McpServerConfig {
+            url: "https://mcp.example.com/mcp".into(),
+            auth_header: "Authorization".into(),
+            auth_prefix: "Bearer ".into(),
+            api_key: None,
+            api_keys: vec![],
+            key_strategy: ApiKeyStrategy::RoundRobin,
+            api_key_pool: None,
+            headers: HashMap::new(),
+            tool_prefix: Some("gh".into()),
+            allowed_tools: vec!["repo_*".into(), "search_issues".into()],
+            denied_tools: vec!["repo_delete".into()],
+            timeout_seconds: None,
+            description: None,
+            enabled: true,
+        };
+
+        assert_eq!(McpGateway::effective_prefix("github", &srv), "gh");
+        assert_eq!(
+            McpGateway::namespace_name("gh", "search_issues"),
+            "gh__search_issues"
+        );
+        assert!(McpGateway::is_tool_allowed("repo_list", &srv));
+        assert!(McpGateway::is_tool_allowed("search_issues", &srv));
+        assert!(!McpGateway::is_tool_allowed("repo_delete", &srv));
+        assert!(!McpGateway::is_tool_allowed("other_tool", &srv));
+    }
+
+    #[test]
+    fn test_extract_json_rpc_from_sse() {
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n";
+        let v = extract_json_rpc_from_sse(sse).unwrap();
+        assert_eq!(v["result"]["tools"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn test_mcp_key_balancer_rotation_and_cooldown() {
+        let mut servers = HashMap::new();
+        servers.insert(
+            "docs".into(),
+            McpServerConfig {
+                url: "https://mcp.example.com".into(),
+                auth_header: "Authorization".into(),
+                auth_prefix: "Bearer ".into(),
+                api_key: None,
+                api_keys: vec![
+                    ProviderApiKeyConfig {
+                        label: Some("m1".into()),
+                        key: "tok-11111111".into(),
+                        weight: 1,
+                        enabled: true,
+                    },
+                    ProviderApiKeyConfig {
+                        label: Some("m2".into()),
+                        key: "tok-22222222".into(),
+                        weight: 1,
+                        enabled: true,
+                    },
+                ],
+                key_strategy: ApiKeyStrategy::RoundRobin,
+                api_key_pool: None,
+                headers: HashMap::new(),
+                tool_prefix: None,
+                allowed_tools: vec![],
+                denied_tools: vec![],
+                timeout_seconds: None,
+                description: None,
+                enabled: true,
+            },
+        );
+        let cfg = McpGatewayConfig {
+            enabled: true,
+            servers,
+            ..Default::default()
+        };
+        let bal = McpKeyBalancer::new(&cfg);
+        let pools = HashMap::new();
+
+        let k1 = bal.candidate_keys("docs", &cfg.servers["docs"], &pools);
+        assert_eq!(k1[0].label, "m1");
+        let k2 = bal.candidate_keys("docs", &cfg.servers["docs"], &pools);
+        assert_eq!(k2[0].label, "m2");
+
+        bal.record_failure("docs", Some(0), Some(429), "rate limited".into(), 60);
+        let k3 = bal.candidate_keys("docs", &cfg.servers["docs"], &pools);
+        assert_eq!(k3[0].label, "m2");
+    }
+}

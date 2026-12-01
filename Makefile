@@ -1,4 +1,4 @@
-.PHONY: help build test clean docker-build docker-run docker-compose-up docker-compose-down
+.PHONY: help build test clean web-install web-build web-dev docker-build docker-run docker-compose-up docker-compose-down
 
 help: ## Show this help message
 	@echo 'Usage: make [target]'
@@ -6,10 +6,19 @@ help: ## Show this help message
 	@echo 'Available targets:'
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-build: ## Build the project in debug mode
+web-install: ## Install dashboard frontend dependencies
+	cd web && bun install
+
+web-build: ## Build Kong-style React dashboard into web/dist
+	cd web && bun run build
+
+web-dev: ## Run Vite dashboard dev server (proxies API to :8080)
+	cd web && bun run dev
+
+build: web-build ## Build frontend and project in debug mode
 	cargo build
 
-build-release: ## Build the project in release mode
+build-release: web-build ## Build frontend and project in release mode
 	cargo build --release
 
 test: ## Run all tests

@@ -29,7 +29,21 @@ http-body-util = "0.1"
 bytes = "1.0"
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+# Persistence & Crypto
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+
+# Embedded Web UI
+rust-embed = "8"
+mime_guess = "2"
+
+# Async streams
+futures = "0.3"
+tokio-stream = "0.1"
 
 # Configuration
 toml = "0.8"
@@ -68,6 +82,7 @@ thiserror = "1.0"
 # Metrics
 prometheus = "0.14"
 percent-encoding = "2.3.2"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 
 [dev-dependencies]
 tempfile = "3.0"

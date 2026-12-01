@@ -173,20 +173,20 @@ impl MonitorApp {
                     self.route_list_state.select(Some(i));
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.current_tab == Tab::Routes && !self.routes.is_empty() {
-                    let i = match self.route_list_state.selected() {
-                        Some(i) => {
-                            if i == 0 {
-                                self.routes.len() - 1
-                            } else {
-                                i - 1
-                            }
+            KeyCode::Up | KeyCode::Char('k')
+                if self.current_tab == Tab::Routes && !self.routes.is_empty() =>
+            {
+                let i = match self.route_list_state.selected() {
+                    Some(i) => {
+                        if i == 0 {
+                            self.routes.len() - 1
+                        } else {
+                            i - 1
                         }
-                        None => 0,
-                    };
-                    self.route_list_state.select(Some(i));
-                }
+                    }
+                    None => 0,
+                };
+                self.route_list_state.select(Some(i));
             }
             _ => {}
         }

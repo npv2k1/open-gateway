@@ -1,0 +1,605 @@
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'jev';
+export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random';
+export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
+export type ProtocolType = 'http' | 'mcp';
+
+export type TaskType =
+  | 'text_to_audio'
+  | 'audio_to_text'
+  | 'text_to_image'
+  | 'image_to_text'
+  | 'embedding'
+  | 'rerank'
+  | 'jev_decision'
+  | 'custom';
+
+export type TaskAdapter =
+  | 'openai_tts'
+  | 'elevenlabs_tts'
+  | 'gemini_tts'
+  | 'openai_stt'
+  | 'deepgram_stt'
+  | 'gemini_stt'
+  | 'openai_image'
+  | 'gemini_image'
+  | 'openai_embedding'
+  | 'gemini_embedding'
+  | 'cohere_rerank'
+  | 'jina_rerank'
+  | 'jev_systemone'
+  | 'template';
+
+export type TaskOutputMode = 'auto' | 'json' | 'binary_base64' | 'binary_raw';
+
+export interface ProviderApiKeyConfig {
+  label: string | null;
+  key: string;
+  weight: number;
+  enabled: boolean;
+}
+
+export interface LlmProviderConfig {
+  format: ProviderFormat;
+  base_url: string;
+  api_key: string | null;
+  api_keys: ProviderApiKeyConfig[];
+  key_strategy: ApiKeyStrategy;
+  api_key_pool: string | null;
+  headers: Record<string, string>;
+  timeout_seconds: number | null;
+  description: string | null;
+  enabled: boolean;
+}
+
+export interface LlmModelTarget {
+  provider: string;
+  model: string;
+  priority: number;
+  weight: number;
+  input_cost_per_million: number;
+  output_cost_per_million: number;
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  enabled: boolean;
+}
+
+export interface LlmModelConfig {
+  id: string;
+  aliases: string[];
+  strategy: LlmRoutingStrategy;
+  targets: LlmModelTarget[];
+  vision_fallback_model?: string | null;
+  audio_fallback_model?: string | null;
+  vision_bridge_prompt?: string | null;
+  audio_bridge_prompt?: string | null;
+  cooldown_seconds: number | null;
+  max_retries: number | null;
+  description: string | null;
+  enabled: boolean;
+}
+
+export interface LlmConfig {
+  enabled: boolean;
+  path_prefix: string;
+  db_path: string;
+  default_timeout_seconds: number;
+  default_cooldown_seconds: number;
+  default_max_retries: number;
+  default_vision_fallback_model?: string | null;
+  default_audio_fallback_model?: string | null;
+  providers: Record<string, LlmProviderConfig>;
+  models: LlmModelConfig[];
+}
+
+export interface McpServerConfig {
+  url: string;
+  auth_header: string;
+  auth_prefix: string;
+  api_key: string | null;
+  api_keys: ProviderApiKeyConfig[];
+  key_strategy: ApiKeyStrategy;
+  api_key_pool: string | null;
+  headers: Record<string, string>;
+  tool_prefix: string | null;
+  allowed_tools: string[];
+  denied_tools: string[];
+  timeout_seconds: number | null;
+  description: string | null;
+  enabled: boolean;
+}
+
+export interface McpGatewayConfig {
+  enabled: boolean;
+  path: string;
+  server_name: string;
+  server_version: string;
+  default_timeout_seconds: number;
+  default_cooldown_seconds: number;
+  servers: Record<string, McpServerConfig>;
+}
+
+export interface TaskTargetConfig {
+  provider: string | null;
+  url: string | null;
+  api_key: string | null;
+  api_keys: ProviderApiKeyConfig[];
+  key_strategy: ApiKeyStrategy;
+  api_key_pool: string | null;
+  auth_header: string | null;
+  auth_prefix: string | null;
+  adapter: TaskAdapter;
+  model: string;
+  priority: number;
+  weight: number;
+  method: string | null;
+  endpoint_path: string | null;
+  headers: Record<string, string>;
+  static_params: Record<string, unknown>;
+  param_value_map: Record<string, Record<string, string>>;
+  request_template: unknown;
+  response_map: Record<string, string>;
+  output_mode: TaskOutputMode;
+  timeout_seconds: number | null;
+  enabled: boolean;
+}
+
+export interface TaskPipelineConfig {
+  id: string;
+  task_type: TaskType;
+  description: string | null;
+  strategy: LlmRoutingStrategy;
+  input_schema: unknown;
+  output_schema: unknown;
+  targets: TaskTargetConfig[];
+  cooldown_seconds: number | null;
+  max_retries: number | null;
+  enabled: boolean;
+}
+
+export interface TaskGatewayConfig {
+  enabled: boolean;
+  path_prefix: string;
+  default_timeout_seconds: number;
+  default_cooldown_seconds: number;
+  default_max_retries: number;
+  pipelines: TaskPipelineConfig[];
+}
+
+export type RoutePlugin =
+  | { name: 'key-auth'; key_hashes: string[] }
+  | { name: 'rate-limiting'; requests: number; window_seconds: number }
+  | { name: 'request-termination'; message: string };
+
+export interface RouteConfig {
+  plugins?: RoutePlugin[];
+  name: string | null;
+  path: string;
+  target: string;
+  methods: string[];
+  strip_prefix: boolean;
+  api_key_pool: string | null;
+  headers: Record<string, string>;
+  description: string | null;
+  enabled: boolean;
+  protocol: ProtocolType;
+  timeout_seconds: number | null;
+}
+
+export interface ApiKeyConfig {
+  key: string;
+  weight: number;
+  enabled: boolean;
+}
+
+export interface ApiKeyPool {
+  keys: ApiKeyConfig[];
+  strategy: ApiKeyStrategy;
+  header_name: string;
+  query_param_name: string | null;
+}
+
+export interface StaticFilesConfig {
+  enabled: boolean;
+  path: string;
+  assets: string;
+  rewrite: boolean;
+}
+
+export interface GatewayConfig {
+  server: {
+    name: string | null;
+    host: string;
+    port: number;
+    timeout: number;
+    routes: string[];
+  };
+  metrics: { enabled: boolean; path: string };
+  health: { enabled: boolean; path: string };
+  admin: { enabled: boolean; path: string };
+  ui: { enabled: boolean; path: string };
+  master_access_token: {
+    enabled: boolean;
+    header_name: string;
+    tokens: string[];
+  };
+  static_files: StaticFilesConfig[];
+  routes: RouteConfig[];
+  api_key_pools: Record<string, ApiKeyPool>;
+  llm: LlmConfig;
+  mcp?: McpGatewayConfig;
+  tasks?: TaskGatewayConfig;
+}
+
+export interface PathStats {
+  method: string;
+  path: string;
+  requests: number;
+  errors: number;
+  status_2xx: number;
+  status_3xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  total_latency_ms: number;
+  max_latency_ms: number;
+}
+
+export interface RecentRequest {
+  timestamp: string;
+  method: string;
+  path: string;
+  status: number;
+  latency_ms: number;
+}
+
+export interface ModelUsageRow {
+  model: string;
+  requests: number;
+  errors: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_latency_ms: number;
+}
+
+export interface ProviderUsageRow {
+  provider: string;
+  requests: number;
+  errors: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_latency_ms: number;
+}
+
+export interface TimeSeriesBucket {
+  bucket: string;
+  requests: number;
+  errors: number;
+  tokens: number;
+  cost_usd: number;
+}
+
+export interface UsageSummary {
+  window_hours: number;
+  total_requests: number;
+  error_requests: number;
+  fallback_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  avg_latency_ms: number;
+  avg_ttft_ms: number | null;
+  by_model: ModelUsageRow[];
+  by_provider: ProviderUsageRow[];
+  timeseries: TimeSeriesBucket[];
+}
+
+export interface UiStatus {
+  version: string;
+  health: string;
+  uptime_seconds: number;
+  started_at: string;
+  server: {
+    name: string | null;
+    host: string;
+    port: number;
+    timeout: number;
+  };
+  endpoints: {
+    health: { enabled: boolean; path: string };
+    metrics: { enabled: boolean; path: string };
+    admin: { enabled: boolean; path: string };
+    ui: { enabled: boolean; path: string };
+    master_access_token_enabled: boolean;
+    master_access_token_header: string;
+  };
+  routes: (RouteConfig & { active: boolean })[];
+  api_key_pools: {
+    name: string;
+    strategy: ApiKeyStrategy;
+    keys_total: number;
+    keys_enabled: number;
+    injection: string;
+  }[];
+  static_files: StaticFilesConfig[];
+  metrics: {
+    total_requests: number;
+    total_errors: number;
+    error_rate: number;
+    paths: PathStats[];
+    recent_requests: RecentRequest[];
+  };
+  llm: {
+    enabled: boolean;
+    path_prefix: string;
+    db_path: string;
+    providers_count: number;
+    models_count: number;
+    active_cooldowns: number;
+    virtual_keys_count: number;
+    usage_24h: UsageSummary | null;
+  };
+  mcp?: {
+    enabled: boolean;
+    path: string;
+    servers_count: number;
+    enabled_servers_count: number;
+  };
+  tasks?: {
+    enabled: boolean;
+    path_prefix: string;
+    pipelines_count: number;
+    enabled_pipelines_count: number;
+  };
+}
+
+export interface TargetHealthSnapshot {
+  model_id: string;
+  provider: string;
+  target_model: string;
+  priority: number;
+  healthy: boolean;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  total_requests: number;
+  total_failures: number;
+  last_status: number | null;
+  last_error: string | null;
+}
+
+export interface ProviderTestResult {
+  provider: string;
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number;
+  message: string;
+}
+
+export interface VirtualKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  allowed_models: string[];
+  max_budget_usd: number | null;
+  spend_usd: number;
+  rpm_limit: number | null;
+  tpm_limit: number | null;
+  enabled: boolean;
+  expires_at: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface CreatedVirtualKey {
+  record: VirtualKeyRecord;
+  raw_key: string;
+}
+
+export interface UsageLogRow {
+  id: number;
+  request_id: string;
+  timestamp: string;
+  virtual_key_id: string | null;
+  virtual_key_name: string | null;
+  ingress_format: string;
+  requested_model: string;
+  resolved_provider: string;
+  resolved_model: string;
+  fallback_count: number;
+  stream: boolean;
+  status_code: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  latency_ms: number;
+  ttft_ms: number | null;
+  error_message: string | null;
+}
+
+export interface ProviderAttempt {
+  request_id: string;
+  ordinal: number;
+  provider: string;
+  model: string;
+  outcome: string;
+  status_code: number | null;
+  latency_ms: number;
+}
+
+export interface UsageLogPage {
+  total: number;
+  limit: number;
+  offset: number;
+  rows: UsageLogRow[];
+}
+
+export interface CatalogModel {
+  id: string;
+  name: string;
+  context_window: number;
+  input_cost_per_million: number;
+  output_cost_per_million: number;
+  supports_tools: boolean;
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  model_type?: string;
+}
+
+export interface CatalogHeader {
+  name: string;
+  value: string;
+}
+
+export interface CatalogProvider {
+  id: string;
+  name: string;
+  category: 'frontier' | 'coding_budget' | 'aggregator_fast' | 'local';
+  format: ProviderFormat;
+  base_url: string;
+  description: string;
+  requires_api_key: boolean;
+  api_key_hint: string;
+  env_var: string | null;
+  docs_url: string;
+  default_headers: CatalogHeader[];
+  models: CatalogModel[];
+}
+
+export interface DiscoverModelsResult {
+  provider: string;
+  source: 'live' | 'catalog';
+  models: string[];
+  error: string | null;
+}
+
+export interface ProviderKeyHealthSnapshot {
+  provider: string;
+  key_index: number;
+  label: string;
+  key_hint: string;
+  weight: number;
+  enabled: boolean;
+  healthy: boolean;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  total_requests: number;
+  total_failures: number;
+  last_status: number | null;
+  last_error: string | null;
+}
+
+export interface PlaygroundTarget {
+  mode: 'combo' | 'provider';
+  comboId?: string;
+  providerId?: string;
+  providerModel?: string;
+  autoVerify?: boolean;
+}
+
+export interface McpServerStatus {
+  name: string;
+  url: string;
+  enabled: boolean;
+  tool_prefix: string;
+  ok: boolean;
+  tools_count: number;
+  total_tools_count?: number;
+  latency_ms?: number;
+  key_label?: string | null;
+  error: string | null;
+}
+
+export interface AggregatedToolInfo {
+  name: string;
+  original_name: string;
+  server: string;
+  enabled: boolean;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpToolsSnapshot {
+  servers: McpServerStatus[];
+  tools: AggregatedToolInfo[];
+}
+
+export interface McpServerInspectResult {
+  ok: boolean;
+  server: string;
+  url: string;
+  latency_ms: number;
+  key_label: string | null;
+  protocol_version: string | null;
+  server_info: { name?: string; version?: string } | null;
+  capabilities: Record<string, unknown> | null;
+  tools: AggregatedToolInfo[];
+  enabled_tools_count: number;
+  resources_count: number;
+  prompts_count: number;
+  error: string | null;
+}
+
+export interface McpKeyHealthSnapshot {
+  server: string;
+  key_index: number;
+  label: string;
+  key_hint: string;
+  weight: number;
+  enabled: boolean;
+  healthy: boolean;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  total_requests: number;
+  total_failures: number;
+  last_status: number | null;
+  last_error: string | null;
+}
+
+export interface McpToolCallResult {
+  ok: boolean;
+  server: string;
+  original_tool: string;
+  key_label: string | null;
+  latency_ms: number;
+  result: unknown;
+  error: string | null;
+}
+
+export interface TaskPreset {
+  task_type: TaskType;
+  suggested_id: string;
+  label: string;
+  description: string;
+  default_adapter: TaskAdapter;
+  input_schema: unknown;
+  output_schema: unknown;
+  sample_input: unknown;
+}
+
+export interface TaskTargetHealthSnapshot {
+  task_id: string;
+  task_type: TaskType;
+  target_index: number;
+  adapter: TaskAdapter;
+  provider_label: string;
+  model: string;
+  priority: number;
+  healthy: boolean;
+  cooldown_remaining_secs: number;
+  consecutive_failures: number;
+  total_requests: number;
+  total_failures: number;
+  last_status: number | null;
+  last_error: string | null;
+}
+
+
+export interface ConfigPreview {
+  revision: string;
+  changes: { section: string; action: 'added' | 'removed' | 'modified'; name: string }[];
+  impacted_routes: string[];
+  impacted_models: string[];
+}

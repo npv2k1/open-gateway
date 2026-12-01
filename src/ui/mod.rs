@@ -1,0 +1,780 @@
+//! Built-in web UI & Dashboard Management API
+//!
+//! Serves the React + Vite + Tailwind Kong-style dashboard (embedded in the binary
+//! from `web/dist` via `rust-embed`) and JSON management endpoints under `{ui.path}/api/*`.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::config::{ApiKeyStrategy, GatewayConfig, ProtocolType};
+use crate::metrics::DetailedMetrics;
+use crate::storage::{
+    usage_logs_to_csv, CreateVirtualKeyRequest, UpdateVirtualKeyRequest, UsageLogFilter,
+    UsageQueryError, UsageSummary,
+};
+use crate::AppState;
+
+#[derive(RustEmbed)]
+#[folder = "web/dist"]
+#[allow_missing = true]
+struct WebAssets;
+
+const BASE_SCRIPT_PLACEHOLDER: &str = "<!-- __OPEN_GATEWAY_BASE_SCRIPT__ -->";
+
+const FALLBACK_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Open Gateway</title></head>
+<body style="font-family:system-ui;padding:32px;max-width:680px;margin:auto">
+<h2>Open Gateway UI bundle not built</h2>
+<p>Run <code>cd apps/open-gateway/web && bun install && bun run build</code> then rebuild <code>cargo build</code>.</p>
+</body></html>"#;
+
+/// Add the web UI and management API routes to the router if enabled
+pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
+    if !config.ui.enabled {
+        return app;
+    }
+
+    let base = config.ui.base_path();
+    info!("  Web UI at {}/", base);
+
+    let redirect_target = format!("{}/", base);
+    app.route(
+        &base,
+        get(move || async move { Redirect::permanent(&redirect_target) }),
+    )
+    .route(&format!("{}/", base), get(index_handler))
+    .route(&format!("{}/api/status", base), get(status_handler))
+    .route(&format!("{}/api/llm/health", base), get(llm_health_handler))
+    .route(
+        &format!("{}/api/llm/provider-keys/health", base),
+        get(llm_provider_keys_health_handler),
+    )
+    .route(&format!("{}/api/llm/catalog", base), get(llm_catalog_handler))
+    .route(
+        &format!("{}/api/llm/cooldown/reset", base),
+        post(llm_cooldown_reset_handler),
+    )
+    .route(
+        &format!("{}/api/llm/providers/test", base),
+        post(llm_provider_test_handler),
+    )
+    .route(
+        &format!("{}/api/llm/providers/discover", base),
+        post(llm_provider_discover_handler),
+    )
+    .route(
+        &format!("{}/api/llm/usage/summary", base),
+        get(llm_usage_summary_handler),
+    )
+    .route(&format!("{}/api/llm/logs", base), get(llm_logs_handler))
+    .route(
+        &format!("{}/api/llm/logs/export.csv", base),
+        get(llm_logs_export_handler),
+    )
+    .route(
+        &format!("{}/api/llm/logs/:request_id/attempts", base),
+        get(llm_attempts_handler),
+    )
+    .route(
+        &format!("{}/api/llm/keys", base),
+        get(list_virtual_keys_handler).post(create_virtual_key_handler),
+    )
+    .route(
+        &format!("{}/api/llm/keys/:id", base),
+        put(update_virtual_key_handler).delete(delete_virtual_key_handler),
+    )
+    .route(
+        &format!("{}/api/llm/keys/:id/reset-spend", base),
+        post(reset_virtual_key_spend_handler),
+    )
+    .route(&format!("{}/api/mcp/tools", base), get(mcp_tools_handler))
+    .route(
+        &format!("{}/api/mcp/servers/inspect", base),
+        post(mcp_server_inspect_handler),
+    )
+    .route(
+        &format!("{}/api/mcp/keys/health", base),
+        get(mcp_keys_health_handler),
+    )
+    .route(
+        &format!("{}/api/mcp/keys/reset", base),
+        post(mcp_keys_reset_handler),
+    )
+    .route(&format!("{}/api/mcp/call", base), post(mcp_call_handler))
+    .route(
+        &format!("{}/api/tasks/health", base),
+        get(tasks_health_handler),
+    )
+    .route(
+        &format!("{}/api/tasks/presets", base),
+        get(tasks_presets_handler),
+    )
+    .route(
+        &format!("{}/api/tasks/cooldown/reset", base),
+        post(tasks_cooldown_reset_handler),
+    )
+    .route(&format!("{}/*path", base), get(asset_or_spa_handler))
+}
+
+/// Whether a request path is a UI page or static asset (served without the master token).
+/// All `{ui.path}/api/*` routes remain protected by the master access token guard.
+pub fn is_ui_asset(config: &GatewayConfig, path: &str) -> bool {
+    if !config.ui.enabled {
+        return false;
+    }
+    let base = config.ui.base_path();
+    if path == base {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(base.as_str()) else {
+        return false;
+    };
+    if !rest.starts_with('/') {
+        return false;
+    }
+    !rest.starts_with("/api/") && rest != "/api"
+}
+
+/// Render `index.html` with `window.__OPEN_GATEWAY_BASE__` injected
+pub fn render_index(config: &GatewayConfig) -> String {
+    let raw_html = WebAssets::get("index.html")
+        .map(|f| String::from_utf8_lossy(&f.data).into_owned())
+        .unwrap_or_else(|| FALLBACK_HTML.to_string());
+    inject_base_script(&raw_html, config)
+}
+
+fn inject_base_script(html: &str, config: &GatewayConfig) -> String {
+    // JSON string literal, with "</" escaped so it cannot close the <script> tag
+    let base = serde_json::to_string(&config.ui.base_path())
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
+    let script = format!("<script>window.__OPEN_GATEWAY_BASE__ = {};</script>", base);
+
+    if html.contains(BASE_SCRIPT_PLACEHOLDER) {
+        html.replace(BASE_SCRIPT_PLACEHOLDER, &script)
+    } else if let Some(idx) = html.find("</head>") {
+        let mut out = String::with_capacity(html.len() + script.len());
+        out.push_str(&html[..idx]);
+        out.push_str(&script);
+        out.push_str(&html[idx..]);
+        out
+    } else {
+        format!("{}{}", script, html)
+    }
+}
+
+async fn index_handler(State(state): State<AppState>) -> Response {
+    serve_index_html(&state.config)
+}
+
+async fn asset_or_spa_handler(
+    State(state): State<AppState>,
+    Path(rel_path): Path<String>,
+) -> Response {
+    let clean = rel_path.trim_start_matches('/');
+    if clean.is_empty() || clean == "index.html" {
+        return serve_index_html(&state.config);
+    }
+
+    if let Some(file) = WebAssets::get(clean) {
+        let mime = mime_guess::from_path(clean).first_or_octet_stream();
+        let mut resp = ([(header::CONTENT_TYPE, mime.to_string())], file.data).into_response();
+        let headers = resp.headers_mut();
+        if clean.starts_with("assets/") {
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return resp;
+    }
+
+    // SPA client-side route fallback -> serve index.html
+    serve_index_html(&state.config)
+}
+
+fn serve_index_html(config: &GatewayConfig) -> Response {
+    let mut response = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        render_index(config),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Status payload for the web UI. Contains no API keys or tokens.
+#[derive(Debug, Serialize)]
+pub struct UiStatus {
+    pub version: String,
+    pub health: String,
+    pub uptime_seconds: u64,
+    /// Start time of this server instance; changes when the gateway reloads
+    pub started_at: String,
+    pub server: ServerInfo,
+    pub endpoints: EndpointsInfo,
+    pub routes: Vec<RouteInfo>,
+    pub api_key_pools: Vec<PoolInfo>,
+    pub static_files: Vec<StaticInfo>,
+    pub metrics: DetailedMetrics,
+    pub llm: LlmStatusSummary,
+    pub mcp: McpStatusSummary,
+    pub tasks: TasksStatusSummary,
+}
+
+#[derive(Debug, Serialize)]
+pub struct McpStatusSummary {
+    pub enabled: bool,
+    pub path: String,
+    pub servers_count: usize,
+    pub enabled_servers_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TasksStatusSummary {
+    pub enabled: bool,
+    pub path_prefix: String,
+    pub pipelines_count: usize,
+    pub enabled_pipelines_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LlmStatusSummary {
+    pub enabled: bool,
+    pub path_prefix: String,
+    pub db_path: String,
+    pub providers_count: usize,
+    pub models_count: usize,
+    pub active_cooldowns: usize,
+    pub virtual_keys_count: usize,
+    pub usage_24h: Option<UsageSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServerInfo {
+    pub name: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub timeout: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EndpointToggle {
+    pub enabled: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EndpointsInfo {
+    pub health: EndpointToggle,
+    pub metrics: EndpointToggle,
+    pub admin: EndpointToggle,
+    pub ui: EndpointToggle,
+    pub master_access_token_enabled: bool,
+    pub master_access_token_header: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteInfo {
+    pub name: Option<String>,
+    pub path: String,
+    pub target: String,
+    pub methods: Vec<String>,
+    pub strip_prefix: bool,
+    pub api_key_pool: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    /// Whether the route is actually served by this server
+    pub active: bool,
+    pub protocol: ProtocolType,
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PoolInfo {
+    pub name: String,
+    pub strategy: ApiKeyStrategy,
+    pub keys_total: usize,
+    pub keys_enabled: usize,
+    /// "header:<name>" or "query:<name>"
+    pub injection: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StaticInfo {
+    pub enabled: bool,
+    pub path: String,
+    pub assets: String,
+    pub rewrite: bool,
+}
+
+/// Build the UI status from the current state
+pub fn build_status(state: &AppState) -> UiStatus {
+    let config = &state.config;
+    let health = state.health.liveness();
+    let active: Vec<&crate::config::RouteConfig> = config.routes_for_server(&config.server);
+
+    let routes = config
+        .routes
+        .iter()
+        .map(|r| RouteInfo {
+            name: r.name.clone(),
+            path: r.path.clone(),
+            target: r.target.clone(),
+            methods: r.methods.clone(),
+            strip_prefix: r.strip_prefix,
+            api_key_pool: r.api_key_pool.clone(),
+            description: r.description.clone(),
+            enabled: r.enabled,
+            active: active.iter().any(|a| std::ptr::eq(*a, r)),
+            protocol: r.protocol,
+            timeout_seconds: r.timeout_seconds,
+        })
+        .collect();
+
+    let mut api_key_pools: Vec<PoolInfo> = config
+        .api_key_pools
+        .iter()
+        .map(|(name, p)| PoolInfo {
+            name: name.clone(),
+            strategy: p.strategy.clone(),
+            keys_total: p.keys.len(),
+            keys_enabled: p.keys.iter().filter(|k| k.enabled).count(),
+            injection: match &p.query_param_name {
+                Some(q) => format!("query:{}", q),
+                None => format!("header:{}", p.header_name),
+            },
+        })
+        .collect();
+    api_key_pools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let virtual_keys_count = state.storage.count_virtual_keys().unwrap_or(0);
+    let usage_24h = state.storage.get_usage_summary(24).ok();
+
+    UiStatus {
+        version: health.version,
+        health: health.status.to_string(),
+        uptime_seconds: health.uptime_seconds,
+        started_at: state.health.started_at(),
+        server: ServerInfo {
+            name: config.server.name.clone(),
+            host: config.server.host.clone(),
+            port: config.server.port,
+            timeout: config.server.timeout,
+        },
+        endpoints: EndpointsInfo {
+            health: EndpointToggle {
+                enabled: config.health.enabled,
+                path: config.health.path.clone(),
+            },
+            metrics: EndpointToggle {
+                enabled: config.metrics.enabled,
+                path: config.metrics.path.clone(),
+            },
+            admin: EndpointToggle {
+                enabled: config.admin.enabled,
+                path: config.admin.path.clone(),
+            },
+            ui: EndpointToggle {
+                enabled: config.ui.enabled,
+                path: config.ui.base_path(),
+            },
+            master_access_token_enabled: config.master_access_token.enabled,
+            master_access_token_header: config.master_access_token.header_name.clone(),
+        },
+        routes,
+        api_key_pools,
+        static_files: config
+            .static_files
+            .iter()
+            .map(|s| StaticInfo {
+                enabled: s.enabled,
+                path: s.path.clone(),
+                assets: s.assets.clone(),
+                rewrite: s.rewrite,
+            })
+            .collect(),
+        metrics: state.metrics.detailed(),
+        llm: LlmStatusSummary {
+            enabled: config.llm.enabled,
+            path_prefix: config.llm.base_path(),
+            db_path: config.llm.db_path.clone(),
+            providers_count: config.llm.providers.len(),
+            models_count: config.llm.models.len(),
+            active_cooldowns: state.llm.active_cooldown_count(),
+            virtual_keys_count,
+            usage_24h,
+        },
+        mcp: McpStatusSummary {
+            enabled: config.mcp.enabled,
+            path: config.mcp.base_path(),
+            servers_count: config.mcp.servers.len(),
+            enabled_servers_count: config.mcp.servers.values().filter(|s| s.enabled).count(),
+        },
+        tasks: TasksStatusSummary {
+            enabled: config.tasks.enabled,
+            path_prefix: config.tasks.base_path(),
+            pipelines_count: config.tasks.pipelines.len(),
+            enabled_pipelines_count: config.tasks.pipelines.iter().filter(|p| p.enabled).count(),
+        },
+    }
+}
+
+async fn status_handler(State(state): State<AppState>) -> Response {
+    let mut response = Json(build_status(&state)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn llm_health_handler(State(state): State<AppState>) -> Response {
+    Json(state.llm.health_snapshot()).into_response()
+}
+
+async fn llm_provider_keys_health_handler(State(state): State<AppState>) -> Response {
+    Json(state.llm.provider_key_health_snapshot()).into_response()
+}
+
+async fn llm_catalog_handler() -> Response {
+    Json(crate::llm::catalog::builtin_provider_catalog()).into_response()
+}
+
+#[derive(Deserialize)]
+struct CooldownResetPayload {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+async fn llm_cooldown_reset_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<CooldownResetPayload>>,
+) -> Response {
+    if let Some(Json(p)) = payload {
+        state
+            .llm
+            .reset_cooldown(p.provider.as_deref(), p.model.as_deref());
+    } else {
+        state.llm.reset_cooldown(None, None);
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct ProviderTestPayload {
+    provider: String,
+}
+
+async fn llm_provider_test_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    let res = state.llm.test_provider(&payload.provider).await;
+    Json(res).into_response()
+}
+
+async fn llm_provider_discover_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    let res = state.llm.discover_provider_models(&payload.provider).await;
+    Json(res).into_response()
+}
+
+#[derive(Deserialize)]
+struct SummaryQuery {
+    hours: Option<u32>,
+}
+
+async fn llm_usage_summary_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SummaryQuery>,
+) -> Response {
+    match state.storage.get_usage_summary(q.hours.unwrap_or(24)) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn llm_logs_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<UsageLogFilter>,
+) -> Response {
+    match state.storage.query_usage_logs(&filter) {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => usage_query_error_response(e),
+    }
+}
+
+fn usage_query_error_response(e: UsageQueryError) -> Response {
+    let status = match e {
+        UsageQueryError::InvalidFilter(_) => StatusCode::BAD_REQUEST,
+        UsageQueryError::TooManyRows(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        UsageQueryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, e.to_string()).into_response()
+}
+
+/// `GET {ui.path}/api/llm/logs/export.csv` — every usage log matching the same
+/// filters as `/api/llm/logs` (plus `from`/`to` UTC bounds), ignoring pagination.
+async fn llm_logs_export_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<UsageLogFilter>,
+) -> Response {
+    let storage = state.storage.clone();
+    let rows = match tokio::task::spawn_blocking(move || storage.export_usage_logs(&filter)).await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return usage_query_error_response(e),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    // UTF-8 BOM so spreadsheet apps detect the encoding of non-ASCII model names.
+    let body = format!("\u{feff}{}", usage_logs_to_csv(&rows));
+    let filename = format!(
+        "llm-usage-{}.csv",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", filename),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn llm_attempts_handler(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+) -> Response {
+    match state.storage.query_provider_attempts(&request_id) {
+        Ok(attempts) => Json(serde_json::json!({ "attempts": attempts })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_virtual_keys_handler(State(state): State<AppState>) -> Response {
+    match state.storage.list_virtual_keys() {
+        Ok(keys) => Json(keys).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn create_virtual_key_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateVirtualKeyRequest>,
+) -> Response {
+    match state.storage.create_virtual_key(req) {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn update_virtual_key_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateVirtualKeyRequest>,
+) -> Response {
+    match state.storage.update_virtual_key(&id, req) {
+        Ok(Some(updated)) => Json(updated).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn reset_virtual_key_spend_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.storage.reset_virtual_key_spend(&id) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn delete_virtual_key_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.storage.delete_virtual_key(&id) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn mcp_tools_handler(State(state): State<AppState>) -> Response {
+    Json(state.mcp.aggregated_tools_snapshot().await).into_response()
+}
+
+async fn mcp_keys_health_handler(State(state): State<AppState>) -> Response {
+    Json(state.mcp.key_health_snapshot()).into_response()
+}
+
+#[derive(Deserialize)]
+struct McpResetPayload {
+    server: Option<String>,
+}
+
+async fn mcp_keys_reset_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<McpResetPayload>>,
+) -> Response {
+    state
+        .mcp
+        .reset_key_cooldown(payload.as_ref().and_then(|p| p.0.server.as_deref()));
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct McpInspectPayload {
+    server: String,
+    #[serde(default)]
+    config: Option<crate::config::McpServerConfig>,
+}
+
+async fn mcp_server_inspect_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<McpInspectPayload>,
+) -> Response {
+    Json(
+        state
+            .mcp
+            .inspect_server(&payload.server, payload.config)
+            .await,
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct McpCallPayload {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    original_tool: Option<String>,
+    #[serde(default)]
+    config: Option<crate::config::McpServerConfig>,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+async fn mcp_call_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<McpCallPayload>,
+) -> Response {
+    let args = if payload.arguments.is_null() {
+        serde_json::json!({})
+    } else {
+        payload.arguments
+    };
+    let result = match (payload.server, payload.original_tool) {
+        (Some(srv), Some(orig)) if !srv.is_empty() && !orig.is_empty() => {
+            state
+                .mcp
+                .call_tool_on_server(&srv, &orig, args, payload.config)
+                .await
+        }
+        _ => state.mcp.call_tool_direct(&payload.name, args).await,
+    };
+    match result {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn tasks_health_handler(State(state): State<AppState>) -> Response {
+    Json(state.tasks.health_snapshot()).into_response()
+}
+
+async fn tasks_presets_handler() -> Response {
+    Json(crate::tasks::builtin_task_presets()).into_response()
+}
+
+#[derive(Deserialize)]
+struct TaskResetPayload {
+    task_id: Option<String>,
+}
+
+async fn tasks_cooldown_reset_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<TaskResetPayload>>,
+) -> Response {
+    state
+        .tasks
+        .reset_cooldown(payload.as_ref().and_then(|p| p.0.task_id.as_deref()));
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ui_config(path: &str) -> GatewayConfig {
+        let mut config = GatewayConfig::default();
+        config.ui.enabled = true;
+        config.ui.path = path.to_string();
+        config
+    }
+
+    #[test]
+    fn test_is_ui_asset() {
+        let config = ui_config("/_gateway");
+        assert!(is_ui_asset(&config, "/_gateway"));
+        assert!(is_ui_asset(&config, "/_gateway/"));
+        assert!(is_ui_asset(&config, "/_gateway/providers"));
+        assert!(is_ui_asset(&config, "/_gateway/assets/app.js"));
+        assert!(!is_ui_asset(&config, "/_gateway/api/status"));
+        assert!(!is_ui_asset(&config, "/_gateway/api/llm/keys"));
+        assert!(!is_ui_asset(&config, "/_gatewayx"));
+        assert!(!is_ui_asset(&config, "/other"));
+
+        let disabled = GatewayConfig::default();
+        assert!(!is_ui_asset(&disabled, "/_gateway/"));
+    }
+
+    #[test]
+    fn test_inject_base_script() {
+        let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head><body></body></html>";
+        let html = inject_base_script(tpl, &ui_config("/console/"));
+        assert!(html.contains("window.__OPEN_GATEWAY_BASE__ = \"/console\";"));
+        assert!(!html.contains(BASE_SCRIPT_PLACEHOLDER));
+    }
+
+    #[test]
+    fn test_inject_base_script_escapes_script_close() {
+        let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head></html>";
+        let html = inject_base_script(tpl, &ui_config("/x</script><script>alert(1)"));
+        assert!(!html.contains("/x</script>"));
+    }
+}

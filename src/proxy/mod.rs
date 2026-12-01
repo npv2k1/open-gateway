@@ -35,6 +35,7 @@ pub struct ProxyService {
 /// A compiled proxy route with its selector
 #[derive(Clone)]
 pub struct ProxyRoute {
+    pub plugins: Vec<Arc<dyn crate::plugins::AccessPlugin>>,
     /// Route name (optional)
     pub name: Option<String>,
     /// Path pattern
@@ -178,6 +179,7 @@ impl ProxyService {
                     .and_then(|name| api_key_selectors.get(name).cloned());
 
                 ProxyRoute {
+                    plugins: route.plugins.iter().map(|plugin| plugin.build()).collect(),
                     name: route.name.clone(),
                     path_pattern: route.path.clone(),
                     target: route.target.clone(),
@@ -196,7 +198,7 @@ impl ProxyService {
     /// Forward a request to the appropriate target
     pub async fn forward(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
     ) -> Result<Response<Body>, (StatusCode, String)> {
         let start = Instant::now();
         let method = req.method().to_string();
@@ -212,6 +214,13 @@ impl ProxyService {
                     .record_request(&method, &path, 404, start.elapsed());
                 (StatusCode::NOT_FOUND, "No matching route found".to_string())
             })?;
+
+        for plugin in &route.plugins {
+            if let Err((status, message)) = plugin.access(req.headers_mut()) {
+                self.metrics.record_request(&method, &path, status.as_u16(), start.elapsed());
+                return Err((status, message));
+            }
+        }
 
         // Get the query string
         let query = req.uri().query();
@@ -482,6 +491,7 @@ mod tests {
 
     fn create_test_route() -> ProxyRoute {
         ProxyRoute {
+            plugins: Vec::new(),
             name: None,
             path_pattern: "/api/*".to_string(),
             target: "http://localhost:8081".to_string(),
