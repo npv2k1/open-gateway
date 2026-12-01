@@ -900,24 +900,7 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
         }
     };
 
-    let meta = resp.get("usageMetadata").unwrap_or(&Value::Null);
-    let prompt_tokens = meta
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion_tokens = meta
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = meta
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
-    let usage = UsageInfo {
-        prompt_tokens,
-        completion_tokens,
-        total_tokens,
-    };
+    let usage = gemini_usage(resp, UsageInfo::default()).normalize();
 
     let mut message = Map::new();
     message.insert("role".to_string(), json!("assistant"));
@@ -948,6 +931,22 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
     });
 
     (out, usage)
+}
+
+/// Gemini may send cumulative usage counts across multiple SSE events.
+pub(super) fn gemini_usage(resp: &Value, previous: UsageInfo) -> UsageInfo {
+    let meta = &resp["usageMetadata"];
+    UsageInfo {
+        prompt_tokens: meta["promptTokenCount"]
+            .as_u64()
+            .unwrap_or(previous.prompt_tokens),
+        completion_tokens: meta["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(previous.completion_tokens),
+        total_tokens: meta["totalTokenCount"]
+            .as_u64()
+            .unwrap_or(previous.total_tokens),
+    }
 }
 
 /// Extract OpenAI `usage` object
@@ -982,6 +981,10 @@ pub fn translate_chat_request(
     upstream_model: &str,
 ) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
+        (IngressFormat::Gemini, ProviderFormat::Gemini) => Ok(req["native_payload"].clone()),
+        (IngressFormat::Gemini, _) => {
+            anyhow::bail!("Gemini native requests require a Gemini provider")
+        }
         (IngressFormat::OpenAi, ProviderFormat::Openai) => {
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
@@ -1029,6 +1032,7 @@ pub fn translate_chat_response(
     requested_model: &str,
 ) -> (Value, UsageInfo) {
     match (ingress, provider_fmt) {
+        (IngressFormat::Gemini, _) => (resp.clone(), gemini_usage(resp, UsageInfo::default())),
         (IngressFormat::OpenAi, ProviderFormat::Openai | ProviderFormat::Jev) => {
             let mut out = resp.clone();
             if let Some(obj) = out.as_object_mut() {

@@ -12,6 +12,7 @@ use serde_json::json;
 pub enum IngressFormat {
     OpenAi,
     Anthropic,
+    Gemini,
 }
 
 impl IngressFormat {
@@ -19,6 +20,7 @@ impl IngressFormat {
         match self {
             IngressFormat::OpenAi => "openai",
             IngressFormat::Anthropic => "anthropic",
+            IngressFormat::Gemini => "gemini",
         }
     }
 }
@@ -125,5 +127,24 @@ pub fn format_error_response(
     match ingress {
         IngressFormat::OpenAi => openai_error_response(status, error_type, message),
         IngressFormat::Anthropic => anthropic_error_response(status, error_type, message),
+        IngressFormat::Gemini => {
+            let code = match status {
+                StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => "INVALID_ARGUMENT",
+                StatusCode::UNAUTHORIZED => "UNAUTHENTICATED",
+                StatusCode::FORBIDDEN => "PERMISSION_DENIED",
+                StatusCode::NOT_FOUND => "NOT_FOUND",
+                StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
+                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => "DEADLINE_EXCEEDED",
+                StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+                _ => "INTERNAL",
+            };
+            (
+                status,
+                Json(json!({
+                    "error": {"code": status.as_u16(), "message": message, "status": code}
+                })),
+            )
+                .into_response()
+        }
     }
 }

@@ -26,10 +26,10 @@ use crate::metrics::GatewayMetrics;
 use crate::storage::{NewProviderAttempt, NewUsageLog, Storage, VirtualKeyRecord};
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use jev::{
     build_jev_upstream_url, jev_request_to_llm_chat, llm_chat_text_to_jev_response,
@@ -243,10 +243,20 @@ impl LlmRouter {
                 } else {
                     "generateContent"
                 };
-                if base.contains("/v1beta") || base.contains("/v1") {
-                    format!("{}/models/{}:{}", base, upstream_model, action)
+                let model = upstream_model
+                    .strip_prefix("models/")
+                    .unwrap_or(upstream_model);
+                anyhow::ensure!(
+                    !model.is_empty()
+                        && model
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')),
+                    "Invalid Gemini upstream model ID"
+                );
+                if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                    format!("{}/models/{}:{}", base, model, action)
                 } else {
-                    format!("{}/v1beta/models/{}:{}", base, upstream_model, action)
+                    format!("{}/v1beta/models/{}:{}", base, model, action)
                 }
             }
             (ProviderFormat::Gemini, UpstreamEndpoint::Embeddings) => {
@@ -573,6 +583,7 @@ impl LlmRouter {
 
     fn reserve_chat_budget(
         &self,
+        ingress: IngressFormat,
         client: &AuthenticatedClient,
         request_id: &str,
         request: &Value,
@@ -582,9 +593,29 @@ impl LlmRouter {
         let Some(key) = client.virtual_key().filter(|key| key.max_budget_usd.is_some()) else {
             return Ok(None);
         };
-        let Some(output_cap) = ["max_tokens", "max_completion_tokens"]
-            .iter().filter_map(|field| request[*field].as_u64()).max()
-        else {
+        let (output_cap, choices) = if ingress == IngressFormat::Gemini {
+            let config = payload
+                .get("generationConfig")
+                .or_else(|| payload.get("generation_config"))
+                .unwrap_or(&Value::Null);
+            (
+                config["maxOutputTokens"]
+                    .as_u64()
+                    .or_else(|| config["max_output_tokens"].as_u64()),
+                config["candidateCount"]
+                    .as_u64()
+                    .or_else(|| config["candidate_count"].as_u64()),
+            )
+        } else {
+            (
+                ["max_tokens", "max_completion_tokens"]
+                    .iter()
+                    .filter_map(|field| request[*field].as_u64())
+                    .max(),
+                request["n"].as_u64(),
+            )
+        };
+        let Some(output_cap) = output_cap else {
             return Ok(None);
         };
         if target.input_cost_per_million == 0.0 && target.output_cost_per_million == 0.0 {
@@ -592,7 +623,7 @@ impl LlmRouter {
         }
         // Serialized bytes approximate prompt tokens conservatively for text-only payloads.
         let prompt = payload.to_string().len() as u64;
-        let choices = request["n"].as_u64().unwrap_or(1).max(1);
+        let choices = choices.unwrap_or(1).max(1);
         let estimate = estimate_cost_usd(
             UsageInfo {
                 prompt_tokens: prompt,
@@ -644,7 +675,7 @@ impl LlmRouter {
             );
         }
 
-        let route = match self.selector.resolve_targets(&requested_model) {
+        let mut route = match self.selector.resolve_targets(&requested_model) {
             Ok(r) => r,
             Err(e) => {
                 return format_error_response(
@@ -660,6 +691,23 @@ impl LlmRouter {
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
             return format_error_response(ingress, status, err_type, &msg);
+        }
+
+        if ingress == IngressFormat::Gemini {
+            route.targets.retain(|target| {
+                self.config
+                    .providers
+                    .get(&target.provider)
+                    .is_some_and(|provider| provider.format == ProviderFormat::Gemini)
+            });
+            if route.targets.is_empty() {
+                return format_error_response(
+                    ingress,
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "The requested model has no available Gemini target",
+                );
+            }
         }
 
         let modalities = detect_modalities(ingress, &req_body);
@@ -835,7 +883,12 @@ impl LlmRouter {
             };
 
             let reservation = match self.reserve_chat_budget(
-                &client, &request_id, &req_body, &upstream_payload, target,
+                ingress,
+                &client,
+                &request_id,
+                &req_body,
+                &upstream_payload,
+                target,
             ) {
                 Ok(hold) => hold,
                 Err((status, kind, message)) => return format_error_response(ingress, status, kind, message),
@@ -885,7 +938,7 @@ impl LlmRouter {
                         } else {
                             StatusCode::BAD_GATEWAY
                         };
-                        last_error = e.to_string();
+                        last_error = e.without_url().to_string();
                         warn!(
                             "LLM target {}:{} (key={}) failed (attempt {}): {}",
                             target.provider,
@@ -980,7 +1033,8 @@ impl LlmRouter {
                         Err(e) => {
                             last_status = StatusCode::BAD_GATEWAY;
                             attempt.finish("body_error");
-                            last_error = format!("Failed reading upstream body: {}", e);
+                            last_error =
+                                format!("Failed reading upstream body: {}", e.without_url());
                             provider_had_retryable_failure = true;
                             continue;
                         }
@@ -1055,9 +1109,14 @@ impl LlmRouter {
                     return resp;
                 }
 
-                let err_body = upstream_resp.text().await.unwrap_or_default();
-                last_status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-                last_error = truncate_error(&err_body);
+                last_status = status;
+                last_error = if provider_cfg.format == ProviderFormat::Gemini {
+                    // Google error messages may include the API key or other credential details.
+                    format!("Gemini upstream returned HTTP {}", status_code)
+                } else {
+                    let err_body = upstream_resp.text().await.unwrap_or_default();
+                    truncate_error(&err_body)
+                };
 
                 let retryable = is_retryable_status(status_code);
                 attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
@@ -1095,7 +1154,7 @@ impl LlmRouter {
                         resolved_provider: target.provider.clone(),
                         resolved_model: target.model.clone(),
                         fallback_count: attempt_idx as u32,
-                        stream: false,
+                        stream,
                         status_code,
                         prompt_tokens: 0,
                         completion_tokens: 0,
@@ -1922,6 +1981,10 @@ pub fn add_llm_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<A
 
     app.route(&format!("{}/models", prefix), get(models_handler))
         .route(
+            &format!("{}/models/:model_action", prefix),
+            any(gemini_handler),
+        )
+        .route(
             &format!("{}/chat/completions", prefix),
             post(chat_completions_handler),
         )
@@ -1943,6 +2006,80 @@ pub fn is_llm_path(config: &GatewayConfig, path: &str) -> bool {
         || path == format!("{}/messages", prefix)
         || path == format!("{}/jev/decide", prefix)
         || path == format!("{}/systemone", prefix)
+        || path
+            .strip_prefix(&format!("{}/models/", prefix))
+            .is_some_and(|segment| {
+                !segment.contains('/')
+                    && percent_encoding::percent_decode_str(segment)
+                        .decode_utf8()
+                        .is_ok_and(|decoded| gemini_model_and_action(&decoded).is_some())
+            })
+}
+
+fn gemini_model_and_action(segment: &str) -> Option<(&str, bool)> {
+    let (model, action) = segment.rsplit_once(':')?;
+    if model.is_empty() {
+        return None;
+    }
+    match action {
+        "generateContent" => Some((model, false)),
+        "streamGenerateContent" => Some((model, true)),
+        _ => None,
+    }
+}
+
+async fn gemini_handler(
+    State(state): State<AppState>,
+    Path(model_action): Path<String>,
+    request: Request,
+) -> Response {
+    let Some((model, stream)) = gemini_model_and_action(&model_action) else {
+        return crate::handlers::proxy_handler(State(state), request)
+            .await
+            .into_response();
+    };
+    if request.method() != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    let ingress = IngressFormat::Gemini;
+    let mut headers = request.headers().clone();
+    let body = match axum::body::Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(error) => {
+            return format_error_response(
+                ingress,
+                error.status(),
+                "invalid_request_error",
+                &error.body_text(),
+            )
+        }
+    };
+    let payload = match serde_json::from_slice::<serde_json::Map<String, Value>>(&body) {
+        Ok(payload) => payload,
+        Err(_) => {
+            return format_error_response(
+                ingress,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Expected a Gemini JSON object",
+            )
+        }
+    };
+    if !headers.contains_key("x-api-key") {
+        if let Some(key) = headers.get("x-goog-api-key").cloned() {
+            headers.insert("x-api-key", key);
+        }
+    }
+    state
+        .llm
+        .execute_chat(
+            ingress,
+            &headers,
+            &state.master_access_token,
+            json!({"model": model, "stream": stream, "native_payload": payload}),
+        )
+        .await
 }
 
 async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {

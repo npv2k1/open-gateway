@@ -114,6 +114,78 @@ Download the latest binary from the [Releases](https://github.com/npv2k1/open-ga
 ./open-gateway init -o config.toml
 ```
 
+## Google AI Studio
+
+Save this example as `gemini.toml` and supply `GEMINI_API_KEY` in the gateway process environment. The model target is a Gemini Developer API model ID. Replace it with a model available to your AI Studio project when needed. See the [Google AI Studio API key guide](https://aistudio.google.com/docs/api-key).
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[master_access_token]
+enabled = true
+tokens = ["Bearer local-gateway-token"]
+
+[llm]
+enabled = true
+path_prefix = "/v1"
+db_path = "./gemini-gateway.db"
+
+[llm.providers.studio]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key = "$GEMINI_API_KEY"
+
+[[llm.models]]
+id = "studio-flash"
+
+[[llm.models.targets]]
+provider = "studio"
+model = "gemini-3.8-flash"
+```
+
+```bash
+cargo run -- start -c gemini.toml
+```
+
+In another shell, set the base URL to the configured `llm.path_prefix`. The examples use the local gateway token from `gemini.toml`. For native calls, `x-goog-api-key` accepts a gateway master token or virtual API key. The gateway injects the AI Studio credential from its provider configuration.
+
+```bash
+GATEWAY_URL=http://127.0.0.1:8080/v1
+GATEWAY_KEY=local-gateway-token
+
+curl --fail-with-body -sS "$GATEWAY_URL/chat/completions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"studio-flash","messages":[{"role":"user","content":"Say hello in Vietnamese."}]}'
+```
+
+The native generation routes take a configured model ID or alias in the URL. The JSON response carries Gemini fields such as `candidates` and `usageMetadata`. The streaming action emits Gemini SSE events until the connection closes. See the [Gemini generation API reference](https://aistudio.google.com/api-reference/generate-content).
+
+```bash
+PAYLOAD='{
+  "contents": [
+    {"role":"user","parts":[{"text":"My name is An."}]},
+    {"role":"model","parts":[{"text":"Nice to meet you, An."}]},
+    {"role":"user","parts":[{"text":"What is my name?"}]}
+  ],
+  "generationConfig":{"temperature":0.4,"maxOutputTokens":256}
+}'
+
+curl --fail-with-body -sS "$GATEWAY_URL/models/studio-flash:generateContent" \
+  -H "x-goog-api-key: $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "$PAYLOAD"
+
+curl --fail-with-body -NsS "$GATEWAY_URL/models/studio-flash:streamGenerateContent?alt=sse" \
+  -H "x-goog-api-key: $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "$PAYLOAD"
+```
+
+Run the mock-upstream integration test with `cargo test --test llm_router_integration gemini_ai_studio_chat_native_and_sse`.
+
 ## Configuration
 
 Open Gateway uses TOML configuration files. Here's an example:

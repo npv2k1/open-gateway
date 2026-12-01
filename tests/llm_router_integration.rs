@@ -1097,3 +1097,261 @@ async fn bounded_chats_cannot_reserve_the_same_budget_twice() {
     release.notify_one();
     assert_eq!(send().await.unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn gemini_ai_studio_chat_native_and_sse() {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, Uri},
+    };
+    use futures::StreamExt;
+    use open_gateway::storage::UsageLogFilter;
+    use tokio::sync::Notify;
+
+    const PROVIDER_KEY: &str = "mock-ai-studio-credential";
+    const GATEWAY_KEY: &str = "gateway-credential";
+
+    let native_request = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "My name is An."}]},
+            {"role": "model", "parts": [{"text": "Hello, An."}]},
+            {"role": "user", "parts": [{"text": "What is my name?"}, {"text": "Answer briefly."}]}
+        ],
+        "systemInstruction": {"parts": [{"text": "Be concise."}]},
+        "generationConfig": {"maxOutputTokens": 64, "temperature": 0.4, "topP": 0.9}
+    });
+    let native_response = json!({
+        "candidates": [{
+            "index": 0, "content": {"role": "model", "parts": [{"text": "An"}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 2, "totalTokenCount": 22}
+    });
+
+    let release_stream = Arc::new(Notify::new());
+    let mock = Router::new().route("/v1beta/models/:model_action", post({
+        let expected = native_request.clone();
+        let response = native_response.clone();
+        let release = release_stream.clone();
+        move |headers: HeaderMap, uri: Uri, Json(payload): Json<Value>| async move {
+            assert_eq!(headers["x-goog-api-key"], PROVIDER_KEY);
+            assert!(!headers.contains_key("authorization"));
+
+            match uri.path() {
+                "/v1beta/models/gemini-configured:generateContent" => {
+                    assert!(uri.query().is_none());
+                    if payload["contents"][0]["parts"][0]["text"] == "Hello from chat" {
+                        assert_eq!(payload["contents"], json!([
+                            {"role": "user", "parts": [{"text": "Hello from chat"}]}
+                        ]));
+                        assert_eq!(payload["generationConfig"]["temperature"], 0.4);
+                    } else {
+                        assert_eq!(payload, expected);
+                    }
+                    Json(response).into_response()
+                }
+                "/v1beta/models/gemini-configured:streamGenerateContent" => {
+                    assert_eq!(uri.query(), Some("alt=sse"));
+                    assert_eq!(payload, expected);
+
+                    // Split a UTF-8 character over HTTP chunks and a JSON object over SSE data lines.
+                    let first = concat!(
+                        ": comment\r\n",
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\r\n",
+                        "data: \"parts\":[{\"text\":\"Chào\"}]}}]}\r\n\r\n"
+                    );
+                    let split = first.find('à').unwrap() + 1;
+                    let (a, b) = first.as_bytes().split_at(split);
+                    let chunks = futures::stream::iter([a, b].map(|part| {
+                        Ok::<_, std::io::Error>(Bytes::from_static(part))
+                    }));
+                    let last = futures::stream::once(async move {
+                        release.notified().await;
+                        Ok(Bytes::from_static(concat!(
+                            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],",
+                            "\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n"
+                        ).as_bytes()))
+                    });
+                    ([("content-type", "text/event-stream")], Body::from_stream(chunks.chain(last))).into_response()
+                }
+                "/v1beta/models/gemini-denied:streamGenerateContent" => {
+                    assert_eq!(uri.query(), Some("alt=sse"));
+                    (StatusCode::FORBIDDEN, Json(json!({"error": {
+                        "code": 403, "status": "PERMISSION_DENIED",
+                        "message": format!("Rejected credential {PROVIDER_KEY}")
+                    }}))).into_response()
+                }
+                path => panic!("unexpected Gemini upstream path: {path}"),
+            }
+        }
+    }));
+    let mock_url = spawn_mock_server(mock).await;
+
+    let config: GatewayConfig = toml::from_str(&format!(
+        r#"
+[llm]
+enabled = true
+path_prefix = "/ai/v1beta"
+default_max_retries = 0
+
+[llm.providers.other]
+format = "openai"
+base_url = "{mock_url}"
+
+[llm.providers.studio]
+format = "gemini"
+base_url = "{mock_url}/v1beta/"
+api_key = "{PROVIDER_KEY}"
+
+[[llm.models]]
+id = "studio-flash"
+aliases = ["studio-alias"]
+[[llm.models.targets]]
+provider = "studio"
+model = "gemini-configured"
+
+[[llm.models]]
+id = "mixed"
+[[llm.models.targets]]
+provider = "other"
+model = "should-not-receive-native"
+priority = 1
+[[llm.models.targets]]
+provider = "studio"
+model = "gemini-configured"
+priority = 2
+
+[[llm.models]]
+id = "denied"
+[[llm.models.targets]]
+provider = "studio"
+model = "gemini-denied"
+"#
+    ))
+    .unwrap();
+    let master = MasterAccessTokenConfig {
+        enabled: true,
+        header_name: "Authorization".into(),
+        tokens: vec![format!("Bearer {GATEWAY_KEY}")],
+    };
+    let (app, storage) = build_test_router(config.llm, master);
+    let post_request = |path: &'static str, header: &'static str, token: &str, body: &Value| {
+        let app = app.clone();
+        let req = Request::post(path)
+            .header(header, token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move { app.oneshot(req).await.unwrap() }
+    };
+
+    let chat = post_request(
+        "/ai/v1beta/chat/completions",
+        "authorization",
+        &format!("Bearer {GATEWAY_KEY}"),
+        &json!({
+            "model": "studio-alias",
+            "messages": [{"role": "user", "content": "Hello from chat"}],
+            "temperature": 0.4
+        }),
+    )
+    .await;
+    assert_eq!(chat.status(), StatusCode::OK);
+    assert_eq!(chat.headers()["x-open-gateway-model"], "gemini-configured");
+    let chat: Value =
+        serde_json::from_slice(&chat.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(chat["model"], "studio-alias");
+    assert_eq!(chat["object"], "chat.completion");
+    assert_eq!(
+        chat["choices"][0]["message"],
+        json!({"role": "assistant", "content": "An"})
+    );
+    assert_eq!(chat["usage"]["total_tokens"], 22);
+
+    let native = post_request(
+        "/ai/v1beta/models/mixed:generateContent",
+        "x-goog-api-key",
+        GATEWAY_KEY,
+        &native_request,
+    )
+    .await;
+    assert_eq!(native.status(), StatusCode::OK);
+    let native: Value =
+        serde_json::from_slice(&native.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(native, native_response);
+
+    let stream = post_request(
+        "/ai/v1beta/models/studio-alias:streamGenerateContent?alt=sse",
+        "x-goog-api-key",
+        GATEWAY_KEY,
+        &native_request,
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert!(stream.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let mut body = stream.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let first = std::str::from_utf8(&first).unwrap();
+    let first: Value = serde_json::from_str(first.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(
+        first["candidates"][0]["content"]["parts"][0]["text"],
+        "Chào"
+    );
+    release_stream.notify_one();
+    let remaining = body.collect().await.unwrap().to_bytes();
+    let remaining = std::str::from_utf8(&remaining).unwrap();
+    let (event, end) = remaining.split_once("\n\n").unwrap();
+    assert!(end.is_empty());
+    let last: Value = serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(last["candidates"][0]["finishReason"], "STOP");
+    assert_eq!(last["usageMetadata"]["totalTokenCount"], 22);
+
+    for (path, token, status, google_status) in [
+        (
+            "/ai/v1beta/models/denied:streamGenerateContent?alt=sse",
+            GATEWAY_KEY,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+        ),
+        (
+            "/ai/v1beta/models/missing:generateContent",
+            GATEWAY_KEY,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        ),
+        (
+            "/ai/v1beta/models/studio-flash:generateContent",
+            PROVIDER_KEY,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+        ),
+    ] {
+        let response = post_request(path, "x-goog-api-key", token, &native_request).await;
+        assert_eq!(response.status(), status);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(PROVIDER_KEY));
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["code"], status.as_u16());
+        assert_eq!(error["error"]["status"], google_status);
+    }
+    let logs = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
+    assert!(logs
+        .rows
+        .iter()
+        .any(|row| row.ingress_format == "gemini" && row.stream && row.total_tokens == 22));
+    assert!(logs.rows.iter().all(|row| row
+        .error_message
+        .as_deref()
+        .is_none_or(|message| !message.contains(PROVIDER_KEY))));
+}

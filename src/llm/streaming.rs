@@ -1,11 +1,12 @@
 //! SSE streaming transformers and post-stream telemetry recording
 
 use crate::config::ProviderFormat;
+use crate::llm::translate::gemini_usage;
 use crate::llm::types::{estimate_cost_usd, IngressFormat, RateLimiterMap, UsageInfo};
 use crate::metrics::GatewayMetrics;
 use crate::storage::{NewUsageLog, Storage};
 use axum::body::Body;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,22 +48,20 @@ pub(super) fn spawn_sse_stream(
     let tx = StreamOutput { sender: tx, drain_for_usage: hold.is_some() };
     tokio::spawn(async move {
         let mut state = StreamState::new(ctx.requested_model.clone());
-        let mut buffer = String::new();
+        let mut buffer = BytesMut::new();
         let mut byte_stream = upstream_resp.bytes_stream();
         let mut stream_err: Option<String> = None;
 
         while let Some(chunk_res) = byte_stream.next().await {
             match chunk_res {
                 Ok(chunk) => {
-                    buffer.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(pos) = buffer.find('\n') {
-                        let mut line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
+                    buffer.extend_from_slice(&chunk);
+                    while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                        let bytes = buffer.split_to(pos + 1);
+                        let line = String::from_utf8_lossy(&bytes[..pos]);
+                        let line = line.trim_end_matches('\r');
                         if let Err(e) =
-                            process_sse_line(&line, provider_fmt, &ctx, &mut state, &tx).await
+                            process_sse_line(line, provider_fmt, &ctx, &mut state, &tx).await
                         {
                             stream_err = Some(e);
                             break;
@@ -73,15 +72,31 @@ pub(super) fn spawn_sse_stream(
                     }
                 }
                 Err(e) => {
-                    stream_err = Some(format!("Upstream stream error: {}", e));
+                    stream_err = Some(format!("Upstream stream error: {}", e.without_url()));
+                    if ctx.ingress_format == IngressFormat::Gemini {
+                        let _ = tx
+                            .sender
+                            .send(Err(std::io::Error::other(
+                                "Gemini upstream stream interrupted",
+                            )))
+                            .await;
+                    }
                     break;
                 }
             }
         }
 
-        if stream_err.is_none() && !buffer.trim().is_empty() {
-            let line = buffer.trim_end_matches('\r').to_string();
-            stream_err = process_sse_line(&line, provider_fmt, &ctx, &mut state, &tx).await.err();
+        if stream_err.is_none() && !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            stream_err = process_sse_line(
+                line.trim_end_matches('\r'),
+                provider_fmt,
+                &ctx,
+                &mut state,
+                &tx,
+            )
+            .await
+            .err();
         }
 
         if stream_err.is_none() {
@@ -165,6 +180,7 @@ struct StreamState {
     anthropic_finished: bool,
     openai_sent_done: bool,
     current_event: Option<String>,
+    gemini_data: String,
     tool_call_index: usize,
 }
 
@@ -186,6 +202,7 @@ impl StreamState {
             anthropic_finished: false,
             openai_sent_done: false,
             current_event: None,
+            gemini_data: String::new(),
             tool_call_index: 0,
         }
     }
@@ -219,6 +236,19 @@ async fn process_sse_line(
     state: &mut StreamState,
     tx: &StreamOutput,
 ) -> Result<(), String> {
+    if ctx.ingress_format == IngressFormat::Gemini {
+        if line.is_empty() {
+            return emit_gemini_event(ctx, state, tx).await;
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            state
+                .gemini_data
+                .push_str(data.strip_prefix(' ').unwrap_or(data));
+            state.gemini_data.push('\n');
+        }
+        return Ok(());
+    }
+
     if line.is_empty() {
         if matches!(
             (ctx.ingress_format, provider_fmt),
@@ -333,17 +363,20 @@ async fn process_sse_line(
             Ok(())
         }
 
-        (_, ProviderFormat::Jev) => Ok(()),
+        (IngressFormat::Gemini, _) | (_, ProviderFormat::Jev) => Ok(()),
     }
 }
 
 async fn finalize_stream(
     provider_fmt: ProviderFormat,
-    _ctx: &StreamLogContext,
+    ctx: &StreamLogContext,
     state: &mut StreamState,
     tx: &StreamOutput,
 ) -> Result<(), String> {
-    match (_ctx.ingress_format, provider_fmt) {
+    match (ctx.ingress_format, provider_fmt) {
+        (IngressFormat::Gemini, ProviderFormat::Gemini) => {
+            emit_gemini_event(ctx, state, tx).await?;
+        }
         (IngressFormat::OpenAi, ProviderFormat::Anthropic | ProviderFormat::Gemini) => {
             if !state.openai_sent_done {
                 let usage = state.usage.normalize();
@@ -374,6 +407,34 @@ async fn finalize_stream(
         _ => {}
     }
     Ok(())
+}
+
+async fn emit_gemini_event(
+    ctx: &StreamLogContext,
+    state: &mut StreamState,
+    tx: &StreamOutput,
+) -> Result<(), String> {
+    let data = std::mem::take(&mut state.gemini_data);
+    if data.trim().is_empty() {
+        return Ok(());
+    }
+    let event = match serde_json::from_str::<Value>(&data) {
+        Ok(event) if event.is_object() && event.get("error").is_none() => {
+            state.usage = gemini_usage(&event, state.usage);
+            if event["candidates"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                state.mark_ttft(ctx.started_at);
+            }
+            event
+        }
+        _ => {
+            state.provider_reported_error = true;
+            json!({"error": {"code": 502, "status": "UNAVAILABLE", "message": "Gemini upstream stream error"}})
+        }
+    };
+    send_sse(tx, format!("data: {}\n\n", event)).await
 }
 
 fn sniff_openai_chunk(v: &Value, started_at: Instant, state: &mut StreamState) {
@@ -540,17 +601,7 @@ fn gemini_event_to_openai_chunk(
     started_at: Instant,
     state: &mut StreamState,
 ) -> Option<Value> {
-    if let Some(meta) = v.get("usageMetadata") {
-        if let Some(pt) = meta.get("promptTokenCount").and_then(Value::as_u64) {
-            state.usage.prompt_tokens = pt;
-        }
-        if let Some(ct) = meta.get("candidatesTokenCount").and_then(Value::as_u64) {
-            state.usage.completion_tokens = ct;
-        }
-        if let Some(tt) = meta.get("totalTokenCount").and_then(Value::as_u64) {
-            state.usage.total_tokens = tt;
-        }
-    }
+    state.usage = gemini_usage(v, state.usage);
 
     let cand = v
         .get("candidates")
