@@ -19,6 +19,7 @@ pub struct ResolvedTarget {
     pub output_cost_per_million: f64,
     pub supports_vision: bool,
     pub supports_audio: bool,
+    pub supports_tools: bool,
 }
 
 /// Ordered candidate targets and fallback settings for a single request
@@ -112,6 +113,7 @@ impl LlmSelector {
                         output_cost_per_million: 0.0,
                         supports_vision: true,
                         supports_audio: provider.format == crate::config::ProviderFormat::Gemini,
+                        supports_tools: true,
                     }],
                     vision_fallback_model: None,
                     audio_fallback_model: None,
@@ -139,15 +141,7 @@ impl LlmSelector {
         let candidates: Vec<LlmModelTarget> = model_cfg
             .targets
             .iter()
-            .filter(|t| {
-                t.enabled
-                    && self
-                        .config
-                        .providers
-                        .get(&t.provider)
-                        .map(|p| p.enabled)
-                        .unwrap_or(false)
-            })
+            .filter(|t| super::route_preview::config_exclusion(&self.config, t).is_none())
             .cloned()
             .collect();
 
@@ -188,6 +182,7 @@ impl LlmSelector {
                 output_cost_per_million: t.output_cost_per_million,
                 supports_vision: t.supports_vision,
                 supports_audio: t.supports_audio,
+                supports_tools: t.supports_tools,
             })
             .collect();
 
@@ -219,9 +214,14 @@ impl LlmSelector {
     }
 
     pub(super) fn is_cooling_down(&self, target: &ResolvedTarget) -> bool {
+        self.is_target_cooling_down(&target.provider, &target.model)
+    }
+
+    /// Read-only cooldown check for `(provider, model)`
+    pub fn is_target_cooling_down(&self, provider: &str, model: &str) -> bool {
         self.states.read().ok()
             .and_then(|states| {
-                states.get(&(target.provider.clone(), target.model.clone()))
+                states.get(&(provider.to_string(), model.to_string()))
                     .and_then(|state| state.cooldown_until)
             })
             .is_some_and(|until| until > Instant::now())
@@ -471,6 +471,7 @@ mod tests {
                         output_cost_per_million: 15.0,
                         supports_vision: true,
                         supports_audio: false,
+                        supports_tools: true,
                         enabled: true,
                     },
                     LlmModelTarget {
@@ -482,6 +483,7 @@ mod tests {
                         output_cost_per_million: 10.0,
                         supports_vision: true,
                         supports_audio: false,
+                        supports_tools: true,
                         enabled: true,
                     },
                 ],

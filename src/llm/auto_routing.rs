@@ -179,6 +179,7 @@ impl LlmRouter {
             output_cost_per_million: 0.0,
             supports_vision: false,
             supports_audio: false,
+            supports_tools: true,
         };
         let keys =
             self.key_balancer

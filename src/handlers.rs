@@ -88,6 +88,58 @@ pub async fn preview_config_handler(
     Json(preview::compare(&current, &candidate)).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RoutePreviewSource {
+    Active,
+    Draft,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RoutePreviewRequest {
+    source: RoutePreviewSource,
+    /// Unapplied configuration; required when `source` is `draft`
+    #[serde(default)]
+    config: Option<GatewayConfig>,
+    request: crate::llm::route_preview::SampleRequest,
+}
+
+/// Explain how the router would treat a sample request under the running
+/// configuration or an unapplied draft. Read-only: it never calls upstreams,
+/// writes usage, advances round-robin counters or changes cooldowns.
+pub async fn route_preview_handler(
+    State(state): State<AppState>,
+    body: Result<Json<RoutePreviewRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return (StatusCode::BAD_REQUEST, "Invalid route preview JSON or field type").into_response();
+    };
+    let draft = match (body.source, body.config) {
+        (RoutePreviewSource::Active, _) => None,
+        (RoutePreviewSource::Draft, None) => {
+            return (StatusCode::BAD_REQUEST, "A draft preview needs a config").into_response()
+        }
+        (RoutePreviewSource::Draft, Some(config)) => {
+            if let Err(e) = config.validate() {
+                let message = e.to_string();
+                let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
+                return (StatusCode::BAD_REQUEST, safe.to_owned()).into_response();
+            }
+            Some(config)
+        }
+    };
+    let (source, llm) = match &draft {
+        Some(config) => ("draft", &config.llm),
+        None => ("active", state.llm.config()),
+    };
+    let selector = state.llm.selector();
+    let cooling = |provider: &str, model: &str| selector.is_target_cooling_down(provider, model);
+    match crate::llm::route_preview::preview(llm, source, &body.request, &cooling) {
+        Ok(result) => Json(result).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+    }
+}
+
 /// Atomically write config file via temp file + rename in the same directory
 fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
     let target = std::path::Path::new(path);

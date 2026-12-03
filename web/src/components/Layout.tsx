@@ -19,6 +19,7 @@ import {
   Play,
   Plug,
   Puzzle,
+  Route,
   RotateCcw,
   Save,
   Settings,
@@ -38,6 +39,7 @@ export type NavTab =
   | 'auto-routing'
   | 'virtual-keys'
   | 'simulator'
+  | 'route-preview'
   | 'playground'
   | 'sandboxes'
   | 'sandbox-playground'
@@ -71,6 +73,7 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
       { id: 'playground', label: 'Playground', icon: Play },
       { id: 'simulator', label: 'Request Simulator', icon: Activity },
+      { id: 'route-preview', label: 'Routing Preview', icon: Route },
       { id: 'mcp', label: 'MCP Gateway', icon: Plug },
       { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },

@@ -84,6 +84,7 @@ export interface LlmModelTarget {
   output_cost_per_million: number;
   supports_vision?: boolean;
   supports_audio?: boolean;
+  supports_tools?: boolean;
   enabled: boolean;
 }
 
@@ -751,4 +752,45 @@ export interface ConfigPreview {
   changes: { section: string; action: 'added' | 'removed' | 'modified'; name: string }[];
   impacted_routes: string[];
   impacted_models: string[];
+}
+
+export interface RouteSampleRequest {
+  model: string;
+  ingress: 'openai' | 'anthropic' | 'gemini' | 'gemini_decision';
+  tools: boolean;
+  image: boolean;
+  audio: boolean;
+}
+
+export interface RouteExclusion {
+  code: string;
+  message: string;
+}
+
+export interface RoutePreviewTarget {
+  provider: string;
+  model: string;
+  priority: number;
+  weight: number;
+  order: number | null;
+  eligible: boolean;
+  reasons: RouteExclusion[];
+  notes: string[];
+  cooling_down: boolean;
+  within_attempt_budget: boolean;
+}
+
+export interface RoutePreview {
+  source: 'active' | 'draft';
+  requested_model: string;
+  ingress: string;
+  resolved_model: string | null;
+  matched_by: 'id' | 'alias' | 'provider_passthrough' | null;
+  strategy: LlmRoutingStrategy | null;
+  max_attempts: number;
+  targets: RoutePreviewTarget[];
+  candidate_combos: string[];
+  deterministic: boolean;
+  uncertainties: { kind: string; message: string }[];
+  error: string | null;
 }

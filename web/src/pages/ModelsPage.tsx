@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
@@ -115,6 +116,7 @@ export function ModelsPage({
               output_cost_per_million: firstModel?.output_cost_per_million || 0,
               supports_vision: firstModel?.supports_vision ?? true,
               supports_audio: firstModel?.supports_audio ?? false,
+              supports_tools: firstModel?.supports_tools ?? true,
               enabled: true,
             },
           ]
@@ -154,6 +156,7 @@ export function ModelsPage({
         output_cost_per_million: m?.output_cost_per_million || 0,
         supports_vision: m?.supports_vision ?? true,
         supports_audio: m?.supports_audio ?? false,
+        supports_tools: m?.supports_tools ?? true,
         enabled: true,
       };
     });
@@ -233,6 +236,7 @@ export function ModelsPage({
           output_cost_per_million: m?.output_cost_per_million || 0,
           supports_vision: m?.supports_vision ?? true,
           supports_audio: m?.supports_audio ?? false,
+          supports_tools: m?.supports_tools ?? true,
           enabled: true,
         },
       ],
@@ -513,6 +517,11 @@ export function ModelsPage({
                               {t.supports_audio && (
                                 <span className="inline-flex items-center gap-0.5 text-cyan-600 dark:text-cyan-400">
                                   <Mic className="w-3 h-3" /> audio
+                                </span>
+                              )}
+                              {t.supports_tools === false && (
+                                <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
+                                  <Wrench className="w-3 h-3" /> no tools
                                 </span>
                               )}
                             </div>
@@ -953,6 +962,14 @@ export function ModelsPage({
                       onChange={(e) => updateTarget(i, { supports_audio: e.target.checked })}
                     />
                     <Mic className="w-3 h-3" /> Supports Native Audio
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={t.supports_tools ?? true}
+                      onChange={(e) => updateTarget(i, { supports_tools: e.target.checked })}
+                    />
+                    <Wrench className="w-3 h-3" /> Supports Tool Calling
                   </label>
                 </div>
               </div>

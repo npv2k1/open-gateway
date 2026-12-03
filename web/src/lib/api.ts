@@ -13,6 +13,8 @@ import type {
   ProviderKeyHealthSnapshot,
   ProviderKeyProbeResult,
   ProviderProbeKey,
+  RoutePreview,
+  RouteSampleRequest,
   TargetHealthSnapshot,
   TaskPreset,
   TaskTargetHealthSnapshot,
@@ -90,6 +92,18 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'If-Match': revision },
       body: JSON.stringify(cfg),
+    }),
+  previewRoute: (
+    adminPath: string,
+    request: RouteSampleRequest,
+    draft?: GatewayConfig,
+  ) =>
+    requestJson<RoutePreview>(`${adminPath.replace(/\/+$/, '')}/route-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        draft ? { source: 'draft', config: draft, request } : { source: 'active', request },
+      ),
     }),
   saveConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
     requestJson<{ ok?: boolean; mode?: string; message?: string }>(adminPath, {

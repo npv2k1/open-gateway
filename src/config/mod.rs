@@ -467,6 +467,9 @@ pub struct LlmModelTarget {
     /// Whether this target natively supports audio inputs
     #[serde(default)]
     pub supports_audio: bool,
+    /// Whether this target accepts tool / function calling definitions
+    #[serde(default = "default_enabled")]
+    pub supports_tools: bool,
     /// Whether this target is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,

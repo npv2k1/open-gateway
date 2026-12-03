@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
+import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
 import type {
   CatalogProvider,
@@ -153,7 +154,7 @@ export function PlaygroundPage({
   const [sending, setSending] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
 
-  const [playTab, setPlayTab] = useState<'chat' | 'embeddings' | 'jev'>('chat');
+  const [playTab, setPlayTab] = useState<'chat' | 'embeddings' | 'jev' | 'compare'>('chat');
   const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
   const [pendingAudio, setPendingAudio] = useState<{
     name: string;
@@ -299,7 +300,15 @@ export function PlaygroundPage({
   })();
 
   const isGeminiDecision = isGeminiDecisionTarget(effectiveModel, draft);
-  const activeTab = isGeminiDecision ? 'jev' : playTab;
+  // The compare tab picks its own targets, so the left-panel target must not force 'jev'.
+  const activeTab = isGeminiDecision && playTab !== 'compare' ? 'jev' : playTab;
+
+  const compareTargetOptions = Array.from(
+    new Set([
+      ...combos.flatMap((c) => [c.id, ...(c.aliases || [])]),
+      ...combos.flatMap((c) => c.targets.map((t) => `${t.provider}/${t.model}`)),
+    ]),
+  );
 
   const activeComboObj = combos.find((c) => c.id === (selectedCombo || combos[0]?.id));
   const activeProviderCfg = selectedProvider ? draft?.llm.providers[selectedProvider] : undefined;
@@ -1174,13 +1183,14 @@ export function PlaygroundPage({
               ['chat', 'Chat & Multimodal (Image/Audio)'],
               ['embeddings', 'Embeddings'],
               ['jev', isGeminiDecision ? 'Gemini Decisions' : 'Structured Decision'],
+              ['compare', 'Compare Models'],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setPlayTab(id)}
-              disabled={isGeminiDecision && id !== 'jev'}
+              disabled={isGeminiDecision && id !== 'jev' && id !== 'compare'}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                 activeTab === id
                   ? 'bg-[#1155CB] text-white shadow-xs'
@@ -1269,6 +1279,20 @@ export function PlaygroundPage({
               </pre>
             )}
           </div>
+        )}
+
+        {activeTab === 'compare' && (
+          <ModelComparePanel
+            llmPrefix={llmPrefix}
+            format={format}
+            temperature={temperature}
+            maxTokens={maxTokens}
+            systemPrompt={systemPrompt}
+            targetOptions={compareTargetOptions}
+            currentTarget={effectiveModel}
+            buildHeaders={buildRequestHeaders}
+            onToast={onToast}
+          />
         )}
 
         {activeTab === 'embeddings' && (

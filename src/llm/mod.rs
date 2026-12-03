@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
+pub mod route_preview;
 pub mod selector;
 pub mod streaming;
 pub mod translate;
@@ -821,19 +822,21 @@ impl LlmRouter {
         };
 
         let is_decision = ingress == IngressFormat::GeminiDecision;
-        let is_native = matches!(ingress, IngressFormat::Gemini | IngressFormat::GeminiDecision);
+        let has_tools = route_preview::request_uses_tools(&req_body);
+        let mut exclusions = Vec::new();
         route.targets.retain(|target| {
-            let is_gemini = self.config.providers.get(&target.provider)
-                .is_some_and(|provider| provider.format == ProviderFormat::Gemini);
-            let is_decision_model = is_gemini && catalog::is_gemini_decision_model(&target.model);
-            is_decision == is_decision_model && (!is_native || is_gemini)
+            match route_preview::request_exclusion(
+                &self.config, &target.provider, &target.model, target.supports_tools, ingress, has_tools,
+            ) {
+                Some(reason) => {
+                    exclusions.push(reason);
+                    false
+                }
+                None => true,
+            }
         });
         if route.targets.is_empty() {
-            let message = match ingress {
-                IngressFormat::GeminiDecision => "No Gemini Decision 1 target is configured for this model",
-                IngressFormat::Gemini => "No Gemini text generation target is configured for this model. Use /decisions for Gemini Decision 1",
-                _ => "No chat target is configured for this model. Use /decisions for Gemini Decision 1",
-            };
+            let message = route_preview::no_target_message(ingress, &exclusions);
             return format_error_response(ingress, StatusCode::NOT_FOUND, "invalid_request_error", message);
         }
 

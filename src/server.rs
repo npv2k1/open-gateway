@@ -291,7 +291,8 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
         app = app
             .route(&config.admin.path, get(get_config_handler))
             .route(&config.admin.path, post(update_config_handler))
-            .route(&format!("{}/preview", config.admin.path.trim_end_matches('/')), post(preview_config_handler));
+            .route(&format!("{}/preview", config.admin.path.trim_end_matches('/')), post(preview_config_handler))
+            .route(&format!("{}/route-preview", config.admin.path.trim_end_matches('/')), post(route_preview_handler));
     }
 
     app = add_llm_routes(app, config);
