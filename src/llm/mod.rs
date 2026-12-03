@@ -8,6 +8,7 @@
 //! - Virtual API Keys with budgets, model ACLs, RPM/TPM rate limits
 //! - Persistent SQLite usage logging & cost calculation
 
+mod auto_routing;
 pub mod catalog;
 pub mod jev;
 pub mod key_balancer;
@@ -19,11 +20,11 @@ pub mod types;
 
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{
-    GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig, ProviderFormat,
+    ApiKeyPool, GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig, PromptCachePricing, ProviderFormat,
 };
 mod shop;
 use crate::metrics::GatewayMetrics;
-use crate::storage::{NewProviderAttempt, NewUsageLog, Storage, VirtualKeyRecord};
+use crate::storage::{NewProviderAttempt, NewUsageLog, Storage, UpstreamCounter, UpstreamQuotaTicket, VirtualKeyRecord};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::{FromRequest, Path, Request, State};
@@ -53,7 +54,7 @@ use translate::{
 };
 use types::{
     estimate_cost_usd, format_error_response, openai_error_response, AuthenticatedClient,
-    IngressFormat, ProviderTestResult, RateLimiterMap, UsageInfo,
+    IngressFormat, ProviderKeyProbeResult, ProviderProbeKey, ProviderProbeOutcome, ProviderTestResult, RateLimiterMap, UsageInfo,
 };
 
 /// Records one provider/key attempt, including cancellation while awaiting the upstream.
@@ -64,7 +65,13 @@ pub(crate) struct ProviderAttempt {
 }
 
 impl ProviderAttempt {
-    fn new(storage: Arc<Storage>, request_id: &str, ordinal: u32, target: &ResolvedTarget) -> Self {
+    fn new(
+        storage: Arc<Storage>,
+        request_id: &str,
+        ordinal: u32,
+        target: &ResolvedTarget,
+        key_label: Option<&str>,
+    ) -> Self {
         Self {
             storage,
             started_at: Instant::now(),
@@ -73,6 +80,7 @@ impl ProviderAttempt {
                 ordinal,
                 provider: target.provider.clone(),
                 model: target.model.clone(),
+                key_label: key_label.map(str::to_owned),
                 outcome: "cancelled".to_owned(),
                 status_code: None,
                 latency_ms: 0.0,
@@ -123,6 +131,37 @@ fn record_spend(
     }
 }
 
+pub(super) struct UpstreamQuotaCharge {
+    ticket: UpstreamQuotaTicket,
+    pricing: Option<PromptCachePricing>,
+    input_price: f64,
+    output_price: f64,
+}
+
+impl UpstreamQuotaCharge {
+    fn finish(self, storage: &Storage, usage: UsageInfo) {
+        let input = usage.prompt_cache.map(|cache| {
+            cache.uncached_input_tokens.saturating_add(cache.cache_read_input_tokens)
+                .saturating_add(cache.cache_write_input_tokens)
+        }).unwrap_or(usage.prompt_tokens);
+        let output = usage.upstream_output_tokens.unwrap_or(usage.completion_tokens);
+        let tokens = usage.total_tokens.max(input.saturating_add(output));
+        let cached_cost = usage.cache_accounting(self.pricing).and_then(|cache| cache.upstream_cost_estimate_usd);
+        let cost = cached_cost.or_else(|| {
+            if tokens == 0 {
+                return None;
+            }
+            let (input_price, output_price) = self.pricing.map(|price| {
+                (price.input_per_million, price.output_per_million)
+            }).unwrap_or((self.input_price, self.output_price));
+            Some((input as f64 * input_price + output as f64 * output_price) / 1_000_000.0)
+        });
+        if storage.settle_upstream_key(self.ticket, tokens, cost).is_err() {
+            warn!("Failed to settle upstream key quota");
+        }
+    }
+}
+
 /// Core LLM Router service
 #[derive(Clone)]
 pub struct LlmRouter {
@@ -134,6 +173,7 @@ pub struct LlmRouter {
     storage: Arc<Storage>,
     metrics: Arc<GatewayMetrics>,
     client: reqwest::Client,
+    probe_client: Option<reqwest::Client>,
     rate_limiter: RateLimiterMap,
 }
 
@@ -152,6 +192,10 @@ impl LlmRouter {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let probe_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok();
         Self {
             shop: shop::Shop::configured(storage.clone()),
             config,
@@ -161,6 +205,7 @@ impl LlmRouter {
             storage,
             metrics,
             client,
+            probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -190,7 +235,46 @@ impl LlmRouter {
     }
 
     pub fn provider_key_health_snapshot(&self) -> Vec<ProviderKeyHealthSnapshot> {
-        self.key_balancer.health_snapshot(&self.config)
+        self.key_balancer.health_snapshot(&self.config, &self.api_key_selectors, &self.storage)
+    }
+
+    pub fn reset_provider_key_quota(&self, quota_id: &str, counter: UpstreamCounter) -> anyhow::Result<bool> {
+        let exists = self.provider_key_health_snapshot().iter().any(|key| {
+            key.quota_id.as_deref() == Some(quota_id)
+                && key.quota_counters.iter().any(|entry| entry.counter == counter)
+        });
+        if exists {
+            self.storage.reset_upstream_quota(quota_id, counter)?;
+        }
+        Ok(exists)
+    }
+
+    fn admit_upstream(
+        &self,
+        key: &ResolvedProviderKey,
+        target: &ResolvedTarget,
+    ) -> Result<Option<UpstreamQuotaCharge>, &'static str> {
+        let Some(quota) = &key.quota else {
+            return Ok(None);
+        };
+        let pricing = self.config.prompt_cache_pricing
+            .get(&format!("{}/{}", target.provider, target.model)).copied();
+        let (mut input_price, mut output_price) = (target.input_cost_per_million, target.output_cost_per_million);
+        if quota.limits.max_budget_usd.is_some() && pricing.is_none() && input_price == 0.0 && output_price == 0.0 {
+            let Some(configured) = self.config.models.iter().flat_map(|model| &model.targets)
+                .find(|candidate| candidate.enabled && candidate.provider == target.provider
+                    && candidate.model == target.model
+                    && (candidate.input_cost_per_million > 0.0 || candidate.output_cost_per_million > 0.0))
+            else {
+                return Err("Upstream API key has a budget limit but the model has no pricing");
+            };
+            input_price = configured.input_cost_per_million;
+            output_price = configured.output_cost_per_million;
+        }
+        let ticket = self.storage.admit_upstream_key(&quota.id, quota.limits, chrono::Utc::now().timestamp())
+            .map_err(|_| "Upstream API key quota could not be checked")?
+            .ok_or("Upstream API key quota exhausted")?;
+        Ok(Some(UpstreamQuotaCharge { ticket, pricing, input_price, output_price }))
     }
 
     pub fn reset_cooldown(&self, provider: Option<&str>, model: Option<&str>) {
@@ -237,6 +321,17 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::Embeddings) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
+            (ProviderFormat::Gemini, UpstreamEndpoint::Decisions) => {
+                if base.ends_with("/v1beta") {
+                    format!("{base}/decisions")
+                } else {
+                    let base = base.strip_suffix("/v1").unwrap_or(base);
+                    format!("{base}/v1beta/decisions")
+                }
+            }
+            (_, UpstreamEndpoint::Decisions) => {
+                anyhow::bail!("Gemini Decisions requires a Gemini provider")
+            }
             (ProviderFormat::Gemini, UpstreamEndpoint::Chat) => {
                 let action = if stream {
                     "streamGenerateContent?alt=sse"
@@ -259,18 +354,16 @@ impl LlmRouter {
                     format!("{}/v1beta/models/{}:{}", base, model, action)
                 }
             }
-            (ProviderFormat::Gemini, UpstreamEndpoint::Embeddings) => {
-                if base.contains("/v1beta") || base.contains("/v1") {
-                    format!("{}/models/{}:embedContent", base, upstream_model)
+            (ProviderFormat::Gemini, UpstreamEndpoint::Embeddings | UpstreamEndpoint::EmbeddingsBatch) => {
+                let model = upstream_model.strip_prefix("models/").unwrap_or(upstream_model);
+                let action = match endpoint {
+                    UpstreamEndpoint::EmbeddingsBatch => "batchEmbedContents",
+                    _ => "embedContent",
+                };
+                if base.contains("/v1") {
+                    format!("{base}/models/{model}:{action}")
                 } else {
-                    format!("{}/v1beta/models/{}:embedContent", base, upstream_model)
-                }
-            }
-            (ProviderFormat::Gemini, UpstreamEndpoint::EmbeddingsBatch) => {
-                if base.contains("/v1beta") || base.contains("/v1") {
-                    format!("{}/models/{}:batchEmbedContents", base, upstream_model)
-                } else {
-                    format!("{}/v1beta/models/{}:batchEmbedContents", base, upstream_model)
+                    format!("{base}/v1beta/models/{model}:{action}")
                 }
             }
             (ProviderFormat::Openai, UpstreamEndpoint::EmbeddingsBatch) => {
@@ -593,7 +686,9 @@ impl LlmRouter {
         let Some(key) = client.virtual_key().filter(|key| key.max_budget_usd.is_some()) else {
             return Ok(None);
         };
-        let (output_cap, choices) = if ingress == IngressFormat::Gemini {
+        let (output_cap, choices) = if ingress == IngressFormat::GeminiDecision {
+            (Some(0), None)
+        } else if ingress == IngressFormat::Gemini {
             let config = payload
                 .get("generationConfig")
                 .or_else(|| payload.get("generation_config"))
@@ -629,6 +724,7 @@ impl LlmRouter {
                 prompt_tokens: prompt,
                 completion_tokens: output_cap.saturating_mul(choices),
                 total_tokens: 0,
+                ..UsageInfo::default()
             },
             target.input_cost_per_million,
             target.output_cost_per_million,
@@ -693,23 +789,55 @@ impl LlmRouter {
             return format_error_response(ingress, status, err_type, &msg);
         }
 
-        if ingress == IngressFormat::Gemini {
-            route.targets.retain(|target| {
-                self.config
-                    .providers
-                    .get(&target.provider)
-                    .is_some_and(|provider| provider.format == ProviderFormat::Gemini)
-            });
-            if route.targets.is_empty() {
+        let auto_outcome = if let Some(config) = self.config.auto_routing.as_ref()
+            .filter(|_| route.virtual_model_id == "auto")
+        {
+            if ingress != IngressFormat::OpenAi || !allow_modality_bridge {
                 return format_error_response(
-                    ingress,
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    "The requested model has no available Gemini target",
+                    ingress, StatusCode::BAD_REQUEST, "invalid_request_error",
+                    "Auto routing is supported only on /chat/completions",
                 );
             }
+            if !matches!(client, AuthenticatedClient::Master | AuthenticatedClient::VirtualKey(_)) {
+                return format_error_response(
+                    ingress, StatusCode::FORBIDDEN, "permission_error",
+                    "Auto routing requires a gateway master token or virtual key",
+                );
+            }
+            let selection = match config.strategy {
+                crate::config::AutoRoutingStrategy::Difficulty => self
+                    .select_auto_tier(&mut route, config, &req_body, &request_id).await.map(str::to_owned),
+                crate::config::AutoRoutingStrategy::CustomRules => self
+                    .select_custom_route(&mut route, config, &req_body, &request_id).await,
+            };
+            match selection {
+                Ok(outcome) => Some(outcome),
+                Err(error) => return format_error_response(
+                    ingress, StatusCode::SERVICE_UNAVAILABLE, "upstream_error", error,
+                ),
+            }
+        } else {
+            None
+        };
+
+        let is_decision = ingress == IngressFormat::GeminiDecision;
+        let is_native = matches!(ingress, IngressFormat::Gemini | IngressFormat::GeminiDecision);
+        route.targets.retain(|target| {
+            let is_gemini = self.config.providers.get(&target.provider)
+                .is_some_and(|provider| provider.format == ProviderFormat::Gemini);
+            let is_decision_model = is_gemini && catalog::is_gemini_decision_model(&target.model);
+            is_decision == is_decision_model && (!is_native || is_gemini)
+        });
+        if route.targets.is_empty() {
+            let message = match ingress {
+                IngressFormat::GeminiDecision => "No Gemini Decision 1 target is configured for this model",
+                IngressFormat::Gemini => "No Gemini text generation target is configured for this model. Use /decisions for Gemini Decision 1",
+                _ => "No chat target is configured for this model. Use /decisions for Gemini Decision 1",
+            };
+            return format_error_response(ingress, StatusCode::NOT_FOUND, "invalid_request_error", message);
         }
 
+        let endpoint = if is_decision { UpstreamEndpoint::Decisions } else { UpstreamEndpoint::Chat };
         let modalities = detect_modalities(ingress, &req_body);
         let stream = req_body
             .get("stream")
@@ -718,17 +846,19 @@ impl LlmRouter {
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0;
+        let mut attempted_targets = 0;
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No upstream targets succeeded");
         let mut last_provider = String::new();
         let mut last_model = String::new();
+        let mut last_key_label: Option<String> = None;
 
         // Cache bridged modality descriptions within this request so failovers don't re-call helpers
         let mut cached_vision_text: Option<String> = None;
         let mut cached_audio_text: Option<String> = None;
 
         for (attempt_idx, target) in route.targets.iter().enumerate() {
-            if attempt_idx >= max_attempts && !last_provider.is_empty() {
+            if attempted_targets >= max_attempts {
                 break;
             }
             let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
@@ -862,9 +992,6 @@ impl LlmRouter {
 
             let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
 
-            last_provider = target.provider.clone();
-            last_model = target.model.clone();
-
             let upstream_payload = match translate_chat_request(
                 ingress,
                 provider_cfg.format,
@@ -900,25 +1027,25 @@ impl LlmRouter {
                 &self.api_key_selectors,
             );
             let mut provider_had_retryable_failure = false;
+            let mut target_attempted = false;
 
             for key in &candidate_keys {
-                ordinal += 1;
-                let mut attempt = ProviderAttempt::new(self.storage.clone(), &request_id, ordinal, target);
                 let req_builder = match self.build_upstream_request(
                     provider_cfg,
                     key,
-                    UpstreamEndpoint::Chat,
+                    endpoint,
                     &target.model,
                     stream,
                 ) {
                     Ok(b) => b.json(&upstream_payload),
                     Err(e) => {
                         last_status = StatusCode::BAD_GATEWAY;
-                        attempt.finish("build_error");
+                        ordinal += 1;
+                        ProviderAttempt::new(self.storage.clone(), &request_id, ordinal, target, Some(key.label.as_str())).finish("build_error");
                         last_error = e.to_string();
-                        self.key_balancer.record_failure(
+                        self.key_balancer.record_key_failure(
                             &target.provider,
-                            key.key_index,
+                            key,
                             None,
                             last_error.clone(),
                             route.cooldown_seconds,
@@ -927,6 +1054,30 @@ impl LlmRouter {
                         continue;
                     }
                 };
+
+                let quota = match self.admit_upstream(key, target) {
+                    Ok(quota) => quota,
+                    Err(message) => {
+                        last_status = StatusCode::TOO_MANY_REQUESTS;
+                        last_error = message.into();
+                        continue;
+                    }
+                };
+                if !target_attempted {
+                    target_attempted = true;
+                    attempted_targets += 1;
+                }
+                last_provider = target.provider.clone();
+                last_model = target.model.clone();
+                last_key_label = Some(key.label.clone());
+                ordinal += 1;
+                let mut attempt = ProviderAttempt::new(
+                    self.storage.clone(),
+                    &request_id,
+                    ordinal,
+                    target,
+                    Some(key.label.as_str()),
+                );
 
                 let upstream_resp = match req_builder.send().await {
                     Ok(resp) => resp,
@@ -947,9 +1098,9 @@ impl LlmRouter {
                             attempt_idx + 1,
                             last_error
                         );
-                        self.key_balancer.record_failure(
+                        self.key_balancer.record_key_failure(
                             &target.provider,
-                            key.key_index,
+                            key,
                             Some(last_status.as_u16()),
                             last_error.clone(),
                             route.cooldown_seconds,
@@ -964,8 +1115,15 @@ impl LlmRouter {
                 attempt.record.status_code = Some(status_code);
 
                 if status.is_success() {
-                    self.selector.record_success(&target.provider, &target.model);
-                    self.key_balancer.record_success(&target.provider, key.key_index);
+                    let pricing = self
+                        .config
+                        .prompt_cache_pricing
+                        .get(&format!("{}/{}", target.provider, target.model))
+                        .copied();
+                    self.selector
+                        .record_success(&target.provider, &target.model);
+                    self.key_balancer
+                        .record_key_success(&target.provider, key);
                     if let Some(ref secret) = key.secret {
                         self.metrics.record_api_key_usage(secret, &target.provider);
                     }
@@ -987,10 +1145,13 @@ impl LlmRouter {
                                 requested_model: requested_model.clone(),
                                 resolved_provider: target.provider.clone(),
                                 resolved_model: target.model.clone(),
+                                upstream_key_label: Some(key.label.clone()),
                                 fallback_count,
                                 status_code,
                                 input_cost_per_million: target.input_cost_per_million,
                                 output_cost_per_million: target.output_cost_per_million,
+                                prompt_cache_pricing: pricing,
+                                upstream_quota: quota,
                                 started_at,
                                 storage: self.storage.clone(),
                                 metrics: self.metrics.clone(),
@@ -1016,6 +1177,7 @@ impl LlmRouter {
                             fallback_count,
                             key_label_opt,
                         );
+                        auto_routing::attach_header(hdrs, auto_outcome.as_deref());
                         if let Some(ref b) = bridge_header {
                             if let Ok(v) = HeaderValue::from_str(b) {
                                 hdrs.insert(
@@ -1058,6 +1220,9 @@ impl LlmRouter {
                     );
                     attempt.finish("success");
                     let usage = usage.normalize();
+                    if let Some(quota) = quota {
+                        quota.finish(&self.storage, usage);
+                    }
                     let cost_usd = estimate_cost_usd(
                         usage,
                         target.input_cost_per_million,
@@ -1075,6 +1240,7 @@ impl LlmRouter {
                             requested_model: requested_model.clone(),
                             resolved_provider: target.provider.clone(),
                             resolved_model: target.model.clone(),
+                            upstream_key_label: Some(key.label.clone()),
                             fallback_count,
                             stream: false,
                             status_code,
@@ -1082,6 +1248,7 @@ impl LlmRouter {
                             completion_tokens: usage.completion_tokens,
                             total_tokens: usage.total_tokens,
                             cost_usd,
+                            prompt_cache: usage.cache_accounting(pricing),
                             latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                             ttft_ms: None,
                             error_message: None,
@@ -1098,6 +1265,7 @@ impl LlmRouter {
                         fallback_count,
                         key_label_opt,
                     );
+                    auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
                     if let Some(ref b) = bridge_header {
                         if let Ok(v) = HeaderValue::from_str(b) {
                             resp.headers_mut().insert(
@@ -1130,9 +1298,9 @@ impl LlmRouter {
                         attempt_idx + 1,
                         last_error
                     );
-                    self.key_balancer.record_failure(
+                    self.key_balancer.record_key_failure(
                         &target.provider,
-                        key.key_index,
+                        key,
                         Some(status_code),
                         last_error.clone(),
                         route.cooldown_seconds,
@@ -1153,6 +1321,7 @@ impl LlmRouter {
                         requested_model: requested_model.clone(),
                         resolved_provider: target.provider.clone(),
                         resolved_model: target.model.clone(),
+                        upstream_key_label: Some(key.label.clone()),
                         fallback_count: attempt_idx as u32,
                         stream,
                         status_code,
@@ -1160,6 +1329,7 @@ impl LlmRouter {
                         completion_tokens: 0,
                         total_tokens: 0,
                         cost_usd: 0.0,
+                        prompt_cache: None,
                         latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                         ttft_ms: None,
                         error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
@@ -1195,6 +1365,7 @@ impl LlmRouter {
                 requested_model: requested_model.clone(),
                 resolved_provider: last_provider,
                 resolved_model: last_model,
+                upstream_key_label: last_key_label,
                 fallback_count,
                 stream,
                 status_code: last_status.as_u16(),
@@ -1202,6 +1373,7 @@ impl LlmRouter {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                prompt_cache: None,
                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                 ttft_ms: None,
                 error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
@@ -1215,6 +1387,7 @@ impl LlmRouter {
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
         }
+        auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
         resp
     }
 
@@ -1266,16 +1439,32 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
 
+        if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST, "invalid_request_error",
+                "Auto routing is supported only on /chat/completions",
+            );
+        }
+
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
+        let mut ordinal = 0u32;
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No embedding targets succeeded");
+        let mut last_provider = String::new();
+        let mut last_model = String::new();
+        let mut last_key_label: Option<String> = None;
 
+        let estimated_prompt_tokens = translate::count_embedding_input_tokens(&req_body);
         let encoding_format = req_body
             .get("encoding_format")
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        for (attempt_idx, target) in route.targets.iter().take(max_attempts).enumerate() {
+        let mut attempted_targets = 0;
+        for (attempt_idx, target) in route.targets.iter().enumerate() {
+            if attempted_targets >= max_attempts {
+                break;
+            }
             let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
                 continue;
             };
@@ -1296,6 +1485,19 @@ impl LlmRouter {
                     p
                 }
                 ProviderFormat::Gemini => {
+                    let model = target.model.strip_prefix("models/").unwrap_or(&target.model);
+                    if model == catalog::RETIRED_GEMINI_EMBEDDING_MODEL
+                        && reqwest::Url::parse(&provider_cfg.base_url).ok()
+                            .is_some_and(|url| url.host_str() == Some("generativelanguage.googleapis.com"))
+                    {
+                        last_status = StatusCode::NOT_FOUND;
+                        last_error = format!(
+                            "Google retired {}. Use {} for new embeddings and re-embed any existing index before comparing vectors.",
+                            catalog::RETIRED_GEMINI_EMBEDDING_MODEL,
+                            catalog::GEMINI_EMBEDDING_MODEL,
+                        );
+                        continue;
+                    }
                     match openai_embedding_to_gemini_payload(&req_body, &target.model) {
                         Ok((p, is_batch)) => {
                             if is_batch {
@@ -1321,6 +1523,7 @@ impl LlmRouter {
                 &self.api_key_selectors,
             );
             let mut provider_had_retryable_failure = false;
+            let mut target_attempted = false;
 
             for key in &candidate_keys {
                 let req_builder = match self.build_upstream_request(
@@ -1332,17 +1535,59 @@ impl LlmRouter {
                 ) {
                     Ok(b) => b.json(&payload),
                     Err(e) => {
+                        ordinal += 1;
+                        ProviderAttempt::new(
+                            self.storage.clone(),
+                            &request_id,
+                            ordinal,
+                            target,
+                            Some(key.label.as_str()),
+                        )
+                        .finish("build_error");
                         last_error = e.to_string();
+                        self.key_balancer.record_key_failure(
+                            &target.provider,
+                            key,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
                         provider_had_retryable_failure = true;
                         continue;
                     }
                 };
 
+                let quota = match self.admit_upstream(key, target) {
+                    Ok(quota) => quota,
+                    Err(message) => {
+                        last_status = StatusCode::TOO_MANY_REQUESTS;
+                        last_error = message.into();
+                        continue;
+                    }
+                };
+                if !target_attempted {
+                    target_attempted = true;
+                    attempted_targets += 1;
+                }
+                last_provider = target.provider.clone();
+                last_model = target.model.clone();
+                last_key_label = Some(key.label.clone());
+                ordinal += 1;
+                let mut attempt = ProviderAttempt::new(
+                    self.storage.clone(),
+                    &request_id,
+                    ordinal,
+                    target,
+                    Some(key.label.as_str()),
+                );
+
                 match req_builder.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
+                        attempt.record.status_code = Some(status_code);
+                        attempt.finish("success");
                         self.selector.record_success(&target.provider, &target.model);
-                        self.key_balancer.record_success(&target.provider, key.key_index);
+                        self.key_balancer.record_key_success(&target.provider, key);
                         if let Some(ref secret) = key.secret {
                             self.metrics.record_api_key_usage(secret, &target.provider);
                         }
@@ -1352,6 +1597,7 @@ impl LlmRouter {
                                 &parsed,
                                 &requested_model,
                                 encoding_format.as_deref(),
+                                estimated_prompt_tokens,
                             ),
                             _ => {
                                 let mut p = parsed;
@@ -1362,10 +1608,23 @@ impl LlmRouter {
                                     &mut p,
                                     encoding_format.as_deref(),
                                 );
-                                let u = translate::extract_openai_usage(&p);
+                                let mut u = translate::extract_openai_usage(&p);
+                                if u.prompt_tokens == 0 && u.total_tokens == 0 && estimated_prompt_tokens > 0 {
+                                    u.prompt_tokens = estimated_prompt_tokens;
+                                    u.total_tokens = estimated_prompt_tokens;
+                                    p["usage"] = json!({
+                                        "prompt_tokens": estimated_prompt_tokens,
+                                        "total_tokens": estimated_prompt_tokens
+                                    });
+                                } else if u.prompt_tokens == 0 && u.total_tokens > 0 {
+                                    u.prompt_tokens = u.total_tokens;
+                                }
                                 (p, u)
                             }
                         };
+                        if let Some(quota) = quota {
+                            quota.finish(&self.storage, usage);
+                        }
                         let cost_usd = estimate_cost_usd(
                             usage,
                             target.input_cost_per_million,
@@ -1382,6 +1641,7 @@ impl LlmRouter {
                                 requested_model: requested_model.clone(),
                                 resolved_provider: target.provider.clone(),
                                 resolved_model: target.model.clone(),
+                                upstream_key_label: Some(key.label.clone()),
                                 fallback_count: attempt_idx as u32,
                                 stream: false,
                                 status_code,
@@ -1389,6 +1649,7 @@ impl LlmRouter {
                                 completion_tokens: 0,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                prompt_cache: None,
                                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                                 ttft_ms: None,
                                 error_message: None,
@@ -1407,12 +1668,19 @@ impl LlmRouter {
                     }
                     Ok(resp) => {
                         let sc = resp.status().as_u16();
+                        attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
-                        last_error = truncate_error(&resp.text().await.unwrap_or_default());
-                        if is_retryable_status(sc) {
-                            self.key_balancer.record_failure(
+                        last_error = if provider_cfg.format == ProviderFormat::Gemini {
+                            format!("Gemini upstream returned HTTP {}", sc)
+                        } else {
+                            truncate_error(&resp.text().await.unwrap_or_default())
+                        };
+                        let retryable = is_retryable_status(sc);
+                        attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                        if retryable {
+                            self.key_balancer.record_key_failure(
                                 &target.provider,
-                                key.key_index,
+                                key,
                                 Some(sc),
                                 last_error.clone(),
                                 route.cooldown_seconds,
@@ -1420,15 +1688,55 @@ impl LlmRouter {
                             provider_had_retryable_failure = true;
                             continue;
                         }
-                        return openai_error_response(last_status, "upstream_error", &last_error);
+                        self.record_completed_usage(
+                            &client,
+                            None,
+                            NewUsageLog {
+                                request_id: request_id.clone(),
+                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                                ingress_format: "openai_embeddings".to_string(),
+                                requested_model: requested_model.clone(),
+                                resolved_provider: target.provider.clone(),
+                                resolved_model: target.model.clone(),
+                                upstream_key_label: Some(key.label.clone()),
+                                fallback_count: attempt_idx as u32,
+                                stream: false,
+                                status_code: sc,
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                total_tokens: 0,
+                                cost_usd: 0.0,
+                                prompt_cache: None,
+                                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                                ttft_ms: None,
+                                error_message: Some(last_error.clone()),
+                            },
+                        );
+                        let mut err_resp = openai_error_response(last_status, "upstream_error", &last_error);
+                        attach_gateway_headers(
+                            err_resp.headers_mut(),
+                            &request_id,
+                            &target.provider,
+                            &target.model,
+                            attempt_idx as u32,
+                            None,
+                        );
+                        return err_resp;
                     }
                     Err(e) => {
-                        last_status = StatusCode::BAD_GATEWAY;
-                        last_error = e.to_string();
-                        self.key_balancer.record_failure(
+                        let is_timeout = e.is_timeout();
+                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        last_status = if is_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        last_error = e.without_url().to_string();
+                        self.key_balancer.record_key_failure(
                             &target.provider,
-                            key.key_index,
-                            None,
+                            key,
+                            Some(last_status.as_u16()),
                             last_error.clone(),
                             route.cooldown_seconds,
                         );
@@ -1448,7 +1756,38 @@ impl LlmRouter {
             }
         }
 
-        openai_error_response(last_status, "upstream_error", &last_error)
+        let fallback_count = max_attempts.saturating_sub(1) as u32;
+        self.record_completed_usage(
+            &client,
+            None,
+            NewUsageLog {
+                request_id: request_id.clone(),
+                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                ingress_format: "openai_embeddings".to_string(),
+                requested_model: requested_model.clone(),
+                resolved_provider: last_provider,
+                resolved_model: last_model,
+                upstream_key_label: last_key_label,
+                fallback_count,
+                stream: false,
+                status_code: last_status.as_u16(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                prompt_cache: None,
+                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                ttft_ms: None,
+                error_message: Some(last_error.clone()),
+            },
+        );
+        let mut resp = openai_error_response(last_status, "upstream_error", &last_error);
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
+        }
+        resp
     }
 
     /// Execute a Jev ("System One") structured decision request (`/v1/jev/decide` or `/v1/systemone`).
@@ -1501,14 +1840,32 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
 
+        if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST, "invalid_request_error",
+                "Auto routing is supported only on /chat/completions",
+            );
+        }
+
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
+        let mut ordinal = 0u32;
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No Jev targets succeeded");
 
-        for (attempt_idx, target) in route.targets.iter().take(max_attempts).enumerate() {
+        let mut attempted_targets = 0;
+        for (attempt_idx, target) in route.targets.iter().enumerate() {
+            if attempted_targets >= max_attempts {
+                break;
+            }
             let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
                 continue;
             };
+
+            if provider_cfg.format == ProviderFormat::Gemini && catalog::is_gemini_decision_model(&target.model) {
+                last_status = StatusCode::BAD_REQUEST;
+                last_error = "Use /decisions for Gemini Decision 1".into();
+                continue;
+            }
 
             let (endpoint, payload) = if provider_cfg.format == ProviderFormat::Jev {
                 let mut p = req_body.clone();
@@ -1538,6 +1895,7 @@ impl LlmRouter {
                 &self.api_key_selectors,
             );
             let mut provider_had_retryable_failure = false;
+            let mut target_attempted = false;
 
             for key in &candidate_keys {
                 let req_builder = match self.build_upstream_request(
@@ -1549,18 +1907,57 @@ impl LlmRouter {
                 ) {
                     Ok(b) => b.json(&payload),
                     Err(e) => {
+                        ordinal += 1;
+                        ProviderAttempt::new(
+                            self.storage.clone(),
+                            &request_id,
+                            ordinal,
+                            target,
+                            Some(key.label.as_str()),
+                        )
+                        .finish("build_error");
                         last_error = e.to_string();
+                        self.key_balancer.record_key_failure(
+                            &target.provider,
+                            key,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
                         provider_had_retryable_failure = true;
                         continue;
                     }
                 };
 
+                let quota = match self.admit_upstream(key, target) {
+                    Ok(quota) => quota,
+                    Err(message) => {
+                        last_status = StatusCode::TOO_MANY_REQUESTS;
+                        last_error = message.into();
+                        continue;
+                    }
+                };
+                if !target_attempted {
+                    target_attempted = true;
+                    attempted_targets += 1;
+                }
+                ordinal += 1;
+                let mut attempt = ProviderAttempt::new(
+                    self.storage.clone(),
+                    &request_id,
+                    ordinal,
+                    target,
+                    Some(key.label.as_str()),
+                );
+
                 match req_builder.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
+                        attempt.record.status_code = Some(status_code);
                         let parsed: Value = match resp.json().await {
                             Ok(v) => v,
                             Err(e) => {
+                                attempt.finish("invalid_json");
                                 last_error = format!("Invalid Jev JSON response: {}", e);
                                 provider_had_retryable_failure = true;
                                 continue;
@@ -1585,6 +1982,7 @@ impl LlmRouter {
                             ) {
                                 Ok(v) => (v, u),
                                 Err(e) => {
+                                    attempt.finish("invalid_json");
                                     last_error = e.to_string();
                                     provider_had_retryable_failure = true;
                                     continue;
@@ -1592,13 +1990,17 @@ impl LlmRouter {
                             }
                         };
 
+                        attempt.finish("success");
                         self.selector.record_success(&target.provider, &target.model);
-                        self.key_balancer.record_success(&target.provider, key.key_index);
+                        self.key_balancer.record_key_success(&target.provider, key);
                         if let Some(ref secret) = key.secret {
                             self.metrics.record_api_key_usage(secret, &target.provider);
                         }
 
                         let usage = usage.normalize();
+                        if let Some(quota) = quota {
+                            quota.finish(&self.storage, usage);
+                        }
                         let cost_usd = estimate_cost_usd(
                             usage,
                             target.input_cost_per_million,
@@ -1615,6 +2017,7 @@ impl LlmRouter {
                                 requested_model: requested_model.clone(),
                                 resolved_provider: target.provider.clone(),
                                 resolved_model: target.model.clone(),
+                                upstream_key_label: Some(key.label.clone()),
                                 fallback_count: attempt_idx as u32,
                                 stream: false,
                                 status_code,
@@ -1622,6 +2025,7 @@ impl LlmRouter {
                                 completion_tokens: usage.completion_tokens,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                prompt_cache: None,
                                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                                 ttft_ms: None,
                                 error_message: None,
@@ -1641,12 +2045,15 @@ impl LlmRouter {
                     }
                     Ok(resp) => {
                         let sc = resp.status().as_u16();
+                        attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
                         last_error = truncate_error(&resp.text().await.unwrap_or_default());
-                        if is_retryable_status(sc) {
-                            self.key_balancer.record_failure(
+                        let retryable = is_retryable_status(sc);
+                        attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                        if retryable {
+                            self.key_balancer.record_key_failure(
                                 &target.provider,
-                                key.key_index,
+                                key,
                                 Some(sc),
                                 last_error.clone(),
                                 route.cooldown_seconds,
@@ -1657,12 +2064,18 @@ impl LlmRouter {
                         return openai_error_response(last_status, "upstream_error", &last_error);
                     }
                     Err(e) => {
-                        last_status = StatusCode::BAD_GATEWAY;
-                        last_error = e.to_string();
-                        self.key_balancer.record_failure(
+                        let is_timeout = e.is_timeout();
+                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        last_status = if is_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        last_error = e.without_url().to_string();
+                        self.key_balancer.record_key_failure(
                             &target.provider,
-                            key.key_index,
-                            None,
+                            key,
+                            Some(last_status.as_u16()),
                             last_error.clone(),
                             route.cooldown_seconds,
                         );
@@ -1828,71 +2241,150 @@ impl LlmRouter {
         }
     }
 
-    /// Probe a configured provider's `/models` endpoint to verify connectivity & auth
+    pub fn list_provider_probe_keys(
+        &self,
+        provider: &str,
+        pools: &HashMap<String, ApiKeyPool>,
+    ) -> Option<Vec<ProviderProbeKey>> {
+        let config = self.config.providers.get(provider)?;
+        Some(
+            key_balancer::diagnostic_keys(config, pools)
+                .into_iter()
+                .map(|key| key.metadata)
+                .collect(),
+        )
+    }
+
+    /// Test the saved credential at a particular index, or all saved credentials.
+    /// Tests are independent of routing cooldowns, quota and rotation.
+    pub async fn test_provider_keys(
+        &self,
+        provider: &str,
+        pools: &HashMap<String, ApiKeyPool>,
+        index: Option<usize>,
+    ) -> Option<Vec<ProviderKeyProbeResult>> {
+        use futures::{stream, StreamExt};
+
+        let config = self.config.providers.get(provider)?;
+        let mut targets = key_balancer::diagnostic_keys(config, pools);
+        if let Some(index) = index {
+            targets.retain(|target| target.metadata.key_index == index);
+            if targets.is_empty() {
+                return None;
+            }
+        }
+        Some(
+            stream::iter(targets.into_iter().map(|target| async move {
+                let (outcome, result) = if target.missing_credential {
+                    (
+                        ProviderProbeOutcome::MissingCredential,
+                        ProviderTestResult {
+                            provider: provider.to_string(),
+                            ok: false,
+                            status_code: None,
+                            latency_ms: 0.0,
+                            message: "The saved key is empty or its secret variable is unavailable"
+                                .into(),
+                        },
+                    )
+                } else {
+                    self.probe_provider_key(provider, config, &target.key).await
+                };
+                ProviderKeyProbeResult {
+                    key: target.metadata,
+                    result,
+                    outcome,
+                }
+            }))
+            .buffered(4)
+            .collect()
+            .await,
+        )
+    }
+
+    /// Probe the selected routing key for existing clients of the provider test API.
     pub async fn test_provider(&self, provider_name: &str) -> ProviderTestResult {
-        let started = Instant::now();
-        let Some(provider_cfg) = self.config.providers.get(provider_name) else {
+        let Some(config) = self.config.providers.get(provider_name) else {
             return ProviderTestResult {
                 provider: provider_name.to_string(),
                 ok: false,
                 status_code: None,
                 latency_ms: 0.0,
-                message: format!("Provider '{}' not found in active config", provider_name),
+                message: "Provider is absent from the active configuration".into(),
             };
         };
+        let keys = self
+            .key_balancer
+            .candidate_keys(provider_name, config, &self.api_key_selectors);
+        self.probe_provider_key(provider_name, config, &keys[0])
+            .await
+            .1
+    }
 
-        let keys = self.key_balancer.candidate_keys(
-            provider_name,
-            provider_cfg,
-            &self.api_key_selectors,
-        );
-        let first_key = &keys[0];
+    async fn probe_provider_key(
+        &self,
+        provider: &str,
+        config: &LlmProviderConfig,
+        key: &ResolvedProviderKey,
+    ) -> (ProviderProbeOutcome, ProviderTestResult) {
+        use ProviderProbeOutcome::*;
 
-        let req = match self.build_upstream_request(
-            provider_cfg,
-            first_key,
-            UpstreamEndpoint::Models,
-            "test",
-            false,
-        ) {
-            Ok(r) => r.timeout(Duration::from_secs(10)),
-            Err(e) => {
-                return ProviderTestResult {
-                    provider: provider_name.to_string(),
-                    ok: false,
-                    status_code: None,
-                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    message: e.to_string(),
-                };
-            }
-        };
-
-        match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let ok = resp.status().is_success();
-                let msg = if ok {
-                    format!("Connected (HTTP {})", code)
-                } else {
-                    let body = truncate_error(&resp.text().await.unwrap_or_default());
-                    format!("HTTP {}: {}", code, body)
-                };
-                ProviderTestResult {
-                    provider: provider_name.to_string(),
-                    ok,
-                    status_code: Some(code),
-                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    message: msg,
+        let started = Instant::now();
+        let result = self
+            .build_upstream_request(config, key, UpstreamEndpoint::Models, "test", false)
+            .and_then(|request| Ok(request.timeout(Duration::from_secs(10)).build()?));
+        let (outcome, status, message) = match (self.probe_client.as_ref(), result) {
+            (Some(client), Ok(request)) => match client.execute(request).await {
+                Ok(mut response) => {
+                    let status = response.status();
+                    let rejected_google_key = status == StatusCode::BAD_REQUEST
+                        && config.format == ProviderFormat::Gemini
+                        && google_key_rejected(&mut response).await;
+                    let (outcome, message) = match status {
+                        code if code.is_success() => {
+                            (Connected, "Upstream models endpoint responded")
+                        }
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                            (Rejected, "Credential or access rejected by upstream")
+                        }
+                        _ if rejected_google_key => (Rejected, "Google rejected the API key"),
+                        StatusCode::TOO_MANY_REQUESTS => {
+                            (RateLimited, "Rate limited or quota reached")
+                        }
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                            (Unavailable, "Upstream models endpoint is unavailable")
+                        }
+                        code if code.is_redirection() => {
+                            (RequestError, "Upstream models endpoint redirected")
+                        }
+                        code if code.is_server_error() => (Unavailable, "Upstream service error"),
+                        _ => (RequestError, "Upstream rejected the models request"),
+                    };
+                    (outcome, Some(status.as_u16()), message)
                 }
-            }
-            Err(e) => ProviderTestResult {
-                provider: provider_name.to_string(),
-                ok: false,
-                status_code: None,
-                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                message: format!("Connection failed: {}", e),
+                Err(error) if error.is_timeout() => (Timeout, None, "Upstream request timed out"),
+                Err(_) => (
+                    NetworkError,
+                    None,
+                    "Could not connect to the upstream provider",
+                ),
             },
-        }
+            _ => (
+                RequestError,
+                None,
+                "Could not build the provider probe request",
+            ),
+        };
+        (
+            outcome,
+            ProviderTestResult {
+                provider: provider.to_string(),
+                ok: matches!(outcome, Connected),
+                status_code: status,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                message: message.into(),
+            },
+        )
     }
 
     fn record_completed_usage(&self, client: &AuthenticatedClient, reservation: Option<BudgetReservation>, entry: NewUsageLog) {
@@ -1928,6 +2420,7 @@ impl LlmRouter {
 #[derive(Debug, Clone, Copy)]
 enum UpstreamEndpoint {
     Chat,
+    Decisions,
     Embeddings,
     EmbeddingsBatch,
     Jev,
@@ -1961,6 +2454,26 @@ fn attach_gateway_headers(
     }
 }
 
+// Interpret a small structured error, never return provider text to the browser.
+async fn google_key_rejected(response: &mut reqwest::Response) -> bool {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= 8192 => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    value["error"]["details"].as_array().is_some_and(|details| {
+        details
+            .iter()
+            .any(|detail| detail["reason"] == "API_KEY_INVALID")
+    })
+}
+
 fn truncate_error(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.len() <= 500 {
@@ -1989,6 +2502,7 @@ pub fn add_llm_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<A
             post(chat_completions_handler),
         )
         .route(&format!("{}/embeddings", prefix), post(embeddings_handler))
+        .route(&format!("{}/decisions", prefix), post(gemini_decisions_handler))
         .route(&format!("{}/messages", prefix), post(messages_handler))
         .route(&format!("{}/jev/decide", prefix), post(jev_decide_handler))
         .route(&format!("{}/systemone", prefix), post(jev_decide_handler))
@@ -2003,6 +2517,7 @@ pub fn is_llm_path(config: &GatewayConfig, path: &str) -> bool {
     path == format!("{}/models", prefix)
         || path == format!("{}/chat/completions", prefix)
         || path == format!("{}/embeddings", prefix)
+        || path == format!("{}/decisions", prefix)
         || path == format!("{}/messages", prefix)
         || path == format!("{}/jev/decide", prefix)
         || path == format!("{}/systemone", prefix)
@@ -2066,11 +2581,7 @@ async fn gemini_handler(
             )
         }
     };
-    if !headers.contains_key("x-api-key") {
-        if let Some(key) = headers.get("x-goog-api-key").cloned() {
-            headers.insert("x-api-key", key);
-        }
-    }
+    apply_gemini_client_key(&mut headers);
     state
         .llm
         .execute_chat(
@@ -2080,6 +2591,41 @@ async fn gemini_handler(
             json!({"model": model, "stream": stream, "native_payload": payload}),
         )
         .await
+}
+
+fn apply_gemini_client_key(headers: &mut HeaderMap) {
+    if !headers.contains_key("x-api-key") {
+        if let Some(key) = headers.get("x-goog-api-key").cloned() {
+            headers.insert("x-api-key", key);
+        }
+    }
+}
+
+async fn gemini_decisions_handler(
+    State(state): State<AppState>,
+    mut headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let ingress = IngressFormat::GeminiDecision;
+    let Ok(payload) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
+        return format_error_response(
+            ingress, StatusCode::BAD_REQUEST, "invalid_request_error", "Expected a Gemini Decisions JSON object",
+        );
+    };
+    let valid_questions = payload.get("questions").and_then(Value::as_object)
+        .is_some_and(|questions| (1..=1000).contains(&questions.len()));
+    if !valid_questions || !payload.get("input").is_some_and(|input| input.is_string() || input.is_object() || input.is_array()) {
+        return format_error_response(
+            ingress, StatusCode::BAD_REQUEST, "invalid_request_error", "Expected input and a map of 1 to 1,000 questions",
+        );
+    }
+
+    apply_gemini_client_key(&mut headers);
+    let model = payload.get("model").and_then(Value::as_str);
+    state.llm.execute_chat(
+        ingress, &headers, &state.master_access_token,
+        json!({"model": model, "native_payload": payload}),
+    ).await
 }
 
 async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2110,6 +2656,16 @@ async fn chat_completions_handler(
         }
     };
     if let (Some(shop),Some(raw)) = (&state.llm.shop,shop::token(&headers)) {
+        if let Some(model) = parsed.get("model").and_then(Value::as_str) {
+            if state.llm.config.auto_routing.is_some()
+                && state.llm.selector.is_virtual_model(model, "auto")
+            {
+                return openai_error_response(
+                    StatusCode::FORBIDDEN, "permission_error",
+                    "Auto routing requires a gateway master token or virtual key",
+                );
+            }
+        }
         let id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let mut request = parsed;
         let hold = match shop.reserve(raw,&id,&mut request).await {

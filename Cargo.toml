@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Web framework
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 hyper = { version = "1.5", features = ["full"] }
@@ -67,6 +67,9 @@ serde_json = "1.0"
 
 # Date/Time
 chrono = { version = "0.4", features = ["serde"] }
+
+# WebSocket client (uses native-tls to avoid rustls dual-provider conflict)
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 
 # Random
 rand = "0.8"

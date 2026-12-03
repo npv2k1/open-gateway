@@ -186,6 +186,131 @@ curl --fail-with-body -NsS "$GATEWAY_URL/models/studio-flash:streamGenerateConte
 
 Run the mock-upstream integration test with `cargo test --test llm_router_integration gemini_ai_studio_chat_native_and_sse`.
 
+### Text embeddings
+
+Use the configured provider ID followed by `/gemini-embedding-2` with Chat Completions-compatible gateway authentication. With the AI Studio example above, the model ID is `studio/gemini-embedding-2`.
+
+```bash
+curl --fail-with-body -sS "$GATEWAY_URL/embeddings" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"studio/gemini-embedding-2","input":["First document","Second document"],"dimensions":768}'
+```
+
+Google retired `text-embedding-004`. When migrating an existing vector index, regenerate document and query embeddings with the same new model and dimensions. [Gemini embedding migration](https://aistudio.google.com/docs/embeddings#migration)
+
+### Gemini Decision 1
+
+Use `POST /decisions` under the gateway's configured LLM prefix. With the AI Studio provider example above, `studio/gemini-decision-1` selects the model directly. You can also add a configured model ID with a Gemini target of `gemini-decision-1`.
+
+```bash
+curl --fail-with-body -sS "$GATEWAY_URL/decisions" \
+  -H "x-goog-api-key: $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"studio/gemini-decision-1",
+    "input":"A customer received a cracked mug.",
+    "questions":{
+      "damaged":{"type":"noul","instructions":"Is the item damaged?"},
+      "queue":{"type":"choice","instructions":"Choose the support queue",
+               "criteria":{"replacement":"Damaged item","general":"Other requests"}}
+    }
+  }'
+```
+
+Responses retain Google's typed `answers` and `usage` fields. The gateway sends requests to Google's beta Decisions endpoint using the configured provider credential. [Gemini Decisions REST reference](https://aistudio.google.com/api-reference/decisions/create-decision)
+
+### Automatic chat model selection with Gemini
+
+In the admin dashboard, open **AI Gateway → Auto Routing**, select **Shadow** or **Active**, and use **Review changes** to apply the policy. Open **Playground** from that page to test the alias and see the routing outcome. **Recent auto requests** shows which model answered and the recorded classifier and request timings.
+
+Use **Difficulty** for Fast and Strong tiers. Choose a saved chat combo or direct targets for each tier. Use **Custom rules** to match requests against your own conditions and send each match to a saved combo. For example, a translation condition can select a multilingual combo. **Default** handles low-confidence matches, classifier errors and unavailable rule destinations. Shadow reports the classification while serving the default route. A selected combo uses its own routing strategy and fallback chain.
+
+You can also configure the same policy in TOML. Replace `gemini` with the name of your existing Gemini provider if it differs. The same Gemini API key is used for both the decision and the selected chat model.
+
+```toml
+[llm.auto_routing]
+decision_provider = "gemini"
+fast_threshold = 0.85
+timeout_ms = 750
+shadow = false
+
+[[llm.models]]
+id = "auto"
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-3.8-flash"
+priority = 1 # Strong
+supports_audio = true
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-3.5-flash-lite"
+priority = 2 # Fast
+supports_audio = true
+```
+
+Both generation IDs are configurable. Set `input_cost_per_million` and `output_cost_per_million` on the targets if your virtual key or upstream key uses a USD budget. [Gemini 3.8 Flash](https://aistudio.google.com/docs/models/gemini-3.8-flash) and [Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite) are the example pair.
+
+To use saved combos, set `fast_combo` and/or `strong_combo` to their model IDs under `[llm.auto_routing]`. For custom rules set `strategy = "custom_rules"`, use `strong_combo` or inline tier 1 as the default, and add `[[llm.auto_routing.rules]]` entries with `condition` and `combo`. A virtual key allowed to call `auto` can use the destinations selected by that policy.
+
+Start the updated gateway and select `auto` with OpenAI format in Playground, or call Chat Completions with a gateway master token or a virtual key whose model allowlist includes `auto`.
+
+```bash
+curl -i "$GATEWAY_URL/chat/completions" \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Translate to English: Cảm ơn bạn."}]}'
+```
+
+Set `GATEWAY_URL` to the gateway URL including its LLM prefix, for example `http://localhost:8080/v1`. Check `x-open-gateway-auto-routing` for the classifier outcome and `x-open-gateway-model` for the model that actually replied. The chat call supports streaming. Setting `shadow = true` serves the strong tier while reporting which tier the classifier would choose. The initial threshold is a pilot setting.
+
+The classifier receives text and roles from the conversation. Requests with media, tools, structured outputs, or over 12 KB of serialized classifier context go directly to Strong in Difficulty mode and Default in Custom rules mode. Uncertain decisions and classifier failures use the same route. Selected combos handle retryable generation errors through their configured fallback chains.
+
+Classifier usage is recorded as `auto/decision` with a request ID ending in `_decision`. Both calls count toward upstream key quotas. Virtual-key spend tracks the generation call. The `auto` pilot accepts gateway master and virtual keys.
+
+## Upstream key quotas
+
+In **Providers**, expand **Quotas** under a single key or an inline key. For shared credentials, open **API Key Pools** and expand **Quotas** on the key row. Blank limits are unlimited. **Reset** clears only the selected counter. Counters persist in SQLite across reloads and restarts.
+
+```toml
+[llm.providers.studio]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key = "$GEMINI_API_KEY"
+api_key_limits = { rpm = 15, rpd = 1000, tpm = 250000, max_tokens = 1000000, max_budget_usd = 10.0 }
+```
+
+For inline `api_keys` and shared pool `keys`, put the same fields in each entry's `limits` table. These limits apply to the LLM router's chat, embeddings, and Jev requests. The gateway skips exhausted keys before sending and tries other eligible keys or targets. It returns HTTP 429 when no key can accept the request due to quota.
+
+RPM and TPM use UTC minute windows. RPD resets at midnight UTC. Total tokens and budget accumulate until reset. Token and estimated cost counters settle when upstream usage arrives, so requests already in flight may take usage over a threshold. Budget-limited keys need configured model prices. Calls without provider usage still consume request counters.
+
+## Provider key diagnostics
+
+In **LLM Providers**, choose **Test keys** for a provider. Use **Test** on an individual key or **Test all keys** to check the active configuration in batches of up to four concurrent requests. Disabled keys can also be tested manually. Results show the outcome, HTTP status when available, and latency. Keys are masked in the results.
+
+Diagnostics call the provider's models endpoint to check access. Model inference can require additional permissions or quota. These probes do not update gateway usage, key quotas, or cooldowns.
+
+## Provider prompt caching
+
+The Usage & Logs dashboard shows cache-read and cache-write token counts across the selected window, grouped by model or provider, and per request. Reported input and total tokens include cached input once. The API preserves the original counters alongside `reported_prompt_tokens`, `reported_total_tokens`, and `prompt_cache`. The usage logs CSV appends those counts, upstream cost and savings estimates, and TTFT in milliseconds. Blank fields indicate data unavailable. An observed miss has zero cache-read tokens.
+
+The gateway reads Gemini `cachedContentTokenCount`, Anthropic cache reads and writes, OpenAI-compatible `prompt_tokens_details`, and DeepSeek's cache hit and miss fields. JSON responses and SSE streams are both measured. The cached breakdown is internal to usage logs and works across gateway ingress formats.
+
+Add optional upstream prices per million tokens for the exact resolved provider and model. This example uses illustrative prices. Use the rates for your model and API tier.
+
+```toml
+[llm.prompt_cache_pricing."studio/gemini-3.8-flash"]
+input_per_million = 1.0
+cache_read_per_million = 0.1
+output_per_million = 4.0
+```
+
+For providers that charge for writes, set `cache_write_per_million` to the full short or uniform write rate. Set `cache_write_long_per_million` when the long TTL has a distinct rate. The estimate is blank when required prices, output usage, or the long/short split are unavailable. Savings can be negative on a cache write. External storage charges and tools are billed separately. Existing usage prices, virtual key spending, and retail credits keep their existing accounting.
+
+For a benchmark, pin the provider and model, send the same long prefix with several different suffixes, and compare cache-read token share and median/p95 TTFT for misses and hits. Use a different prefix to start another cold group. Keep tool schemas and generation settings stable. Keep a stable `session_id` per tenant and conversation for OpenRouter Chat Completions. The same-format adapter passes the field through to [OpenRouter sticky routing](https://openrouter.ai/docs/guides/best-practices/prompt-caching#provider-sticky-routing). With Gemini native requests, a client-managed `cachedContent` reference is passed to Gemini for supported models.
+
 ## Configuration
 
 Open Gateway uses TOML configuration files. Here's an example:

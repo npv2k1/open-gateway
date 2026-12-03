@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Edit2,
   Eye,
+  GripVertical,
   ListTree,
   Mic,
   Play,
@@ -57,6 +60,10 @@ export function ModelsPage({
   });
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [dragCardTarget, setDragCardTarget] = useState<{ modelIdx: number; targetIdx: number } | null>(null);
+  const [overCardTarget, setOverCardTarget] = useState<{ modelIdx: number; targetIdx: number } | null>(null);
+  const [dragFormIdx, setDragFormIdx] = useState<number | null>(null);
+  const [overFormIdx, setOverFormIdx] = useState<number | null>(null);
 
   useEffect(() => {
     api
@@ -170,12 +177,42 @@ export function ModelsPage({
   };
 
   const openEdit = (idx: number) => {
-    const m = draft.llm.models[idx];
+    const m = JSON.parse(JSON.stringify(draft.llm.models[idx])) as LlmModelConfig;
+    m.targets = [...m.targets].sort((a, b) => a.priority - b.priority);
     setEditIdx(idx);
-    setForm(JSON.parse(JSON.stringify(m)));
+    setForm(m);
     setAliasesInput((m.aliases || []).join(', '));
     setFormErr(null);
+    setDragFormIdx(null);
+    setOverFormIdx(null);
     setDrawerOpen(true);
+  };
+
+  const reorderFormTargets = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    setForm((prev) => {
+      if (fromIdx >= prev.targets.length || toIdx >= prev.targets.length) return prev;
+      const next = [...prev.targets];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return {
+        ...prev,
+        targets: next.map((t, i) => ({ ...t, priority: i + 1 })),
+      };
+    });
+  };
+
+  const reorderCardTargets = (modelIdx: number, fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    onChangeDraft((d) => {
+      const m = d.llm.models[modelIdx];
+      if (!m) return;
+      const sorted = [...m.targets].sort((a, b) => a.priority - b.priority);
+      if (fromIdx >= sorted.length || toIdx >= sorted.length) return;
+      const [moved] = sorted.splice(fromIdx, 1);
+      sorted.splice(toIdx, 0, moved);
+      m.targets = sorted.map((t, i) => ({ ...t, priority: i + 1 }));
+    });
   };
 
   const addTarget = () => {
@@ -371,73 +408,122 @@ export function ModelsPage({
               </div>
 
               {/* Visual Multi-Tier Fallback Chain */}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {[...m.targets]
-                  .sort((a, b) => a.priority - b.priority)
-                  .map((t, ti) => {
-                    const h = healthMap.get(`${m.id}|${t.provider}|${t.model}`);
-                    const inCooldown = h && !h.healthy;
-                    const providerEnabled = draft.llm.providers[t.provider]?.enabled ?? false;
-                    return (
-                      <div key={ti} className="flex items-center gap-2">
-                        <div
-                          className={`px-3 py-2 rounded-lg border text-xs ${
-                            !t.enabled || !providerEnabled
-                              ? 'opacity-70 border-red-200 dark:border-red-900/70 bg-red-50/40 dark:bg-red-950/20'
-                              : inCooldown
-                                ? 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
-                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                              Tier {t.priority}
-                            </span>
-                            <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                              {t.provider}/{t.model}
-                            </span>
-                            {!providerEnabled ? (
-                              <Badge tone="red">provider disabled</Badge>
-                            ) : !t.enabled ? (
-                              <Badge tone="neutral">target disabled</Badge>
-                            ) : inCooldown ? (
-                              <button
-                                onClick={() => onResetCooldown(t.provider, t.model)}
-                                title="Click to reset cooldown"
-                                className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 hover:underline"
-                              >
-                                <AlertTriangle className="w-3 h-3" />
-                                {h.cooldown_remaining_secs}s
-                                <RefreshCw className="w-2.5 h-2.5" />
-                              </button>
-                            ) : (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2.5 flex-wrap">
-                            <span>w={t.weight}</span>
-                            <span>
-                              ${t.input_cost_per_million}/1M in · ${t.output_cost_per_million}/1M
-                              out
-                            </span>
-                            {(t.supports_vision ?? true) && (
-                              <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
-                                <Eye className="w-3 h-3" /> vision
+              <div className="space-y-1 pt-1">
+                {m.targets.length > 1 && (
+                  <div className="text-[11px] text-slate-400">
+                    Kéo thả (drag &amp; drop) để đổi thứ tự fallback priority:
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {[...m.targets]
+                    .sort((a, b) => a.priority - b.priority)
+                    .map((t, ti) => {
+                      const h = healthMap.get(`${m.id}|${t.provider}|${t.model}`);
+                      const inCooldown = h && !h.healthy;
+                      const providerEnabled = draft.llm.providers[t.provider]?.enabled ?? false;
+                      const isDragging =
+                        dragCardTarget?.modelIdx === idx && dragCardTarget?.targetIdx === ti;
+                      const isDropTarget =
+                        overCardTarget?.modelIdx === idx &&
+                        overCardTarget?.targetIdx === ti &&
+                        dragCardTarget?.targetIdx !== ti;
+                      return (
+                        <div key={`${t.provider}-${t.model}-${ti}`} className="flex items-center gap-2">
+                          <div
+                            draggable={m.targets.length > 1}
+                            onDragStart={(e) => {
+                              setDragCardTarget({ modelIdx: idx, targetIdx: ti });
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', String(ti));
+                            }}
+                            onDragOver={(e) => {
+                              if (dragCardTarget?.modelIdx === idx) {
+                                e.preventDefault();
+                                setOverCardTarget({ modelIdx: idx, targetIdx: ti });
+                              }
+                            }}
+                            onDragLeave={() => {
+                              if (overCardTarget?.modelIdx === idx && overCardTarget?.targetIdx === ti) {
+                                setOverCardTarget(null);
+                              }
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              if (dragCardTarget?.modelIdx === idx) {
+                                reorderCardTargets(idx, dragCardTarget.targetIdx, ti);
+                              }
+                              setDragCardTarget(null);
+                              setOverCardTarget(null);
+                            }}
+                            onDragEnd={() => {
+                              setDragCardTarget(null);
+                              setOverCardTarget(null);
+                            }}
+                            className={`px-3 py-2 rounded-lg border text-xs transition-all ${
+                              m.targets.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+                            } ${isDragging ? 'opacity-50' : ''} ${
+                              isDropTarget ? 'ring-2 ring-[#1155CB] border-[#1155CB]' : ''
+                            } ${
+                              !t.enabled || !providerEnabled
+                                ? 'opacity-70 border-red-200 dark:border-red-900/70 bg-red-50/40 dark:bg-red-950/20'
+                                : inCooldown
+                                  ? 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
+                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2">
+                              {m.targets.length > 1 && (
+                                <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                                Tier {t.priority}
                               </span>
-                            )}
-                            {t.supports_audio && (
-                              <span className="inline-flex items-center gap-0.5 text-cyan-600 dark:text-cyan-400">
-                                <Mic className="w-3 h-3" /> audio
+                              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                                {t.provider}/{t.model}
                               </span>
-                            )}
+                              {!providerEnabled ? (
+                                <Badge tone="red">provider disabled</Badge>
+                              ) : !t.enabled ? (
+                                <Badge tone="neutral">target disabled</Badge>
+                              ) : inCooldown ? (
+                                <button
+                                  onClick={() => onResetCooldown(t.provider, t.model)}
+                                  title="Click to reset cooldown"
+                                  className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 hover:underline"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  {h.cooldown_remaining_secs}s
+                                  <RefreshCw className="w-2.5 h-2.5" />
+                                </button>
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2.5 flex-wrap">
+                              <span>w={t.weight}</span>
+                              <span>
+                                ${t.input_cost_per_million}/1M in · ${t.output_cost_per_million}/1M
+                                out
+                              </span>
+                              {(t.supports_vision ?? true) && (
+                                <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
+                                  <Eye className="w-3 h-3" /> vision
+                                </span>
+                              )}
+                              {t.supports_audio && (
+                                <span className="inline-flex items-center gap-0.5 text-cyan-600 dark:text-cyan-400">
+                                  <Mic className="w-3 h-3" /> audio
+                                </span>
+                              )}
+                            </div>
                           </div>
+                          {ti < m.targets.length - 1 && (
+                            <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                          )}
                         </div>
-                        {ti < m.targets.length - 1 && (
-                          <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-                        )}
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                </div>
               </div>
             </div>
           ))
@@ -630,11 +716,67 @@ export function ModelsPage({
             return (
               <div
                 key={i}
-                className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5"
+                draggable={form.targets.length > 1}
+                onDragStart={(e) => {
+                  setDragFormIdx(i);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', String(i));
+                }}
+                onDragOver={(e) => {
+                  if (dragFormIdx !== null) {
+                    e.preventDefault();
+                    setOverFormIdx(i);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (overFormIdx === i) setOverFormIdx(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragFormIdx !== null) reorderFormTargets(dragFormIdx, i);
+                  setDragFormIdx(null);
+                  setOverFormIdx(null);
+                }}
+                onDragEnd={() => {
+                  setDragFormIdx(null);
+                  setOverFormIdx(null);
+                }}
+                className={`p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 transition-all ${
+                  dragFormIdx === i ? 'opacity-50' : ''
+                } ${
+                  overFormIdx === i && dragFormIdx !== i
+                    ? 'ring-2 ring-[#1155CB] border-[#1155CB]'
+                    : ''
+                }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-slate-500">Target #{i + 1}</span>
-                  <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 cursor-grab active:cursor-grabbing">
+                    <GripVertical className="w-3.5 h-3.5 text-slate-400" />
+                    Target #{i + 1} (Priority {t.priority})
+                  </span>
+                  <div className="flex items-center gap-2.5">
+                    {form.targets.length > 1 && (
+                      <div className="inline-flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={i === 0}
+                          onClick={() => reorderFormTargets(i, i - 1)}
+                          title="Move up"
+                          className="p-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30 hover:border-[#1155CB]"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={i === form.targets.length - 1}
+                          onClick={() => reorderFormTargets(i, i + 1)}
+                          title="Move down"
+                          className="p-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30 hover:border-[#1155CB]"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                     {t.provider && (
                       <button
                         type="button"

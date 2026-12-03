@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub struct ApiKeySelector {
     /// List of enabled API keys
     keys: Vec<ApiKeyConfig>,
+    indices: Vec<usize>,
     /// Selection strategy
     strategy: ApiKeyStrategy,
     /// Header name for the API key
@@ -31,10 +32,12 @@ impl ApiKeySelector {
     /// Create a new API key selector from a pool configuration
     pub fn new(pool: &ApiKeyPool) -> Self {
         let keys: Vec<ApiKeyConfig> = pool.keys.iter().filter(|k| k.enabled).cloned().collect();
+        let indices = pool.keys.iter().enumerate().filter_map(|(index, key)| key.enabled.then_some(index)).collect();
         let total_weight: u32 = keys.iter().map(|k| k.weight).sum();
 
         Self {
             keys,
+            indices,
             strategy: pool.strategy.clone(),
             header_name: pool.header_name.clone(),
             query_param_name: pool.query_param_name.clone(),
@@ -89,6 +92,20 @@ impl ApiKeySelector {
         self.keys.last().map(|k| k.key.as_str())
     }
 
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, &ApiKeyConfig)> {
+        self.indices.iter().copied().zip(&self.keys)
+    }
+
+    /// Use the pool strategy for the first attempt and visit every remaining key once.
+    pub(crate) fn ordered_entries(&self) -> Vec<(usize, &ApiKeyConfig)> {
+        let first = self.get_key();
+        let mut entries: Vec<_> = self.entries().collect();
+        if let Some(index) = entries.iter().position(|(_, key)| Some(key.key.as_str()) == first) {
+            entries.rotate_left(index);
+        }
+        entries
+    }
+
     /// Get the number of keys in the pool
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -126,16 +143,19 @@ mod tests {
             keys: vec![
                 ApiKeyConfig {
                     key: "key1".to_string(),
+                    limits: Default::default(),
                     weight: 1,
                     enabled: true,
                 },
                 ApiKeyConfig {
                     key: "key2".to_string(),
+                    limits: Default::default(),
                     weight: 2,
                     enabled: true,
                 },
                 ApiKeyConfig {
                     key: "key3".to_string(),
+                    limits: Default::default(),
                     weight: 1,
                     enabled: false, // disabled
                 },

@@ -5,6 +5,7 @@
 //! `/v1/images/generations`, `/v1/rerank`) while the gateway maps parameters,
 //! rotates keys, fails over between heterogeneous providers, and normalizes responses.
 
+pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
@@ -13,10 +14,13 @@ use crate::config::{
     TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
 };
 use crate::llm::jev::normalize_jev_response;
-use crate::llm::key_balancer::ResolvedProviderKey;
+use crate::llm::key_balancer::{QuotaKey, ResolvedProviderKey};
 use crate::llm::resolve_env_value;
 use crate::llm::selector::is_retryable_status;
-use crate::llm::translate::{gemini_embedding_to_openai, openai_embedding_to_gemini_payload};
+use crate::llm::translate::{
+    count_embedding_input_tokens, extract_openai_usage, gemini_embedding_to_openai,
+    openai_embedding_to_gemini_payload,
+};
 use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::llm::LlmRouter;
 use crate::metrics::GatewayMetrics;
@@ -41,6 +45,15 @@ use template::{
 };
 use tracing::{info, warn};
 
+/// Suggested target item inside a multi-provider preset combo
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskPresetTarget {
+    pub provider: &'static str,
+    pub adapter: TaskAdapter,
+    pub model: &'static str,
+    pub priority: u32,
+}
+
 /// Preset canonical schema metadata returned to Dashboard & clients
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskPreset {
@@ -49,6 +62,12 @@ pub struct TaskPreset {
     pub label: &'static str,
     pub description: &'static str,
     pub default_adapter: TaskAdapter,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_model: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_targets: Vec<TaskPresetTarget>,
     pub input_schema: Value,
     pub output_schema: Value,
     pub sample_input: Value,
@@ -63,6 +82,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Text -> Audio (TTS)",
             description: "Convert text to speech audio using OpenAI TTS, ElevenLabs, Gemini Audio, or custom templates.",
             default_adapter: TaskAdapter::OpenaiTts,
+            suggested_provider: None,
+            suggested_model: Some("gpt-4o-mini-tts"),
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["text"],
@@ -95,6 +117,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Audio -> Text (STT)",
             description: "Transcribe audio bytes (base64 or multipart) across Whisper, Deepgram, Gemini, or custom templates.",
             default_adapter: TaskAdapter::OpenaiStt,
+            suggested_provider: None,
+            suggested_model: Some("whisper-1"),
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["audio_base64"],
@@ -120,11 +145,155 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             }),
         },
         TaskPreset {
+            task_type: TaskType::AudioToText,
+            suggested_id: "groq-stt",
+            label: "Groq Speech -> Text (Whisper)",
+            description: "Dedicated Groq Whisper STT pipeline using provider 'groq-stt' (Free Tier: 20 RPM, 2,000 RPD, 7,200 audio sec/hr, 28,800 audio sec/day).",
+            default_adapter: TaskAdapter::GroqStt,
+            suggested_provider: Some("groq-stt"),
+            suggested_model: Some("whisper-large-v3-turbo"),
+            suggested_targets: vec![],
+            input_schema: json!({
+                "type": "object",
+                "required": ["audio_base64"],
+                "properties": {
+                    "audio_base64": { "type": "string" },
+                    "format": { "type": "string", "default": "wav" },
+                    "language": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "response_format": { "type": "string", "default": "verbose_json" }
+                }
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "language": { "type": "string" },
+                    "duration_seconds": { "type": "number" }
+                }
+            }),
+            sample_input: json!({
+                "audio_base64": "",
+                "format": "wav",
+                "language": "vi",
+                "response_format": "verbose_json"
+            }),
+        },
+        TaskPreset {
+            task_type: TaskType::AudioToText,
+            suggested_id: "asr-fallback",
+            label: "ASR Fallback Combo (Groq -> Gemini)",
+            description: "Priority ASR combo: Groq Whisper Free Tier first, automatic failover to Gemini audio transcription.",
+            default_adapter: TaskAdapter::GroqStt,
+            suggested_provider: Some("groq-stt"),
+            suggested_model: Some("whisper-large-v3-turbo"),
+            suggested_targets: vec![
+                TaskPresetTarget {
+                    provider: "groq-stt",
+                    adapter: TaskAdapter::GroqStt,
+                    model: "whisper-large-v3-turbo",
+                    priority: 1,
+                },
+                TaskPresetTarget {
+                    provider: "gemini",
+                    adapter: TaskAdapter::GeminiStt,
+                    model: "gemini-2.5-flash",
+                    priority: 2,
+                },
+            ],
+            input_schema: json!({
+                "type": "object",
+                "required": ["audio_base64"],
+                "properties": {
+                    "audio_base64": { "type": "string" },
+                    "format": { "type": "string", "default": "wav" },
+                    "language": { "type": "string" },
+                    "prompt": { "type": "string" }
+                }
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "language": { "type": "string" },
+                    "duration_seconds": { "type": "number" }
+                }
+            }),
+            sample_input: json!({
+                "audio_base64": "",
+                "format": "wav",
+                "language": "vi"
+            }),
+        },
+        TaskPreset {
+            task_type: TaskType::AudioToText,
+            suggested_id: "gcloud-stt",
+            label: "Google Cloud Speech-to-Text",
+            description: "Google Cloud Speech-to-Text (v1 API key or v2 Chirp 2/3 with OAuth2 Bearer + project_id).",
+            default_adapter: TaskAdapter::GcloudStt,
+            suggested_provider: Some("gcloud-stt"),
+            suggested_model: Some("latest_long"),
+            suggested_targets: vec![],
+            input_schema: json!({
+                "type": "object",
+                "required": ["audio_base64"],
+                "properties": {
+                    "audio_base64": { "type": "string" },
+                    "format": { "type": "string", "default": "wav" },
+                    "language": { "type": "string", "default": "vi-VN" },
+                    "prompt": { "type": "string" }
+                }
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "language": { "type": "string" },
+                    "duration_seconds": { "type": "number" }
+                }
+            }),
+            sample_input: json!({
+                "audio_base64": "",
+                "format": "wav",
+                "language": "vi-VN"
+            }),
+        },
+        TaskPreset {
+            task_type: TaskType::AudioToText,
+            suggested_id: "gemini-live-stt",
+            label: "Gemini Live Realtime ASR (WebSocket)",
+            description: "True realtime bidirectional WebSocket STT via Gemini Live API (WS /v1/tasks/gemini-live-stt/stream).",
+            default_adapter: TaskAdapter::GeminiLiveStt,
+            suggested_provider: Some("gemini"),
+            suggested_model: Some("gemini-2.5-flash-native-audio-preview-12-2025"),
+            suggested_targets: vec![],
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "audio_base64": { "type": "string" },
+                    "format": { "type": "string", "default": "wav" },
+                    "language": { "type": "string" }
+                }
+            }),
+            output_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                }
+            }),
+            sample_input: json!({
+                "language": "vi"
+            }),
+        },
+        TaskPreset {
             task_type: TaskType::TextToImage,
             suggested_id: "text-to-image",
             label: "Text -> Image",
             description: "Generate images from a canonical prompt across OpenAI Images, Gemini Imagen, or custom providers.",
             default_adapter: TaskAdapter::OpenaiImage,
+            suggested_provider: None,
+            suggested_model: None,
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["prompt"],
@@ -152,6 +321,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Text -> Embedding",
             description: "Normalize single or batch embeddings across OpenAI, Gemini, Jina, Voyage, or Ollama.",
             default_adapter: TaskAdapter::OpenaiEmbedding,
+            suggested_provider: None,
+            suggested_model: None,
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["input"],
@@ -177,6 +349,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Document Rerank",
             description: "Score and rank candidate documents against a query across Cohere and Jina Rerank.",
             default_adapter: TaskAdapter::JinaRerank,
+            suggested_provider: None,
+            suggested_model: None,
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["query", "documents"],
@@ -207,6 +382,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Structured Decision (Jev)",
             description: "Calibrated System One classification & scoring via TypeSafe AI Jev.",
             default_adapter: TaskAdapter::JevSystemone,
+            suggested_provider: None,
+            suggested_model: None,
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "required": ["state", "questions"],
@@ -235,6 +413,9 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
             label: "Custom Mapped HTTP Task",
             description: "Declarative {{input.*}} / {{map:*}} request template and dot-path response mapping.",
             default_adapter: TaskAdapter::Template,
+            suggested_provider: None,
+            suggested_model: None,
+            suggested_targets: vec![],
             input_schema: json!({
                 "type": "object",
                 "properties": { "text": { "type": "string" } }
@@ -280,20 +461,70 @@ pub struct TaskTargetHealthSnapshot {
     pub last_error: Option<String>,
 }
 
-type ResolvedTargetConn = (
+pub(crate) type ResolvedTargetConn = (
     String,
     HashMap<String, String>,
     Vec<ResolvedProviderKey>,
     Option<u64>,
 );
 
-enum AdapterResult {
+pub(crate) enum AdapterResult {
     Json(Value),
     Binary {
         bytes: Vec<u8>,
         content_type: String,
         format: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdapterFailureKind {
+    /// Client input validation error before any upstream call (do not retry/fallback)
+    ClientInvalid,
+    /// Key/provider transient or account/org/quota error — cool down key, try next key, then fallback to next target
+    RetryKeyAndTarget,
+    /// Target-specific upstream HTTP error (e.g. 404 model retired, 400/413/415/422 incompatible payload/model) — skip remaining keys on this target and immediately fall back to next target
+    FallbackNextTarget,
+}
+
+fn classify_upstream_http_error(status: u16, err_body: &str) -> AdapterFailureKind {
+    if is_retryable_status(status) {
+        return AdapterFailureKind::RetryKeyAndTarget;
+    }
+    if status == 400 {
+        let lower = err_body.to_ascii_lowercase();
+        const KEY_OR_ACCOUNT_MARKERS: [&str; 16] = [
+            "organization_restricted",
+            "organization",
+            "api_key",
+            "api key",
+            "invalid_api_key",
+            "quota",
+            "rate_limit",
+            "rate limit",
+            "billing",
+            "credit",
+            "balance",
+            "permission",
+            "restricted",
+            "suspended",
+            "deactivated",
+            "expired",
+        ];
+        if KEY_OR_ACCOUNT_MARKERS.iter().any(|m| lower.contains(m)) || lower.contains("unauthorized") {
+            return AdapterFailureKind::RetryKeyAndTarget;
+        }
+    }
+    AdapterFailureKind::FallbackNextTarget
+}
+
+pub(crate) struct TaskExecutionSuccess {
+    pub adapter_res: AdapterResult,
+    pub request_id: String,
+    pub provider_label: String,
+    pub model: String,
+    pub key_label: Option<String>,
+    pub fallbacks: u32,
 }
 
 /// Core Unified Task Gateway service
@@ -387,7 +618,7 @@ impl TaskGateway {
         }
     }
 
-    fn record_target_success(&self, task_id: &str, idx: usize, status: u16) {
+    pub(crate) fn record_target_success(&self, task_id: &str, idx: usize, status: u16) {
         if let Ok(mut guard) = self.target_states.write() {
             let entry = guard.entry((task_id.to_string(), idx)).or_default();
             entry.consecutive_failures = 0;
@@ -398,7 +629,7 @@ impl TaskGateway {
         }
     }
 
-    fn record_target_failure(
+    pub(crate) fn record_target_failure(
         &self,
         task_id: &str,
         idx: usize,
@@ -419,7 +650,7 @@ impl TaskGateway {
         }
     }
 
-    fn order_targets<'a>(
+    pub(crate) fn order_targets<'a>(
         &self,
         pipeline: &'a TaskPipelineConfig,
     ) -> Vec<(usize, &'a TaskTargetConfig)> {
@@ -485,7 +716,7 @@ impl TaskGateway {
         healthy
     }
 
-    fn resolve_target_base_and_keys(
+    pub(crate) fn resolve_target_base_and_keys(
         &self,
         task_id: &str,
         target_idx: usize,
@@ -595,7 +826,9 @@ impl TaskGateway {
                 return items
                     .into_iter()
                     .map(|(i, k, sec)| ResolvedProviderKey {
+                        quota: QuotaKey::configured(slot, &sec, k.limits),
                         key_index: Some(i),
+                        pool: None,
                         label: k
                             .label
                             .as_deref()
@@ -613,23 +846,23 @@ impl TaskGateway {
 
         if let Some(pool_name) = pool_ref {
             if let Some(sel) = self.api_key_selectors.get(pool_name) {
-                let attempts = sel.len().max(1);
-                let mut seen = Vec::with_capacity(attempts);
-                for _ in 0..attempts {
-                    if let Some(raw) = sel.get_key() {
-                        if let Some(sec) = resolve_env_value(raw) {
-                            if !seen
-                                .iter()
-                                .any(|s: &ResolvedProviderKey| s.secret.as_deref() == Some(sec.as_str()))
-                            {
-                                seen.push(ResolvedProviderKey {
-                                    key_index: None,
-                                    label: format!("pool:{}", pool_name),
-                                    secret: Some(sec),
-                                    header_name: Some(sel.header_name.clone()),
-                                    query_param_name: sel.query_param_name.clone(),
-                                });
-                            }
+                let scope = format!("pool:{}", pool_name);
+                let mut seen = Vec::new();
+                for (index, entry) in sel.ordered_entries() {
+                    if let Some(sec) = resolve_env_value(&entry.key) {
+                        if !seen
+                            .iter()
+                            .any(|s: &ResolvedProviderKey| s.secret.as_deref() == Some(sec.as_str()))
+                        {
+                            seen.push(ResolvedProviderKey {
+                                quota: QuotaKey::configured(&scope, &sec, entry.limits),
+                                key_index: Some(index),
+                                pool: Some(pool_name.to_string()),
+                                label: format!("pool:{}/{}", pool_name, index + 1),
+                                secret: Some(sec),
+                                header_name: Some(sel.header_name.clone()),
+                                query_param_name: sel.query_param_name.clone(),
+                            });
                         }
                     }
                 }
@@ -641,7 +874,9 @@ impl TaskGateway {
 
         let sec = single_key.and_then(resolve_env_value);
         vec![ResolvedProviderKey {
+            quota: None,
             key_index: None,
+            pool: None,
             label: if sec.is_some() {
                 "default".into()
             } else {
@@ -662,9 +897,6 @@ impl TaskGateway {
         input: Value,
         want_raw_binary: bool,
     ) -> Response {
-        let started_at = Instant::now();
-        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-
         let client = match state
             .llm
             .authenticate(headers, &state.master_access_token)
@@ -688,6 +920,73 @@ impl TaskGateway {
             );
         };
 
+        match self
+            .execute_task_structured(task_id, &client, state, input)
+            .await
+        {
+            Ok(ok) => {
+                let target_stub = TaskTargetConfig {
+                    provider: Some(ok.provider_label.clone()),
+                    url: None,
+                    api_key: None,
+                    api_keys: vec![],
+                    key_strategy: ApiKeyStrategy::RoundRobin,
+                    api_key_pool: None,
+                    auth_header: None,
+                    auth_prefix: None,
+                    adapter: TaskAdapter::Template,
+                    model: ok.model,
+                    priority: 1,
+                    weight: 1,
+                    method: None,
+                    endpoint_path: None,
+                    headers: HashMap::new(),
+                    static_params: HashMap::new(),
+                    param_value_map: HashMap::new(),
+                    request_template: None,
+                    response_map: HashMap::new(),
+                    output_mode: TaskOutputMode::Auto,
+                    timeout_seconds: None,
+                    enabled: true,
+                };
+                self.build_task_response(
+                    pipeline,
+                    &target_stub,
+                    ok.adapter_res,
+                    want_raw_binary,
+                    &ok.request_id,
+                    &ok.provider_label,
+                    ok.fallbacks,
+                    ok.key_label.as_deref(),
+                )
+            }
+            Err((status, err_type, msg)) => openai_error_response(status, err_type, &msg),
+        }
+    }
+
+    pub(crate) async fn execute_task_structured(
+        &self,
+        task_id: &str,
+        client: &AuthenticatedClient,
+        state: &AppState,
+        input: Value,
+    ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
+        let started_at = Instant::now();
+        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+
+        let Some(pipeline) = self
+            .config
+            .pipelines
+            .iter()
+            .find(|p| p.enabled && p.id == task_id)
+        else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                format!("Unknown or disabled task pipeline '{}'", task_id),
+            ));
+        };
+
         if let Some(vk) = client.virtual_key() {
             if !vk.allowed_models.is_empty()
                 && !vk
@@ -695,21 +994,21 @@ impl TaskGateway {
                     .iter()
                     .any(|m| m == "*" || m == task_id)
             {
-                return openai_error_response(
+                return Err((
                     StatusCode::FORBIDDEN,
                     "permission_error",
-                    &format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id),
-                );
+                    format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id),
+                ));
             }
         }
 
         let ordered = self.order_targets(pipeline);
         if ordered.is_empty() {
-            return openai_error_response(
+            return Err((
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                &format!("Task '{}' has no enabled targets with enabled providers", task_id),
-            );
+                format!("Task '{}' has no enabled targets with enabled providers", task_id),
+            ));
         }
 
         let cooldown_secs = pipeline
@@ -742,9 +1041,31 @@ impl TaskGateway {
                     .max(1),
             );
 
-            let mut target_had_retryable = false;
+            let mut target_had_failure = false;
 
             for key in &keys {
+                let quota_ticket = if let Some(quota) = &key.quota {
+                    match self.storage.admit_upstream_key(
+                        &quota.id,
+                        quota.limits,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        Ok(Some(ticket)) => Some(ticket),
+                        Ok(None) => {
+                            last_status = StatusCode::TOO_MANY_REQUESTS;
+                            last_error = "Upstream API key quota exhausted".into();
+                            continue;
+                        }
+                        Err(_) => {
+                            last_status = StatusCode::TOO_MANY_REQUESTS;
+                            last_error = "Upstream API key quota could not be checked".into();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 match self
                     .invoke_adapter(
                         target,
@@ -762,78 +1083,121 @@ impl TaskGateway {
                             state
                                 .llm
                                 .key_balancer()
-                                .record_success(prov, key.key_index);
+                                .record_key_success(prov, key);
+                        }
+
+                        let (prompt_tokens, completion_tokens, total_tokens, audio_seconds) =
+                            match &adapter_res {
+                                AdapterResult::Json(val) => {
+                                    let u = extract_openai_usage(val);
+                                    let dur = val
+                                        .get("duration_seconds")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(0.0);
+                                    (u.prompt_tokens, u.completion_tokens, u.total_tokens, dur)
+                                }
+                                AdapterResult::Binary { .. } => (0, 0, 0, 0.0),
+                            };
+                        if let Some(ticket) = quota_ticket {
+                            let _ = self.storage.settle_upstream_key_with_audio(
+                                ticket,
+                                total_tokens,
+                                audio_seconds,
+                                None,
+                            );
                         }
 
                         self.record_usage(
-                            &client,
+                            client,
                             &request_id,
                             pipeline,
                             &provider_label,
                             &target.model,
+                            Some(key.label.clone()),
                             attempt_idx as u32,
                             status_code,
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
                             started_at.elapsed().as_secs_f64() * 1000.0,
                             None,
                         );
 
-                        return self.build_task_response(
-                            pipeline,
-                            target,
+                        return Ok(TaskExecutionSuccess {
                             adapter_res,
-                            want_raw_binary,
-                            &request_id,
-                            &provider_label,
-                            attempt_idx as u32,
-                            key.key_index.map(|_| key.label.as_str()),
-                        );
+                            request_id,
+                            provider_label,
+                            model: target.model.clone(),
+                            key_label: key.key_index.map(|_| key.label.clone()),
+                            fallbacks: attempt_idx as u32,
+                        });
                     }
-                    Err((status_opt, err_msg, retryable)) => {
+                    Err((status_opt, err_msg, failure_kind)) => {
                         last_error = err_msg.clone();
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
 
-                        if retryable {
-                            warn!(
-                                "Task '{}' target[{}] ({}:{}) key={} failed: {}",
-                                task_id,
-                                target_idx,
-                                provider_label,
-                                target.model,
-                                key.label,
-                                err_msg
-                            );
-                            if let Some(ref prov) = target.provider {
-                                state.llm.key_balancer().record_failure(
-                                    prov,
-                                    key.key_index,
-                                    status_opt,
-                                    err_msg.clone(),
-                                    cooldown_secs,
+                        match failure_kind {
+                            AdapterFailureKind::RetryKeyAndTarget => {
+                                warn!(
+                                    "Task '{}' target[{}] ({}:{}) key={} failed: {}",
+                                    task_id,
+                                    target_idx,
+                                    provider_label,
+                                    target.model,
+                                    key.label,
+                                    err_msg
                                 );
+                                if let Some(ref prov) = target.provider {
+                                    state.llm.key_balancer().record_key_failure(
+                                        prov,
+                                        key,
+                                        status_opt,
+                                        err_msg.clone(),
+                                        cooldown_secs,
+                                    );
+                                }
+                                target_had_failure = true;
+                                continue;
                             }
-                            target_had_retryable = true;
-                            continue;
+                            AdapterFailureKind::FallbackNextTarget => {
+                                warn!(
+                                    "Task '{}' target[{}] ({}:{}) failed ({}), falling back to next target: {}",
+                                    task_id,
+                                    target_idx,
+                                    provider_label,
+                                    target.model,
+                                    last_status.as_u16(),
+                                    err_msg
+                                );
+                                target_had_failure = true;
+                                break;
+                            }
+                            AdapterFailureKind::ClientInvalid => {
+                                self.record_usage(
+                                    client,
+                                    &request_id,
+                                    pipeline,
+                                    &provider_label,
+                                    &target.model,
+                                    Some(key.label.clone()),
+                                    attempt_idx as u32,
+                                    last_status.as_u16(),
+                                    0,
+                                    0,
+                                    0,
+                                    started_at.elapsed().as_secs_f64() * 1000.0,
+                                    Some(last_error.clone()),
+                                );
+                                return Err((last_status, "invalid_request_error", last_error));
+                            }
                         }
-
-                        self.record_usage(
-                            &client,
-                            &request_id,
-                            pipeline,
-                            &provider_label,
-                            &target.model,
-                            attempt_idx as u32,
-                            last_status.as_u16(),
-                            started_at.elapsed().as_secs_f64() * 1000.0,
-                            Some(last_error.clone()),
-                        );
-                        return openai_error_response(last_status, "upstream_error", &last_error);
                     }
                 }
             }
 
-            if target_had_retryable {
+            if target_had_failure {
                 self.record_target_failure(
                     task_id,
                     target_idx,
@@ -845,17 +1209,21 @@ impl TaskGateway {
         }
 
         self.record_usage(
-            &client,
+            client,
             &request_id,
             pipeline,
             "none",
             "",
+            None,
             max_attempts.saturating_sub(1) as u32,
             last_status.as_u16(),
+            0,
+            0,
+            0,
             started_at.elapsed().as_secs_f64() * 1000.0,
             Some(last_error.clone()),
         );
-        openai_error_response(last_status, "upstream_error", &last_error)
+        Err((last_status, "upstream_error", last_error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -943,15 +1311,19 @@ impl TaskGateway {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_usage(
+    pub(crate) fn record_usage(
         &self,
         client: &AuthenticatedClient,
         request_id: &str,
         pipeline: &TaskPipelineConfig,
         provider: &str,
         model: &str,
+        upstream_key_label: Option<String>,
         fallback_count: u32,
         status_code: u16,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
         latency_ms: f64,
         error_message: Option<String>,
     ) {
@@ -962,8 +1334,14 @@ impl TaskGateway {
                 .unwrap_or_else(|_| "\"custom\"".into())
                 .trim_matches('"')
         );
-        self.metrics
-            .record_llm_usage(&model_label, provider, status_code, 0, 0, fallback_count > 0);
+        self.metrics.record_llm_usage(
+            &model_label,
+            provider,
+            status_code,
+            prompt_tokens,
+            completion_tokens,
+            fallback_count > 0,
+        );
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),
             virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
@@ -972,13 +1350,15 @@ impl TaskGateway {
             requested_model: model_label,
             resolved_provider: provider.to_string(),
             resolved_model: model.to_string(),
+            upstream_key_label,
             fallback_count,
             stream: false,
             status_code,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
             cost_usd: 0.0,
+            prompt_cache: None,
             latency_ms,
             ttft_ms: None,
             error_message,
@@ -993,7 +1373,7 @@ impl TaskGateway {
         key: &ResolvedProviderKey,
         input: &Value,
         timeout: Duration,
-    ) -> Result<(u16, AdapterResult), (Option<u16>, String, bool)> {
+    ) -> Result<(u16, AdapterResult), (Option<u16>, String, AdapterFailureKind)> {
         let base = base_url.trim_end_matches('/');
 
         let default_auth = |req: reqwest::RequestBuilder,
@@ -1048,7 +1428,7 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for TTS task".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'text' for TTS task".into(), AdapterFailureKind::ClientInvalid))?;
                 let voice =
                     resolve_mapped_param("voice", input, target, Some("alloy")).unwrap();
                 let format =
@@ -1077,7 +1457,7 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for ElevenLabs TTS".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'text' for ElevenLabs TTS".into(), AdapterFailureKind::ClientInvalid))?;
                 let voice_id =
                     resolve_mapped_param("voice", input, target, Some("21m00Tcm4TlvDq8ikWAM"))
                         .unwrap();
@@ -1106,7 +1486,7 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for Gemini TTS".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'text' for Gemini TTS".into(), AdapterFailureKind::ClientInvalid))?;
                 let voice =
                     resolve_mapped_param("voice", input, target, Some("Kore")).unwrap();
                 let path = if base.contains("/v1beta") || base.contains("/v1") {
@@ -1147,7 +1527,7 @@ impl TaskGateway {
                         .unwrap_or("audio/wav");
                     let raw = base64::engine::general_purpose::STANDARD
                         .decode(b64)
-                        .map_err(|e| (Some(502), format!("Invalid base64 from Gemini TTS: {}", e), true))?;
+                        .map_err(|e| (Some(502), format!("Invalid base64 from Gemini TTS: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
                     let fmt = mime.split('/').nth(1).unwrap_or("wav").to_string();
                     Ok((
                         sc,
@@ -1162,21 +1542,38 @@ impl TaskGateway {
                 }
             }
 
-            TaskAdapter::OpenaiStt => {
+            TaskAdapter::OpenaiStt | TaskAdapter::GroqStt => {
+                let is_groq = matches!(target.adapter, TaskAdapter::GroqStt);
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for STT task".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for STT task".into(), AdapterFailureKind::ClientInvalid))?;
                 let raw_audio = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), false))?;
+                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), AdapterFailureKind::ClientInvalid))?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
-                let mut fields = vec![("model", target.model.clone())];
+                let model = if target.model.trim().is_empty() {
+                    if is_groq {
+                        "whisper-large-v3-turbo".to_string()
+                    } else {
+                        "whisper-1".to_string()
+                    }
+                } else {
+                    target.model.clone()
+                };
+                let mut fields = vec![("model", model)];
                 if let Some(lang) = resolve_mapped_param("language", input, target, None) {
                     fields.push(("language", lang));
                 }
                 if let Some(p) = input.get("prompt").and_then(Value::as_str) {
                     fields.push(("prompt", p.to_string()));
+                }
+                let default_resp_fmt = if is_groq { Some("verbose_json") } else { None };
+                if let Some(rf) = resolve_mapped_param("response_format", input, target, default_resp_fmt) {
+                    fields.push(("response_format", rf));
+                }
+                if let Some(temp) = resolve_mapped_param("temperature", input, target, None) {
+                    fields.push(("temperature", temp));
                 }
                 let boundary = format!("ogstt{}", uuid::Uuid::new_v4().simple());
                 let body = build_multipart_audio(
@@ -1186,7 +1583,12 @@ impl TaskGateway {
                     &format!("audio/{}", fmt),
                     &fields,
                 );
-                let url = append_query_key(format!("{}/audio/transcriptions", base));
+                let effective_base = if is_groq && base.is_empty() {
+                    "https://api.groq.com/openai/v1"
+                } else {
+                    base
+                };
+                let url = append_query_key(format!("{}/audio/transcriptions", effective_base));
                 let req = apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
                     .header(
                         "Content-Type",
@@ -1194,12 +1596,28 @@ impl TaskGateway {
                     )
                     .body(body);
                 let (sc, json_resp) = send_json_upstream(req).await?;
+                let duration = json_resp
+                    .get("duration")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .or_else(|| {
+                        json_resp
+                            .get("segments")
+                            .and_then(Value::as_array)
+                            .and_then(|segs| {
+                                segs.iter()
+                                    .filter_map(|s| s.get("end").and_then(Value::as_f64))
+                                    .reduce(f64::max)
+                            })
+                            .map(|d| json!(d))
+                    })
+                    .unwrap_or(Value::Null);
                 Ok((
                     sc,
                     AdapterResult::Json(json!({
                         "text": json_resp.get("text").and_then(Value::as_str).unwrap_or(""),
                         "language": json_resp.get("language").cloned().unwrap_or(Value::Null),
-                        "duration_seconds": json_resp.get("duration").cloned().unwrap_or(Value::Null),
+                        "duration_seconds": duration,
                     })),
                 ))
             }
@@ -1208,10 +1626,10 @@ impl TaskGateway {
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Deepgram STT".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Deepgram STT".into(), AdapterFailureKind::ClientInvalid))?;
                 let raw_audio = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), false))?;
+                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), AdapterFailureKind::ClientInvalid))?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
                 let mut url = format!("{}/listen?model={}", base, target.model);
                 if let Some(lang) = resolve_mapped_param("language", input, target, None) {
@@ -1245,19 +1663,41 @@ impl TaskGateway {
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Gemini STT".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Gemini STT".into(), AdapterFailureKind::ClientInvalid))?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
-                let path = if base.contains("/v1beta") || base.contains("/v1") {
-                    format!("{}/models/{}:generateContent", base, target.model)
+                let model = if target.model.trim().is_empty() {
+                    "gemini-2.5-flash"
                 } else {
-                    format!("{}/v1beta/models/{}:generateContent", base, target.model)
+                    target.model.trim()
+                };
+                let mut instruction = String::from(
+                    "Transcribe this audio accurately. Output only the transcript.",
+                );
+                if let Some(lang) = resolve_mapped_param("language", input, target, None)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    instruction.push_str(&format!(" Language: {}.", lang));
+                }
+                if let Some(ctx) = input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    instruction.push_str(&format!(" Context: {}", ctx));
+                }
+                let path = if base.contains("/v1beta") || base.contains("/v1") {
+                    format!("{}/models/{}:generateContent", base, model)
+                } else {
+                    format!("{}/v1beta/models/{}:generateContent", base, model)
                 };
                 let url = append_query_key(path);
                 let payload = json!({
                     "contents": [{
                         "role": "user",
                         "parts": [
-                            { "text": "Transcribe this audio accurately. Output only the transcript." },
+                            { "text": instruction },
                             { "inlineData": { "mimeType": format!("audio/{}", fmt), "data": b64 } }
                         ]
                     }]
@@ -1283,12 +1723,218 @@ impl TaskGateway {
                 ))
             }
 
+            TaskAdapter::GcloudStt => {
+                let b64 = input
+                    .get("audio_base64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'audio_base64' for Google Cloud STT".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
+                let fmt = resolve_mapped_param("format", input, target, Some("wav"))
+                    .unwrap()
+                    .to_ascii_lowercase();
+                let lang = normalize_gcloud_language(
+                    resolve_mapped_param("language", input, target, None).as_deref(),
+                );
+                let model = target.model.trim();
+                let project_id = resolve_mapped_param("project_id", input, target, None)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let api_version = resolve_mapped_param("api_version", input, target, None)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let is_v2 = api_version.as_deref() == Some("v2")
+                    || model.starts_with("chirp")
+                    || base.contains("/v2/")
+                    || project_id.is_some();
+
+                let effective_base = if base.is_empty() {
+                    "https://speech.googleapis.com"
+                } else {
+                    base
+                };
+
+                let (url, payload) = if is_v2 {
+                    let location = resolve_mapped_param("location", input, target, Some("global"))
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    let recognizer = resolve_mapped_param("recognizer", input, target, Some("_"))
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    let full_url = if effective_base.ends_with(":recognize") {
+                        effective_base.to_string()
+                    } else {
+                        let proj = project_id.ok_or_else(|| {
+                            (
+                                Some(400),
+                                "Google Cloud STT v2 requires 'project_id' in static_params or input"
+                                    .into(),
+                                AdapterFailureKind::ClientInvalid,
+                            )
+                        })?;
+                        let host_base = if location != "global"
+                            && effective_base == "https://speech.googleapis.com"
+                        {
+                            format!("https://{}-speech.googleapis.com", location)
+                        } else {
+                            effective_base.to_string()
+                        };
+                        format!(
+                            "{}/v2/projects/{}/locations/{}/recognizers/{}:recognize",
+                            host_base, proj, location, recognizer
+                        )
+                    };
+                    let v2_model = if model.is_empty() { "chirp_3" } else { model };
+                    let mut cfg = json!({
+                        "autoDecodingConfig": {},
+                        "languageCodes": [lang],
+                        "model": v2_model,
+                    });
+                    if target.static_params.get("enable_automatic_punctuation").and_then(Value::as_bool) != Some(false) {
+                        cfg["features"] = json!({ "enableAutomaticPunctuation": true });
+                    }
+                    (
+                        append_query_key(full_url),
+                        json!({
+                            "config": cfg,
+                            "content": b64,
+                        }),
+                    )
+                } else {
+                    let full_url = if effective_base.ends_with(":recognize") {
+                        effective_base.to_string()
+                    } else if effective_base.ends_with("/v1") {
+                        format!("{}/speech:recognize", effective_base)
+                    } else {
+                        format!("{}/v1/speech:recognize", effective_base)
+                    };
+                    let mut cfg = Map::new();
+                    cfg.insert("languageCode".into(), json!(lang));
+                    cfg.insert("enableAutomaticPunctuation".into(), json!(true));
+                    if !model.is_empty() {
+                        cfg.insert("model".into(), json!(model));
+                    }
+                    match fmt.as_str() {
+                        "mp3" => {
+                            cfg.insert("encoding".into(), json!("MP3"));
+                        }
+                        "ogg" | "opus" => {
+                            cfg.insert("encoding".into(), json!("OGG_OPUS"));
+                        }
+                        "webm" => {
+                            cfg.insert("encoding".into(), json!("WEBM_OPUS"));
+                        }
+                        // wav / flac carry headers that Cloud STT v1 reads automatically
+                        _ => {}
+                    }
+                    if let Some(sr) = input
+                        .get("sample_rate_hertz")
+                        .or_else(|| target.static_params.get("sample_rate_hertz"))
+                        .and_then(Value::as_u64)
+                    {
+                        cfg.insert("sampleRateHertz".into(), json!(sr));
+                    }
+                    if let Some(prompt) = input
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.insert(
+                            "speechContexts".into(),
+                            json!([{ "phrases": [prompt] }]),
+                        );
+                    }
+                    (
+                        append_query_key(full_url),
+                        json!({
+                            "config": Value::Object(cfg),
+                            "audio": { "content": b64 },
+                        }),
+                    )
+                };
+
+                let use_bearer = key.secret.as_deref().is_some_and(|s| {
+                    s.starts_with("ya29.")
+                        || (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer "))
+                });
+                let req = self.client.post(&url);
+                let req = if use_bearer {
+                    default_auth(req, "Authorization", "Bearer ")
+                } else {
+                    default_auth(req, "x-goog-api-key", "")
+                };
+                let (sc, json_resp) = send_json_upstream(apply_headers(req).json(&payload)).await?;
+
+                let transcript = json_resp
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|results| {
+                        results
+                            .iter()
+                            .filter_map(|r| {
+                                r.pointer("/alternatives/0/transcript")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let resp_lang = json_resp
+                    .pointer("/results/0/languageCode")
+                    .and_then(Value::as_str)
+                    .map(|s| json!(s))
+                    .unwrap_or_else(|| json!(lang));
+                let duration = parse_gcloud_duration_secs(json_resp.pointer("/metadata/totalBilledTime"))
+                    .or_else(|| {
+                        json_resp
+                            .get("results")
+                            .and_then(Value::as_array)
+                            .and_then(|results| {
+                                results
+                                    .iter()
+                                    .filter_map(|r| {
+                                        parse_gcloud_duration_secs(
+                                            r.get("resultEndTime")
+                                                .or_else(|| r.get("resultEndOffset")),
+                                        )
+                                    })
+                                    .reduce(f64::max)
+                            })
+                    })
+                    .map(|d| json!(d))
+                    .unwrap_or(Value::Null);
+
+                Ok((
+                    sc,
+                    AdapterResult::Json(json!({
+                        "text": transcript,
+                        "language": resp_lang,
+                        "duration_seconds": duration
+                    })),
+                ))
+            }
+
+            TaskAdapter::GeminiLiveStt | TaskAdapter::DeepgramLiveStt => Err((
+                Some(400),
+                "Adapter requires WebSocket streaming endpoint: GET /v1/tasks/<task_id>/stream"
+                    .into(),
+                AdapterFailureKind::ClientInvalid,
+            )),
+
             TaskAdapter::OpenaiImage => {
                 let prompt = input
                     .get("prompt")
                     .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'prompt' for image task".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'prompt' for image task".into(), AdapterFailureKind::ClientInvalid))?;
                 let size = resolve_mapped_param("size", input, target, Some("1024x1024")).unwrap();
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(1);
                 let url = append_query_key(format!("{}/images/generations", base));
@@ -1325,7 +1971,7 @@ impl TaskGateway {
                     .get("prompt")
                     .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'prompt' for Gemini image task".into(), false))?;
+                    .ok_or_else(|| (Some(400), "Missing 'prompt' for Gemini image task".into(), AdapterFailureKind::ClientInvalid))?;
                 let path = if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models/{}:predict", base, target.model)
                 } else {
@@ -1359,6 +2005,7 @@ impl TaskGateway {
             }
 
             TaskAdapter::OpenaiEmbedding => {
+                let estimated = count_embedding_input_tokens(input);
                 let mut payload = input.clone();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("model".to_string(), json!(target.model));
@@ -1382,19 +2029,33 @@ impl TaskGateway {
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
+                let mut u = extract_openai_usage(&json_resp);
+                if u.prompt_tokens == 0 && u.total_tokens == 0 && estimated > 0 {
+                    u.prompt_tokens = estimated;
+                    u.total_tokens = estimated;
+                }
+                let usage_val = if u.prompt_tokens > 0 || u.total_tokens > 0 {
+                    json!({
+                        "prompt_tokens": u.prompt_tokens,
+                        "total_tokens": u.total_tokens
+                    })
+                } else {
+                    json_resp.get("usage").cloned().unwrap_or(Value::Null)
+                };
                 Ok((
                     sc,
                     AdapterResult::Json(json!({
                         "embeddings": vectors,
                         "dimensions": dims,
-                        "usage": json_resp.get("usage").cloned().unwrap_or(Value::Null)
+                        "usage": usage_val
                     })),
                 ))
             }
 
             TaskAdapter::GeminiEmbedding => {
+                let estimated = count_embedding_input_tokens(input);
                 let (payload, is_batch) = openai_embedding_to_gemini_payload(input, &target.model)
-                    .map_err(|e| (Some(400), e.to_string(), false))?;
+                    .map_err(|e| (Some(400), e.to_string(), AdapterFailureKind::ClientInvalid))?;
                 let action = if is_batch {
                     "batchEmbedContents"
                 } else {
@@ -1411,7 +2072,7 @@ impl TaskGateway {
                         .json(&payload),
                 )
                 .await?;
-                let (oa_norm, _) = gemini_embedding_to_openai(&json_resp, &target.model, None);
+                let (oa_norm, usage) = gemini_embedding_to_openai(&json_resp, &target.model, None, estimated);
                 let vectors: Vec<Value> = oa_norm
                     .get("data")
                     .and_then(Value::as_array)
@@ -1429,7 +2090,11 @@ impl TaskGateway {
                     sc,
                     AdapterResult::Json(json!({
                         "embeddings": vectors,
-                        "dimensions": dims
+                        "dimensions": dims,
+                        "usage": {
+                            "prompt_tokens": usage.prompt_tokens,
+                            "total_tokens": usage.total_tokens
+                        }
                     })),
                 ))
             }
@@ -1513,14 +2178,14 @@ impl TaskGateway {
                 let resp = req
                     .send()
                     .await
-                    .map_err(|e| (None, e.to_string(), true))?;
+                    .map_err(|e| (None, e.to_string(), AdapterFailureKind::RetryKeyAndTarget))?;
                 let sc = resp.status().as_u16();
                 if !resp.status().is_success() {
                     let err_txt = resp.text().await.unwrap_or_default();
                     return Err((
                         Some(sc),
                         format!("HTTP {}: {}", sc, truncate_err(&err_txt)),
-                        is_retryable_status(sc),
+                        classify_upstream_http_error(sc, &err_txt),
                     ));
                 }
 
@@ -1542,7 +2207,7 @@ impl TaskGateway {
                     let bytes = resp
                         .bytes()
                         .await
-                        .map_err(|e| (Some(sc), e.to_string(), true))?
+                        .map_err(|e| (Some(sc), e.to_string(), AdapterFailureKind::RetryKeyAndTarget))?
                         .to_vec();
                     let fmt = ct
                         .split('/')
@@ -1563,7 +2228,7 @@ impl TaskGateway {
                 let parsed: Value = resp
                     .json()
                     .await
-                    .map_err(|e| (Some(sc), format!("Invalid JSON response: {}", e), true))?;
+                    .map_err(|e| (Some(sc), format!("Invalid JSON response: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
                 if target.response_map.is_empty() {
                     return Ok((sc, AdapterResult::Json(parsed)));
                 }
@@ -1581,24 +2246,24 @@ impl TaskGateway {
 
 async fn send_json_upstream(
     req: reqwest::RequestBuilder,
-) -> Result<(u16, Value), (Option<u16>, String, bool)> {
+) -> Result<(u16, Value), (Option<u16>, String, AdapterFailureKind)> {
     let resp = req
         .send()
         .await
-        .map_err(|e| (None, e.to_string(), true))?;
+        .map_err(|e| (None, e.to_string(), AdapterFailureKind::RetryKeyAndTarget))?;
     let sc = resp.status().as_u16();
     if !resp.status().is_success() {
         let err_txt = resp.text().await.unwrap_or_default();
         return Err((
             Some(sc),
             format!("HTTP {}: {}", sc, truncate_err(&err_txt)),
-            is_retryable_status(sc),
+            classify_upstream_http_error(sc, &err_txt),
         ));
     }
     let parsed: Value = resp
         .json()
         .await
-        .map_err(|e| (Some(sc), format!("Upstream returned invalid JSON: {}", e), true))?;
+        .map_err(|e| (Some(sc), format!("Upstream returned invalid JSON: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
     Ok((sc, parsed))
 }
 
@@ -1606,18 +2271,18 @@ async fn read_binary_response(
     req: reqwest::RequestBuilder,
     default_fmt: &str,
     default_ct: &str,
-) -> Result<(u16, AdapterResult), (Option<u16>, String, bool)> {
+) -> Result<(u16, AdapterResult), (Option<u16>, String, AdapterFailureKind)> {
     let resp = req
         .send()
         .await
-        .map_err(|e| (None, e.to_string(), true))?;
+        .map_err(|e| (None, e.to_string(), AdapterFailureKind::RetryKeyAndTarget))?;
     let sc = resp.status().as_u16();
     if !resp.status().is_success() {
         let err_txt = resp.text().await.unwrap_or_default();
         return Err((
             Some(sc),
             format!("HTTP {}: {}", sc, truncate_err(&err_txt)),
-            is_retryable_status(sc),
+            classify_upstream_http_error(sc, &err_txt),
         ));
     }
     let ct = resp
@@ -1629,7 +2294,7 @@ async fn read_binary_response(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| (Some(sc), format!("Failed reading binary upstream body: {}", e), true))?
+        .map_err(|e| (Some(sc), format!("Failed reading binary upstream body: {}", e), AdapterFailureKind::RetryKeyAndTarget))?
         .to_vec();
     Ok((
         sc,
@@ -1663,6 +2328,33 @@ fn weighted_order_targets(
     ordered
 }
 
+fn normalize_gcloud_language(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return "en-US".to_string();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    match lowered.as_str() {
+        "vi" | "vietnamese" => "vi-VN".to_string(),
+        "en" | "english" => "en-US".to_string(),
+        "ja" | "japanese" => "ja-JP".to_string(),
+        "ko" | "korean" => "ko-KR".to_string(),
+        "zh" | "chinese" => "zh-CN".to_string(),
+        "fr" | "french" => "fr-FR".to_string(),
+        "de" | "german" => "de-DE".to_string(),
+        "es" | "spanish" => "es-ES".to_string(),
+        "th" | "thai" => "th-TH".to_string(),
+        "id" | "indonesian" => "id-ID".to_string(),
+        _ if trimmed.contains('-') || trimmed.contains('_') => trimmed.replace('_', "-"),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn parse_gcloud_duration_secs(val: Option<&Value>) -> Option<f64> {
+    let raw = val?.as_str()?.trim();
+    raw.strip_suffix('s')?.parse::<f64>().ok()
+}
+
 fn truncate_err(s: &str) -> String {
     let t = s.trim();
     if t.len() <= 400 {
@@ -1684,12 +2376,20 @@ pub fn add_task_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<
     app.route(&base, get(list_tasks_handler))
         .route(&format!("{}/:task_id", base), post(run_task_handler))
         .route(
+            &format!("{}/:task_id/stream", base),
+            get(realtime::task_stream_handler),
+        )
+        .route(
             &format!("{}/audio/speech", llm_prefix),
             post(openai_speech_shorthand),
         )
         .route(
             &format!("{}/audio/transcriptions", llm_prefix),
             post(openai_transcription_shorthand),
+        )
+        .route(
+            &format!("{}/audio/stream", llm_prefix),
+            get(realtime::audio_stream_shorthand),
         )
         .route(
             &format!("{}/images/generations", llm_prefix),
@@ -1709,6 +2409,7 @@ pub fn is_task_path(config: &GatewayConfig, path: &str) -> bool {
         || path.starts_with(&format!("{}/", base))
         || path == format!("{}/audio/speech", llm_prefix)
         || path == format!("{}/audio/transcriptions", llm_prefix)
+        || path == format!("{}/audio/stream", llm_prefix)
         || path == format!("{}/images/generations", llm_prefix)
         || path == format!("{}/rerank", llm_prefix)
 }
@@ -1776,7 +2477,7 @@ async fn run_task_handler(
         .await
 }
 
-fn find_task_id_by_type_or_model<'a>(
+pub(crate) fn find_task_id_by_type_or_model<'a>(
     pipelines: &'a [TaskPipelineConfig],
     task_type: TaskType,
     hint: Option<&str>,

@@ -18,8 +18,12 @@ export type TaskAdapter =
   | 'elevenlabs_tts'
   | 'gemini_tts'
   | 'openai_stt'
+  | 'groq_stt'
   | 'deepgram_stt'
   | 'gemini_stt'
+  | 'gcloud_stt'
+  | 'gemini_live_stt'
+  | 'deepgram_live_stt'
   | 'openai_image'
   | 'gemini_image'
   | 'openai_embedding'
@@ -31,7 +35,26 @@ export type TaskAdapter =
 
 export type TaskOutputMode = 'auto' | 'json' | 'binary_base64' | 'binary_raw';
 
+export type UpstreamCounter =
+  | 'rpm'
+  | 'rpd'
+  | 'tpm'
+  | 'tpd'
+  | 'ash'
+  | 'asd'
+  | 'max_tokens'
+  | 'max_budget_usd';
+export type UpstreamKeyLimits = Partial<Record<UpstreamCounter, number>>;
+
+export interface UpstreamQuotaCounter {
+  counter: UpstreamCounter;
+  used: number;
+  limit: number;
+  exhausted: boolean;
+}
+
 export interface ProviderApiKeyConfig {
+  limits?: UpstreamKeyLimits;
   label: string | null;
   key: string;
   weight: number;
@@ -39,6 +62,7 @@ export interface ProviderApiKeyConfig {
 }
 
 export interface LlmProviderConfig {
+  api_key_limits?: UpstreamKeyLimits;
   format: ProviderFormat;
   base_url: string;
   api_key: string | null;
@@ -78,6 +102,17 @@ export interface LlmModelConfig {
   enabled: boolean;
 }
 
+export interface AutoRoutingConfig {
+  decision_provider: string;
+  strategy?: 'difficulty' | 'custom_rules';
+  rules?: { condition: string; combo: string }[];
+  fast_combo?: string | null;
+  strong_combo?: string | null;
+  fast_threshold: number;
+  timeout_ms: number;
+  shadow: boolean;
+}
+
 export interface LlmConfig {
   enabled: boolean;
   path_prefix: string;
@@ -89,6 +124,7 @@ export interface LlmConfig {
   default_audio_fallback_model?: string | null;
   providers: Record<string, LlmProviderConfig>;
   models: LlmModelConfig[];
+  auto_routing?: AutoRoutingConfig | null;
 }
 
 export interface McpServerConfig {
@@ -186,6 +222,7 @@ export interface RouteConfig {
 }
 
 export interface ApiKeyConfig {
+  limits?: UpstreamKeyLimits;
   key: string;
   weight: number;
   enabled: boolean;
@@ -258,6 +295,8 @@ export interface ModelUsageRow {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  cache_read_input_tokens: number | null;
+  cache_write_input_tokens: number | null;
   cost_usd: number;
   avg_latency_ms: number;
 }
@@ -267,16 +306,66 @@ export interface ProviderUsageRow {
   requests: number;
   errors: number;
   total_tokens: number;
+  cache_read_input_tokens: number | null;
+  cache_write_input_tokens: number | null;
   cost_usd: number;
   avg_latency_ms: number;
+}
+
+export interface AccountUsageRow {
+  account_id: string | null;
+  account_name: string;
+  requests: number;
+  errors: number;
+  error_rate: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  embedding_tokens: number;
+  total_tokens: number;
+  cache_read_input_tokens: number | null;
+  cache_write_input_tokens: number | null;
+  cost_usd: number;
+  avg_latency_ms: number;
+}
+
+export interface UpstreamKeyUsageRow {
+  provider: string;
+  key_label: string;
+  attempts: number;
+  attempt_errors: number;
+  rate_limit_errors: number;
+  auth_errors: number;
+  server_errors: number;
+  requests: number;
+  request_errors: number;
+  error_count: number;
+  error_rate: number;
+  error_rank: number | null;
+  is_most_failing: boolean;
+  prompt_tokens: number;
+  completion_tokens: number;
+  embedding_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_latency_ms: number;
+  last_error_status: number | null;
+  last_error_at: string | null;
 }
 
 export interface TimeSeriesBucket {
   bucket: string;
   requests: number;
   errors: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  embedding_tokens: number;
   tokens: number;
   cost_usd: number;
+}
+
+export interface UsageTimeSeries {
+  window_hours: number;
+  buckets: TimeSeriesBucket[];
 }
 
 export interface UsageSummary {
@@ -286,12 +375,19 @@ export interface UsageSummary {
   fallback_requests: number;
   prompt_tokens: number;
   completion_tokens: number;
+  embedding_tokens: number;
+  embedding_requests: number;
   total_tokens: number;
+  cache_read_input_tokens: number | null;
+  cache_write_input_tokens: number | null;
   total_cost_usd: number;
   avg_latency_ms: number;
   avg_ttft_ms: number | null;
   by_model: ModelUsageRow[];
   by_provider: ProviderUsageRow[];
+  by_account: AccountUsageRow[];
+  by_upstream_key: UpstreamKeyUsageRow[];
+  most_failing_key: UpstreamKeyUsageRow | null;
   timeseries: TimeSeriesBucket[];
 }
 
@@ -376,6 +472,27 @@ export interface ProviderTestResult {
   message: string;
 }
 
+export interface ProviderProbeKey {
+  key_index: number;
+  label: string;
+  key_hint: string;
+  enabled: boolean;
+}
+
+export type ProviderProbeOutcome =
+  | 'connected'
+  | 'rejected'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'timeout'
+  | 'network_error'
+  | 'missing_credential'
+  | 'request_error';
+
+export interface ProviderKeyProbeResult extends ProviderProbeKey, ProviderTestResult {
+  outcome: ProviderProbeOutcome;
+}
+
 export interface VirtualKeyRecord {
   id: string;
   name: string;
@@ -397,6 +514,15 @@ export interface CreatedVirtualKey {
   raw_key: string;
 }
 
+export interface PromptCacheUsage {
+  uncached_input_tokens: number;
+  cache_read_input_tokens: number;
+  cache_write_input_tokens: number;
+  cache_write_long_input_tokens: number | null;
+  upstream_cost_estimate_usd: number | null;
+  cache_savings_estimate_usd: number | null;
+}
+
 export interface UsageLogRow {
   id: number;
   request_id: string;
@@ -407,12 +533,16 @@ export interface UsageLogRow {
   requested_model: string;
   resolved_provider: string;
   resolved_model: string;
+  upstream_key_label: string | null;
   fallback_count: number;
   stream: boolean;
   status_code: number;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  reported_prompt_tokens: number;
+  reported_total_tokens: number;
+  prompt_cache: PromptCacheUsage | null;
   cost_usd: number;
   latency_ms: number;
   ttft_ms: number | null;
@@ -424,6 +554,7 @@ export interface ProviderAttempt {
   ordinal: number;
   provider: string;
   model: string;
+  key_label: string | null;
   outcome: string;
   status_code: number | null;
   latency_ms: number;
@@ -464,6 +595,7 @@ export interface CatalogProvider {
   api_key_hint: string;
   env_var: string | null;
   docs_url: string;
+  default_key_limits?: UpstreamKeyLimits;
   default_headers: CatalogHeader[];
   models: CatalogModel[];
 }
@@ -476,6 +608,9 @@ export interface DiscoverModelsResult {
 }
 
 export interface ProviderKeyHealthSnapshot {
+  pool?: string | null;
+  quota_id?: string | null;
+  quota_counters?: UpstreamQuotaCounter[];
   provider: string;
   key_index: number;
   label: string;
@@ -487,6 +622,10 @@ export interface ProviderKeyHealthSnapshot {
   consecutive_failures: number;
   total_requests: number;
   total_failures: number;
+  attempts_24h?: number;
+  failures_24h?: number;
+  error_rate?: number;
+  is_most_failing?: boolean;
   last_status: number | null;
   last_error: string | null;
 }
@@ -568,12 +707,22 @@ export interface McpToolCallResult {
   error: string | null;
 }
 
+export interface TaskPresetTarget {
+  provider: string;
+  adapter: TaskAdapter;
+  model: string;
+  priority: number;
+}
+
 export interface TaskPreset {
   task_type: TaskType;
   suggested_id: string;
   label: string;
   description: string;
   default_adapter: TaskAdapter;
+  suggested_provider?: string | null;
+  suggested_model?: string | null;
+  suggested_targets?: TaskPresetTarget[];
   input_schema: unknown;
   output_schema: unknown;
   sample_input: unknown;

@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Edit2,
+  GripVertical,
   Play,
   Plus,
   RefreshCw,
@@ -30,8 +33,12 @@ const TASK_ADAPTERS: { value: TaskAdapter; label: string }[] = [
   { value: 'elevenlabs_tts', label: 'elevenlabs_tts (ElevenLabs TTS)' },
   { value: 'gemini_tts', label: 'gemini_tts (Gemini Audio Output)' },
   { value: 'openai_stt', label: 'openai_stt (Whisper /audio/transcriptions)' },
+  { value: 'groq_stt', label: 'groq_stt (Groq Whisper /audio/transcriptions)' },
   { value: 'deepgram_stt', label: 'deepgram_stt (Deepgram /v1/listen)' },
   { value: 'gemini_stt', label: 'gemini_stt (Gemini Audio Transcribe)' },
+  { value: 'gcloud_stt', label: 'gcloud_stt (Google Cloud Speech-to-Text v1/v2)' },
+  { value: 'gemini_live_stt', label: 'gemini_live_stt (Gemini Live Realtime WS)' },
+  { value: 'deepgram_live_stt', label: 'deepgram_live_stt (Deepgram Live Realtime WS)' },
   { value: 'openai_image', label: 'openai_image (/v1/images/generations)' },
   { value: 'gemini_image', label: 'gemini_image (Gemini Imagen :predict)' },
   { value: 'openai_embedding', label: 'openai_embedding (/v1/embeddings)' },
@@ -111,6 +118,16 @@ export function TasksPage({
   const [inputSchemaText, setInputSchemaText] = useState('');
   const [editableTargets, setEditableTargets] = useState<EditableTarget[]>([]);
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [dragPipelineTarget, setDragPipelineTarget] = useState<{
+    pipelineIdx: number;
+    targetIdx: number;
+  } | null>(null);
+  const [overPipelineTarget, setOverPipelineTarget] = useState<{
+    pipelineIdx: number;
+    targetIdx: number;
+  } | null>(null);
+  const [dragFormIdx, setDragFormIdx] = useState<number | null>(null);
+  const [overFormIdx, setOverFormIdx] = useState<number | null>(null);
 
   // Task tester drawer
   const [testPipeline, setTestPipeline] = useState<TaskPipelineConfig | null>(null);
@@ -157,6 +174,49 @@ export function TasksPage({
     responseMapText: JSON.stringify(t.response_map || {}, null, 2),
   });
 
+  const ensurePresetProviders = (providerIds: string[]) => {
+    const missingGroqStt = providerIds.includes('groq-stt') && !draft.llm.providers['groq-stt'];
+    const missingGcloudStt = providerIds.includes('gcloud-stt') && !draft.llm.providers['gcloud-stt'];
+    if (!missingGroqStt && !missingGcloudStt) return;
+    onChangeDraft((d) => {
+      if (missingGroqStt && !d.llm.providers['groq-stt']) {
+        d.llm.providers['groq-stt'] = {
+          format: 'openai',
+          base_url: 'https://api.groq.com/openai/v1',
+          api_key: '$GROQ_API_KEY',
+          api_key_limits: { rpm: 20, rpd: 2000, ash: 7200, asd: 28800 },
+          api_keys: [],
+          key_strategy: 'round_robin',
+          api_key_pool: null,
+          headers: {},
+          timeout_seconds: null,
+          description: 'Dedicated Groq Whisper Speech-to-Text (Free Tier: 20 RPM, 2,000 RPD, 7,200 audio sec/hr, 28,800 audio sec/day)',
+          enabled: true,
+        };
+      }
+      if (missingGcloudStt && !d.llm.providers['gcloud-stt']) {
+        d.llm.providers['gcloud-stt'] = {
+          format: 'gemini',
+          base_url: 'https://speech.googleapis.com',
+          api_key: '$GOOGLE_CLOUD_STT_API_KEY',
+          api_keys: [],
+          key_strategy: 'round_robin',
+          api_key_pool: null,
+          headers: {},
+          timeout_seconds: null,
+          description: 'Google Cloud Speech-to-Text (v1 API key or v2 Chirp 2/3 OAuth2 Bearer)',
+          enabled: true,
+        };
+      }
+    });
+    if (missingGroqStt) {
+      onToast("Added dedicated 'groq-stt' provider with Groq Whisper Free Tier limits.");
+    }
+    if (missingGcloudStt) {
+      onToast("Added 'gcloud-stt' Google Cloud Speech-to-Text provider.");
+    }
+  };
+
   const openFromPreset = (p?: TaskPreset) => {
     setEditIdx(null);
     setIdInput(p?.suggested_id || 'my-task');
@@ -165,8 +225,36 @@ export function TasksPage({
     setDescInput(p?.description || '');
     setEnabledInput(true);
     setInputSchemaText(p ? JSON.stringify(p.input_schema, null, 2) : '');
-    const t = emptyTarget(providerNames[0]);
-    if (p) t.adapter = p.default_adapter;
+    const neededProviders: string[] = [];
+    if (p?.suggested_provider) neededProviders.push(p.suggested_provider);
+    if (p?.suggested_targets) {
+      for (const st of p.suggested_targets) neededProviders.push(st.provider);
+    }
+    ensurePresetProviders(neededProviders);
+
+    if (p?.suggested_targets?.length) {
+      setEditableTargets(
+        p.suggested_targets.map((st) => {
+          const t = emptyTarget(st.provider);
+          t.adapter = st.adapter;
+          t.model = st.model;
+          t.priority = st.priority;
+          return toEditable(t);
+        })
+      );
+      setFormErr(null);
+      setDrawerOpen(true);
+      return;
+    }
+
+    const chosenProvider = p?.suggested_provider || providerNames[0];
+    const t = emptyTarget(chosenProvider);
+    if (p) {
+      t.adapter = p.default_adapter;
+      if (p.suggested_model) {
+        t.model = p.suggested_model;
+      }
+    }
     if (t.adapter === 'elevenlabs_tts') {
       t.param_value_map = { voice: { narrator: '21m00Tcm4TlvDq8ikWAM' } };
     } else if (t.adapter === 'openai_tts') {
@@ -189,9 +277,39 @@ export function TasksPage({
     setDescInput(p.description || '');
     setEnabledInput(p.enabled);
     setInputSchemaText(p.input_schema ? JSON.stringify(p.input_schema, null, 2) : '');
-    setEditableTargets(p.targets.map(toEditable));
+    const sorted = [...p.targets].sort((a, b) => a.priority - b.priority);
+    setEditableTargets(sorted.map(toEditable));
     setFormErr(null);
+    setDragFormIdx(null);
+    setOverFormIdx(null);
     setDrawerOpen(true);
+  };
+
+  const reorderEditableTargets = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    setEditableTargets((prev) => {
+      if (fromIdx >= prev.length || toIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next.map((et, i) => ({
+        ...et,
+        target: { ...et.target, priority: i + 1 },
+      }));
+    });
+  };
+
+  const reorderPipelineTargets = (pipelineIdx: number, fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    onChangeDraft((d) => {
+      const p = d.tasks?.pipelines?.[pipelineIdx];
+      if (!p) return;
+      const sorted = [...p.targets].sort((a, b) => a.priority - b.priority);
+      if (fromIdx >= sorted.length || toIdx >= sorted.length) return;
+      const [moved] = sorted.splice(fromIdx, 1);
+      sorted.splice(toIdx, 0, moved);
+      p.targets = sorted.map((t, i) => ({ ...t, priority: i + 1 }));
+    });
   };
 
   const savePipeline = () => {
@@ -386,7 +504,7 @@ export function TasksPage({
           <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
             Quick-Start Canonical Task Templates
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 min-[1920px]:grid-cols-6 gap-2.5">
             {presets.map((p) => (
               <button
                 key={p.suggested_id}
@@ -418,6 +536,14 @@ export function TasksPage({
                     <span className="text-sm font-bold font-mono">
                       POST {tasksCfg.path_prefix.replace(/\/+$/, '')}/{p.id}
                     </span>
+                    {p.task_type === 'audio_to_text' && (
+                      <span
+                        title="Realtime WebSocket ASR endpoint"
+                        className="text-xs font-mono px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800"
+                      >
+                        WS {tasksCfg.path_prefix.replace(/\/+$/, '')}/{p.id}/stream
+                      </span>
+                    )}
                     <Badge tone="cyan">{p.task_type}</Badge>
                     <StrategyBadge strategy={p.strategy} />
                     <Badge tone={p.enabled ? 'emerald' : 'neutral'}>
@@ -452,38 +578,109 @@ export function TasksPage({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {p.targets.map((t, ti) => {
-                  const th = health.find((h) => h.task_id === p.id && h.target_index === ti);
-                  return (
-                    <div key={ti} className="flex items-center gap-2">
-                      <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 text-xs space-y-0.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800">
-                            T{t.priority}
-                          </span>
-                          <Badge tone="purple">{t.adapter}</Badge>
-                          <span className="font-mono font-semibold">
-                            {t.provider || 'custom'}/{t.model || 'endpoint'}
-                          </span>
-                          {th && !th.healthy ? (
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
-                          ) : (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+              <div className="space-y-1">
+                {p.targets.length > 1 && (
+                  <div className="text-[11px] text-slate-400">
+                    Kéo thả (drag &amp; drop) để đổi thứ tự fallback priority:
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {p.targets
+                    .map((t, origIdx) => ({ t, origIdx }))
+                    .sort((a, b) => a.t.priority - b.t.priority)
+                    .map(({ t, origIdx }, ti) => {
+                      const th = health.find(
+                        (h) => h.task_id === p.id && h.target_index === origIdx
+                      );
+                      const provEnabled = t.provider
+                        ? (draft.llm.providers[t.provider]?.enabled ?? false)
+                        : true;
+                      const isDragging =
+                        dragPipelineTarget?.pipelineIdx === idx &&
+                        dragPipelineTarget?.targetIdx === ti;
+                      const isDropTarget =
+                        overPipelineTarget?.pipelineIdx === idx &&
+                        overPipelineTarget?.targetIdx === ti &&
+                        dragPipelineTarget?.targetIdx !== ti;
+                      return (
+                        <div key={`${t.provider || 'custom'}-${t.model}-${ti}`} className="flex items-center gap-2">
+                          <div
+                            draggable={p.targets.length > 1}
+                            onDragStart={(e) => {
+                              setDragPipelineTarget({ pipelineIdx: idx, targetIdx: ti });
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', String(ti));
+                            }}
+                            onDragOver={(e) => {
+                              if (dragPipelineTarget?.pipelineIdx === idx) {
+                                e.preventDefault();
+                                setOverPipelineTarget({ pipelineIdx: idx, targetIdx: ti });
+                              }
+                            }}
+                            onDragLeave={() => {
+                              if (
+                                overPipelineTarget?.pipelineIdx === idx &&
+                                overPipelineTarget?.targetIdx === ti
+                              ) {
+                                setOverPipelineTarget(null);
+                              }
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              if (dragPipelineTarget?.pipelineIdx === idx) {
+                                reorderPipelineTargets(idx, dragPipelineTarget.targetIdx, ti);
+                              }
+                              setDragPipelineTarget(null);
+                              setOverPipelineTarget(null);
+                            }}
+                            onDragEnd={() => {
+                              setDragPipelineTarget(null);
+                              setOverPipelineTarget(null);
+                            }}
+                            className={`px-3 py-2 rounded-lg border text-xs space-y-0.5 transition-all ${
+                              p.targets.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+                            } ${isDragging ? 'opacity-50' : ''} ${
+                              isDropTarget ? 'ring-2 ring-[#1155CB] border-[#1155CB]' : ''
+                            } ${
+                              !t.enabled || !provEnabled
+                                ? 'opacity-60 border-red-200 dark:border-red-900/70 bg-red-50/40 dark:bg-red-950/20'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {p.targets.length > 1 && (
+                                <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800">
+                                T{t.priority}
+                              </span>
+                              <Badge tone="purple">{t.adapter}</Badge>
+                              <span className="font-mono font-semibold">
+                                {t.provider || 'custom'}/{t.model || 'endpoint'}
+                              </span>
+                              {!provEnabled ? (
+                                <Badge tone="red">provider disabled</Badge>
+                              ) : !t.enabled ? (
+                                <Badge tone="neutral">disabled</Badge>
+                              ) : th && !th.healthy ? (
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                              )}
+                            </div>
+                            {Object.keys(t.param_value_map || {}).length > 0 && (
+                              <div className="text-[10px] text-slate-400 font-mono">
+                                mapped fields: {Object.keys(t.param_value_map).join(', ')}
+                              </div>
+                            )}
+                          </div>
+                          {ti < p.targets.length - 1 && (
+                            <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
                           )}
                         </div>
-                        {Object.keys(t.param_value_map || {}).length > 0 && (
-                          <div className="text-[10px] text-slate-400 font-mono">
-                            mapped fields: {Object.keys(t.param_value_map).join(', ')}
-                          </div>
-                        )}
-                      </div>
-                      {ti < p.targets.length - 1 && (
-                        <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-                      )}
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                </div>
               </div>
             </div>
           ))
@@ -605,11 +802,67 @@ export function TasksPage({
           {editableTargets.map((et, idx) => (
             <div
               key={idx}
-              className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 text-xs"
+              draggable={editableTargets.length > 1}
+              onDragStart={(e) => {
+                setDragFormIdx(idx);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', String(idx));
+              }}
+              onDragOver={(e) => {
+                if (dragFormIdx !== null) {
+                  e.preventDefault();
+                  setOverFormIdx(idx);
+                }
+              }}
+              onDragLeave={() => {
+                if (overFormIdx === idx) setOverFormIdx(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (dragFormIdx !== null) reorderEditableTargets(dragFormIdx, idx);
+                setDragFormIdx(null);
+                setOverFormIdx(null);
+              }}
+              onDragEnd={() => {
+                setDragFormIdx(null);
+                setOverFormIdx(null);
+              }}
+              className={`p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 text-xs transition-all ${
+                dragFormIdx === idx ? 'opacity-50' : ''
+              } ${
+                overFormIdx === idx && dragFormIdx !== idx
+                  ? 'ring-2 ring-[#1155CB] border-[#1155CB]'
+                  : ''
+              }`}
             >
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-500">Target #{idx + 1}</span>
-                <div className="flex items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-500 cursor-grab active:cursor-grabbing">
+                  <GripVertical className="w-3.5 h-3.5 text-slate-400" />
+                  Target #{idx + 1} (Priority {et.target.priority})
+                </span>
+                <div className="flex items-center gap-2.5">
+                  {editableTargets.length > 1 && (
+                    <div className="inline-flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => reorderEditableTargets(idx, idx - 1)}
+                        title="Move up"
+                        className="p-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30 hover:border-[#1155CB]"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === editableTargets.length - 1}
+                        onClick={() => reorderEditableTargets(idx, idx + 1)}
+                        title="Move down"
+                        className="p-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-30 hover:border-[#1155CB]"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                   <label className="inline-flex items-center gap-1">
                     <input
                       type="checkbox"
@@ -639,7 +892,16 @@ export function TasksPage({
                     value={et.target.adapter}
                     onChange={(e) => {
                       const next = [...editableTargets];
-                      next[idx].target.adapter = e.target.value as TaskAdapter;
+                      const adapter = e.target.value as TaskAdapter;
+                      next[idx].target.adapter = adapter;
+                      if (adapter === 'groq_stt') {
+                        if (!next[idx].target.model || next[idx].target.model === 'gpt-4o-mini-tts') {
+                          next[idx].target.model = 'whisper-large-v3-turbo';
+                        }
+                        if (draft.llm.providers['groq-stt']) {
+                          next[idx].target.provider = 'groq-stt';
+                        }
+                      }
                       setEditableTargets(next);
                     }}
                     className="mt-0.5 w-full px-2 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"

@@ -99,7 +99,7 @@ export function PluginsPage({ draft, onChangeDraft }: {
     update(chain => { [chain[from], chain[to]] = [chain[to], chain[from]]; });
   }
 
-  return <section className="max-w-4xl space-y-5">
+  return <section className="space-y-5">
     <label className="block max-w-xl text-sm font-medium">Gateway route
       <select className={field} value={index} onChange={e => { setRouteIndex(Number(e.target.value)); setEditor(null); }}>
         {draft.routes.map((r, i) => <option value={i} key={i}>{r.name ? r.name + ' · ' : ''}{r.path} ({r.methods.join(', ') || 'all methods'}) · {r.plugins?.length ?? 0} plugins</option>)}

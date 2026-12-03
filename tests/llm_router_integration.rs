@@ -47,7 +47,15 @@ fn build_test_router(
     llm_cfg: LlmConfig,
     master: MasterAccessTokenConfig,
 ) -> (Router, Arc<Storage>) {
-    let mut cfg = GatewayConfig::default();
+    build_test_router_with_config(GatewayConfig { llm: llm_cfg, ..GatewayConfig::default() }, master)
+}
+
+fn build_test_router_with_config(
+    mut cfg: GatewayConfig,
+    master: MasterAccessTokenConfig,
+) -> (Router, Arc<Storage>) {
+    let llm_cfg = cfg.llm.clone();
+    let pool_selectors = cfg.api_key_pools.iter().map(|(name, pool)| (name.clone(), create_selector(pool))).collect();
     cfg.ui.enabled = true;
     cfg.ui.path = "/_gateway".to_string();
     cfg.admin.enabled = true;
@@ -59,7 +67,7 @@ fn build_test_router(
     let health = Arc::new(HealthChecker::new());
     let llm = Arc::new(LlmRouter::new(
         llm_cfg.clone(),
-        HashMap::new(),
+        pool_selectors,
         storage.clone(),
         metrics.clone(),
     ));
@@ -105,7 +113,6 @@ fn build_test_router(
         ))
         .with_state(state);
 
-    let _ = create_selector;
     (app, storage)
 }
 
@@ -130,7 +137,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
             if stream {
                 let sse = concat!(
-                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"cache_creation_input_tokens\":0}}}\n\n",
                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic!\"}}\n\n",
                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
@@ -201,6 +208,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", tier1_url),
             api_key: Some("k1".into()),
+            api_key_limits: Default::default(),
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -216,6 +224,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             format: ProviderFormat::Anthropic,
             base_url: tier2_url,
             api_key: Some("k2".into()),
+            api_key_limits: Default::default(),
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -231,6 +240,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", oa_ok_url),
             api_key: Some("k3".into()),
+            api_key_limits: Default::default(),
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -246,6 +256,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             format: ProviderFormat::Gemini,
             base_url: gemini_url,
             api_key: Some("k4".into()),
+            api_key_limits: Default::default(),
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -265,6 +276,8 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         default_max_retries: 3,
         default_vision_fallback_model: None,
         default_audio_fallback_model: None,
+        prompt_cache_pricing: HashMap::new(),
+        auto_routing: None,
         providers,
         models: vec![
             LlmModelConfig {
@@ -558,6 +571,17 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
     assert_eq!(last_attempt.provider, "tier2_ant");
     assert_eq!(last_attempt.outcome, "success");
 
+    let stream_logs = storage.query_usage_logs(&open_gateway::storage::UsageLogFilter {
+        virtual_key_id: Some(stream_key.record.id.clone()),
+        ..Default::default()
+    }).unwrap();
+    let row = &stream_logs.rows[0];
+    assert_eq!(row.prompt_tokens, 10);
+    assert_eq!(row.completion_tokens, 5);
+    let cache = row.prompt_cache.unwrap();
+    assert_eq!(cache.usage.cache_read_input_tokens, 90);
+    assert!(cache.upstream_cost_estimate_usd.is_none());
+
     let stream_spend = storage.get_virtual_key(&stream_key.record.id).unwrap().unwrap().spend_usd;
     assert!((stream_spend - 0.015).abs() < 1e-9);
 
@@ -687,16 +711,19 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
             api_key: None,
+            api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("acct-a".into()),
                     key: "sk-multi-1".into(),
+                    limits: Default::default(),
                     weight: 1,
                     enabled: true,
                 },
                 ProviderApiKeyConfig {
                     label: Some("acct-b".into()),
                     key: "sk-multi-2".into(),
+                    limits: Default::default(),
                     weight: 1,
                     enabled: true,
                 },
@@ -719,6 +746,8 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
         default_max_retries: 2,
         default_vision_fallback_model: None,
         default_audio_fallback_model: None,
+        prompt_cache_pricing: HashMap::new(),
+        auto_routing: None,
         providers,
         models: vec![LlmModelConfig {
             id: "multi-model".to_string(),
@@ -874,9 +903,11 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", slow_mock_url),
             api_key: None,
+            api_key_limits: Default::default(),
             api_keys: vec![ProviderApiKeyConfig {
                 label: Some("k1".into()),
                 key: "sk-test".into(),
+                limits: Default::default(),
                 weight: 1,
                 enabled: true,
             }],
@@ -900,6 +931,8 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
         default_max_retries: 1,
         default_vision_fallback_model: None,
         default_audio_fallback_model: None,
+        prompt_cache_pricing: HashMap::new(),
+        auto_routing: None,
         providers,
         models: vec![LlmModelConfig {
             id: "model-v1".to_string(),
@@ -1125,7 +1158,7 @@ async fn gemini_ai_studio_chat_native_and_sse() {
             "index": 0, "content": {"role": "model", "parts": [{"text": "An"}]},
             "finishReason": "STOP"
         }],
-        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 2, "totalTokenCount": 22}
+        "usageMetadata": {"promptTokenCount": 20, "cachedContentTokenCount": 16, "candidatesTokenCount": 2, "totalTokenCount": 22}
     });
 
     let release_stream = Arc::new(Notify::new());
@@ -1169,7 +1202,7 @@ async fn gemini_ai_studio_chat_native_and_sse() {
                         release.notified().await;
                         Ok(Bytes::from_static(concat!(
                             "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],",
-                            "\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n"
+                            "\"usageMetadata\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":16,\"candidatesTokenCount\":2,\"totalTokenCount\":22}}\n\n"
                         ).as_bytes()))
                     });
                     ([("content-type", "text/event-stream")], Body::from_stream(chunks.chain(last))).into_response()
@@ -1202,6 +1235,11 @@ base_url = "{mock_url}"
 format = "gemini"
 base_url = "{mock_url}/v1beta/"
 api_key = "{PROVIDER_KEY}"
+
+[llm.prompt_cache_pricing."studio/gemini-configured"]
+input_per_million = 1.0
+cache_read_per_million = 0.1
+output_per_million = 4.0
 
 [[llm.models]]
 id = "studio-flash"
@@ -1346,12 +1384,367 @@ model = "gemini-denied"
     let logs = storage
         .query_usage_logs(&UsageLogFilter::default())
         .unwrap();
+    let completed: Vec<_> = logs
+        .rows
+        .iter()
+        .filter(|row| row.status_code == 200)
+        .collect();
+    assert_eq!(completed.len(), 3);
+    assert!(completed
+        .iter()
+        .any(|row| row.ingress_format == "gemini" && row.stream));
+    for row in completed {
+        let cache = row.prompt_cache.unwrap();
+        assert_eq!(row.total_tokens, 22);
+        assert_eq!(cache.usage.uncached_input_tokens, 4);
+        assert_eq!(cache.usage.cache_read_input_tokens, 16);
+        assert_eq!(cache.usage.cache_write_input_tokens, 0);
+        assert!((cache.upstream_cost_estimate_usd.unwrap() - 0.0000136).abs() < 1e-10);
+        assert!((cache.cache_savings_estimate_usd.unwrap() - 0.0000144).abs() < 1e-10);
+        assert_eq!(
+            row.cost_usd, 0.0,
+            "upstream price sheet must not affect existing billing"
+        );
+    }
     assert!(logs
         .rows
         .iter()
-        .any(|row| row.ingress_format == "gemini" && row.stream && row.total_tokens == 22));
+        .filter(|row| row.status_code >= 400)
+        .all(|row| row.prompt_cache.is_none()));
+    let rows = storage.export_usage_logs(&UsageLogFilter {
+        status_class: Some("2xx".into()),
+        ..Default::default()
+    }).unwrap();
+    let csv = open_gateway::storage::usage_logs_to_csv(&rows);
+    assert!(csv.lines().skip(1).all(|line| line.contains(",4,16,0,,")));
     assert!(logs.rows.iter().all(|row| row
         .error_message
         .as_deref()
         .is_none_or(|message| !message.contains(PROVIDER_KEY))));
+}
+
+#[tokio::test]
+async fn upstream_key_quotas_skip_without_sending_and_reset_independently() {
+    use axum::http::HeaderMap;
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mock = spawn_mock_server(Router::new().route("/chat/completions", post({
+        let calls = calls.clone();
+        move |headers: HeaderMap| async move {
+            let key = headers["authorization"].to_str().unwrap().to_owned();
+            calls.lock().unwrap().push(key);
+            Json(json!({
+                "choices": [{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":4,"completion_tokens":0,"total_tokens":4}
+            }))
+        }
+    }))).await;
+    let cfg: GatewayConfig = toml::from_str(&format!(r#"
+[api_key_pools.shared]
+keys = [
+    {{ key = "daily-key", limits = {{ rpd = 1 }} }},
+    {{ key = "token-key", limits = {{ max_tokens = 4 }} }},
+]
+[llm]
+enabled = true
+default_max_retries = 0
+[llm.providers.primary]
+base_url = "{mock}"
+api_key_pool = "shared"
+[llm.providers.backup]
+base_url = "{mock}"
+api_key = "budget-key"
+api_key_limits = {{ max_budget_usd = 0.000004 }}
+[[llm.models]]
+id = "limited"
+[[llm.models.targets]]
+provider = "primary"
+model = "model"
+priority = 1
+[[llm.models.targets]]
+provider = "backup"
+model = "model"
+priority = 2
+input_cost_per_million = 1.0
+"#)).unwrap();
+    let master = MasterAccessTokenConfig {
+        enabled: true, header_name: "Authorization".into(),
+        tokens: vec!["Bearer test-master".into()],
+    };
+    let (app, storage) = build_test_router_with_config(cfg, master);
+    let chat = || app.clone().oneshot(Request::post("/v1/chat/completions")
+        .header("authorization","Bearer test-master").header("content-type","application/json")
+        .body(Body::from(json!({"model":"limited","messages":[{"role":"user","content":"hello"}]}).to_string())).unwrap());
+
+    for expected_provider in ["primary", "primary", "backup"] {
+        let response = chat().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-open-gateway-provider"], expected_provider);
+    }
+    let exhausted = chat().await.unwrap();
+    assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+    let id = exhausted.headers()["x-open-gateway-request-id"].to_str().unwrap();
+    assert!(storage.query_provider_attempts(id).unwrap().is_empty());
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Bearer daily-key", "Bearer token-key", "Bearer budget-key"]);
+
+    let response = app.clone().oneshot(Request::get("/_gateway/api/llm/provider-keys/health")
+        .header("authorization","Bearer test-master").body(Body::empty()).unwrap()).await.unwrap();
+    let snapshot: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let keys = snapshot.as_array().unwrap();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.iter().all(|key| key["quota_counters"][0]["exhausted"] == true));
+    let daily = keys.iter().find(|key| key["pool"] == "shared" && key["key_index"] == 0).unwrap();
+    let reset_request = |counter| Request::post("/_gateway/api/llm/provider-keys/quota/reset")
+        .header("authorization","Bearer test-master").header("content-type","application/json")
+        .body(Body::from(json!({"quota_id":daily["quota_id"],"counter":counter}).to_string())).unwrap();
+    assert_eq!(app.clone().oneshot(reset_request("tpm")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(app.clone().oneshot(reset_request("rpd")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(chat().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(calls.lock().unwrap().last().unwrap(), "Bearer daily-key");
+}
+
+#[tokio::test]
+async fn gemini_decisions_returns_native_answers_and_usage() {
+    use axum::http::HeaderMap;
+    use open_gateway::storage::UsageLogFilter;
+
+    let request = json!({
+        "model": "support-decision",
+        "input": [{"type":"text","text":"A customer received a cracked mug."}],
+        "questions": {
+            "damaged": {"type":"noul","instructions":"Is the item damaged?"},
+            "queue": {"type":"choice","instructions":"Choose the support queue",
+                      "criteria":{"replacement":"Product is damaged","general":"Other"}},
+            "impact": {"type":"score","instructions":"Score the impact","levels":["low","high"]}
+        }
+    });
+    let expected = json!({
+        "answers": {
+            "damaged": {"type":"noul","noul":0.98,"confidence":0.98},
+            "queue": {"type":"choice","choice":"replacement","probabilities":{"replacement":0.96,"general":0.04},"confidence":0.96},
+            "impact": {"type":"score","score":0.9,"probabilities":[0.1,0.9],"legend":["low","high"],"confidence":0.9}
+        },
+        "usage": {"total_input_tokens":123,"total_output_tokens":0,"total_tokens":123}
+    });
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = spawn_mock_server(Router::new().route("/v1beta/decisions", post({
+        let mut upstream_request = request.clone();
+        upstream_request["model"] = json!("gemini-decision-1");
+        let response = expected.clone();
+        let calls = calls.clone();
+        move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["x-goog-api-key"], "studio-provider-key");
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(body, upstream_request);
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(response)
+        }
+    }))).await;
+
+    let config: GatewayConfig = toml::from_str(&format!(r#"
+[llm]
+enabled = true
+default_max_retries = 0
+[llm.providers.studio]
+format = "gemini"
+base_url = "{mock}/v1"
+api_key = "studio-provider-key"
+[[llm.models]]
+id = "support-decision"
+[[llm.models.targets]]
+provider = "studio"
+model = "gemini-3.8-flash"
+priority = 1
+[[llm.models.targets]]
+provider = "studio"
+model = "models/gemini-decision-1"
+priority = 2
+input_cost_per_million = 0.1
+"#)).unwrap();
+    let master = MasterAccessTokenConfig {
+        enabled: true,
+        header_name: "Authorization".into(),
+        tokens: vec!["Bearer test-master".into()],
+    };
+    let (app, storage) = build_test_router_with_config(config, master);
+    let send = |path, key: Option<&str>, payload: Value| {
+        let mut req = Request::post(path).header("content-type", "application/json");
+        if let Some(key) = key {
+            req = req.header("x-goog-api-key", key);
+        }
+        app.clone().oneshot(req.body(Body::from(payload.to_string())).unwrap())
+    };
+
+    let unauthorized = send("/v1/decisions", None, request.clone()).await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let malformed = send("/v1/decisions", Some("test-master"), json!({"model":"support-decision","input":"x","questions":{}})).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let wrong_endpoint = send("/v1/models/studio%2Fgemini-decision-1:generateContent", Some("test-master"), json!({"contents":[]})).await.unwrap();
+    assert_eq!(wrong_endpoint.status(), StatusCode::NOT_FOUND);
+    let old_playground_route = app.clone().oneshot(
+        Request::post("/v1/jev/decide")
+            .header("authorization", "Bearer test-master")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "model": "studio/gemini-decision-1",
+                "state": "A customer received a cracked mug.",
+                "questions": {"damaged": {"type":"noul","instructions":"Is it damaged?"}}
+            }).to_string())).unwrap(),
+    ).await.unwrap();
+    assert_eq!(old_playground_route.status(), StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(
+        &old_playground_route.into_body().collect().await.unwrap().to_bytes()
+    ).unwrap();
+    assert_eq!(error["error"]["message"], "Use /decisions for Gemini Decision 1");
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let response = send("/v1/decisions", Some("test-master"), request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-open-gateway-provider"], "studio");
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body, expected);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let logs = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
+    assert_eq!(logs.rows.len(), 1);
+    assert_eq!(logs.rows[0].ingress_format, "gemini_decision");
+    assert_eq!(logs.rows[0].prompt_tokens, 123);
+    assert_eq!(logs.rows[0].completion_tokens, 0);
+    assert!((logs.rows[0].cost_usd - 0.0000123).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn provider_key_diagnostics_probe_exact_saved_keys() {
+    use axum::{http::HeaderMap, routing::get};
+    use std::sync::Mutex;
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_mock_server(Router::new().route(
+        "/v1beta/models",
+        get({
+            let calls = calls.clone();
+            move |headers: HeaderMap| async move {
+                let key = headers["x-goog-api-key"].to_str().unwrap();
+                calls.lock().unwrap().push(key.to_owned());
+                match key {
+                    "valid-studio-test-key" => (StatusCode::OK, Json(json!({"models": []}))),
+                    "invalid-studio-test-key" => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {"message": key, "details": [{"reason": "API_KEY_INVALID"}]}
+                        })),
+                    ),
+                    "limited-studio-test-key" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+                    _ => panic!("Unexpected diagnostic credential"),
+                }
+            }
+        }),
+    ))
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+[api_key_pools.studio]
+header_name = "x-goog-api-key"
+keys = [
+  {{ key = "valid-studio-test-key", limits = {{ rpd = 1 }} }},
+  {{ key = "invalid-studio-test-key", enabled = false }},
+  {{ key = "limited-studio-test-key" }},
+  {{ key = "$OPEN_GATEWAY_INTEGRATION_ABSENT_PROBE_KEY" }},
+]
+[llm]
+enabled = true
+[llm.providers.studio]
+format = "gemini"
+base_url = "{upstream}"
+api_key_pool = "studio"
+"#
+    ))
+    .unwrap();
+    let master = MasterAccessTokenConfig {
+        enabled: true,
+        header_name: "Authorization".into(),
+        tokens: vec!["Bearer test-master".into()],
+    };
+    let (app, storage) = build_test_router_with_config(config, master);
+    let roster_uri = "/_gateway/api/llm/providers/keys?provider=studio";
+    let no_auth = app
+        .clone()
+        .oneshot(Request::get(roster_uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    let roster = app
+        .clone()
+        .oneshot(
+            Request::get(roster_uri)
+                .header("authorization", "Bearer test-master")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(roster.status(), StatusCode::OK);
+    let body = roster.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("studio-test-key"));
+    let keys: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[0]["key_hint"], "vali…-key");
+    assert_eq!(keys[1]["enabled"], false);
+    assert!(calls.lock().unwrap().is_empty());
+
+    let probe = |body: Value| {
+        app.clone().oneshot(
+            Request::post("/_gateway/api/llm/providers/test-keys")
+                .header("authorization", "Bearer test-master")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let missing = probe(json!({"provider": "studio", "key_index": 5}))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let single = probe(json!({"provider": "studio", "key_index": 0}))
+        .await
+        .unwrap();
+    assert_eq!(single.status(), StatusCode::OK);
+    let body = single.into_body().collect().await.unwrap().to_bytes();
+    let tested: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tested.len(), 1);
+    assert_eq!(tested[0]["outcome"], "connected");
+    assert_eq!(*calls.lock().unwrap(), ["valid-studio-test-key"]);
+    calls.lock().unwrap().clear();
+
+    let batch = probe(json!({"provider": "studio"})).await.unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let body = batch.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("studio-test-key"));
+    let tested: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tested.len(), 4);
+    for (index, (outcome, status)) in [
+        ("connected", json!(200)),
+        ("rejected", json!(400)),
+        ("rate_limited", json!(429)),
+        ("missing_credential", Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(tested[index]["key_index"], index);
+        assert_eq!(tested[index]["outcome"], outcome);
+        assert_eq!(tested[index]["status_code"], status);
+        assert!(tested[index]["latency_ms"].as_f64().unwrap() >= 0.0);
+    }
+    let mut seen = calls.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "invalid-studio-test-key",
+            "limited-studio-test-key",
+            "valid-studio-test-key"
+        ]
+    );
+    assert_eq!(storage.get_usage_summary(24).unwrap().total_requests, 0);
 }

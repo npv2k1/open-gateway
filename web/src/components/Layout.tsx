@@ -9,9 +9,11 @@ import {
   ChevronRight,
   Code2,
   Cpu,
+  GitFork,
   KeyRound,
   Layers,
   Lock,
+  Menu,
   Moon,
   Network,
   Play,
@@ -20,6 +22,7 @@ import {
   RotateCcw,
   Save,
   Settings,
+  Split,
   ShieldAlert,
   Sun,
   Terminal,
@@ -32,6 +35,7 @@ export type NavTab =
   | 'overview'
   | 'providers'
   | 'models'
+  | 'auto-routing'
   | 'virtual-keys'
   | 'simulator'
   | 'playground'
@@ -41,6 +45,7 @@ export type NavTab =
   | 'mcp'
   | 'tasks'
   | 'usage'
+  | 'flow-graph'
   | 'plugins'
   | 'routes'
   | 'key-pools'
@@ -62,12 +67,14 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'providers', label: 'LLM Providers', icon: Cpu },
       { id: 'models', label: 'Models & Combos', icon: Layers },
+      { id: 'auto-routing', label: 'Auto Routing', icon: Split },
       { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
       { id: 'playground', label: 'Playground', icon: Play },
       { id: 'simulator', label: 'Request Simulator', icon: Activity },
       { id: 'mcp', label: 'MCP Gateway', icon: Plug },
       { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
     ],
   },
   {
@@ -134,6 +141,9 @@ export function Layout({
   children: React.ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  // The drawer always shows full labels; collapse only applies to the desktop rail.
+  const compact = collapsed && !mobileOpen;
 
   const currentLabel =
     NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Dashboard';
@@ -148,18 +158,27 @@ export function Layout({
 
   return (
     <div className="min-h-screen flex bg-[#F4F6FA] dark:bg-[#0B111E] text-slate-900 dark:text-slate-100">
-      {/* Kong Manager Left Navy Sidebar */}
+      {/* Mobile drawer backdrop */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/40 lg:hidden"
+          onClick={() => setMobileOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Kong Manager Left Navy Sidebar: off-canvas drawer below lg, sticky rail from lg up */}
       <aside
-        className={`${
-          collapsed ? 'w-[68px]' : 'w-60'
-        } shrink-0 bg-[#0B172D] text-slate-300 flex flex-col border-r border-slate-800/80 transition-all duration-200 sticky top-0 h-screen select-none`}
+        className={`${compact ? 'lg:w-[68px]' : 'lg:w-60'} w-64 ${
+          mobileOpen ? 'translate-x-0' : '-translate-x-full'
+        } lg:translate-x-0 fixed lg:sticky inset-y-0 left-0 z-50 lg:z-auto shrink-0 bg-[#0B172D] text-slate-300 flex flex-col border-r border-slate-800/80 transition-all duration-200 top-0 h-screen select-none`}
       >
         <div className="h-14 px-4 flex items-center justify-between border-b border-white/10">
           <div className="flex items-center gap-2.5 overflow-hidden">
             <div className="w-8 h-8 rounded-lg bg-[#1155CB] flex items-center justify-center shrink-0 shadow-sm">
               <Bot className="w-4.5 h-4.5 text-white" />
             </div>
-            {!collapsed && (
+            {!compact && (
               <div className="leading-tight truncate">
                 <div className="text-sm font-semibold text-white tracking-tight">Open Gateway</div>
                 <div className="text-[11px] text-slate-400 font-mono">
@@ -170,17 +189,24 @@ export function Layout({
           </div>
           <button
             onClick={() => setCollapsed((v) => !v)}
-            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
+            className="hidden lg:block p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
             title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
+          <button
+            onClick={() => setMobileOpen(false)}
+            className="lg:hidden p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
+            title="Close menu"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5">
           {NAV_GROUPS.map((group) => (
             <div key={group.label}>
-              {!collapsed && (
+              {!compact && (
                 <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
                   {group.label}
                 </div>
@@ -192,8 +218,11 @@ export function Layout({
                   return (
                     <button
                       key={item.id}
-                      onClick={() => onNavigate(item.id)}
-                      title={collapsed ? item.label : undefined}
+                      onClick={() => {
+                        onNavigate(item.id);
+                        setMobileOpen(false);
+                      }}
+                      title={compact ? item.label : undefined}
                       className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
                         active
                           ? 'bg-[#1155CB] text-white shadow-sm'
@@ -201,7 +230,7 @@ export function Layout({
                       }`}
                     >
                       <Icon className="w-4 h-4 shrink-0" />
-                      {!collapsed && <span className="truncate">{item.label}</span>}
+                      {!compact && <span className="truncate">{item.label}</span>}
                     </button>
                   );
                 })}
@@ -210,7 +239,7 @@ export function Layout({
           ))}
         </nav>
 
-        {!collapsed && status && (
+        {!compact && status && (
           <div className="p-3 border-t border-white/10 text-[11px] text-slate-400 space-y-1">
             <div className="flex items-center justify-between">
               <span>Server</span>
@@ -234,12 +263,19 @@ export function Layout({
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+        <header className="h-14 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 2xl:px-8 flex items-center justify-between gap-3 sm:gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+            <button
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden -ml-1 p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="hidden sm:inline text-xs font-medium text-slate-400 uppercase tracking-wider">
               {status?.server.name || 'default'}
             </span>
-            <span className="text-slate-300 dark:text-slate-600">/</span>
+            <span className="hidden sm:inline text-slate-300 dark:text-slate-600">/</span>
             <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
               {currentLabel}
             </h1>
@@ -250,7 +286,7 @@ export function Layout({
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${healthColor}`}
             >
@@ -268,10 +304,11 @@ export function Layout({
 
             <button
               onClick={onOpenToken}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1155CB] transition-colors"
+              title="Access Token"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1155CB] transition-colors"
             >
               <Lock className="w-3.5 h-3.5 text-slate-500" />
-              Access Token
+              <span className="hidden sm:inline">Access Token</span>
             </button>
 
             <button
@@ -284,7 +321,7 @@ export function Layout({
           </div>
         </header>
 
-        <main className="flex-1 p-6 max-w-[1400px] w-full mx-auto pb-24 space-y-5">
+        <main className="flex-1 w-full min-w-0 p-4 sm:p-6 2xl:px-8 pb-24 space-y-5">
           {authError && (
             <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/80 flex items-center justify-between gap-4 text-sm text-red-700 dark:text-red-300">
               <div className="flex items-center gap-2.5">
@@ -322,14 +359,14 @@ export function Layout({
 
       {/* Bottom Sticky Save & Reload Bar */}
       {dirty && (
-        <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-6 py-3 flex items-center justify-between gap-4 shadow-lg">
-          <div className="text-sm">
+        <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3 flex items-center justify-between gap-4 shadow-lg">
+          <div className="text-sm min-w-0">
             <span className="font-semibold text-slate-900 dark:text-white">Unsaved changes</span>
-            <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="hidden md:inline ml-2 text-xs text-slate-500 dark:text-slate-400">
               Applies in-place with zero downtime (restarts listener only if host/port changes).
             </span>
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               onClick={onDiscard}
               disabled={saving}
@@ -352,7 +389,7 @@ export function Layout({
 
       {/* Toast */}
       {toastMessage && (
-        <div className="fixed right-5 bottom-20 z-50 bg-slate-900 dark:bg-slate-800 text-white text-xs px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-3 max-w-md">
+        <div className="fixed right-4 left-4 sm:left-auto sm:right-5 bottom-20 z-50 bg-slate-900 dark:bg-slate-800 text-white text-xs px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-3 max-w-md">
           <span>{toastMessage}</span>
           <button onClick={onClearToast} className="text-slate-400 hover:text-white">
             <X className="w-3.5 h-3.5" />

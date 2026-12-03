@@ -11,13 +11,16 @@ import type {
   McpToolsSnapshot,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
-  ProviderTestResult,
+  ProviderKeyProbeResult,
+  ProviderProbeKey,
   TargetHealthSnapshot,
   TaskPreset,
   TaskTargetHealthSnapshot,
   UiStatus,
+  UpstreamCounter,
   UsageLogPage,
   UsageSummary,
+  UsageTimeSeries,
   VirtualKeyRecord,
 } from '../types';
 
@@ -98,6 +101,12 @@ export const api = {
     requestJson<TargetHealthSnapshot[]>(`${getBasePath()}/api/llm/health`),
   getProviderKeyHealth: () =>
     requestJson<ProviderKeyHealthSnapshot[]>(`${getBasePath()}/api/llm/provider-keys/health`),
+  resetUpstreamQuota: (quotaId: string, counter: UpstreamCounter) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/provider-keys/quota/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quota_id: quotaId, counter }),
+    }),
   getCatalog: () =>
     requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`),
   discoverModels: (provider: string) =>
@@ -112,14 +121,32 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ provider: provider || null, model: model || null }),
     }),
-  testProvider: (provider: string) =>
-    requestJson<ProviderTestResult>(`${getBasePath()}/api/llm/providers/test`, {
+  listProviderProbeKeys: (provider: string, signal?: AbortSignal) =>
+    requestJson<ProviderProbeKey[]>(
+      `${getBasePath()}/api/llm/providers/keys?${new URLSearchParams({ provider })}`,
+      { signal },
+    ),
+  testProviderKeys: (provider: string, keyIndex?: number, signal?: AbortSignal) =>
+    requestJson<ProviderKeyProbeResult[]>(`${getBasePath()}/api/llm/providers/test-keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify({ provider, key_index: keyIndex }),
+      signal,
     }),
   getUsageSummary: (hours = 24) =>
     requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`),
+  getUsageTimeSeries: (
+    params: { hours?: number; account_id?: string; provider?: string; key_label?: string },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    return requestJson<UsageTimeSeries>(`${getBasePath()}/api/llm/usage/timeseries?${qs.toString()}`, {
+      signal,
+    });
+  },
   getUsageLogs: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {

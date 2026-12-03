@@ -1,6 +1,6 @@
 //! Built-in catalog of common LLM, Embedding, Rerank, and Jev providers and models
 
-use crate::config::ProviderFormat;
+use crate::config::{ProviderFormat, UpstreamKeyLimits};
 use serde::Serialize;
 
 /// Metadata for a well-known upstream model in the catalog
@@ -41,6 +41,15 @@ const fn chat_model(
         model_type: "chat",
     }
 }
+
+pub(super) const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
+
+pub(crate) fn is_gemini_decision_model(model: &str) -> bool {
+    model.strip_prefix("models/").unwrap_or(model) == GEMINI_DECISION_MODEL
+}
+
+pub(super) const GEMINI_EMBEDDING_MODEL: &str = "gemini-embedding-2";
+pub(super) const RETIRED_GEMINI_EMBEDDING_MODEL: &str = "text-embedding-004";
 
 const fn embed_model(
     id: &'static str,
@@ -103,11 +112,13 @@ pub struct CatalogProvider {
     pub api_key_hint: &'static str,
     pub env_var: Option<&'static str>,
     pub docs_url: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_key_limits: Option<UpstreamKeyLimits>,
     pub default_headers: Vec<CatalogHeader>,
     pub models: Vec<CatalogModel>,
 }
 
-/// Return the curated catalog of 22 popular LLM, Embedding, Rerank, and Jev providers
+/// Return the curated catalog of 23 popular LLM, Embedding, STT, Rerank, and Jev providers
 pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
     vec![
         // ---- Frontier Cloud ----
@@ -122,6 +133,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-proj-...",
             env_var: Some("OPENAI_API_KEY"),
             docs_url: "https://platform.openai.com/docs",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("gpt-4.1", "GPT-4.1", 1_047_576, 2.0, 8.0, true, true, false),
@@ -148,6 +160,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-ant-api03-...",
             env_var: Some("ANTHROPIC_API_KEY"),
             docs_url: "https://docs.anthropic.com",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("claude-sonnet-4-20250514", "Claude Sonnet 4", 200_000, 3.0, 15.0, true, true, false),
@@ -168,13 +181,38 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "AIza...",
             env_var: Some("GEMINI_API_KEY"),
             docs_url: "https://ai.google.dev/gemini-api/docs",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576, 1.25, 10.0, true, true, true),
                 chat_model("gemini-2.5-flash", "Gemini 2.5 Flash", 1_048_576, 0.15, 0.6, true, true, true),
+                chat_model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 1_048_576, 0.10, 0.40, true, true, true),
                 chat_model("gemini-2.0-flash", "Gemini 2.0 Flash", 1_048_576, 0.1, 0.4, true, true, true),
+                typed_model("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio (Live)", 131_072, 0.0, 0.0, "audio"),
+                typed_model(GEMINI_DECISION_MODEL, "Gemini Decision 1", 262_144, 0.10, 0.0, "decision"),
+                embed_model(GEMINI_EMBEDDING_MODEL, "Gemini Embedding 2", 8_192, 0.20),
                 embed_model("gemini-embedding-001", "Gemini Embedding 001", 2_048, 0.0),
-                embed_model("text-embedding-004", "Text Embedding 004", 2_048, 0.0),
+            ],
+        },
+        CatalogProvider {
+            id: "gcloud-stt",
+            name: "Google Cloud Speech-to-Text",
+            category: "frontier",
+            format: ProviderFormat::Gemini,
+            base_url: "https://speech.googleapis.com",
+            description: "Google Cloud Speech-to-Text (v1 speech:recognize with API key, or v2 Chirp 2/3 with OAuth2 Bearer & project_id)",
+            requires_api_key: true,
+            api_key_hint: "AIza... (v1 API key) or ya29... (v2 OAuth2 token)",
+            env_var: Some("GOOGLE_CLOUD_STT_API_KEY"),
+            docs_url: "https://cloud.google.com/speech-to-text/docs/reference/rest",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![
+                typed_model("latest_long", "Cloud STT v1 Latest Long", 4_096, 0.0, 0.0, "audio"),
+                typed_model("latest_short", "Cloud STT v1 Latest Short", 4_096, 0.0, 0.0, "audio"),
+                typed_model("chirp_3", "Cloud STT v2 Chirp 3", 4_096, 0.0, 0.0, "audio"),
+                typed_model("chirp_2", "Cloud STT v2 Chirp 2", 4_096, 0.0, 0.0, "audio"),
+                typed_model("default", "Cloud STT v1 Default", 4_096, 0.0, 0.0, "audio"),
             ],
         },
         CatalogProvider {
@@ -188,6 +226,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "jv_live_...",
             env_var: Some("TYPESAFE_API_KEY"),
             docs_url: "https://api.typesafe.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 typed_model("jev-latest", "Jev Latest", 32_768, 0.1, 0.2, "jev"),
@@ -206,6 +245,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "xai-...",
             env_var: Some("XAI_API_KEY"),
             docs_url: "https://docs.x.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("grok-3", "Grok 3", 131_072, 3.0, 15.0, true, false, false),
@@ -226,6 +266,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-...",
             env_var: Some("DEEPSEEK_API_KEY"),
             docs_url: "https://api-docs.deepseek.com",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("deepseek-chat", "DeepSeek Chat (V3)", 64_000, 0.27, 1.1, true, false, false),
@@ -243,6 +284,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-...",
             env_var: Some("DASHSCOPE_API_KEY"),
             docs_url: "https://www.alibabacloud.com/help/en/model-studio",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("qwen-max", "Qwen Max", 32_768, 1.6, 6.4, true, false, false),
@@ -263,6 +305,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "id.secret",
             env_var: Some("ZHIPU_API_KEY"),
             docs_url: "https://open.bigmodel.cn/dev/api",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("glm-4.5", "GLM-4.5", 128_000, 0.6, 2.2, true, false, false),
@@ -281,6 +324,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-...",
             env_var: Some("MOONSHOT_API_KEY"),
             docs_url: "https://platform.moonshot.ai/docs",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("kimi-k2-0711-preview", "Kimi K2", 128_000, 0.6, 2.5, true, false, false),
@@ -298,6 +342,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "...",
             env_var: Some("MISTRAL_API_KEY"),
             docs_url: "https://docs.mistral.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("codestral-latest", "Codestral", 256_000, 0.3, 0.9, true, false, false),
@@ -317,6 +362,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "jina_...",
             env_var: Some("JINA_API_KEY"),
             docs_url: "https://jina.ai/embeddings",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 embed_model("jina-embeddings-v3", "Jina Embeddings v3", 8_192, 0.02),
@@ -335,6 +381,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "pa-...",
             env_var: Some("VOYAGE_API_KEY"),
             docs_url: "https://docs.voyageai.com",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 embed_model("voyage-3", "Voyage 3", 32_000, 0.06),
@@ -353,6 +400,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "...",
             env_var: Some("COHERE_API_KEY"),
             docs_url: "https://docs.cohere.com",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("command-a-03-2025", "Command A", 256_000, 2.5, 10.0, true, false, false),
@@ -373,6 +421,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "sk-or-v1-...",
             env_var: Some("OPENROUTER_API_KEY"),
             docs_url: "https://openrouter.ai/docs",
+            default_key_limits: None,
             default_headers: vec![
                 CatalogHeader { name: "HTTP-Referer", value: "https://open-gateway.local" },
                 CatalogHeader { name: "X-Title", value: "Open Gateway" },
@@ -392,17 +441,53 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             category: "aggregator_fast",
             format: ProviderFormat::Openai,
             base_url: "https://api.groq.com/openai/v1",
-            description: "Ultra-low-latency LPU inference (Llama 3.3, Qwen QwQ, Whisper Audio)",
+            description: "Ultra-low-latency LPU LLM inference (Free Tier defaults: 30 RPM · 1,000 RPD · 12,000 TPM · 100,000 TPD)",
             requires_api_key: true,
             api_key_hint: "gsk_...",
             env_var: Some("GROQ_API_KEY"),
-            docs_url: "https://console.groq.com/docs",
+            docs_url: "https://console.groq.com/docs/rate-limits",
+            default_key_limits: Some(UpstreamKeyLimits {
+                rpm: Some(30),
+                rpd: Some(1_000),
+                tpm: Some(12_000),
+                tpd: Some(100_000),
+                ash: None,
+                asd: None,
+                max_tokens: None,
+                max_budget_usd: None,
+            }),
             default_headers: vec![],
             models: vec![
                 chat_model("llama-3.3-70b-versatile", "Llama 3.3 70B Versatile", 128_000, 0.59, 0.79, true, false, false),
                 chat_model("llama-3.1-8b-instant", "Llama 3.1 8B Instant", 128_000, 0.05, 0.08, true, false, false),
                 chat_model("meta-llama/llama-4-scout-17b-16e-instruct", "Llama 4 Scout Vision", 131_072, 0.11, 0.34, true, true, false),
+            ],
+        },
+        CatalogProvider {
+            id: "groq-stt",
+            name: "Groq Speech-to-Text",
+            category: "aggregator_fast",
+            format: ProviderFormat::Openai,
+            base_url: "https://api.groq.com/openai/v1",
+            description: "Dedicated Groq Whisper Speech-to-Text (Free Tier: 20 RPM · 2,000 RPD · 7,200 audio sec/hr · 28,800 audio sec/day)",
+            requires_api_key: true,
+            api_key_hint: "gsk_...",
+            env_var: Some("GROQ_API_KEY"),
+            docs_url: "https://console.groq.com/docs/rate-limits",
+            default_key_limits: Some(UpstreamKeyLimits {
+                rpm: Some(20),
+                rpd: Some(2_000),
+                tpm: None,
+                tpd: None,
+                ash: Some(7_200),
+                asd: Some(28_800),
+                max_tokens: None,
+                max_budget_usd: None,
+            }),
+            default_headers: vec![],
+            models: vec![
                 typed_model("whisper-large-v3-turbo", "Whisper Large v3 Turbo", 4_096, 0.04, 0.0, "audio"),
+                typed_model("whisper-large-v3", "Whisper Large v3", 4_096, 0.111, 0.0, "audio"),
             ],
         },
         CatalogProvider {
@@ -416,6 +501,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "...",
             env_var: Some("TOGETHER_API_KEY"),
             docs_url: "https://docs.together.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("meta-llama/Llama-3.3-70B-Instruct-Turbo", "Llama 3.3 70B Turbo", 131_072, 0.88, 0.88, true, false, false),
@@ -435,6 +521,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "fw_...",
             env_var: Some("FIREWORKS_API_KEY"),
             docs_url: "https://docs.fireworks.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("accounts/fireworks/models/deepseek-v3", "DeepSeek V3", 131_072, 0.9, 0.9, true, false, false),
@@ -452,6 +539,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "csk-...",
             env_var: Some("CEREBRAS_API_KEY"),
             docs_url: "https://inference-docs.cerebras.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("llama-3.3-70b", "Llama 3.3 70B", 128_000, 0.85, 1.2, true, false, false),
@@ -469,6 +557,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "ghp_... / github_pat_...",
             env_var: Some("GITHUB_TOKEN"),
             docs_url: "https://docs.github.com/en/github-models",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("gpt-4o", "GPT-4o (GitHub)", 128_000, 0.0, 0.0, true, true, false),
@@ -489,6 +578,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "(optional)",
             env_var: None,
             docs_url: "https://ollama.com/library",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("qwen2.5-coder:14b", "Qwen 2.5 Coder 14B", 32_768, 0.0, 0.0, true, false, false),
@@ -510,6 +600,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "lm-studio (optional)",
             env_var: None,
             docs_url: "https://lmstudio.ai/docs/api",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("local-model", "Active LM Studio Model", 32_768, 0.0, 0.0, true, false, false),
@@ -526,6 +617,7 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             api_key_hint: "EMPTY (optional)",
             env_var: None,
             docs_url: "https://docs.vllm.ai",
+            default_key_limits: None,
             default_headers: vec![],
             models: vec![
                 chat_model("Qwen/Qwen2.5-Coder-32B-Instruct", "Qwen 2.5 Coder 32B", 32_768, 0.0, 0.0, true, false, false),
@@ -539,9 +631,16 @@ pub fn catalog_models_for_provider(provider_id: &str, base_url: &str) -> Vec<Str
     let catalog = builtin_provider_catalog();
     let normalized_url = base_url.trim().trim_end_matches('/');
     catalog
-        .into_iter()
-        .find(|p| p.id == provider_id || p.base_url.trim_end_matches('/') == normalized_url)
-        .map(|p| p.models.into_iter().map(|m| m.id.to_string()).collect())
+        .iter()
+        .find(|p| p.id == provider_id)
+        .or_else(|| {
+            (!normalized_url.is_empty()).then(|| {
+                catalog
+                    .iter()
+                    .find(|p| p.base_url.trim_end_matches('/') == normalized_url)
+            })?
+        })
+        .map(|p| p.models.iter().map(|m| m.id.to_string()).collect())
         .unwrap_or_default()
 }
 
@@ -551,9 +650,61 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn gemini_catalog_uses_the_current_embedding_model() {
+        let models = catalog_models_for_provider("gemini", "");
+        assert!(models.iter().any(|model| model == GEMINI_EMBEDDING_MODEL));
+        assert!(!models.iter().any(|model| model == RETIRED_GEMINI_EMBEDDING_MODEL));
+    }
+
+    #[test]
+    fn groq_and_groq_stt_are_separated_with_free_tier_limits() {
+        let catalog = builtin_provider_catalog();
+        let groq = catalog.iter().find(|p| p.id == "groq").unwrap();
+        let groq_stt = catalog.iter().find(|p| p.id == "groq-stt").unwrap();
+
+        assert_eq!(
+            groq.default_key_limits,
+            Some(UpstreamKeyLimits {
+                rpm: Some(30),
+                rpd: Some(1_000),
+                tpm: Some(12_000),
+                tpd: Some(100_000),
+                ..Default::default()
+            })
+        );
+        assert!(!groq.models.iter().any(|m| m.model_type == "audio"));
+
+        assert_eq!(
+            groq_stt.default_key_limits,
+            Some(UpstreamKeyLimits {
+                rpm: Some(20),
+                rpd: Some(2_000),
+                ash: Some(7_200),
+                asd: Some(28_800),
+                ..Default::default()
+            })
+        );
+        assert!(groq_stt.models.iter().all(|m| m.model_type == "audio"));
+        assert_eq!(
+            catalog_models_for_provider("groq-stt", "https://api.groq.com/openai/v1"),
+            vec!["whisper-large-v3-turbo", "whisper-large-v3"]
+        );
+    }
+
+    #[test]
+    fn gcloud_stt_provider_is_in_catalog() {
+        let catalog = builtin_provider_catalog();
+        let gcloud = catalog.iter().find(|p| p.id == "gcloud-stt").unwrap();
+        assert_eq!(gcloud.base_url, "https://speech.googleapis.com");
+        assert!(gcloud.models.iter().all(|m| m.model_type == "audio"));
+        assert!(gcloud.models.iter().any(|m| m.id == "chirp_3"));
+        assert!(gcloud.models.iter().any(|m| m.id == "latest_long"));
+    }
+
+    #[test]
     fn test_catalog_integrity() {
         let providers = builtin_provider_catalog();
-        assert_eq!(providers.len(), 22);
+        assert_eq!(providers.len(), 24);
 
         let mut ids = HashSet::new();
         for p in &providers {

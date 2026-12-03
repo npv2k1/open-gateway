@@ -1,9 +1,10 @@
 //! Per-provider multi-key load balancing and per-key cooldown/failover
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::{ApiKeyStrategy, LlmConfig, LlmProviderConfig, ProviderApiKeyConfig};
+use crate::config::{ApiKeyPool, ApiKeyStrategy, LlmConfig, LlmProviderConfig, ProviderApiKeyConfig, UpstreamKeyLimits};
 use crate::llm::resolve_env_value;
 use rand::Rng;
+use crate::storage::{Storage, UpstreamQuotaCounter};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +14,10 @@ use std::time::{Duration, Instant};
 /// Resolved credential selected for an upstream attempt
 #[derive(Debug, Clone)]
 pub struct ResolvedProviderKey {
-    /// Index in `provider.api_keys` when inline multi-key mode is used
+    /// Index in `provider.api_keys` or `api_key_pools.<name>.keys`
     pub key_index: Option<usize>,
+    /// Shared pool name when resolved from `[api_key_pools.<name>]`
+    pub pool: Option<String>,
     /// Human-readable label for telemetry / headers
     pub label: String,
     /// Actual secret to inject (resolved from literal or `$ENV_VAR`)
@@ -23,6 +26,23 @@ pub struct ResolvedProviderKey {
     pub header_name: Option<String>,
     /// Optional query parameter override from `api_key_pool`
     pub query_param_name: Option<String>,
+    pub(crate) quota: Option<QuotaKey>,
+}
+
+/// The same shared-pool credential uses one counter across its LLM consumers.
+#[derive(Debug, Clone)]
+pub(crate) struct QuotaKey {
+    pub id: String,
+    pub limits: UpstreamKeyLimits,
+}
+
+impl QuotaKey {
+    pub(crate) fn configured(scope: &str, secret: &str, limits: UpstreamKeyLimits) -> Option<Self> {
+        (!limits.is_empty()).then(|| Self {
+            id: Storage::hash_virtual_key(&format!("{scope}\0{secret}")),
+            limits,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,24 +69,37 @@ pub struct ProviderKeyHealthSnapshot {
     pub consecutive_failures: u32,
     pub total_requests: u64,
     pub total_failures: u64,
+    pub attempts_24h: u64,
+    pub failures_24h: u64,
+    pub error_rate: f64,
+    pub is_most_failing: bool,
     pub last_status: Option<u16>,
+    pub pool: Option<String>,
+    pub quota_id: Option<String>,
+    pub quota_counters: Vec<UpstreamQuotaCounter>,
     pub last_error: Option<String>,
 }
 
 /// Manages per-provider API key rotation and per-key cooldowns
 pub struct ProviderKeyBalancer {
     rr_counters: HashMap<String, AtomicUsize>,
+    provider_pools: HashMap<String, String>,
     states: RwLock<HashMap<(String, usize), KeyRuntimeState>>,
 }
 
 impl ProviderKeyBalancer {
     pub fn new(config: &LlmConfig) -> Self {
         let mut rr_counters = HashMap::new();
-        for name in config.providers.keys() {
+        let mut provider_pools = HashMap::new();
+        for (name, p) in &config.providers {
             rr_counters.insert(name.clone(), AtomicUsize::new(0));
+            if let Some(pool) = &p.api_key_pool {
+                provider_pools.insert(name.clone(), pool.clone());
+            }
         }
         Self {
             rr_counters,
+            provider_pools,
             states: RwLock::new(HashMap::new()),
         }
     }
@@ -80,6 +113,7 @@ impl ProviderKeyBalancer {
     ) -> Vec<ResolvedProviderKey> {
         // Priority 1: inline `api_keys` on the provider
         if !provider.api_keys.is_empty() {
+            let scope = format!("provider:{provider_name}");
             let now = Instant::now();
             let states = self.states.read().ok();
             let mut healthy: Vec<(usize, &ProviderApiKeyConfig, String)> = Vec::new();
@@ -109,10 +143,12 @@ impl ProviderKeyBalancer {
                 // All keys were disabled or unresolved $ENV_VARs; fall through to fallback/keyless
                 return vec![ResolvedProviderKey {
                     key_index: None,
+                    pool: None,
                     label: "unresolved".to_string(),
                     secret: None,
                     header_name: None,
                     query_param_name: None,
+                    quota: None,
                 }];
             }
 
@@ -145,7 +181,9 @@ impl ProviderKeyBalancer {
                 .into_iter()
                 .map(|(idx, k, secret)| ResolvedProviderKey {
                     key_index: Some(idx),
+                    pool: None,
                     label: key_label(idx, k),
+                    quota: QuotaKey::configured(&scope, &secret, k.limits),
                     secret: Some(secret),
                     header_name: None,
                     query_param_name: None,
@@ -154,7 +192,9 @@ impl ProviderKeyBalancer {
 
             out.extend(cooled.into_iter().map(|(idx, k, secret, _)| ResolvedProviderKey {
                 key_index: Some(idx),
+                pool: None,
                 label: key_label(idx, k),
+                quota: QuotaKey::configured(&scope, &secret, k.limits),
                 secret: Some(secret),
                 header_name: None,
                 query_param_name: None,
@@ -166,25 +206,44 @@ impl ProviderKeyBalancer {
         // Priority 2: shared `api_key_pool`
         if let Some(pool_name) = &provider.api_key_pool {
             if let Some(sel) = pools.get(pool_name) {
-                let attempts = sel.len().max(1);
-                let mut seen = Vec::with_capacity(attempts);
-                for _ in 0..attempts {
-                    if let Some(raw) = sel.get_key() {
-                        if let Some(secret) = resolve_env_value(raw) {
-                            if !seen.iter().any(|s: &ResolvedProviderKey| s.secret.as_deref() == Some(secret.as_str())) {
-                                seen.push(ResolvedProviderKey {
-                                    key_index: None,
-                                    label: format!("pool:{}", pool_name),
-                                    secret: Some(secret),
-                                    header_name: Some(sel.header_name.clone()),
-                                    query_param_name: sel.query_param_name.clone(),
-                                });
-                            }
+                let scope = format!("pool:{pool_name}");
+                let now = Instant::now();
+                let states = self.states.read().ok();
+                let mut healthy: Vec<ResolvedProviderKey> = Vec::new();
+                let mut cooled: Vec<(Instant, ResolvedProviderKey)> = Vec::new();
+                let mut seen_secrets: Vec<String> = Vec::new();
+
+                for (index, entry) in sel.ordered_entries() {
+                    if let Some(secret) = resolve_env_value(&entry.key) {
+                        if seen_secrets.iter().any(|s| s == &secret) {
+                            continue;
+                        }
+                        seen_secrets.push(secret.clone());
+                        let key = ResolvedProviderKey {
+                            key_index: Some(index),
+                            pool: Some(pool_name.clone()),
+                            label: format!("pool:{pool_name}/{}", index + 1),
+                            quota: QuotaKey::configured(&scope, &secret, entry.limits),
+                            secret: Some(secret),
+                            header_name: Some(sel.header_name.clone()),
+                            query_param_name: sel.query_param_name.clone(),
+                        };
+                        let until = states
+                            .as_ref()
+                            .and_then(|s| s.get(&(scope.clone(), index)))
+                            .and_then(|st| st.cooldown_until)
+                            .filter(|u| *u > now);
+                        if let Some(u) = until {
+                            cooled.push((u, key));
+                        } else {
+                            healthy.push(key);
                         }
                     }
                 }
-                if !seen.is_empty() {
-                    return seen;
+                cooled.sort_by_key(|(u, _)| *u);
+                healthy.extend(cooled.into_iter().map(|(_, k)| k));
+                if !healthy.is_empty() {
+                    return healthy;
                 }
             }
         }
@@ -192,7 +251,11 @@ impl ProviderKeyBalancer {
         // Priority 3: single `api_key` or keyless
         let secret = provider.api_key.as_deref().and_then(resolve_env_value);
         vec![ResolvedProviderKey {
+            quota: secret.as_deref().and_then(|secret| QuotaKey::configured(
+                &format!("provider:{provider_name}"), secret, provider.api_key_limits,
+            )),
             key_index: None,
+            pool: None,
             label: if secret.is_some() {
                 "default".to_string()
             } else {
@@ -202,6 +265,30 @@ impl ProviderKeyBalancer {
             header_name: None,
             query_param_name: None,
         }]
+    }
+
+    fn key_scope(provider: &str, key: &ResolvedProviderKey) -> String {
+        key.pool
+            .as_deref()
+            .map(|p| format!("pool:{p}"))
+            .unwrap_or_else(|| provider.to_string())
+    }
+
+    pub fn record_key_success(&self, provider: &str, key: &ResolvedProviderKey) {
+        let scope = Self::key_scope(provider, key);
+        self.record_success(&scope, key.key_index);
+    }
+
+    pub fn record_key_failure(
+        &self,
+        provider: &str,
+        key: &ResolvedProviderKey,
+        status: Option<u16>,
+        error: String,
+        cooldown_secs: u64,
+    ) {
+        let scope = Self::key_scope(provider, key);
+        self.record_failure(&scope, key.key_index, status, error, cooldown_secs);
     }
 
     pub fn record_success(&self, provider: &str, key_index: Option<usize>) {
@@ -243,9 +330,16 @@ impl ProviderKeyBalancer {
     }
 
     pub fn reset_cooldown(&self, provider: Option<&str>) {
+        let pool_scope = provider
+            .and_then(|p| self.provider_pools.get(p))
+            .map(|pool| format!("pool:{pool}"));
         if let Ok(mut states) = self.states.write() {
-            for ((p, _), st) in states.iter_mut() {
-                if provider.map(|x| x == p).unwrap_or(true) {
+            for ((scope, _), st) in states.iter_mut() {
+                let matches = match provider {
+                    None => true,
+                    Some(p) => scope == p || pool_scope.as_deref() == Some(scope.as_str()),
+                };
+                if matches {
                     st.cooldown_until = None;
                     st.consecutive_failures = 0;
                 }
@@ -253,9 +347,15 @@ impl ProviderKeyBalancer {
         }
     }
 
-    pub fn health_snapshot(&self, config: &LlmConfig) -> Vec<ProviderKeyHealthSnapshot> {
+    pub fn health_snapshot(
+        &self,
+        config: &LlmConfig,
+        pools: &HashMap<String, SharedApiKeySelector>,
+        storage: &Storage,
+    ) -> Vec<ProviderKeyHealthSnapshot> {
         let now = Instant::now();
         let states = self.states.read().ok();
+        let stats_24h = storage.get_upstream_key_failure_stats(24).unwrap_or_default();
         let mut out = Vec::new();
 
         let mut provider_names: Vec<&String> = config.providers.keys().collect();
@@ -271,26 +371,267 @@ impl ProviderKeyBalancer {
                     .map(|d| d.as_secs().max(1))
                     .unwrap_or(0);
 
+                let quota = quota_snapshot(storage, &format!("provider:{p_name}"), &k.key, k.limits);
+                let exhausted = quota.1.iter().any(|counter| counter.exhausted);
+                let label = key_label(idx, k);
+                let total_requests = st.map(|s| s.total_requests).unwrap_or(0);
+                let total_failures = st.map(|s| s.total_failures).unwrap_or(0);
+                let stat = stats_24h
+                    .iter()
+                    .find(|row| row.provider == *p_name && row.key_label == label);
+                let attempts_24h = stat.map(|s| s.attempts.max(s.requests)).unwrap_or(0);
+                let failures_24h = stat.map(|s| s.error_count).unwrap_or(0);
+                let error_rate = if attempts_24h > 0 {
+                    failures_24h as f64 / attempts_24h as f64
+                } else if total_requests > 0 {
+                    total_failures as f64 / total_requests as f64
+                } else {
+                    0.0
+                };
+
                 out.push(ProviderKeyHealthSnapshot {
+                    pool: None,
+                    quota_id: quota.0,
+                    quota_counters: quota.1,
                     provider: p_name.clone(),
                     key_index: idx,
-                    label: key_label(idx, k),
+                    label,
                     key_hint: mask_hint(&k.key),
                     weight: k.weight,
                     enabled: k.enabled,
-                    healthy: remaining == 0,
+                    healthy: remaining == 0 && !exhausted,
                     cooldown_remaining_secs: remaining,
                     consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
-                    total_requests: st.map(|s| s.total_requests).unwrap_or(0),
-                    total_failures: st.map(|s| s.total_failures).unwrap_or(0),
+                    total_requests,
+                    total_failures,
+                    attempts_24h,
+                    failures_24h,
+                    error_rate,
+                    is_most_failing: false,
+                    last_status: st.and_then(|s| s.last_status),
+                    last_error: st.and_then(|s| s.last_error.clone()),
+                });
+            }
+            if p_cfg.api_keys.is_empty() && p_cfg.api_key_pool.is_none() && !p_cfg.api_key_limits.is_empty() {
+                if let Some(key) = p_cfg.api_key.as_deref() {
+                    let quota = quota_snapshot(storage, &format!("provider:{p_name}"), key, p_cfg.api_key_limits);
+                    let stat = stats_24h
+                        .iter()
+                        .find(|row| row.provider == *p_name && row.key_label == "default");
+                    let attempts_24h = stat.map(|s| s.attempts.max(s.requests)).unwrap_or(0);
+                    let failures_24h = stat.map(|s| s.error_count).unwrap_or(0);
+                    let mut snap = quota_only_health(p_name, None, 0, key, quota);
+                    snap.attempts_24h = attempts_24h;
+                    snap.failures_24h = failures_24h;
+                    snap.error_rate = if attempts_24h > 0 {
+                        failures_24h as f64 / attempts_24h as f64
+                    } else {
+                        0.0
+                    };
+                    out.push(snap);
+                }
+            }
+        }
+        let mut pool_names: Vec<&String> = pools.keys().collect();
+        pool_names.sort();
+        for name in pool_names {
+            let pool = &pools[name];
+            if !config.providers.values().any(|provider| provider.api_key_pool.as_ref() == Some(name)) {
+                continue;
+            }
+            let scope = format!("pool:{name}");
+            for (index, key) in pool.entries() {
+                let st = states.as_ref().and_then(|s| s.get(&(scope.clone(), index)));
+                let remaining = st
+                    .and_then(|s| s.cooldown_until)
+                    .and_then(|u| u.checked_duration_since(now))
+                    .map(|d| d.as_secs().max(1))
+                    .unwrap_or(0);
+                let quota = if !key.limits.is_empty() {
+                    quota_snapshot(storage, &scope, &key.key, key.limits)
+                } else {
+                    (None, Vec::new())
+                };
+                let exhausted = quota.1.iter().any(|counter| counter.exhausted);
+                let label = format!("pool:{name}/{}", index + 1);
+                let total_requests = st.map(|s| s.total_requests).unwrap_or(0);
+                let total_failures = st.map(|s| s.total_failures).unwrap_or(0);
+
+                let (mut attempts_24h, mut failures_24h) = (0u64, 0u64);
+                for stat in &stats_24h {
+                    if stat.key_label == label
+                        && config
+                            .providers
+                            .get(&stat.provider)
+                            .is_some_and(|p| p.api_key_pool.as_deref() == Some(name.as_str()))
+                    {
+                        attempts_24h += stat.attempts.max(stat.requests);
+                        failures_24h += stat.error_count;
+                    }
+                }
+                let error_rate = if attempts_24h > 0 {
+                    failures_24h as f64 / attempts_24h as f64
+                } else if total_requests > 0 {
+                    total_failures as f64 / total_requests as f64
+                } else {
+                    0.0
+                };
+
+                out.push(ProviderKeyHealthSnapshot {
+                    provider: String::new(),
+                    key_index: index,
+                    pool: Some(name.clone()),
+                    label,
+                    key_hint: mask_hint(&key.key),
+                    weight: key.weight,
+                    enabled: key.enabled,
+                    healthy: remaining == 0 && !exhausted,
+                    quota_id: quota.0,
+                    quota_counters: quota.1,
+                    cooldown_remaining_secs: remaining,
+                    consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
+                    total_requests,
+                    total_failures,
+                    attempts_24h,
+                    failures_24h,
+                    error_rate,
+                    is_most_failing: false,
                     last_status: st.and_then(|s| s.last_status),
                     last_error: st.and_then(|s| s.last_error.clone()),
                 });
             }
         }
 
+        if let Some((worst_idx, _)) = out
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.failures_24h.max(s.total_failures) > 0)
+            .max_by(|(_, a), (_, b)| {
+                a.failures_24h
+                    .max(a.total_failures)
+                    .cmp(&b.failures_24h.max(b.total_failures))
+                    .then_with(|| a.error_rate.total_cmp(&b.error_rate))
+                    .then_with(|| {
+                        a.attempts_24h
+                            .max(a.total_requests)
+                            .cmp(&b.attempts_24h.max(b.total_requests))
+                    })
+            })
+        {
+            out[worst_idx].is_most_failing = true;
+        }
+
         out
     }
+}
+
+fn quota_snapshot(storage: &Storage, scope: &str, key: &str, limits: UpstreamKeyLimits) -> (Option<String>, Vec<UpstreamQuotaCounter>) {
+    let Some(quota) = resolve_env_value(key).and_then(|secret| QuotaKey::configured(scope, &secret, limits)) else {
+        return (None, Vec::new());
+    };
+    let counters = storage.upstream_quota_counters(&quota.id, limits).unwrap_or_default();
+    (Some(quota.id), counters)
+}
+
+fn quota_only_health(
+    provider: &str, pool: Option<String>, index: usize, raw: &str,
+    (quota_id, quota_counters): (Option<String>, Vec<UpstreamQuotaCounter>),
+) -> ProviderKeyHealthSnapshot {
+    ProviderKeyHealthSnapshot {
+        provider: provider.to_string(), key_index: index, pool,
+        label: format!("key#{}", index + 1), key_hint: mask_hint(raw),
+        weight: 1, enabled: true,
+        healthy: !quota_counters.iter().any(|counter| counter.exhausted),
+        quota_id, quota_counters,
+        cooldown_remaining_secs: 0, consecutive_failures: 0,
+        total_requests: 0, total_failures: 0,
+        attempts_24h: 0, failures_24h: 0, error_rate: 0.0, is_most_failing: false,
+        last_status: None, last_error: None,
+    }
+}
+
+pub(super) struct KeyProbeTarget {
+    pub metadata: super::types::ProviderProbeKey,
+    pub key: ResolvedProviderKey,
+    pub missing_credential: bool,
+}
+
+/// Enumerate the active saved credential source in configuration order, without rotating it.
+pub(super) fn diagnostic_keys(
+    provider: &LlmProviderConfig,
+    pools: &HashMap<String, ApiKeyPool>,
+) -> Vec<KeyProbeTarget> {
+    let make = |index, label: String, raw: Option<&str>, enabled, pool: Option<&ApiKeyPool>| {
+        let secret = raw.and_then(resolve_env_value);
+        let missing_credential = raw.is_some() && secret.is_none();
+        KeyProbeTarget {
+            metadata: super::types::ProviderProbeKey {
+                key_index: index,
+                label: label.clone(),
+                key_hint: raw.map(mask_key).unwrap_or_default(),
+                enabled,
+            },
+            key: ResolvedProviderKey {
+                key_index: None,
+                pool: None,
+                label,
+                secret,
+                header_name: pool.map(|pool| pool.header_name.clone()),
+                query_param_name: pool.and_then(|pool| pool.query_param_name.clone()),
+                quota: None,
+            },
+            missing_credential,
+        }
+    };
+
+    if !provider.api_keys.is_empty() {
+        return provider
+            .api_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                make(
+                    index,
+                    key_label(index, key),
+                    Some(&key.key),
+                    key.enabled,
+                    None,
+                )
+            })
+            .collect();
+    }
+    if let Some(name) = &provider.api_key_pool {
+        return pools
+            .get(name)
+            .map(|pool| {
+                pool.keys
+                    .iter()
+                    .enumerate()
+                    .map(|(index, key)| {
+                        make(
+                            index,
+                            format!("{name} #{}", index + 1),
+                            Some(&key.key),
+                            key.enabled,
+                            Some(pool),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let label = if provider.api_key.is_some() {
+        "Default key"
+    } else {
+        "Keyless provider"
+    };
+    vec![make(
+        0,
+        label.into(),
+        provider.api_key.as_deref(),
+        true,
+        None,
+    )]
 }
 
 fn key_label(idx: usize, k: &ProviderApiKeyConfig) -> String {
@@ -307,10 +648,17 @@ fn mask_hint(raw: &str) -> String {
     if trimmed.starts_with('$') {
         return trimmed.to_string();
     }
-    if trimmed.len() <= 8 {
+    mask_key(trimmed)
+}
+
+fn mask_key(raw: &str) -> String {
+    let chars: Vec<_> = raw.trim().chars().collect();
+    if chars.len() <= 8 {
         return "••••".to_string();
     }
-    format!("{}…{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+    let first: String = chars[..4].iter().collect();
+    let last: String = chars[chars.len() - 4..].iter().collect();
+    format!("{first}…{last}")
 }
 
 fn weighted_order_keys(
@@ -348,22 +696,26 @@ mod tests {
                 format: ProviderFormat::Openai,
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key: None,
+                api_key_limits: Default::default(),
                 api_keys: vec![
                     ProviderApiKeyConfig {
                         label: Some("k1".into()),
                         key: "sk-key-one-1111".into(),
+                        limits: Default::default(),
                         weight: 1,
                         enabled: true,
                     },
                     ProviderApiKeyConfig {
                         label: Some("k2".into()),
                         key: "sk-key-two-2222".into(),
+                        limits: Default::default(),
                         weight: 3,
                         enabled: true,
                     },
                     ProviderApiKeyConfig {
                         label: Some("k3-off".into()),
                         key: "sk-key-three".into(),
+                        limits: Default::default(),
                         weight: 1,
                         enabled: false,
                     },
@@ -405,13 +757,13 @@ mod tests {
             assert_eq!(c[1].label, "k1");
         }
 
-        let snap = balancer.health_snapshot(&cfg);
+        let snap = balancer.health_snapshot(&cfg, &pools, &Storage::open_in_memory().unwrap());
         assert_eq!(snap.len(), 3);
         assert!(!snap[0].healthy);
         assert!(snap[1].healthy);
 
         balancer.reset_cooldown(Some("openai"));
-        let snap2 = balancer.health_snapshot(&cfg);
+        let snap2 = balancer.health_snapshot(&cfg, &pools, &Storage::open_in_memory().unwrap());
         assert!(snap2[0].healthy);
     }
 

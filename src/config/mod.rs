@@ -22,6 +22,42 @@ pub enum ApiKeyStrategy {
     Weight,
 }
 
+/// Optional admission limits for an upstream LLM credential.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpstreamKeyLimits {
+    pub rpm: Option<u64>,
+    pub rpd: Option<u64>,
+    pub tpm: Option<u64>,
+    #[serde(default)]
+    pub tpd: Option<u64>,
+    #[serde(default)]
+    pub ash: Option<u64>,
+    #[serde(default)]
+    pub asd: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_budget_usd: Option<f64>,
+}
+
+impl UpstreamKeyLimits {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(self) -> bool {
+        [
+            self.rpm,
+            self.rpd,
+            self.tpm,
+            self.tpd,
+            self.ash,
+            self.asd,
+            self.max_tokens,
+        ]
+            .into_iter().flatten().all(|limit| limit <= 9_007_199_254_740_991)
+            && self.max_budget_usd.is_none_or(|limit| limit.is_finite() && limit >= 0.0)
+    }
+}
+
 /// API key configuration with optional weight
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyConfig {
@@ -33,6 +69,8 @@ pub struct ApiKeyConfig {
     /// Whether the key is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "UpstreamKeyLimits::is_empty")]
+    pub limits: UpstreamKeyLimits,
 }
 
 fn default_weight() -> u32 {
@@ -364,6 +402,8 @@ pub struct ProviderApiKeyConfig {
     /// Whether this key is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "UpstreamKeyLimits::is_empty")]
+    pub limits: UpstreamKeyLimits,
 }
 
 /// Upstream LLM provider configuration
@@ -377,6 +417,8 @@ pub struct LlmProviderConfig {
     /// Single API key (optional if `api_keys` or `api_key_pool` is used, or keyless local server like Ollama)
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "UpstreamKeyLimits::is_empty")]
+    pub api_key_limits: UpstreamKeyLimits,
     /// Multiple inline API keys for per-provider load balancing and failover
     #[serde(default)]
     pub api_keys: Vec<ProviderApiKeyConfig>,
@@ -494,6 +536,72 @@ fn default_llm_max_retries() -> u32 {
     3
 }
 
+/// USD per million tokens for a resolved provider/model. Separate from client billing.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PromptCachePricing {
+    pub input_per_million: f64,
+    pub cache_read_per_million: f64,
+    #[serde(default)]
+    pub cache_write_per_million: Option<f64>,
+    #[serde(default)]
+    pub cache_write_long_per_million: Option<f64>,
+    pub output_per_million: f64,
+}
+
+/// Opt-in Gemini Decision 1 routing for the configured `auto` virtual model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRoutingConfig {
+    pub decision_provider: String,
+    #[serde(default)]
+    pub strategy: AutoRoutingStrategy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<AutoRoutingRule>,
+    /// Existing virtual chat models to use in place of the corresponding inline tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_combo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strong_combo: Option<String>,
+    #[serde(default = "default_auto_routing_threshold")]
+    pub fast_threshold: f64,
+    #[serde(default = "default_auto_routing_timeout")]
+    pub timeout_ms: u64,
+    /// Classify requests and report the result while serving the strong tier.
+    #[serde(default)]
+    pub shadow: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoRoutingStrategy {
+    #[default]
+    Difficulty,
+    CustomRules,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRoutingRule {
+    pub condition: String,
+    pub combo: String,
+}
+
+impl AutoRoutingConfig {
+    pub fn combo_for_tier(&self, priority: u32) -> Option<&str> {
+        match priority {
+            1 => self.strong_combo.as_deref(),
+            2 => self.fast_combo.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn default_auto_routing_threshold() -> f64 {
+    0.85
+}
+
+fn default_auto_routing_timeout() -> u64 {
+    750
+}
+
 /// LLM Router module configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -524,6 +632,11 @@ pub struct LlmConfig {
     /// Configured upstream LLM providers keyed by name
     #[serde(default)]
     pub providers: HashMap<String, LlmProviderConfig>,
+    /// Optional upstream estimates keyed by the resolved `provider/model`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub prompt_cache_pricing: HashMap<String, PromptCachePricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_routing: Option<AutoRoutingConfig>,
     /// Configured virtual models / combo fallback chains
     #[serde(default)]
     pub models: Vec<LlmModelConfig>,
@@ -541,12 +654,37 @@ impl Default for LlmConfig {
             default_vision_fallback_model: None,
             default_audio_fallback_model: None,
             providers: HashMap::new(),
+            prompt_cache_pricing: HashMap::new(),
+            auto_routing: None,
             models: Vec::new(),
         }
     }
 }
 
 impl LlmConfig {
+    pub(crate) fn is_auto_chat_target(&self, provider: &str, model: &str) -> bool {
+        let model_id = model.strip_prefix("models/").unwrap_or(model);
+        !model_id.trim().is_empty()
+            && model.trim() == model
+            && self.providers.get(provider).is_some_and(|provider| match provider.format {
+                ProviderFormat::Jev => false,
+                ProviderFormat::Gemini => {
+                    !crate::llm::catalog::is_gemini_decision_model(model)
+                        && !model_id.starts_with("gemini-embedding")
+                        && !model_id.starts_with("text-embedding")
+                }
+                _ => true,
+            })
+    }
+
+    fn has_auto_chat_combo(&self, id: &str) -> bool {
+        id != "auto" && self.models.iter().any(|combo| {
+            combo.id == id && combo.targets.iter().any(|target| {
+                target.enabled && self.is_auto_chat_target(&target.provider, &target.model)
+            })
+        })
+    }
+
     /// Mount prefix without a trailing slash (e.g., "/v1")
     pub fn base_path(&self) -> String {
         self.path_prefix.trim_end_matches('/').to_string()
@@ -697,8 +835,12 @@ pub enum TaskAdapter {
     ElevenlabsTts,
     GeminiTts,
     OpenaiStt,
+    GroqStt,
     DeepgramStt,
     GeminiStt,
+    GcloudStt,
+    GeminiLiveStt,
+    DeepgramLiveStt,
     OpenaiImage,
     GeminiImage,
     OpenaiEmbedding,
@@ -1016,7 +1158,16 @@ impl GatewayConfig {
             }
         }
 
+        for (name, pool) in &self.api_key_pools {
+            if !pool.keys.iter().all(|key| key.limits.validate()) {
+                anyhow::bail!("Invalid upstream quota for key pool '{}'", name);
+            }
+        }
+
         for (name, provider) in &self.llm.providers {
+            if !provider.api_key_limits.validate() || !provider.api_keys.iter().all(|key| key.limits.validate()) {
+                anyhow::bail!("Invalid upstream key quota for provider '{}'", name);
+            }
             let url = provider.base_url.trim();
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 anyhow::bail!(
@@ -1053,6 +1204,25 @@ impl GatewayConfig {
             }
         }
 
+        for (target, pricing) in &self.llm.prompt_cache_pricing {
+            let valid_target = target.split_once('/').is_some_and(|(provider, model)| {
+                self.llm.providers.contains_key(provider) && !model.trim().is_empty()
+            });
+            let valid_prices = [
+                Some(pricing.input_per_million),
+                Some(pricing.cache_read_per_million),
+                pricing.cache_write_per_million,
+                pricing.cache_write_long_per_million,
+                Some(pricing.output_per_million),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|price| price.is_finite() && price >= 0.0);
+            if !valid_target || !valid_prices {
+                anyhow::bail!("Invalid prompt cache pricing for target '{}'", target);
+            }
+        }
+
         let mut seen_models = std::collections::HashSet::new();
         for model in &self.llm.models {
             let id = model.id.trim();
@@ -1069,6 +1239,51 @@ impl GatewayConfig {
                         model.id,
                         target.provider
                     );
+                }
+            }
+        }
+
+        if let Some(auto) = &self.llm.auto_routing {
+            if !self.llm.providers.get(&auto.decision_provider)
+                .is_some_and(|provider| provider.format == ProviderFormat::Gemini)
+            {
+                anyhow::bail!("LLM auto_routing.decision_provider must name a configured Gemini provider");
+            }
+            if !(0.5..=1.0).contains(&auto.fast_threshold) || !(1..=10_000).contains(&auto.timeout_ms) {
+                anyhow::bail!("LLM auto_routing requires fast_threshold in [0.5, 1.0] and timeout_ms in [1, 10000]");
+            }
+            let model = self.llm.models.iter().find(|model| model.id == "auto")
+                .ok_or_else(|| anyhow::anyhow!("LLM auto_routing requires a virtual model with id 'auto'"))?;
+            if self.llm.models.iter().any(|other| other.id != "auto" && other.aliases.iter().any(|alias| alias == "auto")) {
+                anyhow::bail!("LLM auto_routing reserves the model ID 'auto'");
+            }
+            if model.targets.iter().any(|target| {
+                !matches!(target.priority, 1 | 2)
+                    || !self.llm.is_auto_chat_target(&target.provider, &target.model)
+            }) {
+                anyhow::bail!("LLM auto model inline targets must be chat targets in tier 1 (strong) or tier 2 (fast)");
+            }
+            for (priority, tier) in [(1, "strong"), (2, "fast")] {
+                if let Some(id) = auto.combo_for_tier(priority) {
+                    if !self.llm.has_auto_chat_combo(id) {
+                        anyhow::bail!("LLM auto_routing.{tier}_combo must name an existing chat combo other than 'auto'");
+                    }
+                } else if (priority == 1 || auto.strategy == AutoRoutingStrategy::Difficulty)
+                    && !model.targets.iter().any(|target| target.priority == priority)
+                {
+                    anyhow::bail!("LLM auto model requires an inline chat target or a combo for the {tier} tier");
+                }
+            }
+            if auto.strategy == AutoRoutingStrategy::CustomRules {
+                if !(1..=20).contains(&auto.rules.len()) {
+                    anyhow::bail!("LLM custom auto routing requires 1 to 20 rules");
+                }
+                for (index, rule) in auto.rules.iter().enumerate() {
+                    if rule.condition.trim().is_empty() || rule.condition.len() > 1024
+                        || !self.llm.has_auto_chat_combo(&rule.combo)
+                    {
+                        anyhow::bail!("LLM auto routing rule {} requires a condition (up to 1024 bytes) and a chat combo other than 'auto'", index + 1);
+                    }
                 }
             }
         }
@@ -1142,6 +1357,13 @@ impl GatewayConfig {
                 anyhow::bail!("Duplicate task pipeline id '{}'", id);
             }
             for (idx, target) in pipeline.targets.iter().enumerate() {
+                if !target.api_keys.iter().all(|key| key.limits.validate()) {
+                    anyhow::bail!(
+                        "Invalid upstream key quota for task '{}' target[{}]",
+                        pipeline.id,
+                        idx
+                    );
+                }
                 if let Some(ref prov) = target.provider {
                     if !self.llm.providers.contains_key(prov) {
                         anyhow::bail!(

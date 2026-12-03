@@ -5,6 +5,7 @@ import {
   Boxes,
   CheckCircle2,
   Cpu,
+  Flame,
   KeyRound,
   Layers,
   Network,
@@ -13,7 +14,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
-import { BarSeries, SparklineArea } from '../components/MiniCharts';
+import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
 import type { NavTab } from '../components/Layout';
 import type { TargetHealthSnapshot, UiStatus } from '../types';
 
@@ -112,7 +113,10 @@ export function OverviewPage({
     {
       label: '24h Total Tokens',
       value: (u?.total_tokens ?? 0).toLocaleString(),
-      sub: `${(u?.prompt_tokens ?? 0).toLocaleString()} in · ${(u?.completion_tokens ?? 0).toLocaleString()} out`,
+      sub:
+        (u?.embedding_tokens ?? 0) > 0
+          ? `${(u?.prompt_tokens ?? 0).toLocaleString()} in · ${(u?.completion_tokens ?? 0).toLocaleString()} out · ${(u?.embedding_tokens ?? 0).toLocaleString()} emb`
+          : `${(u?.prompt_tokens ?? 0).toLocaleString()} in · ${(u?.completion_tokens ?? 0).toLocaleString()} out`,
     },
     {
       label: '24h Est. Cost',
@@ -177,6 +181,33 @@ export function OverviewPage({
         ))}
       </div>
 
+      {/* Most Error-Prone Key Alert */}
+      {u?.most_failing_key && (
+        <div className="rounded-xl border border-red-200 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <Flame className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span className="font-semibold text-red-800 dark:text-red-200">
+              Most Error-Prone Key (24h):
+            </span>
+            <span className="font-mono font-semibold text-slate-900 dark:text-white">
+              {u.most_failing_key.provider} / {u.most_failing_key.key_label}
+            </span>
+            <Badge tone="red">#1 Most Errors</Badge>
+            <span className="text-red-700 dark:text-red-300 tabular-nums">
+              {u.most_failing_key.error_count} errors /{' '}
+              {Math.max(u.most_failing_key.attempts, u.most_failing_key.requests)} attempts (
+              {(u.most_failing_key.error_rate * 100).toFixed(1)}%)
+            </span>
+          </div>
+          <button
+            onClick={() => onNavigate('usage')}
+            className="text-xs font-medium text-red-700 dark:text-red-300 hover:underline"
+          >
+            View key analytics →
+          </button>
+        </div>
+      )}
+
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4">
@@ -216,6 +247,39 @@ export function OverviewPage({
           <SparklineArea values={rpsSeries} height={110} />
         </div>
       </div>
+
+      {/* 24h Usage by Account Summary */}
+      {u && u.by_account.length > 0 && (
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                24h Usage by Account
+              </h2>
+              <p className="text-xs text-slate-500">
+                Requests, errors, and embedding input tokens per consumer key
+              </p>
+            </div>
+            <button
+              onClick={() => onNavigate('usage')}
+              className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
+            >
+              Account &amp; key charts →
+            </button>
+          </div>
+          <HorizontalBarChart
+            items={u.by_account.slice(0, 5).map((a) => ({
+              id: a.account_id ?? '__master__',
+              label: a.account_name,
+              sublabel: a.embedding_tokens > 0 ? `${a.embedding_tokens.toLocaleString()} emb` : undefined,
+              value: a.requests,
+              secondaryErrorValue: a.errors,
+              valueLabel: `${a.requests.toLocaleString()} req · ${a.total_tokens.toLocaleString()} tok`,
+            }))}
+            onSelect={() => onNavigate('usage')}
+          />
+        </div>
+      )}
 
       {/* Circuit Breaker / Model Targets Health + Recent HTTP Requests */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

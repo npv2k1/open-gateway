@@ -89,73 +89,7 @@ impl LlmSelector {
         }
 
         if let Some(model_cfg) = self.find_model_config(req) {
-            let candidates: Vec<LlmModelTarget> = model_cfg
-                .targets
-                .iter()
-                .filter(|t| {
-                    t.enabled
-                        && self
-                            .config
-                            .providers
-                            .get(&t.provider)
-                            .map(|p| p.enabled)
-                            .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
-
-            if candidates.is_empty() {
-                let mut disabled_providers: Vec<String> = model_cfg
-                    .targets
-                    .iter()
-                    .filter(|t| t.enabled)
-                    .filter_map(|t| {
-                        let p = self.config.providers.get(&t.provider)?;
-                        (!p.enabled).then(|| t.provider.clone())
-                    })
-                    .collect();
-                disabled_providers.sort();
-                disabled_providers.dedup();
-
-                if !disabled_providers.is_empty() {
-                    anyhow::bail!(
-                        "Model '{}' has no active targets: provider(s) [{}] are disabled — enable the provider first",
-                        model_cfg.id,
-                        disabled_providers.join(", ")
-                    );
-                }
-                anyhow::bail!("Model '{}' has no enabled targets", model_cfg.id);
-            }
-
-            let ordered = self.order_candidates(model_cfg, candidates);
-            let targets = ordered
-                .into_iter()
-                .map(|t| ResolvedTarget {
-                    provider: t.provider,
-                    model: t.model,
-                    priority: t.priority,
-                    weight: t.weight,
-                    input_cost_per_million: t.input_cost_per_million,
-                    output_cost_per_million: t.output_cost_per_million,
-                    supports_vision: t.supports_vision,
-                    supports_audio: t.supports_audio,
-                })
-                .collect();
-
-            return Ok(ResolvedRoute {
-                virtual_model_id: model_cfg.id.clone(),
-                targets,
-                vision_fallback_model: model_cfg.vision_fallback_model.clone(),
-                audio_fallback_model: model_cfg.audio_fallback_model.clone(),
-                vision_bridge_prompt: model_cfg.vision_bridge_prompt.clone(),
-                audio_bridge_prompt: model_cfg.audio_bridge_prompt.clone(),
-                cooldown_seconds: model_cfg
-                    .cooldown_seconds
-                    .unwrap_or(self.config.default_cooldown_seconds),
-                max_retries: model_cfg
-                    .max_retries
-                    .unwrap_or(self.config.default_max_retries),
-            });
+            return self.resolve_configured_model(model_cfg);
         }
 
         // Direct `provider/model` passthrough syntax (LiteLLM / 9Router style)
@@ -192,11 +126,105 @@ impl LlmSelector {
         anyhow::bail!("Unknown model '{}'", requested_model)
     }
 
+    pub(super) fn resolve_combo(&self, id: &str) -> anyhow::Result<ResolvedRoute> {
+        let model = self.config.models.iter().find(|model| model.enabled && model.id == id && id != "auto")
+            .ok_or_else(|| anyhow::anyhow!("No enabled chat combo '{id}'"))?;
+        let mut route = self.resolve_configured_model(model)?;
+        route.targets.retain(|target| self.config.is_auto_chat_target(&target.provider, &target.model));
+        anyhow::ensure!(!route.targets.is_empty(), "No enabled chat targets in combo '{id}'");
+        Ok(route)
+    }
+
+    fn resolve_configured_model(&self, model_cfg: &LlmModelConfig) -> anyhow::Result<ResolvedRoute> {
+        let candidates: Vec<LlmModelTarget> = model_cfg
+            .targets
+            .iter()
+            .filter(|t| {
+                t.enabled
+                    && self
+                        .config
+                        .providers
+                        .get(&t.provider)
+                        .map(|p| p.enabled)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        if candidates.is_empty() && !(model_cfg.id == "auto" && self.config.auto_routing.as_ref().is_some_and(|auto| {
+            auto.fast_combo.is_some() || auto.strong_combo.is_some()
+        })) {
+            let mut disabled_providers: Vec<String> = model_cfg
+                .targets
+                .iter()
+                .filter(|t| t.enabled)
+                .filter_map(|t| {
+                    let p = self.config.providers.get(&t.provider)?;
+                    (!p.enabled).then(|| t.provider.clone())
+                })
+                .collect();
+            disabled_providers.sort();
+            disabled_providers.dedup();
+
+            if !disabled_providers.is_empty() {
+                anyhow::bail!(
+                    "Model '{}' has no active targets: provider(s) [{}] are disabled — enable the provider first",
+                    model_cfg.id,
+                    disabled_providers.join(", ")
+                );
+            }
+            anyhow::bail!("Model '{}' has no enabled targets", model_cfg.id);
+        }
+
+        let ordered = self.order_candidates(model_cfg, candidates);
+        let targets = ordered
+            .into_iter()
+            .map(|t| ResolvedTarget {
+                provider: t.provider,
+                model: t.model,
+                priority: t.priority,
+                weight: t.weight,
+                input_cost_per_million: t.input_cost_per_million,
+                output_cost_per_million: t.output_cost_per_million,
+                supports_vision: t.supports_vision,
+                supports_audio: t.supports_audio,
+            })
+            .collect();
+
+        Ok(ResolvedRoute {
+            virtual_model_id: model_cfg.id.clone(),
+            targets,
+            vision_fallback_model: model_cfg.vision_fallback_model.clone(),
+            audio_fallback_model: model_cfg.audio_fallback_model.clone(),
+            vision_bridge_prompt: model_cfg.vision_bridge_prompt.clone(),
+            audio_bridge_prompt: model_cfg.audio_bridge_prompt.clone(),
+            cooldown_seconds: model_cfg
+                .cooldown_seconds
+                .unwrap_or(self.config.default_cooldown_seconds),
+            max_retries: model_cfg
+                .max_retries
+                .unwrap_or(self.config.default_max_retries),
+        })
+    }
+
     fn find_model_config(&self, requested: &str) -> Option<&LlmModelConfig> {
         self.config.models.iter().find(|m| {
             m.enabled
                 && (m.id == requested || m.aliases.iter().any(|alias| alias == requested))
         })
+    }
+
+    pub(super) fn is_virtual_model(&self, requested: &str, id: &str) -> bool {
+        self.find_model_config(requested.trim()).is_some_and(|model| model.id == id)
+    }
+
+    pub(super) fn is_cooling_down(&self, target: &ResolvedTarget) -> bool {
+        self.states.read().ok()
+            .and_then(|states| {
+                states.get(&(target.provider.clone(), target.model.clone()))
+                    .and_then(|state| state.cooldown_until)
+            })
+            .is_some_and(|until| until > Instant::now())
     }
 
     fn order_candidates(
@@ -399,6 +427,7 @@ mod tests {
                 format: ProviderFormat::Openai,
                 base_url: "https://p1.example.com/v1".to_string(),
                 api_key: Some("k1".to_string()),
+                api_key_limits: Default::default(),
                 api_keys: vec![],
                 key_strategy: Default::default(),
                 api_key_pool: None,
@@ -414,6 +443,7 @@ mod tests {
                 format: ProviderFormat::Anthropic,
                 base_url: "https://p2.example.com".to_string(),
                 api_key: Some("k2".to_string()),
+                api_key_limits: Default::default(),
                 api_keys: vec![],
                 key_strategy: Default::default(),
                 api_key_pool: None,

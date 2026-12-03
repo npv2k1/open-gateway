@@ -1,5 +1,10 @@
 //! SQLite persistence layer for Virtual API Keys and LLM usage logs
 
+mod upstream_quota;
+pub use upstream_quota::{UpstreamCounter, UpstreamQuotaCounter};
+pub(crate) use upstream_quota::UpstreamQuotaTicket;
+
+use crate::llm::types::PromptCacheAccounting;
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -93,6 +98,7 @@ pub struct NewProviderAttempt {
     pub ordinal: u32,
     pub provider: String,
     pub model: String,
+    pub key_label: Option<String>,
     pub outcome: String,
     pub status_code: Option<u16>,
     pub latency_ms: f64,
@@ -108,6 +114,7 @@ pub struct NewUsageLog {
     pub requested_model: String,
     pub resolved_provider: String,
     pub resolved_model: String,
+    pub upstream_key_label: Option<String>,
     pub fallback_count: u32,
     pub stream: bool,
     pub status_code: u16,
@@ -115,6 +122,7 @@ pub struct NewUsageLog {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
     pub error_message: Option<String>,
@@ -132,13 +140,17 @@ pub struct UsageLogRow {
     pub requested_model: String,
     pub resolved_provider: String,
     pub resolved_model: String,
+    pub upstream_key_label: Option<String>,
     pub fallback_count: u32,
     pub stream: bool,
     pub status_code: u16,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub reported_prompt_tokens: u64,
+    pub reported_total_tokens: u64,
     pub cost_usd: f64,
+    pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
     pub error_message: Option<String>,
@@ -152,6 +164,7 @@ pub struct UsageLogFilter {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub virtual_key_id: Option<String>,
+    pub upstream_key: Option<String>,
     pub status_class: Option<String>,
     pub search: Option<String>,
     /// Inclusive lower time bound (UTC). RFC 3339, or `YYYY-MM-DD[THH:MM[:SS]]` read as UTC.
@@ -164,7 +177,7 @@ pub struct UsageLogFilter {
 pub const USAGE_EXPORT_MAX_ROWS: u64 = 200_000;
 
 /// Header line of the usage CSV export.
-pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd";
+pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd,uncached_input_tokens,cache_read_input_tokens,cache_write_input_tokens,cache_write_long_input_tokens,upstream_cost_estimate_usd,cache_savings_estimate_usd,ttft_ms";
 
 /// Why a usage log query or export was rejected.
 #[derive(Debug)]
@@ -254,6 +267,23 @@ fn csv_timestamp(raw: &str) -> String {
     }
 }
 
+// The cache breakdown is a complete input count. Some providers already include it in
+// prompt_tokens, while Anthropic's legacy count includes only uncached input.
+const REPORTED_INPUT_SQL: &str = "
+    MAX(prompt_tokens, COALESCE(
+        json_extract(prompt_cache_json, '$.uncached_input_tokens') +
+        json_extract(prompt_cache_json, '$.cache_read_input_tokens') +
+        json_extract(prompt_cache_json, '$.cache_write_input_tokens'), 0))";
+const EMBEDDING_COND_SQL: &str = "ingress_format IN ('openai_embeddings', 'task_embedding')";
+const CACHE_READ_SUM_SQL: &str = "SUM(json_extract(prompt_cache_json, '$.cache_read_input_tokens'))";
+const CACHE_WRITE_SUM_SQL: &str = "SUM(json_extract(prompt_cache_json, '$.cache_write_input_tokens'))";
+
+fn reported_total_sql() -> String {
+    format!(
+        "MAX(total_tokens, prompt_tokens + completion_tokens) + ({REPORTED_INPUT_SQL} - prompt_tokens)"
+    )
+}
+
 /// Render usage rows as a CSV document (header always present, CRLF line endings).
 pub fn usage_logs_to_csv(rows: &[UsageLogRow]) -> String {
     let mut out = String::with_capacity(128 + rows.len() * 160);
@@ -261,20 +291,43 @@ pub fn usage_logs_to_csv(rows: &[UsageLogRow]) -> String {
     out.push_str("\r\n");
     for r in rows {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{},{},{},",
             csv_timestamp(&r.timestamp),
             csv_text(&r.request_id),
             csv_text(&r.requested_model),
             csv_text(&r.resolved_provider),
             csv_text(&r.resolved_model),
             r.status_code,
-            r.prompt_tokens,
+            r.reported_prompt_tokens,
             r.completion_tokens,
-            r.total_tokens,
+            r.reported_total_tokens,
             r.cost_usd,
         ));
+        if let Some(cache) = r.prompt_cache {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},",
+                cache.usage.uncached_input_tokens,
+                cache.usage.cache_read_input_tokens,
+                cache.usage.cache_write_input_tokens,
+                csv_number(cache.usage.cache_write_long_input_tokens),
+                csv_number(cache.upstream_cost_estimate_usd),
+                csv_number(cache.cache_savings_estimate_usd),
+            ));
+        } else {
+            out.push_str(",,,,,,");
+        }
+        out.push_str(&csv_number(r.ttft_ms));
+        out.push_str("\r\n");
     }
     out
+}
+
+fn optional_token_count(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(column).map(|count| count.map(|count| count.max(0) as u64))
+}
+
+fn csv_number(value: Option<impl ToString>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
 }
 
 /// Paginated usage logs response
@@ -295,6 +348,8 @@ pub struct ModelUsageRow {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
     pub cost_usd: f64,
     pub avg_latency_ms: f64,
 }
@@ -306,8 +361,70 @@ pub struct ProviderUsageRow {
     pub requests: u64,
     pub errors: u64,
     pub total_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
     pub cost_usd: f64,
     pub avg_latency_ms: f64,
+}
+
+/// Aggregated usage row per consumer account (virtual key or master/anon)
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountUsageRow {
+    pub account_id: Option<String>,
+    pub account_name: String,
+    pub requests: u64,
+    pub errors: u64,
+    pub error_rate: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub embedding_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub cost_usd: f64,
+    pub avg_latency_ms: f64,
+}
+
+/// Aggregated usage & error ranking row per upstream provider key
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamKeyUsageRow {
+    pub provider: String,
+    pub key_label: String,
+    pub attempts: u64,
+    pub attempt_errors: u64,
+    pub rate_limit_errors: u64,
+    pub auth_errors: u64,
+    pub server_errors: u64,
+    pub requests: u64,
+    pub request_errors: u64,
+    pub error_count: u64,
+    pub error_rate: f64,
+    pub error_rank: Option<u32>,
+    pub is_most_failing: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub embedding_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub avg_latency_ms: f64,
+    pub last_error_status: Option<u16>,
+    pub last_error_at: Option<String>,
+}
+
+/// Filter options for scoped time-series analytics charts
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageTimeSeriesFilter {
+    pub hours: Option<u32>,
+    pub account_id: Option<String>,
+    pub provider: Option<String>,
+    pub key_label: Option<String>,
+}
+
+/// Scoped time-series payload
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageTimeSeries {
+    pub window_hours: u32,
+    pub buckets: Vec<TimeSeriesBucket>,
 }
 
 /// Time-series bucket for dashboard charts
@@ -316,6 +433,9 @@ pub struct TimeSeriesBucket {
     pub bucket: String,
     pub requests: u64,
     pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub embedding_tokens: u64,
     pub tokens: u64,
     pub cost_usd: f64,
 }
@@ -329,12 +449,19 @@ pub struct UsageSummary {
     pub fallback_requests: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub embedding_tokens: u64,
+    pub embedding_requests: u64,
     pub total_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
     pub total_cost_usd: f64,
     pub avg_latency_ms: f64,
     pub avg_ttft_ms: Option<f64>,
     pub by_model: Vec<ModelUsageRow>,
     pub by_provider: Vec<ProviderUsageRow>,
+    pub by_account: Vec<AccountUsageRow>,
+    pub by_upstream_key: Vec<UpstreamKeyUsageRow>,
+    pub most_failing_key: Option<UpstreamKeyUsageRow>,
     pub timeseries: Vec<TimeSeriesBucket>,
 }
 
@@ -404,6 +531,7 @@ impl Storage {
                 requested_model TEXT NOT NULL,
                 resolved_provider TEXT NOT NULL,
                 resolved_model TEXT NOT NULL,
+                upstream_key_label TEXT,
                 fallback_count INTEGER NOT NULL DEFAULT 0,
                 stream INTEGER NOT NULL DEFAULT 0,
                 status_code INTEGER NOT NULL,
@@ -413,7 +541,17 @@ impl Storage {
                 cost_usd REAL NOT NULL DEFAULT 0.0,
                 latency_ms REAL NOT NULL,
                 ttft_ms REAL,
-                error_message TEXT
+                error_message TEXT,
+                prompt_cache_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_upstream_key_counters (
+                key_id TEXT NOT NULL,
+                counter TEXT NOT NULL,
+                window INTEGER NOT NULL,
+                used REAL NOT NULL,
+                generation INTEGER NOT NULL,
+                PRIMARY KEY (key_id, counter)
             );
 
             CREATE TABLE IF NOT EXISTS llm_provider_attempts (
@@ -421,9 +559,11 @@ impl Storage {
                 ordinal INTEGER NOT NULL,
                 provider TEXT NOT NULL,
                 model TEXT NOT NULL,
+                key_label TEXT,
                 outcome TEXT NOT NULL,
                 status_code INTEGER,
                 latency_ms REAL NOT NULL,
+                timestamp TEXT,
                 PRIMARY KEY (request_id, ordinal)
             );
 
@@ -432,6 +572,40 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_llm_logs_model ON llm_usage_logs(requested_model);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_provider ON llm_usage_logs(resolved_provider);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_vkey ON llm_usage_logs(virtual_key_id);
+            ",
+        )?;
+
+        // Serialize the schema check and ALTER so concurrent reloads can both open older databases.
+        let migration =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        for (table, column, col_type) in [
+            ("llm_usage_logs", "prompt_cache_json", "TEXT"),
+            ("llm_usage_logs", "upstream_key_label", "TEXT"),
+            ("llm_provider_attempts", "key_label", "TEXT"),
+            ("llm_provider_attempts", "timestamp", "TEXT"),
+        ] {
+            let exists: bool = migration.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"),
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                migration.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+                    [],
+                )?;
+            }
+        }
+        migration.commit()?;
+
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_llm_logs_upstream_key
+                ON llm_usage_logs(resolved_provider, upstream_key_label);
+            CREATE INDEX IF NOT EXISTS idx_llm_attempts_ts
+                ON llm_provider_attempts(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_llm_attempts_provider_key
+                ON llm_provider_attempts(provider, key_label);
             ",
         )?;
 
@@ -764,18 +938,21 @@ impl Storage {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+        let timestamp = chrono::Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO llm_provider_attempts
-             (request_id, ordinal, provider, model, outcome, status_code, latency_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (request_id, ordinal, provider, model, key_label, outcome, status_code, latency_ms, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 attempt.request_id,
                 attempt.ordinal,
                 attempt.provider,
                 attempt.model,
+                attempt.key_label,
                 attempt.outcome,
                 attempt.status_code,
                 attempt.latency_ms,
+                timestamp,
             ],
         )?;
         Ok(())
@@ -787,7 +964,7 @@ impl Storage {
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
         let mut stmt = conn.prepare(
-            "SELECT request_id, ordinal, provider, model, outcome, status_code, latency_ms
+            "SELECT request_id, ordinal, provider, model, key_label, outcome, status_code, latency_ms
              FROM llm_provider_attempts WHERE request_id = ?1 ORDER BY ordinal",
         )?;
         let attempts = stmt.query_map([request_id], |row| {
@@ -796,9 +973,10 @@ impl Storage {
                 ordinal: row.get(1)?,
                 provider: row.get(2)?,
                 model: row.get(3)?,
-                outcome: row.get(4)?,
-                status_code: row.get(5)?,
-                latency_ms: row.get(6)?,
+                key_label: row.get(4)?,
+                outcome: row.get(5)?,
+                status_code: row.get(6)?,
+                latency_ms: row.get(7)?,
             })
         })?;
         Ok(attempts.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -822,10 +1000,10 @@ impl Storage {
             "INSERT INTO llm_usage_logs (
                 request_id, timestamp, virtual_key_id, virtual_key_name,
                 ingress_format, requested_model, resolved_provider, resolved_model,
-                fallback_count, stream, status_code,
+                upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 entry.request_id,
                 timestamp,
@@ -835,6 +1013,7 @@ impl Storage {
                 entry.requested_model,
                 entry.resolved_provider,
                 entry.resolved_model,
+                entry.upstream_key_label,
                 entry.fallback_count as i64,
                 if entry.stream { 1 } else { 0 },
                 entry.status_code as i64,
@@ -845,6 +1024,7 @@ impl Storage {
                 entry.latency_ms,
                 entry.ttft_ms,
                 entry.error_message,
+                entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
 
@@ -877,8 +1057,33 @@ impl Storage {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            values.push(rusqlite::types::Value::Text(vk.to_string()));
-            clauses.push(format!("virtual_key_id = ?{}", values.len()));
+            if vk == "__master__" || vk == "none" {
+                clauses.push("virtual_key_id IS NULL".to_string());
+            } else {
+                values.push(rusqlite::types::Value::Text(vk.to_string()));
+                clauses.push(format!("virtual_key_id = ?{}", values.len()));
+            }
+        }
+        if let Some(uk) = filter
+            .upstream_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if uk == "(untracked)" {
+                clauses.push(
+                    "(upstream_key_label IS NULL OR upstream_key_label = '' OR EXISTS (SELECT 1 FROM llm_provider_attempts a WHERE a.request_id = llm_usage_logs.request_id AND (a.key_label IS NULL OR a.key_label = '')))".to_string(),
+                );
+            } else {
+                values.push(rusqlite::types::Value::Text(uk.to_string()));
+                let p1 = values.len();
+                values.push(rusqlite::types::Value::Text(uk.to_string()));
+                let p2 = values.len();
+                clauses.push(format!(
+                    "(upstream_key_label = ?{} OR EXISTS (SELECT 1 FROM llm_provider_attempts a WHERE a.request_id = llm_usage_logs.request_id AND a.key_label = ?{}))",
+                    p1, p2
+                ));
+            }
         }
         if let Some(sc) = filter.status_class.as_deref() {
             match sc {
@@ -957,11 +1162,12 @@ impl Storage {
                     ingress_format, requested_model, resolved_provider, resolved_model,
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
-                    cost_usd, latency_ms, ttft_ms, error_message
+                    cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
-            where_sql, limit_idx, offset_idx
+            where_sql, limit_idx, offset_idx, reported_total = reported_total_sql()
         );
 
         let mut stmt = conn.prepare(&select_sql)?;
@@ -1010,10 +1216,11 @@ impl Storage {
                     ingress_format, requested_model, resolved_provider, resolved_model,
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
-                    cost_usd, latency_ms, ttft_ms, error_message
+                    cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
-            where_sql
+            where_sql, reported_total = reported_total_sql()
         );
         let mut stmt = conn.prepare(&select_sql)?;
         let iter = stmt.query_map(rusqlite::params_from_iter(values.iter()), Self::map_usage_row)?;
@@ -1025,27 +1232,489 @@ impl Storage {
     }
 
     fn map_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageLogRow> {
-            Ok(UsageLogRow {
-                id: row.get(0)?,
-                request_id: row.get(1)?,
-                timestamp: row.get(2)?,
-                virtual_key_id: row.get(3)?,
-                virtual_key_name: row.get(4)?,
-                ingress_format: row.get(5)?,
-                requested_model: row.get(6)?,
-                resolved_provider: row.get(7)?,
-                resolved_model: row.get(8)?,
-                fallback_count: row.get::<_, i64>(9)?.max(0) as u32,
-                stream: row.get::<_, i64>(10)? != 0,
-                status_code: row.get::<_, i64>(11)?.clamp(0, 999) as u16,
-                prompt_tokens: row.get::<_, i64>(12)?.max(0) as u64,
-                completion_tokens: row.get::<_, i64>(13)?.max(0) as u64,
-                total_tokens: row.get::<_, i64>(14)?.max(0) as u64,
-                cost_usd: row.get(15)?,
-                latency_ms: row.get(16)?,
-                ttft_ms: row.get(17)?,
-                error_message: row.get(18)?,
+        Ok(UsageLogRow {
+            id: row.get(0)?,
+            request_id: row.get(1)?,
+            timestamp: row.get(2)?,
+            virtual_key_id: row.get(3)?,
+            virtual_key_name: row.get(4)?,
+            ingress_format: row.get(5)?,
+            requested_model: row.get(6)?,
+            resolved_provider: row.get(7)?,
+            resolved_model: row.get(8)?,
+            upstream_key_label: row.get(22)?,
+            fallback_count: row.get::<_, i64>(9)?.max(0) as u32,
+            stream: row.get::<_, i64>(10)? != 0,
+            status_code: row.get::<_, i64>(11)?.clamp(0, 999) as u16,
+            prompt_tokens: row.get::<_, i64>(12)?.max(0) as u64,
+            completion_tokens: row.get::<_, i64>(13)?.max(0) as u64,
+            total_tokens: row.get::<_, i64>(14)?.max(0) as u64,
+            reported_prompt_tokens: row.get::<_, i64>(20)?.max(0) as u64,
+            reported_total_tokens: row.get::<_, i64>(21)?.max(0) as u64,
+            cost_usd: row.get(15)?,
+            latency_ms: row.get(16)?,
+            ttft_ms: row.get(17)?,
+            error_message: row.get(18)?,
+            prompt_cache: row
+                .get::<_, Option<String>>(19)?
+                .map(|value| serde_json::from_str(&value))
+                .transpose()
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        19,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+        })
+    }
+
+    fn query_upstream_key_stats(conn: &Connection, since: &str) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct Acc {
+            attempts: u64,
+            attempt_errors: u64,
+            rate_limit_errors: u64,
+            auth_errors: u64,
+            server_errors: u64,
+            attempt_latency_sum: f64,
+            requests: u64,
+            request_errors: u64,
+            prompt_tokens: u64,
+            completion_tokens: u64,
+            embedding_tokens: u64,
+            total_tokens: u64,
+            cost_usd: f64,
+            request_latency_sum: f64,
+            last_error_status: Option<u16>,
+            last_error_at: Option<String>,
+        }
+
+        let mut map: HashMap<(String, String), Acc> = HashMap::new();
+
+        // 1. Per-attempt stats (captures every failing key attempt before fallback)
+        let mut att_stmt = conn.prepare(
+            "SELECT
+                a.provider,
+                COALESCE(NULLIF(a.key_label, ''), '(untracked)') AS klabel,
+                COUNT(*) AS attempts,
+                COALESCE(SUM(CASE WHEN a.outcome NOT IN ('success', 'cancelled', 'client_disconnected') THEN 1 ELSE 0 END), 0) AS att_err,
+                COALESCE(SUM(CASE WHEN a.status_code = 429 THEN 1 ELSE 0 END), 0) AS rl_err,
+                COALESCE(SUM(CASE WHEN a.status_code IN (401, 403) THEN 1 ELSE 0 END), 0) AS auth_err,
+                COALESCE(SUM(CASE WHEN a.outcome NOT IN ('success', 'cancelled', 'client_disconnected') AND COALESCE(a.status_code, 0) NOT IN (429, 401, 403) THEN 1 ELSE 0 END), 0) AS srv_err,
+                COALESCE(SUM(a.latency_ms), 0.0) AS lat_sum,
+                MAX(CASE WHEN a.outcome NOT IN ('success', 'cancelled', 'client_disconnected') THEN COALESCE(a.timestamp, l.timestamp) ELSE NULL END) AS last_err_ts
+             FROM llm_provider_attempts a
+             LEFT JOIN llm_usage_logs l ON l.id = (SELECT id FROM llm_usage_logs WHERE request_id = a.request_id LIMIT 1)
+             WHERE COALESCE(a.timestamp, l.timestamp) >= ?1
+             GROUP BY a.provider, klabel",
+        )?;
+        let att_rows = att_stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, i64>(5)?.max(0) as u64,
+                r.get::<_, i64>(6)?.max(0) as u64,
+                r.get::<_, f64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+        for row in att_rows {
+            let (provider, klabel, attempts, att_err, rl_err, auth_err, srv_err, lat_sum, last_err_ts) = row?;
+            let entry = map.entry((provider, klabel)).or_default();
+            entry.attempts = attempts;
+            entry.attempt_errors = att_err;
+            entry.rate_limit_errors = rl_err;
+            entry.auth_errors = auth_err;
+            entry.server_errors = srv_err;
+            entry.attempt_latency_sum = lat_sum;
+            entry.last_error_at = last_err_ts;
+        }
+
+        // Latest error status code per (provider, key_label)
+        let mut status_stmt = conn.prepare(
+            "SELECT
+                a.provider,
+                COALESCE(NULLIF(a.key_label, ''), '(untracked)') AS klabel,
+                a.status_code,
+                COALESCE(a.timestamp, l.timestamp) AS ts
+             FROM llm_provider_attempts a
+             LEFT JOIN llm_usage_logs l ON l.id = (SELECT id FROM llm_usage_logs WHERE request_id = a.request_id LIMIT 1)
+             WHERE COALESCE(a.timestamp, l.timestamp) >= ?1
+               AND a.outcome NOT IN ('success', 'cancelled', 'client_disconnected')
+               AND a.status_code IS NOT NULL
+             ORDER BY ts DESC, a.rowid DESC",
+        )?;
+        let status_rows = status_stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in status_rows {
+            let (provider, klabel, sc) = row?;
+            if let Some(entry) = map.get_mut(&(provider, klabel)) {
+                if entry.last_error_status.is_none() {
+                    entry.last_error_status = Some(sc.clamp(0, 999) as u16);
+                }
+            }
+        }
+
+        // 2. Per-request usage stats (tokens, embedding tokens, cost)
+        let reported_total = reported_total_sql();
+        let mut log_stmt = conn.prepare(&format!(
+            "SELECT
+                resolved_provider,
+                COALESCE(NULLIF(upstream_key_label, ''), '(untracked)') AS klabel,
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                COALESCE(SUM({reported_total}), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(SUM(latency_ms), 0.0)
+             FROM llm_usage_logs
+             WHERE timestamp >= ?1 AND resolved_provider != ''
+             GROUP BY resolved_provider, klabel",
+        ))?;
+        let log_rows = log_stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, i64>(5)?.max(0) as u64,
+                r.get::<_, i64>(6)?.max(0) as u64,
+                r.get::<_, i64>(7)?.max(0) as u64,
+                r.get::<_, f64>(8)?,
+                r.get::<_, f64>(9)?,
+            ))
+        })?;
+        for row in log_rows {
+            let (
+                provider,
+                klabel,
+                requests,
+                req_err,
+                prompt_tokens,
+                completion_tokens,
+                embedding_tokens,
+                total_tokens,
+                cost_usd,
+                lat_sum,
+            ) = row?;
+            let entry = map.entry((provider, klabel)).or_default();
+            entry.requests = requests;
+            entry.request_errors = req_err;
+            entry.prompt_tokens = prompt_tokens;
+            entry.completion_tokens = completion_tokens;
+            entry.embedding_tokens = embedding_tokens;
+            entry.total_tokens = total_tokens;
+            entry.cost_usd = cost_usd;
+            entry.request_latency_sum = lat_sum;
+        }
+
+        let mut rows: Vec<UpstreamKeyUsageRow> = map
+            .into_iter()
+            .map(|((provider, key_label), acc)| {
+                let error_count = acc.attempt_errors.max(acc.request_errors);
+                let denom = if acc.attempts > 0 { acc.attempts } else { acc.requests };
+                let error_rate = if denom > 0 {
+                    error_count as f64 / denom as f64
+                } else {
+                    0.0
+                };
+                let avg_latency_ms = if acc.attempts > 0 {
+                    acc.attempt_latency_sum / acc.attempts as f64
+                } else if acc.requests > 0 {
+                    acc.request_latency_sum / acc.requests as f64
+                } else {
+                    0.0
+                };
+                UpstreamKeyUsageRow {
+                    provider,
+                    key_label,
+                    attempts: acc.attempts,
+                    attempt_errors: acc.attempt_errors,
+                    rate_limit_errors: acc.rate_limit_errors,
+                    auth_errors: acc.auth_errors,
+                    server_errors: acc.server_errors,
+                    requests: acc.requests,
+                    request_errors: acc.request_errors,
+                    error_count,
+                    error_rate,
+                    error_rank: None,
+                    is_most_failing: false,
+                    prompt_tokens: acc.prompt_tokens,
+                    completion_tokens: acc.completion_tokens,
+                    embedding_tokens: acc.embedding_tokens,
+                    total_tokens: acc.total_tokens,
+                    cost_usd: acc.cost_usd,
+                    avg_latency_ms,
+                    last_error_status: acc.last_error_status,
+                    last_error_at: acc.last_error_at,
+                }
             })
+            .collect();
+
+        // Rank keys with errors > 0 by error_count DESC, error_rate DESC, denom DESC
+        let mut failing_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.error_count > 0)
+            .map(|(i, _)| i)
+            .collect();
+        failing_indices.sort_by(|&a, &b| {
+            let ra = &rows[a];
+            let rb = &rows[b];
+            rb.error_count
+                .cmp(&ra.error_count)
+                .then_with(|| rb.error_rate.total_cmp(&ra.error_rate))
+                .then_with(|| {
+                    let da = if ra.attempts > 0 { ra.attempts } else { ra.requests };
+                    let db = if rb.attempts > 0 { rb.attempts } else { rb.requests };
+                    db.cmp(&da)
+                })
+                .then_with(|| ra.provider.cmp(&rb.provider))
+                .then_with(|| ra.key_label.cmp(&rb.key_label))
+        });
+        for (rank_idx, row_idx) in failing_indices.into_iter().enumerate() {
+            let rank = (rank_idx + 1) as u32;
+            rows[row_idx].error_rank = Some(rank);
+            rows[row_idx].is_most_failing = rank == 1;
+        }
+
+        rows.sort_by(|a, b| {
+            b.error_count
+                .cmp(&a.error_count)
+                .then_with(|| b.error_rate.total_cmp(&a.error_rate))
+                .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                .then_with(|| {
+                    let da = if a.attempts > 0 { a.attempts } else { a.requests };
+                    let db = if b.attempts > 0 { b.attempts } else { b.requests };
+                    db.cmp(&da)
+                })
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.key_label.cmp(&b.key_label))
+        });
+
+        Ok(rows)
+    }
+
+    /// Return aggregated upstream key statistics & error ranking for the last `hours` hours
+    pub fn get_upstream_key_failure_stats(&self, hours: u32) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
+        let window_hours = hours.clamp(1, 24 * 90);
+        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+        Self::query_upstream_key_stats(&conn, &since)
+    }
+
+    /// Query time-series buckets scoped by account, provider, or upstream key label
+    pub fn get_usage_timeseries(&self, filter: &UsageTimeSeriesFilter) -> anyhow::Result<UsageTimeSeries> {
+        use std::collections::BTreeMap;
+
+        let window_hours = filter.hours.unwrap_or(24).clamp(1, 24 * 90);
+        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let bucket_len = if window_hours <= 48 { 13 } else { 10 };
+        let reported_total = reported_total_sql();
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+
+        let key_filter = filter.key_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let provider_filter = filter.provider.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let account_filter = filter.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(klabel) = key_filter {
+            let mut map: BTreeMap<String, TimeSeriesBucket> = BTreeMap::new();
+
+            // 1. Attempts per bucket (includes failed attempts before fallback)
+            let mut att_clauses = vec!["COALESCE(a.timestamp, l.timestamp) >= ?1".to_string()];
+            let mut att_vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(since.clone())];
+            if klabel == "(untracked)" {
+                att_clauses.push("(a.key_label IS NULL OR a.key_label = '')".to_string());
+            } else {
+                att_vals.push(rusqlite::types::Value::Text(klabel.to_string()));
+                att_clauses.push(format!("a.key_label = ?{}", att_vals.len()));
+            }
+            if let Some(prov) = provider_filter {
+                att_vals.push(rusqlite::types::Value::Text(prov.to_string()));
+                att_clauses.push(format!("a.provider = ?{}", att_vals.len()));
+            }
+            let att_sql = format!(
+                "SELECT
+                    substr(COALESCE(a.timestamp, l.timestamp), 1, {bucket_len}) AS bucket,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN a.outcome NOT IN ('success', 'cancelled', 'client_disconnected') THEN 1 ELSE 0 END), 0)
+                 FROM llm_provider_attempts a
+                 LEFT JOIN llm_usage_logs l ON l.id = (SELECT id FROM llm_usage_logs WHERE request_id = a.request_id LIMIT 1)
+                 WHERE {}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC",
+                att_clauses.join(" AND ")
+            );
+            let mut att_stmt = conn.prepare(&att_sql)?;
+            let att_rows = att_stmt.query_map(rusqlite::params_from_iter(att_vals.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            for row in att_rows {
+                let (bucket, reqs, errs) = row?;
+                let entry = map.entry(bucket.clone()).or_insert_with(|| TimeSeriesBucket {
+                    bucket,
+                    requests: 0,
+                    errors: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    embedding_tokens: 0,
+                    tokens: 0,
+                    cost_usd: 0.0,
+                });
+                entry.requests = reqs;
+                entry.errors = errs;
+            }
+
+            // 2. Token / cost / fallback request metrics from llm_usage_logs
+            let mut log_clauses = vec!["timestamp >= ?1".to_string()];
+            let mut log_vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(since)];
+            if klabel == "(untracked)" {
+                log_clauses.push("(upstream_key_label IS NULL OR upstream_key_label = '')".to_string());
+            } else {
+                log_vals.push(rusqlite::types::Value::Text(klabel.to_string()));
+                log_clauses.push(format!("upstream_key_label = ?{}", log_vals.len()));
+            }
+            if let Some(prov) = provider_filter {
+                log_vals.push(rusqlite::types::Value::Text(prov.to_string()));
+                log_clauses.push(format!("resolved_provider = ?{}", log_vals.len()));
+            }
+            let log_sql = format!(
+                "SELECT
+                    substr(timestamp, 1, {bucket_len}) AS bucket,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
+                    COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                    COALESCE(SUM({reported_total}), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+                 FROM llm_usage_logs
+                 WHERE {}
+                 GROUP BY bucket
+                 ORDER BY bucket ASC",
+                log_clauses.join(" AND ")
+            );
+            let mut log_stmt = conn.prepare(&log_sql)?;
+            let log_rows = log_stmt.query_map(rusqlite::params_from_iter(log_vals.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?.max(0) as u64,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                    r.get::<_, f64>(7)?,
+                ))
+            })?;
+            for row in log_rows {
+                let (bucket, reqs, errs, ptok, ctok, etok, ttok, cost) = row?;
+                let entry = map.entry(bucket.clone()).or_insert_with(|| TimeSeriesBucket {
+                    bucket,
+                    requests: 0,
+                    errors: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    embedding_tokens: 0,
+                    tokens: 0,
+                    cost_usd: 0.0,
+                });
+                if entry.requests == 0 {
+                    entry.requests = reqs;
+                }
+                if entry.errors == 0 {
+                    entry.errors = errs;
+                }
+                entry.prompt_tokens = ptok;
+                entry.completion_tokens = ctok;
+                entry.embedding_tokens = etok;
+                entry.tokens = ttok;
+                entry.cost_usd = cost;
+            }
+
+            return Ok(UsageTimeSeries {
+                window_hours,
+                buckets: map.into_values().collect(),
+            });
+        }
+
+        // Standard llm_usage_logs time-series (all, by account, or by provider)
+        let mut clauses = vec!["timestamp >= ?1".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(since)];
+        if let Some(acct) = account_filter {
+            if acct == "__master__" || acct == "none" {
+                clauses.push("virtual_key_id IS NULL".to_string());
+            } else {
+                vals.push(rusqlite::types::Value::Text(acct.to_string()));
+                clauses.push(format!("virtual_key_id = ?{}", vals.len()));
+            }
+        }
+        if let Some(prov) = provider_filter {
+            vals.push(rusqlite::types::Value::Text(prov.to_string()));
+            clauses.push(format!("resolved_provider = ?{}", vals.len()));
+        }
+
+        let sql = format!(
+            "SELECT
+                substr(timestamp, 1, {bucket_len}) as bucket,
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                COALESCE(SUM({reported_total}), 0),
+                COALESCE(SUM(cost_usd), 0.0)
+             FROM llm_usage_logs
+             WHERE {}
+             GROUP BY bucket
+             ORDER BY bucket ASC",
+            clauses.join(" AND ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let buckets = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(TimeSeriesBucket {
+                    bucket: r.get(0)?,
+                    requests: r.get::<_, i64>(1)?.max(0) as u64,
+                    errors: r.get::<_, i64>(2)?.max(0) as u64,
+                    prompt_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    completion_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    embedding_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    cost_usd: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(UsageTimeSeries {
+            window_hours,
+            buckets,
+        })
     }
 
     /// Aggregate usage summary over the last `hours` hours
@@ -1058,60 +1727,75 @@ impl Storage {
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
 
+        let reported_total = reported_total_sql();
         let (
             total_requests,
             error_requests,
             fallback_requests,
             prompt_tokens,
             completion_tokens,
+            embedding_tokens,
+            embedding_requests,
             total_tokens,
             total_cost_usd,
             avg_latency_ms,
             avg_ttft_ms,
-        ): (i64, i64, i64, i64, i64, i64, f64, f64, Option<f64>) = conn.query_row(
-            "SELECT
+            cache_read_input_tokens,
+            cache_write_input_tokens,
+        ) = conn.query_row(
+            &format!("SELECT
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN fallback_count > 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
                 COALESCE(SUM(completion_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM({reported_total}), 0),
                 COALESCE(SUM(cost_usd), 0.0),
                 COALESCE(AVG(latency_ms), 0.0),
-                AVG(ttft_ms)
+                AVG(ttft_ms),
+                {CACHE_READ_SUM_SQL},
+                {CACHE_WRITE_SUM_SQL}
              FROM llm_usage_logs
-             WHERE timestamp >= ?1",
+             WHERE timestamp >= ?1"),
             params![since],
             |r| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                     r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    optional_token_count(r, 11)?,
+                    optional_token_count(r, 12)?,
                 ))
             },
         )?;
 
-        let mut by_model_stmt = conn.prepare(
+        let mut by_model_stmt = conn.prepare(&format!(
             "SELECT
                 requested_model,
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
                 COALESCE(SUM(completion_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM({reported_total}), 0),
                 COALESCE(SUM(cost_usd), 0.0),
-                COALESCE(AVG(latency_ms), 0.0)
+                COALESCE(AVG(latency_ms), 0.0),
+                {CACHE_READ_SUM_SQL},
+                {CACHE_WRITE_SUM_SQL}
              FROM llm_usage_logs
              WHERE timestamp >= ?1
              GROUP BY requested_model
-             ORDER BY COUNT(*) DESC, SUM(total_tokens) DESC",
-        )?;
+             ORDER BY COUNT(*) DESC, SUM({reported_total}) DESC",
+        ))?;
         let by_model = by_model_stmt
             .query_map(params![since], |r| {
                 Ok(ModelUsageRow {
@@ -1123,23 +1807,27 @@ impl Storage {
                     total_tokens: r.get::<_, i64>(5)?.max(0) as u64,
                     cost_usd: r.get(6)?,
                     avg_latency_ms: r.get(7)?,
+                    cache_read_input_tokens: optional_token_count(r, 8)?,
+                    cache_write_input_tokens: optional_token_count(r, 9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut by_provider_stmt = conn.prepare(
+        let mut by_provider_stmt = conn.prepare(&format!(
             "SELECT
                 resolved_provider,
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM({reported_total}), 0),
                 COALESCE(SUM(cost_usd), 0.0),
-                COALESCE(AVG(latency_ms), 0.0)
+                COALESCE(AVG(latency_ms), 0.0),
+                {CACHE_READ_SUM_SQL},
+                {CACHE_WRITE_SUM_SQL}
              FROM llm_usage_logs
              WHERE timestamp >= ?1
              GROUP BY resolved_provider
              ORDER BY COUNT(*) DESC",
-        )?;
+        ))?;
         let by_provider = by_provider_stmt
             .query_map(params![since], |r| {
                 Ok(ProviderUsageRow {
@@ -1149,9 +1837,60 @@ impl Storage {
                     total_tokens: r.get::<_, i64>(3)?.max(0) as u64,
                     cost_usd: r.get(4)?,
                     avg_latency_ms: r.get(5)?,
+                    cache_read_input_tokens: optional_token_count(r, 6)?,
+                    cache_write_input_tokens: optional_token_count(r, 7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut by_account_stmt = conn.prepare(&format!(
+            "SELECT
+                virtual_key_id,
+                COALESCE(NULLIF(virtual_key_name, ''), 'master/anon') AS account_name,
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                COALESCE(SUM({reported_total}), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(AVG(latency_ms), 0.0),
+                {CACHE_READ_SUM_SQL},
+                {CACHE_WRITE_SUM_SQL}
+             FROM llm_usage_logs
+             WHERE timestamp >= ?1
+             GROUP BY virtual_key_id, account_name
+             ORDER BY COUNT(*) DESC, SUM({reported_total}) DESC",
+        ))?;
+        let by_account = by_account_stmt
+            .query_map(params![since], |r| {
+                let requests = r.get::<_, i64>(2)?.max(0) as u64;
+                let errors = r.get::<_, i64>(3)?.max(0) as u64;
+                let error_rate = if requests > 0 {
+                    errors as f64 / requests as f64
+                } else {
+                    0.0
+                };
+                Ok(AccountUsageRow {
+                    account_id: r.get(0)?,
+                    account_name: r.get(1)?,
+                    requests,
+                    errors,
+                    error_rate,
+                    prompt_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    completion_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    embedding_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    total_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                    cost_usd: r.get(8)?,
+                    avg_latency_ms: r.get(9)?,
+                    cache_read_input_tokens: optional_token_count(r, 10)?,
+                    cache_write_input_tokens: optional_token_count(r, 11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let by_upstream_key = Self::query_upstream_key_stats(&conn, &since)?;
+        let most_failing_key = by_upstream_key.iter().find(|r| r.is_most_failing).cloned();
 
         // Bucket by hour when window <= 48h, otherwise by day
         let bucket_len = if window_hours <= 48 { 13 } else { 10 };
@@ -1160,7 +1899,10 @@ impl Storage {
                 substr(timestamp, 1, {bucket_len}) as bucket,
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM({REPORTED_INPUT_SQL}), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(CASE WHEN {EMBEDDING_COND_SQL} THEN {REPORTED_INPUT_SQL} ELSE 0 END), 0),
+                COALESCE(SUM({reported_total}), 0),
                 COALESCE(SUM(cost_usd), 0.0)
              FROM llm_usage_logs
              WHERE timestamp >= ?1
@@ -1174,8 +1916,11 @@ impl Storage {
                     bucket: r.get(0)?,
                     requests: r.get::<_, i64>(1)?.max(0) as u64,
                     errors: r.get::<_, i64>(2)?.max(0) as u64,
-                    tokens: r.get::<_, i64>(3)?.max(0) as u64,
-                    cost_usd: r.get(4)?,
+                    prompt_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    completion_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    embedding_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    cost_usd: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1187,12 +1932,19 @@ impl Storage {
             fallback_requests: fallback_requests.max(0) as u64,
             prompt_tokens: prompt_tokens.max(0) as u64,
             completion_tokens: completion_tokens.max(0) as u64,
+            embedding_tokens: embedding_tokens.max(0) as u64,
+            embedding_requests: embedding_requests.max(0) as u64,
             total_tokens: total_tokens.max(0) as u64,
             total_cost_usd,
             avg_latency_ms,
             avg_ttft_ms,
+            cache_read_input_tokens,
+            cache_write_input_tokens,
             by_model,
             by_provider,
+            by_account,
+            by_upstream_key,
+            most_failing_key,
             timeseries,
         })
     }
@@ -1201,6 +1953,99 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_reports_count_cache_tokens_once_and_keep_unknown_counts_blank() {
+        let storage = Storage::open_in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        insert_at(&storage, &now, "openai-cached", "openai-model", 200, 80, 0.01);
+        insert_at(&storage, &now, "claude-cached", "claude-model", 200, 60, 0.01);
+        insert_at(&storage, &now, "legacy", "legacy-model", 200, 10, 0.01);
+        {
+            let conn = storage.conn.lock().unwrap();
+            for (request_id, provider, uncached, read, write) in [
+                ("openai-cached", "openai", 20, 15, 5),
+                ("claude-cached", "anthropic", 30, 50, 10),
+            ] {
+                let cache = serde_json::json!({
+                    "uncached_input_tokens": uncached,
+                    "cache_read_input_tokens": read,
+                    "cache_write_input_tokens": write
+                });
+                conn.execute(
+                    "UPDATE llm_usage_logs SET resolved_provider = ?1, prompt_cache_json = ?2 WHERE request_id = ?3",
+                    params![provider, cache.to_string(), request_id],
+                ).unwrap();
+            }
+        }
+
+        let summary = storage.get_usage_summary(1).unwrap();
+        assert_eq!(summary.prompt_tokens, 135);
+        assert_eq!(summary.total_tokens, 210);
+        assert_eq!(summary.cache_read_input_tokens, Some(65));
+        assert_eq!(summary.cache_write_input_tokens, Some(15));
+        assert_eq!(summary.timeseries.iter().map(|bucket| bucket.tokens).sum::<u64>(), 210);
+        let claude = summary.by_model.iter().find(|row| row.model == "claude-model").unwrap();
+        assert_eq!(claude.total_tokens, 120);
+        assert_eq!(claude.cache_read_input_tokens, Some(50));
+        let openai = summary.by_provider.iter().find(|row| row.provider == "openai").unwrap();
+        assert_eq!(openai.total_tokens, 80);
+        assert_eq!(openai.cache_write_input_tokens, Some(5));
+        assert!(summary.by_model.iter().find(|row| row.model == "legacy-model").unwrap().cache_read_input_tokens.is_none());
+
+        let page = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
+        let row = page.rows.iter().find(|row| row.request_id == "claude-cached").unwrap();
+        assert_eq!(row.prompt_tokens, 30);
+        assert_eq!(row.reported_prompt_tokens, 90);
+        assert_eq!(row.reported_total_tokens, 120);
+
+        let rows = storage.export_usage_logs(&UsageLogFilter::default()).unwrap();
+        let csv = parse_csv(&usage_logs_to_csv(&rows));
+        let csv_row = csv.iter().find(|row| row[1] == "claude-cached").unwrap();
+        assert_eq!(&csv_row[6..9], ["90", "30", "120"]);
+        assert_eq!(&csv_row[10..13], ["30", "50", "10"]);
+    }
+
+    #[test]
+    fn test_prompt_cache_schema_upgrade_preserves_existing_usage() {
+        let storage = Storage::open_in_memory().unwrap();
+        insert_at(
+            &storage,
+            "2026-11-01T10:00:00Z",
+            "legacy",
+            "gpt-x",
+            200,
+            20,
+            0.01,
+        );
+        let conn = Arc::try_unwrap(storage.conn).unwrap().into_inner().unwrap();
+        conn.execute(
+            "ALTER TABLE llm_usage_logs DROP COLUMN prompt_cache_json",
+            [],
+        )
+        .unwrap();
+
+        let upgraded = Storage::init_conn(conn, None).unwrap();
+        let page = upgraded
+            .query_usage_logs(&UsageLogFilter::default())
+            .unwrap();
+        assert_eq!(page.rows[0].request_id, "legacy");
+        assert_eq!(page.rows[0].cost_usd, 0.01);
+        assert!(page.rows[0].prompt_cache.is_none());
+
+        let conn = Arc::try_unwrap(upgraded.conn)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        let reopened = Storage::init_conn(conn, None).unwrap();
+        assert_eq!(
+            reopened
+                .query_usage_logs(&UsageLogFilter::default())
+                .unwrap()
+                .total,
+            1
+        );
+    }
 
     #[test]
     fn budget_reservations_survive_reload_and_reclaim_orphans_on_cold_open() {
@@ -1314,6 +2159,7 @@ mod tests {
                 requested_model: "smart-coding".to_string(),
                 resolved_provider: "anthropic".to_string(),
                 resolved_model: "claude-3-5-sonnet".to_string(),
+                upstream_key_label: None,
                 fallback_count: 0,
                 stream: false,
                 status_code: 200,
@@ -1321,6 +2167,7 @@ mod tests {
                 completion_tokens: 50,
                 total_tokens: 150,
                 cost_usd: 0.001,
+                prompt_cache: None,
                 latency_ms: 450.0,
                 ttft_ms: None,
                 error_message: None,
@@ -1336,6 +2183,7 @@ mod tests {
                 requested_model: "smart-coding".to_string(),
                 resolved_provider: "openai".to_string(),
                 resolved_model: "gpt-4o".to_string(),
+                upstream_key_label: None,
                 fallback_count: 1,
                 stream: true,
                 status_code: 502,
@@ -1343,6 +2191,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                prompt_cache: None,
                 latency_ms: 120.0,
                 ttft_ms: Some(80.0),
                 error_message: Some("bad gateway".to_string()),
@@ -1492,7 +2341,8 @@ mod tests {
         let csv = usage_logs_to_csv(&rows);
         let parsed = parse_csv(&csv);
         assert_eq!(parsed.len(), 4);
-        assert!(parsed.iter().all(|r| r.len() == 10));
+        assert!(parsed.iter().all(|row| row.len() == parsed[0].len()));
+        assert!(parsed[1][10..].iter().all(String::is_empty));
         assert_eq!(parsed[1][2], "acme, \"turbo\" v2");
         assert_eq!(parsed[2][2], "'=HYPERLINK(\"x\")");
         assert_eq!(parsed[3][2], "mô-hình\nhai dòng");
@@ -1513,5 +2363,252 @@ mod tests {
         assert!(matches!(err, UsageQueryError::InvalidFilter(_)));
         assert_eq!(parse_utc_bound("2026-11-01").unwrap(), "2026-11-01T00:00:00+00:00");
         assert_eq!(parse_utc_bound("2026-11-01T07:00:00-03:00").unwrap(), "2026-11-01T10:00:00+00:00");
+    }
+
+    #[test]
+    fn test_key_account_analytics_schema_upgrade_and_queries() {
+        let storage = Storage::open_in_memory().unwrap();
+        insert_at(
+            &storage,
+            "2026-11-01T10:00:00Z",
+            "legacy-req",
+            "gpt-x",
+            200,
+            20,
+            0.01,
+        );
+        let conn = Arc::try_unwrap(storage.conn).unwrap().into_inner().unwrap();
+        conn.execute_batch(
+            "
+            DROP INDEX IF EXISTS idx_llm_logs_upstream_key;
+            DROP INDEX IF EXISTS idx_llm_attempts_ts;
+            DROP INDEX IF EXISTS idx_llm_attempts_provider_key;
+            ALTER TABLE llm_usage_logs DROP COLUMN upstream_key_label;
+            ALTER TABLE llm_provider_attempts DROP COLUMN key_label;
+            ALTER TABLE llm_provider_attempts DROP COLUMN timestamp;
+            ",
+        )
+        .unwrap();
+
+        let upgraded = Storage::init_conn(conn, None).unwrap();
+        let page = upgraded
+            .query_usage_logs(&UsageLogFilter::default())
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.rows[0].upstream_key_label.is_none());
+        let summary = upgraded.get_usage_summary(24).unwrap();
+        assert!(summary.most_failing_key.is_none());
+    }
+
+    #[test]
+    fn test_summary_and_timeseries_by_account_key_and_embedding() {
+        let storage = Storage::open_in_memory().unwrap();
+
+        // Account 1: chat success on key-good after key-bad failed with 429
+        storage
+            .insert_provider_attempt(&NewProviderAttempt {
+                request_id: "r1".into(),
+                ordinal: 1,
+                provider: "openrouter".into(),
+                model: "m1".into(),
+                key_label: Some("key-bad".into()),
+                outcome: "retryable_http_error".into(),
+                status_code: Some(429),
+                latency_ms: 40.0,
+            })
+            .unwrap();
+        storage
+            .insert_provider_attempt(&NewProviderAttempt {
+                request_id: "r1".into(),
+                ordinal: 2,
+                provider: "openrouter".into(),
+                model: "m1".into(),
+                key_label: Some("key-good".into()),
+                outcome: "success".into(),
+                status_code: Some(200),
+                latency_ms: 100.0,
+            })
+            .unwrap();
+        storage
+            .insert_usage_log(&NewUsageLog {
+                request_id: "r1".into(),
+                virtual_key_id: Some("vk-1".into()),
+                virtual_key_name: Some("acct-1".into()),
+                ingress_format: "openai".into(),
+                requested_model: "smart".into(),
+                resolved_provider: "openrouter".into(),
+                resolved_model: "m1".into(),
+                upstream_key_label: Some("key-good".into()),
+                fallback_count: 0,
+                stream: false,
+                status_code: 200,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                total_tokens: 150,
+                cost_usd: 0.002,
+                prompt_cache: None,
+                latency_ms: 140.0,
+                ttft_ms: None,
+                error_message: None,
+            })
+            .unwrap();
+
+        // Second failure on key-bad
+        storage
+            .insert_provider_attempt(&NewProviderAttempt {
+                request_id: "r2".into(),
+                ordinal: 1,
+                provider: "openrouter".into(),
+                model: "m1".into(),
+                key_label: Some("key-bad".into()),
+                outcome: "retryable_http_error".into(),
+                status_code: Some(429),
+                latency_ms: 30.0,
+            })
+            .unwrap();
+        storage
+            .insert_usage_log(&NewUsageLog {
+                request_id: "r2".into(),
+                virtual_key_id: Some("vk-1".into()),
+                virtual_key_name: Some("acct-1".into()),
+                ingress_format: "openai".into(),
+                requested_model: "smart".into(),
+                resolved_provider: "openrouter".into(),
+                resolved_model: "m1".into(),
+                upstream_key_label: Some("key-bad".into()),
+                fallback_count: 0,
+                stream: false,
+                status_code: 429,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                prompt_cache: None,
+                latency_ms: 30.0,
+                ttft_ms: None,
+                error_message: Some("rate limited".into()),
+            })
+            .unwrap();
+
+        // Account 2 (memory): embedding request on gemini pool key
+        storage
+            .insert_provider_attempt(&NewProviderAttempt {
+                request_id: "r3".into(),
+                ordinal: 1,
+                provider: "gemini".into(),
+                model: "gemini-embedding-2".into(),
+                key_label: Some("pool:gemini-free/1".into()),
+                outcome: "success".into(),
+                status_code: Some(200),
+                latency_ms: 55.0,
+            })
+            .unwrap();
+        storage
+            .insert_usage_log(&NewUsageLog {
+                request_id: "r3".into(),
+                virtual_key_id: Some("vk-2".into()),
+                virtual_key_name: Some("memory".into()),
+                ingress_format: "openai_embeddings".into(),
+                requested_model: "gemini-embedding-2".into(),
+                resolved_provider: "gemini".into(),
+                resolved_model: "gemini-embedding-2".into(),
+                upstream_key_label: Some("pool:gemini-free/1".into()),
+                fallback_count: 0,
+                stream: false,
+                status_code: 200,
+                prompt_tokens: 84,
+                completion_tokens: 0,
+                total_tokens: 84,
+                cost_usd: 0.0,
+                prompt_cache: None,
+                latency_ms: 55.0,
+                ttft_ms: None,
+                error_message: None,
+            })
+            .unwrap();
+
+        // Master/anon request
+        storage
+            .insert_usage_log(&NewUsageLog {
+                request_id: "r4".into(),
+                virtual_key_id: None,
+                virtual_key_name: None,
+                ingress_format: "openai".into(),
+                requested_model: "smart".into(),
+                resolved_provider: "openrouter".into(),
+                resolved_model: "m1".into(),
+                upstream_key_label: Some("key-good".into()),
+                fallback_count: 0,
+                stream: false,
+                status_code: 200,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                cost_usd: 0.0001,
+                prompt_cache: None,
+                latency_ms: 20.0,
+                ttft_ms: None,
+                error_message: None,
+            })
+            .unwrap();
+
+        let summary = storage.get_usage_summary(24).unwrap();
+        assert_eq!(summary.embedding_tokens, 84);
+        assert_eq!(summary.embedding_requests, 1);
+        assert_eq!(summary.by_account.len(), 3);
+        let mem_acct = summary.by_account.iter().find(|a| a.account_name == "memory").unwrap();
+        assert_eq!(mem_acct.embedding_tokens, 84);
+        let acct1 = summary.by_account.iter().find(|a| a.account_name == "acct-1").unwrap();
+        assert_eq!(acct1.requests, 2);
+        assert_eq!(acct1.errors, 1);
+
+        let most_bad = summary.most_failing_key.as_ref().unwrap();
+        assert_eq!(most_bad.provider, "openrouter");
+        assert_eq!(most_bad.key_label, "key-bad");
+        assert_eq!(most_bad.error_count, 2);
+        assert_eq!(most_bad.rate_limit_errors, 2);
+        assert_eq!(most_bad.error_rank, Some(1));
+        assert!(most_bad.is_most_failing);
+
+        // Filtered timeseries for account vk-2
+        let ts_mem = storage
+            .get_usage_timeseries(&UsageTimeSeriesFilter {
+                hours: Some(24),
+                account_id: Some("vk-2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ts_mem.buckets.len(), 1);
+        assert_eq!(ts_mem.buckets[0].embedding_tokens, 84);
+
+        // Filtered timeseries for master/anon
+        let ts_master = storage
+            .get_usage_timeseries(&UsageTimeSeriesFilter {
+                hours: Some(24),
+                account_id: Some("__master__".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ts_master.buckets.iter().map(|b| b.requests).sum::<u64>(), 1);
+
+        // Filtered timeseries for failing upstream key
+        let ts_bad_key = storage
+            .get_usage_timeseries(&UsageTimeSeriesFilter {
+                hours: Some(24),
+                provider: Some("openrouter".into()),
+                key_label: Some("key-bad".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ts_bad_key.buckets.iter().map(|b| b.errors).sum::<u64>(), 2);
+
+        // Log filter by upstream_key includes r1 (failed on key-bad before failover) and r2
+        let bad_logs = storage
+            .query_usage_logs(&UsageLogFilter {
+                upstream_key: Some("key-bad".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(bad_logs.total, 2);
     }
 }

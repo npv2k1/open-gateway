@@ -1,7 +1,7 @@
 //! SSE streaming transformers and post-stream telemetry recording
 
-use crate::config::ProviderFormat;
-use crate::llm::translate::gemini_usage;
+use crate::config::{PromptCachePricing, ProviderFormat};
+use crate::llm::translate::{anthropic_usage, gemini_usage, openai_usage};
 use crate::llm::types::{estimate_cost_usd, IngressFormat, RateLimiterMap, UsageInfo};
 use crate::metrics::GatewayMetrics;
 use crate::storage::{NewUsageLog, Storage};
@@ -15,7 +15,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 /// Context passed into the streaming task to persist metrics & usage logs on completion
-#[derive(Clone)]
 pub struct StreamLogContext {
     pub request_id: String,
     pub virtual_key_id: Option<String>,
@@ -24,10 +23,13 @@ pub struct StreamLogContext {
     pub requested_model: String,
     pub resolved_provider: String,
     pub resolved_model: String,
+    pub upstream_key_label: Option<String>,
     pub fallback_count: u32,
     pub status_code: u16,
     pub input_cost_per_million: f64,
     pub output_cost_per_million: f64,
+    pub prompt_cache_pricing: Option<PromptCachePricing>,
+    pub(super) upstream_quota: Option<super::UpstreamQuotaCharge>,
     pub started_at: Instant,
     pub storage: Arc<Storage>,
     pub metrics: Arc<GatewayMetrics>,
@@ -112,6 +114,9 @@ pub(super) fn spawn_sse_stream(
 
         // Persist telemetry & spend
         let usage = state.usage.normalize();
+        if let Some(quota) = ctx.upstream_quota {
+            quota.finish(&ctx.storage, usage);
+        }
         let latency_ms = ctx.started_at.elapsed().as_secs_f64() * 1000.0;
         let cost_usd = estimate_cost_usd(
             usage,
@@ -151,6 +156,7 @@ pub(super) fn spawn_sse_stream(
             requested_model: ctx.requested_model,
             resolved_provider: ctx.resolved_provider,
             resolved_model: ctx.resolved_model,
+            upstream_key_label: ctx.upstream_key_label,
             fallback_count: ctx.fallback_count,
             stream: true,
             status_code: ctx.status_code,
@@ -158,6 +164,7 @@ pub(super) fn spawn_sse_stream(
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
+            prompt_cache: usage.cache_accounting(ctx.prompt_cache_pricing.filter(|_| !failed)),
             latency_ms,
             ttft_ms: state.ttft_ms,
             error_message: stream_err,
@@ -363,7 +370,7 @@ async fn process_sse_line(
             Ok(())
         }
 
-        (IngressFormat::Gemini, _) | (_, ProviderFormat::Jev) => Ok(()),
+        (IngressFormat::Gemini | IngressFormat::GeminiDecision, _) | (_, ProviderFormat::Jev) => Ok(()),
     }
 }
 
@@ -449,37 +456,17 @@ fn sniff_openai_chunk(v: &Value, started_at: Instant, state: &mut StreamState) {
             }
         }
     }
-    if let Some(u) = v.get("usage") {
-        if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
-            state.usage.prompt_tokens = pt;
-        }
-        if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
-            state.usage.completion_tokens = ct;
-        }
-        if let Some(tt) = u.get("total_tokens").and_then(Value::as_u64) {
-            state.usage.total_tokens = tt;
-        }
-    }
+    state.usage = openai_usage(&v["usage"], state.usage);
 }
 
 fn sniff_anthropic_event(v: &Value, started_at: Instant, state: &mut StreamState) {
     match v.get("type").and_then(Value::as_str) {
         Some("message_start") => {
-            if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                if let Some(it) = u.get("input_tokens").and_then(Value::as_u64) {
-                    state.usage.prompt_tokens = it;
-                }
-            }
+            state.usage = anthropic_usage(&v["message"]["usage"], state.usage);
         }
-        Some("content_block_delta") => {
-            state.mark_ttft(started_at);
-        }
+        Some("content_block_delta") => state.mark_ttft(started_at),
         Some("message_delta") => {
-            if let Some(u) = v.get("usage") {
-                if let Some(ot) = u.get("output_tokens").and_then(Value::as_u64) {
-                    state.usage.completion_tokens = ot;
-                }
-            }
+            state.usage = anthropic_usage(&v["usage"], state.usage);
         }
         _ => {}
     }

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   Edit2,
   ExternalLink,
   Eye,
@@ -14,10 +13,11 @@ import {
   Sparkles,
   Trash2,
   Wifi,
-  XCircle,
 } from 'lucide-react';
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { ProviderKeyDiagnostics } from '../components/ProviderKeyDiagnostics';
+import { formatQuotaSummary, UpstreamQuota, quotaKeyMatches } from '../components/UpstreamQuota';
 import { api } from '../lib/api';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import type {
@@ -30,7 +30,6 @@ import type {
   ProviderApiKeyConfig,
   ProviderFormat,
   ProviderKeyHealthSnapshot,
-  ProviderTestResult,
 } from '../types';
 
 const CATEGORIES: { id: string; label: string }[] = [
@@ -82,8 +81,7 @@ export function ProvidersPage({
   const [revealedKeys, setRevealedKeys] = useState<Record<number, boolean>>({});
   const [formErr, setFormErr] = useState<string | null>(null);
 
-  const [testing, setTesting] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
+  const [diagnosticProvider, setDiagnosticProvider] = useState<string | null>(null);
   const [discovering, setDiscovering] = useState<string | null>(null);
   const [discovered, setDiscovered] = useState<Record<string, DiscoverModelsResult>>({});
 
@@ -100,6 +98,8 @@ export function ProvidersPage({
       .then(setCatalog)
       .catch(() => {});
     refreshKeyHealth();
+    const interval = window.setInterval(refreshKeyHealth, 5000);
+    return () => window.clearInterval(interval);
   }, []);
 
   if (!draft) {
@@ -129,6 +129,7 @@ export function ProvidersPage({
       format: 'openai',
       base_url: 'https://api.openai.com/v1',
       api_key: null,
+      api_key_limits: undefined,
       api_keys: [],
       key_strategy: 'round_robin',
       api_key_pool: null,
@@ -176,6 +177,7 @@ export function ProvidersPage({
         format: c.format,
         base_url: c.base_url,
         api_key: c.env_var ? `$${c.env_var}` : null,
+        api_key_limits: c.default_key_limits ? { ...c.default_key_limits } : undefined,
         api_keys: [],
         key_strategy: 'round_robin',
         api_key_pool: null,
@@ -215,6 +217,9 @@ export function ProvidersPage({
   };
 
   const addEmptyKeyRow = () => {
+    const defaultLimits = activeCatalogEntry?.default_key_limits
+      ? { ...activeCatalogEntry.default_key_limits }
+      : undefined;
     setForm((prev) => ({
       ...prev,
       api_keys: [
@@ -224,6 +229,7 @@ export function ProvidersPage({
           key: '',
           weight: 1,
           enabled: true,
+          limits: defaultLimits,
         },
       ],
     }));
@@ -240,6 +246,9 @@ export function ProvidersPage({
   const applyBulkPaste = () => {
     const parsed = parseBulkKeys(bulkText);
     if (!parsed.length) return;
+    const defaultLimits = activeCatalogEntry?.default_key_limits
+      ? { ...activeCatalogEntry.default_key_limits }
+      : undefined;
     setForm((prev) => {
       const existing = (prev.api_keys || []).filter((k) => k.key.trim().length > 0);
       const existingSet = new Set(existing.map((k) => k.key.trim()));
@@ -250,6 +259,7 @@ export function ProvidersPage({
         key: entry.key,
         weight: entry.weight,
         enabled: true,
+        limits: defaultLimits ? { ...defaultLimits } : undefined,
       }));
       return { ...prev, api_keys: [...existing, ...added] };
     });
@@ -339,18 +349,6 @@ export function ProvidersPage({
     });
   };
 
-  const runTest = async (key: string) => {
-    setTesting(key);
-    try {
-      const res = await api.testProvider(key);
-      setTestResults((prev) => ({ ...prev, [key]: res }));
-    } catch (e) {
-      onToast('Test failed: ' + (e as Error).message);
-    } finally {
-      setTesting(null);
-    }
-  };
-
   const runDiscover = async (key: string) => {
     setDiscovering(key);
     try {
@@ -417,14 +415,15 @@ export function ProvidersPage({
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {providers.map(([key, p]) => {
-                    const test = testResults[key];
                     const disc = discovered[key];
                     const isEnv = !!p.api_key && p.api_key.trim().startsWith('$');
                     const multiCount = p.api_keys?.length || 0;
                     const multiEnabled = (p.api_keys || []).filter((k) => k.enabled).length;
-                    const cooledKeys = keyHealth.filter(
-                      (k) => k.provider === key && !k.healthy,
+                    const providerKeyHealth = keyHealth.filter(
+                      (k) => k.provider === key || (p.api_key_pool && k.pool === p.api_key_pool),
                     );
+                    const cooledKeys = providerKeyHealth.filter((k) => !k.healthy);
+                    const mostFailingKey = providerKeyHealth.find((k) => k.is_most_failing);
                     return (
                       <tr key={key} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
                         <td className="px-4 py-3">
@@ -465,9 +464,22 @@ export function ProvidersPage({
                                   <RefreshCw className="w-2.5 h-2.5" />
                                 </button>
                               )}
+                              {mostFailingKey && (
+                                <Badge tone="red">
+                                  Most errors: {mostFailingKey.label}
+                                </Badge>
+                              )}
                             </div>
                           ) : p.api_key_pool ? (
-                            <Badge tone="purple">pool: {p.api_key_pool}</Badge>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge tone="purple">pool: {p.api_key_pool}</Badge>
+                              {cooledKeys.length > 0 && (
+                                <Badge tone="amber">{cooledKeys.length} cooldown</Badge>
+                              )}
+                              {mostFailingKey && (
+                                <Badge tone="red">Most errors: {mostFailingKey.label}</Badge>
+                              )}
+                            </div>
                           ) : isEnv ? (
                             <Badge tone="cyan">{p.api_key}</Badge>
                           ) : p.api_key ? (
@@ -495,22 +507,6 @@ export function ProvidersPage({
                               )}
                             </button>
                           </div>
-                          {test && (
-                            <div
-                              className={`flex items-center gap-1 text-[11px] ${
-                                test.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'
-                              }`}
-                            >
-                              {test.ok ? (
-                                <CheckCircle2 className="w-3 h-3 shrink-0" />
-                              ) : (
-                                <XCircle className="w-3 h-3 shrink-0" />
-                              )}
-                              <span className="truncate max-w-[200px]" title={test.message}>
-                                {test.message} ({test.latency_ms.toFixed(0)}ms)
-                              </span>
-                            </div>
-                          )}
                           {disc && (
                             <div className="text-[11px] text-slate-500">
                               <span className="font-medium">
@@ -557,13 +553,12 @@ export function ProvidersPage({
                             {discovering === key ? '…' : 'Models'}
                           </button>
                           <button
-                            onClick={() => runTest(key)}
-                            disabled={testing === key}
+                            onClick={() => setDiagnosticProvider(key)}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:border-[#1155CB]"
                             title="Test connectivity against active saved config"
                           >
                             <Wifi className="w-3 h-3" />
-                            {testing === key ? '…' : 'Test'}
+                            Test keys
                           </button>
                           <button
                             onClick={() => openEdit(key)}
@@ -632,7 +627,7 @@ export function ProvidersPage({
           ))}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 min-[1920px]:grid-cols-5 gap-3">
           {filteredCatalog.map((c) => {
             const configured = draft.llm.providers[c.id];
             return (
@@ -660,6 +655,11 @@ export function ProvidersPage({
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                     {c.description}
                   </p>
+                  {c.default_key_limits && (
+                    <div className="pt-1">
+                      <Badge tone="cyan">Free Tier: {formatQuotaSummary(c.default_key_limits)}</Badge>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs">
@@ -694,6 +694,14 @@ export function ProvidersPage({
           })}
         </div>
       </div>
+
+      {diagnosticProvider && (
+        <ProviderKeyDiagnostics
+          key={diagnosticProvider}
+          provider={diagnosticProvider}
+          onClose={() => setDiagnosticProvider(null)}
+        />
+      )}
 
       <Drawer
         open={drawerOpen}
@@ -822,11 +830,14 @@ export function ProvidersPage({
                       if (!form.api_key) {
                         setBulkOpen(true);
                       }
+                      const defaultLimits = activeCatalogEntry?.default_key_limits
+                        ? { ...activeCatalogEntry.default_key_limits }
+                        : undefined;
                       setForm((prev) => ({
                         ...prev,
                         api_keys: prev.api_key
-                          ? [{ label: 'key-1', key: prev.api_key, weight: 1, enabled: true }]
-                          : [{ label: 'key-1', key: '', weight: 1, enabled: true }],
+                          ? [{ label: 'key-1', key: prev.api_key, weight: 1, enabled: true, limits: prev.api_key_limits || defaultLimits }]
+                          : [{ label: 'key-1', key: '', weight: 1, enabled: true, limits: defaultLimits }],
                       }));
                     }
                   }}
@@ -871,6 +882,37 @@ export function ProvidersPage({
             </label>
           )}
 
+          {credMode === 'single' && form.api_key && (
+            <div className="space-y-1.5">
+              {activeCatalogEntry?.default_key_limits && (
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span>
+                    Default Free Tier: {formatQuotaSummary(activeCatalogEntry.default_key_limits)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        api_key_limits: { ...activeCatalogEntry.default_key_limits },
+                      }))
+                    }
+                    className="text-[#1155CB] hover:underline font-medium"
+                  >
+                    Apply Free Tier defaults
+                  </button>
+                </div>
+              )}
+              <UpstreamQuota
+                limits={form.api_key_limits}
+                onChange={(api_key_limits) => setForm((prev) => ({ ...prev, api_key_limits }))}
+                health={activeProviderKeyHealth.find((key) => quotaKeyMatches(form.api_key || '', key))}
+                onReset={refreshKeyHealth}
+                onToast={onToast}
+              />
+            </div>
+          )}
+
           {credMode === 'multi' && (
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -889,6 +931,23 @@ export function ProvidersPage({
                   </select>
                 </label>
                 <div className="flex items-center gap-2">
+                  {activeCatalogEntry?.default_key_limits && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          api_keys: (prev.api_keys || []).map((k) => ({
+                            ...k,
+                            limits: { ...activeCatalogEntry.default_key_limits },
+                          })),
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded border border-[#1155CB]/40 text-[#1155CB] dark:text-blue-400 bg-white dark:bg-slate-900 text-[11px]"
+                    >
+                      Apply Free Tier defaults
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setBulkOpen((v) => !v)}
@@ -1003,21 +1062,31 @@ export function ProvidersPage({
                           </button>
                         </div>
                       </div>
+                      <UpstreamQuota
+                        limits={k.limits}
+                        onChange={(limits) => updateKeyRow(idx, { limits })}
+                        health={quotaKeyMatches(k.key, kh) ? kh : undefined}
+                        onReset={refreshKeyHealth}
+                        onToast={onToast}
+                      />
                       {kh && (
-                        <div className="flex items-center justify-between text-[11px] text-slate-400">
-                          <span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                          <span className="inline-flex items-center gap-1.5">
                             {kh.healthy ? (
                               <span className="text-emerald-600 dark:text-emerald-400">
                                 healthy
                               </span>
                             ) : (
                               <span className="text-amber-600 dark:text-amber-400">
-                                cooldown {kh.cooldown_remaining_secs}s ({kh.last_status})
+                                {kh.cooldown_remaining_secs ? `cooldown ${kh.cooldown_remaining_secs}s` : 'limit reached'}
                               </span>
                             )}
+                            {kh.is_most_failing && <Badge tone="red">Most errors</Badge>}
                           </span>
-                          <span>
-                            req: {kh.total_requests} · fail: {kh.total_failures}
+                          <span className="tabular-nums">
+                            live: {kh.total_requests}/{kh.total_failures} · 24h fail:{' '}
+                            {kh.failures_24h ?? 0}/{kh.attempts_24h ?? 0} (
+                            {((kh.error_rate ?? 0) * 100).toFixed(1)}%)
                           </span>
                         </div>
                       )}

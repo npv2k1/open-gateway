@@ -73,6 +73,9 @@ fn resources(config: &GatewayConfig) -> Resources {
     let settings = llm_settings.as_object_mut().unwrap();
     settings.remove("providers");
     settings.remove("models");
+    if let Some(auto_routing) = settings.remove("auto_routing") {
+        items.insert(("llm_auto_routing", "auto".into()), auto_routing);
+    }
     items.insert(("llm", "settings".into()), llm_settings);
     items
 }
@@ -104,7 +107,7 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
             "routes" => {
                 routes.insert(name.clone());
             }
-            "models" => {
+            "models" | "llm_auto_routing" => {
                 models.insert(name.clone());
             }
             "providers" => {
@@ -183,6 +186,16 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                 .any(|t| providers.contains(&t.provider))
         {
             models.insert(model.id.clone());
+        }
+    }
+    for config in [old, new] {
+        if config.llm.auto_routing.as_ref().is_some_and(|routing| {
+            providers.contains(&routing.decision_provider)
+                || [routing.fast_combo.as_ref(), routing.strong_combo.as_ref()]
+                    .into_iter().flatten().any(|id| models.contains(id))
+                || routing.rules.iter().any(|rule| models.contains(&rule.combo))
+        }) {
+            models.insert("auto".into());
         }
     }
     // Bridge helpers resolve a virtual model/alias or a direct provider/model.

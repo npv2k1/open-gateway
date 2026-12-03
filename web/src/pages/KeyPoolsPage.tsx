@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
 import { Modal } from '../components/Drawer';
+import { UpstreamQuota, quotaKeyMatches } from '../components/UpstreamQuota';
+import { api } from '../lib/api';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
-import type { ApiKeyStrategy, GatewayConfig } from '../types';
+import type { ApiKeyStrategy, GatewayConfig, ProviderKeyHealthSnapshot } from '../types';
 
 function maskKey(k: string) {
   if (k.length <= 8) return '•'.repeat(k.length || 4);
@@ -28,6 +30,14 @@ export function KeyPoolsPage({
   const [modalOpen, setModalOpen] = useState(false);
   const [newPoolName, setNewPoolName] = useState('');
   const [newPoolKeysText, setNewPoolKeysText] = useState('');
+
+  const [keyHealth, setKeyHealth] = useState<ProviderKeyHealthSnapshot[]>([]);
+  const refreshKeyHealth = () => { void api.getProviderKeyHealth().then(setKeyHealth).catch(() => {}); };
+  useEffect(() => {
+    refreshKeyHealth();
+    const interval = window.setInterval(refreshKeyHealth, 5000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   if (!draft) {
     return (
@@ -192,9 +202,35 @@ export function KeyPoolsPage({
                   {pool.keys.map((k, idx) => {
                     const rk = `${name}|${idx}`;
                     const show = !!revealed[rk];
+                    const kh = keyHealth.find((key) => key.pool === name && key.key_index === idx);
                     return (
                       <tr key={idx}>
-                        <td className="px-4 py-2 font-mono">{show ? k.key : maskKey(k.key)}</td>
+                        <td className="space-y-2 px-4 py-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono">{show ? k.key : maskKey(k.key)}</span>
+                            {kh && !kh.healthy && (
+                              <Badge tone="amber">
+                                {kh.cooldown_remaining_secs
+                                  ? `cooldown ${kh.cooldown_remaining_secs}s`
+                                  : 'limit reached'}
+                              </Badge>
+                            )}
+                            {kh?.is_most_failing && <Badge tone="red">Most errors</Badge>}
+                            {kh && ((kh.attempts_24h ?? 0) > 0 || kh.total_requests > 0) && (
+                              <span className="text-[11px] text-slate-400 tabular-nums">
+                                24h fail: {kh.failures_24h ?? 0}/{kh.attempts_24h ?? 0} (
+                                {((kh.error_rate ?? 0) * 100).toFixed(1)}%)
+                              </span>
+                            )}
+                          </div>
+                          <UpstreamQuota
+                            limits={k.limits}
+                            onChange={(limits) => onChangeDraft((d) => { d.api_key_pools[name].keys[idx].limits = limits; })}
+                            health={kh && quotaKeyMatches(k.key, kh) ? kh : undefined}
+                            onReset={refreshKeyHealth}
+                            onToast={onToast}
+                          />
+                        </td>
                         <td className="px-4 py-2 text-right">
                           <input
                             type="number"

@@ -81,7 +81,7 @@ export function SandboxProvidersPage() {
     setError('');
   };
   useEffect(() => { load().catch(e => setError(e.message)); }, []);
-  return <div className="max-w-4xl space-y-4">
+  return <div className="space-y-4">
     <h1 className="text-xl font-semibold">Sandbox providers</h1>
     {error && <p role="alert" className="text-sm text-red-600">{error} <button className="underline" onClick={() => load().catch(e => setError(e.message))}>Retry</button></p>}
     {!error && !providers.length && <p role="status">Loading providers…</p>}

@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Modal } from './components/Drawer';
 import { Layout, type NavTab } from './components/Layout';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
+import { AutoRoutingPage } from './pages/AutoRoutingPage';
+import { FlowGraphPage } from './pages/FlowGraphPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
 import { ModelsPage } from './pages/ModelsPage';
@@ -244,6 +246,15 @@ export function App() {
           onTestInPlayground={openInPlayground}
         />
       )}
+      {tab === 'auto-routing' && (
+        <AutoRoutingPage
+          draft={draft}
+          activeConfig={config}
+          onChangeDraft={updateDraft}
+          onOpenModels={() => setTab('models')}
+          onTest={() => openInPlayground({ mode: 'combo', comboId: 'auto' })}
+        />
+      )}
       {tab === 'virtual-keys' && <VirtualKeysPage draft={draft} onToast={showToast} />}
       {tab === 'simulator' && <RequestSimulatorPage />}
       {tab === 'sandbox-providers' && <SandboxProvidersPage />}
@@ -266,6 +277,9 @@ export function App() {
         <TasksPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
       {tab === 'usage' && <UsageLogsPage onToast={showToast} />}
+      {tab === 'flow-graph' && (
+        <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />
+      )}
       {tab === 'plugins' && <PluginsPage draft={draft} onChangeDraft={updateDraft} />}
       {tab === 'routes' && (
         <RoutesPage draft={draft} status={status} onChangeDraft={updateDraft} />

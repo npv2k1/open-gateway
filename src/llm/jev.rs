@@ -70,6 +70,7 @@ pub fn normalize_jev_response(raw: &Value, requested_model: &str) -> (Value, Usa
         prompt_tokens: input_t,
         completion_tokens: output_t,
         total_tokens: total_t,
+        ..UsageInfo::default()
     };
 
     let answers = if let Some(ans) = raw.get("answers").and_then(Value::as_object) {
@@ -246,6 +247,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 30,
                 total_tokens: 130,
+                ..UsageInfo::default()
             },
         )
         .unwrap();

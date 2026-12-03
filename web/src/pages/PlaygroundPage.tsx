@@ -29,6 +29,39 @@ import type {
   UiStatus,
 } from '../types';
 
+const GEMINI_DECISION_MODEL = 'gemini-decision-1';
+
+function isGeminiDecisionTarget(model: string, config: GatewayConfig | null): boolean {
+  const isDecision = (id: string) => id.replace(/^models\//, '') === GEMINI_DECISION_MODEL;
+  const combo = config?.llm.models.find((item) =>
+    item.enabled && (item.id === model || item.aliases?.includes(model)),
+  );
+  if (combo) {
+    return combo.targets.some((target) =>
+      target.enabled && config?.llm.providers[target.provider]?.format === 'gemini'
+      && isDecision(target.model),
+    );
+  }
+
+  const separator = model.indexOf('/');
+  if (separator < 0) return isDecision(model);
+  const provider = model.slice(0, separator);
+  const format = config?.llm.providers[provider]?.format;
+  return (format === 'gemini' || (!format && provider === 'gemini'))
+    && isDecision(model.slice(separator + 1));
+}
+
+function geminiDecisionInput(input: unknown): unknown {
+  const isContent = (value: unknown) =>
+    value !== null && typeof value === 'object' && 'type' in value
+    && ['text', 'image', 'audio', 'video', 'document'].some((type) => value.type === type);
+  if (typeof input === 'string' || isContent(input)
+    || (Array.isArray(input) && input.length > 0 && input.every(isContent))) {
+    return input;
+  }
+  return JSON.stringify(input);
+}
+
 interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
@@ -44,6 +77,7 @@ interface Telemetry {
   keyLabel?: string | null;
   fallbacks?: string | null;
   bridge?: string | null;
+  autoRouting?: string | null;
   requestId?: string | null;
   latencyMs: number;
   ttftMs?: number;
@@ -58,12 +92,13 @@ interface Telemetry {
 interface VerifyResult {
   ok: boolean;
   targetLabel: string;
-  ingress: 'openai' | 'anthropic';
+  ingress: 'openai' | 'anthropic' | 'gemini_decision';
   status: number;
   provider: string | null;
   model: string | null;
   keyLabel: string | null;
   fallbacks: string | null;
+  autoRouting?: string | null;
   requestId: string | null;
   latencyMs: number;
   usage?: {
@@ -263,6 +298,9 @@ export function PlaygroundPage({
     return p && m ? `${p}/${m}` : '';
   })();
 
+  const isGeminiDecision = isGeminiDecisionTarget(effectiveModel, draft);
+  const activeTab = isGeminiDecision ? 'jev' : playTab;
+
   const activeComboObj = combos.find((c) => c.id === (selectedCombo || combos[0]?.id));
   const activeProviderCfg = selectedProvider ? draft?.llm.providers[selectedProvider] : undefined;
   const activeCatalogProvider = selectedProvider ? findCatalogForProvider(selectedProvider) : undefined;
@@ -389,21 +427,30 @@ export function PlaygroundPage({
       return;
     }
 
+    const verifyDecision = isGeminiDecisionTarget(targetModel, draft);
+    const ingress = verifyDecision ? 'gemini_decision' : format;
     setVerifying(true);
     setVerifyResult(null);
     setShowRawVerify(false);
     const t0 = performance.now();
 
     try {
-      const url =
-        format === 'openai' ? `${llmPrefix}/chat/completions` : `${llmPrefix}/messages`;
-      const payload = buildChatPayload(
-        targetModel,
-        false,
-        [{ role: 'user', content: 'Reply with exactly: OK' }],
-        32,
-        'You are verifying gateway connectivity. Reply briefly.',
-      );
+      const url = verifyDecision
+        ? `${llmPrefix}/decisions`
+        : `${llmPrefix}${format === 'openai' ? '/chat/completions' : '/messages'}`;
+      const payload = verifyDecision
+        ? {
+            model: targetModel,
+            input: 'The customer received a mug with a cracked handle.',
+            questions: { connectivity: { type: 'noul', instructions: 'Did the mug arrive damaged?' } },
+          }
+        : buildChatPayload(
+            targetModel,
+            false,
+            [{ role: 'user', content: 'Reply with exactly: OK' }],
+            32,
+            'You are verifying gateway connectivity. Reply briefly.',
+          );
 
       const res = await fetch(url, {
         method: 'POST',
@@ -424,7 +471,21 @@ export function PlaygroundPage({
       let usage: VerifyResult['usage'];
 
       if (res.ok && parsed) {
-        if (format === 'openai') {
+        if (verifyDecision) {
+          const answers = parsed.answers as Record<string, unknown> | undefined;
+          replyText = answers ? JSON.stringify(answers, null, 2) : rawText;
+          const u = parsed.usage as
+            | { total_input_tokens?: number; total_output_tokens?: number; total_tokens?: number }
+            | undefined;
+          if (u) {
+            const input = u.total_input_tokens ?? 0;
+            const output = u.total_output_tokens ?? 0;
+            usage = {
+              prompt_tokens: input, completion_tokens: output,
+              total_tokens: u.total_tokens ?? input + output,
+            };
+          }
+        } else if (format === 'openai') {
           const choices = parsed.choices as { message?: { content?: string } }[] | undefined;
           replyText = choices?.[0]?.message?.content || '';
           const u = parsed.usage as
@@ -455,14 +516,15 @@ export function PlaygroundPage({
       }
 
       setVerifyResult({
-        ok: res.ok,
+        ok: res.ok && (!verifyDecision || Boolean((parsed?.answers as Record<string, unknown> | undefined)?.connectivity)),
         targetLabel: targetModel,
-        ingress: format,
+        ingress,
         status: res.status,
         provider: res.headers.get('x-open-gateway-provider'),
         model: res.headers.get('x-open-gateway-model'),
         keyLabel: res.headers.get('x-open-gateway-key-label'),
         fallbacks: res.headers.get('x-open-gateway-fallbacks'),
+        autoRouting: res.headers.get('x-open-gateway-auto-routing'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs,
         usage,
@@ -473,7 +535,7 @@ export function PlaygroundPage({
       setVerifyResult({
         ok: false,
         targetLabel: targetModel,
-        ingress: format,
+        ingress,
         status: 0,
         provider: null,
         model: null,
@@ -568,7 +630,7 @@ export function PlaygroundPage({
   };
 
   const runJevTest = async () => {
-    if (!effectiveModel) return onToast('Select a Jev or fallback model first.');
+    if (!effectiveModel) return onToast('Select a decision model first.');
     setSending(true);
     setJevResult(null);
     const t0 = performance.now();
@@ -580,12 +642,13 @@ export function PlaygroundPage({
         stateVal = jevState;
       }
       const questionsVal = JSON.parse(jevQuestions);
-      const res = await fetch(`${llmPrefix}/jev/decide`, {
+      const path = isGeminiDecision ? '/decisions' : '/jev/decide';
+      const res = await fetch(`${llmPrefix}${path}`, {
         method: 'POST',
         headers: buildRequestHeaders(),
         body: JSON.stringify({
           model: effectiveModel,
-          state: stateVal,
+          ...(isGeminiDecision ? { input: geminiDecisionInput(stateVal) } : { state: stateVal }),
           questions: questionsVal,
         }),
       });
@@ -672,6 +735,7 @@ export function PlaygroundPage({
         keyLabel: res.headers.get('x-open-gateway-key-label'),
         fallbacks: res.headers.get('x-open-gateway-fallbacks'),
         bridge: res.headers.get('x-open-gateway-modality-bridge'),
+        autoRouting: res.headers.get('x-open-gateway-auto-routing'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs: 0,
         status: res.status,
@@ -1007,7 +1071,7 @@ export function PlaygroundPage({
           />
         </label>
 
-        <div className="grid grid-cols-2 gap-2.5">
+        {!isGeminiDecision && <div className="grid grid-cols-2 gap-2.5">
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               Ingress API
@@ -1029,7 +1093,7 @@ export function PlaygroundPage({
             />
             <span>SSE Streaming</span>
           </label>
-        </div>
+        </div>}
 
         {/* 1-Click Connection Verification Button */}
         <button
@@ -1057,6 +1121,7 @@ export function PlaygroundPage({
           />
         </label>
 
+        {!isGeminiDecision && <>
         <div className="grid grid-cols-2 gap-2.5">
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -1097,6 +1162,7 @@ export function PlaygroundPage({
             className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
           />
         </label>
+        </>}
       </div>
 
       {/* Right Interactive Workspace Column */}
@@ -1107,15 +1173,16 @@ export function PlaygroundPage({
             [
               ['chat', 'Chat & Multimodal (Image/Audio)'],
               ['embeddings', 'Embeddings'],
-              ['jev', 'Jev Structured Decision'],
+              ['jev', isGeminiDecision ? 'Gemini Decisions' : 'Structured Decision'],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setPlayTab(id)}
-              className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
-                playTab === id
+              disabled={isGeminiDecision && id !== 'jev'}
+              className={`px-3 py-1.5 rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                activeTab === id
                   ? 'bg-[#1155CB] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
@@ -1160,6 +1227,7 @@ export function PlaygroundPage({
                 {verifyResult.fallbacks && Number(verifyResult.fallbacks) > 0 && (
                   <Badge tone="amber">fallbacks: {verifyResult.fallbacks}</Badge>
                 )}
+                {verifyResult.autoRouting && <Badge tone="cyan">Routing: {verifyResult.autoRouting}</Badge>}
                 <Badge tone="neutral">{verifyResult.latencyMs.toFixed(0)} ms</Badge>
                 {verifyResult.usage && (
                   <Badge tone="cyan">{verifyResult.usage.total_tokens} tok</Badge>
@@ -1203,7 +1271,7 @@ export function PlaygroundPage({
           </div>
         )}
 
-        {playTab === 'embeddings' && (
+        {activeTab === 'embeddings' && (
           <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-semibold">
@@ -1267,18 +1335,20 @@ export function PlaygroundPage({
           </div>
         )}
 
-        {playTab === 'jev' && (
+        {activeTab === 'jev' && (
           <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-semibold flex items-center gap-1.5">
                 <Braces className="w-4 h-4 text-[#1155CB]" />
-                POST {llmPrefix}/jev/decide — Jev System One Structured Decision
+                POST {llmPrefix}{isGeminiDecision ? '/decisions — Gemini Decisions' : '/jev/decide — Jev System One'}
               </span>
               {effectiveModel && <Badge tone="cyan">{effectiveModel}</Badge>}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <label className="block">
-                <span className="font-medium text-slate-500">State (Text or JSON)</span>
+                <span className="font-medium text-slate-500">
+                  {isGeminiDecision ? 'Input (Text or JSON)' : 'State (Text or JSON)'}
+                </span>
                 <textarea
                   rows={8}
                   value={jevState}
@@ -1302,7 +1372,7 @@ export function PlaygroundPage({
               disabled={sending}
               className="px-4 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium disabled:opacity-50"
             >
-              {sending ? 'Deciding…' : 'Evaluate Jev Decision'}
+              {sending ? 'Deciding…' : isGeminiDecision ? 'Evaluate Gemini Decision' : 'Evaluate Jev Decision'}
             </button>
             {jevResult && (
               <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2">
@@ -1326,7 +1396,7 @@ export function PlaygroundPage({
           </div>
         )}
 
-        {playTab === 'chat' && (
+        {activeTab === 'chat' && (
         <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 flex flex-col min-h-[500px] max-h-[72vh]">
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
@@ -1419,6 +1489,7 @@ export function PlaygroundPage({
               {telemetry.bridge && (
                 <Badge tone="cyan">bridge: {telemetry.bridge}</Badge>
               )}
+              {telemetry.autoRouting && <Badge tone="cyan">Routing: {telemetry.autoRouting}</Badge>}
               <span>Latency: {telemetry.latencyMs.toFixed(0)} ms</span>
               {telemetry.ttftMs !== undefined && <span>TTFT: {telemetry.ttftMs.toFixed(0)} ms</span>}
               {telemetry.usage?.total_tokens !== undefined && (

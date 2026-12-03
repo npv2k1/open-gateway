@@ -169,8 +169,34 @@ X-Title = "Open Gateway"
 format = "openai"
 base_url = "https://api.groq.com/openai/v1"
 api_key = "$GROQ_API_KEY"
-description = "Groq fast inference"
+description = "Groq fast LPU LLM inference (Free Tier defaults)"
 enabled = true
+
+[llm.providers.groq.api_key_limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[llm.providers.groq-stt]
+format = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key = "$GROQ_API_KEY"
+description = "Dedicated Groq Whisper Speech-to-Text (Free Tier defaults)"
+enabled = true
+
+[llm.providers.groq-stt.api_key_limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[llm.providers.gcloud-stt]
+format = "gemini"
+base_url = "https://speech.googleapis.com"
+api_key = "$GOOGLE_CLOUD_STT_API_KEY"
+description = "Google Cloud Speech-to-Text (v1 API key or v2 Chirp 2/3 OAuth2 Bearer)"
+enabled = false
 
 [llm.providers.xai]
 format = "openai"
@@ -231,4 +257,46 @@ priority = 3
 weight = 1
 input_cost_per_million = 0.0
 output_cost_per_million = 0.0
+enabled = true
+
+[tasks]
+enabled = false
+path_prefix = "/v1/tasks"
+
+[[tasks.pipelines]]
+id = "groq-stt"
+task_type = "audio_to_text"
+description = "Dedicated Groq Whisper Speech-to-Text pipeline (separated from Groq LLM limits)"
+strategy = "priority"
+enabled = true
+
+[[tasks.pipelines.targets]]
+provider = "groq-stt"
+adapter = "groq_stt"
+model = "whisper-large-v3-turbo"
+priority = 1
+weight = 1
+enabled = true
+
+[[tasks.pipelines]]
+id = "asr-fallback"
+task_type = "audio_to_text"
+description = "Priority ASR fallback combo: Groq Whisper Free Tier -> Gemini Audio STT"
+strategy = "priority"
+enabled = true
+
+[[tasks.pipelines.targets]]
+provider = "groq-stt"
+adapter = "groq_stt"
+model = "whisper-large-v3-turbo"
+priority = 1
+weight = 1
+enabled = true
+
+[[tasks.pipelines.targets]]
+provider = "gemini"
+adapter = "gemini_stt"
+model = "gemini-2.5-flash"
+priority = 2
+weight = 1
 enabled = true

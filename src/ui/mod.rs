@@ -18,7 +18,7 @@ use crate::config::{ApiKeyStrategy, GatewayConfig, ProtocolType};
 use crate::metrics::DetailedMetrics;
 use crate::storage::{
     usage_logs_to_csv, CreateVirtualKeyRequest, UpdateVirtualKeyRequest, UsageLogFilter,
-    UsageQueryError, UsageSummary,
+    UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
 };
 use crate::AppState;
 
@@ -57,6 +57,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/llm/provider-keys/health", base),
         get(llm_provider_keys_health_handler),
     )
+    .route(
+        &format!("{}/api/llm/provider-keys/quota/reset", base),
+        post(llm_upstream_quota_reset_handler),
+    )
     .route(&format!("{}/api/llm/catalog", base), get(llm_catalog_handler))
     .route(
         &format!("{}/api/llm/cooldown/reset", base),
@@ -67,12 +71,24 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         post(llm_provider_test_handler),
     )
     .route(
+        &format!("{}/api/llm/providers/keys", base),
+        get(llm_provider_probe_keys_handler),
+    )
+    .route(
+        &format!("{}/api/llm/providers/test-keys", base),
+        post(llm_provider_test_keys_handler),
+    )
+    .route(
         &format!("{}/api/llm/providers/discover", base),
         post(llm_provider_discover_handler),
     )
     .route(
         &format!("{}/api/llm/usage/summary", base),
         get(llm_usage_summary_handler),
+    )
+    .route(
+        &format!("{}/api/llm/usage/timeseries", base),
+        get(llm_usage_timeseries_handler),
     )
     .route(&format!("{}/api/llm/logs", base), get(llm_logs_handler))
     .route(
@@ -455,6 +471,23 @@ async fn llm_provider_keys_health_handler(State(state): State<AppState>) -> Resp
     Json(state.llm.provider_key_health_snapshot()).into_response()
 }
 
+#[derive(Deserialize)]
+struct UpstreamQuotaResetPayload {
+    quota_id: String,
+    counter: crate::storage::UpstreamCounter,
+}
+
+async fn llm_upstream_quota_reset_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<UpstreamQuotaResetPayload>,
+) -> Response {
+    match state.llm.reset_provider_key_quota(&payload.quota_id, payload.counter) {
+        Ok(true) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Upstream key quota not found").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Unable to reset upstream key quota").into_response(),
+    }
+}
+
 async fn llm_catalog_handler() -> Response {
     Json(crate::llm::catalog::builtin_provider_catalog()).into_response()
 }
@@ -492,6 +525,51 @@ async fn llm_provider_test_handler(
     Json(res).into_response()
 }
 
+async fn llm_provider_probe_keys_handler(
+    State(state): State<AppState>,
+    Query(payload): Query<ProviderTestPayload>,
+) -> Response {
+    match state
+        .llm
+        .list_provider_probe_keys(&payload.provider, &state.config.api_key_pools)
+    {
+        Some(keys) => Json(keys).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderKeyTestPayload {
+    provider: String,
+    key_index: Option<usize>,
+}
+
+async fn llm_provider_test_keys_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ProviderKeyTestPayload>,
+) -> Response {
+    match state
+        .llm
+        .test_provider_keys(
+            &payload.provider,
+            &state.config.api_key_pools,
+            payload.key_index,
+        )
+        .await
+    {
+        Some(results) => Json(results).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider or key is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
 async fn llm_provider_discover_handler(
     State(state): State<AppState>,
     Json(payload): Json<ProviderTestPayload>,
@@ -511,6 +589,16 @@ async fn llm_usage_summary_handler(
 ) -> Response {
     match state.storage.get_usage_summary(q.hours.unwrap_or(24)) {
         Ok(summary) => Json(summary).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn llm_usage_timeseries_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<UsageTimeSeriesFilter>,
+) -> Response {
+    match state.storage.get_usage_timeseries(&filter) {
+        Ok(series) => Json(series).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

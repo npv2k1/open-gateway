@@ -1,7 +1,7 @@
 //! Cross-format request and response translation between OpenAI, Anthropic, and Gemini
 
 use crate::config::ProviderFormat;
-use crate::llm::types::{IngressFormat, UsageInfo};
+use crate::llm::types::{IngressFormat, PromptCacheUsage, UsageInfo};
 use base64::Engine;
 use serde_json::{json, Map, Value};
 
@@ -382,21 +382,7 @@ pub fn anthropic_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, 
         _ => "stop",
     };
 
-    let input_tokens = resp
-        .get("usage")
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = resp
-        .get("usage")
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let usage = UsageInfo {
-        prompt_tokens: input_tokens,
-        completion_tokens: output_tokens,
-        total_tokens: input_tokens + output_tokens,
-    };
+    let usage = anthropic_usage(&resp["usage"], UsageInfo::default());
 
     let mut message = Map::new();
     message.insert("role".to_string(), json!("assistant"));
@@ -936,40 +922,129 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
 /// Gemini may send cumulative usage counts across multiple SSE events.
 pub(super) fn gemini_usage(resp: &Value, previous: UsageInfo) -> UsageInfo {
     let meta = &resp["usageMetadata"];
-    UsageInfo {
-        prompt_tokens: meta["promptTokenCount"]
-            .as_u64()
-            .unwrap_or(previous.prompt_tokens),
-        completion_tokens: meta["candidatesTokenCount"]
-            .as_u64()
-            .unwrap_or(previous.completion_tokens),
-        total_tokens: meta["totalTokenCount"]
-            .as_u64()
-            .unwrap_or(previous.total_tokens),
-    }
-}
-
-/// Extract OpenAI `usage` object
-pub fn extract_openai_usage(resp: &Value) -> UsageInfo {
-    let usage = resp.get("usage").unwrap_or(&Value::Null);
-    let prompt_tokens = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion_tokens = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
+    let reported_prompt = meta["promptTokenCount"].as_u64();
+    let prompt_tokens = reported_prompt.unwrap_or(previous.prompt_tokens);
+    let reported_completion = meta["candidatesTokenCount"].as_u64();
+    let completion_tokens = reported_completion.unwrap_or(previous.completion_tokens);
+    let previous_read = previous
+        .prompt_cache
+        .map(|cache| cache.cache_read_input_tokens);
+    let read = meta["cachedContentTokenCount"]
+        .as_u64()
+        .or(previous_read)
+        .or_else(|| reported_prompt.map(|_| 0));
+    let thoughts = meta["thoughtsTokenCount"].as_u64().or_else(|| {
+        previous
+            .upstream_output_tokens
+            .map(|count| count.saturating_sub(previous.completion_tokens))
+    });
     UsageInfo {
         prompt_tokens,
         completion_tokens,
-        total_tokens,
+        total_tokens: meta["totalTokenCount"]
+            .as_u64()
+            .unwrap_or(previous.total_tokens),
+        prompt_cache: read
+            .and_then(|read| PromptCacheUsage::from_total(prompt_tokens, read, 0, None)),
+        upstream_output_tokens: if reported_completion.is_some() || thoughts.is_some() {
+            Some(completion_tokens.saturating_add(thoughts.unwrap_or(0)))
+        } else {
+            previous.upstream_output_tokens
+        },
+    }
+}
+
+/// Extract token usage from OpenAI-compatible providers, including DeepSeek and OpenRouter.
+pub fn extract_openai_usage(resp: &Value) -> UsageInfo {
+    openai_usage(&resp["usage"], UsageInfo::default()).normalize()
+}
+
+pub(super) fn openai_usage(value: &Value, previous: UsageInfo) -> UsageInfo {
+    let details = value
+        .get("prompt_tokens_details")
+        .or_else(|| value.get("input_tokens_details"))
+        .unwrap_or(&Value::Null);
+    let read = details["cached_tokens"]
+        .as_u64()
+        .or_else(|| value["prompt_cache_hit_tokens"].as_u64());
+    let write = details["cache_write_tokens"].as_u64();
+    let miss = value["prompt_cache_miss_tokens"].as_u64();
+    let reported_prompt = value["prompt_tokens"]
+        .as_u64()
+        .or_else(|| value["input_tokens"].as_u64());
+    let prompt_tokens = reported_prompt.unwrap_or(previous.prompt_tokens);
+    let cache = previous.prompt_cache;
+    let prompt_cache = if cache.is_some() || read.is_some() || write.is_some() || miss.is_some() {
+        let read = read
+            .or(cache.map(|usage| usage.cache_read_input_tokens))
+            .unwrap_or(0);
+        let write = write
+            .or(cache.map(|usage| usage.cache_write_input_tokens))
+            .unwrap_or(0);
+        let long_write = details["cache_write_tokens_details"]["ttl_12h_tokens"]
+            .as_u64()
+            .or_else(|| cache.and_then(|usage| usage.cache_write_long_input_tokens));
+        let total = reported_prompt
+            .or_else(|| miss?.checked_add(read)?.checked_add(write))
+            .or_else(|| {
+                cache.and_then(|usage| {
+                    usage
+                        .uncached_input_tokens
+                        .checked_add(usage.cache_read_input_tokens)?
+                        .checked_add(usage.cache_write_input_tokens)
+                })
+            })
+            .unwrap_or(prompt_tokens);
+        PromptCacheUsage::from_total(total, read, write, long_write)
+    } else {
+        None
+    };
+    let output = value["completion_tokens"]
+        .as_u64()
+        .or_else(|| value["output_tokens"].as_u64());
+    UsageInfo {
+        prompt_tokens,
+        completion_tokens: output.unwrap_or(previous.completion_tokens),
+        total_tokens: value["total_tokens"]
+            .as_u64()
+            .unwrap_or(previous.total_tokens),
+        prompt_cache,
+        upstream_output_tokens: output.or(previous.upstream_output_tokens),
+    }
+}
+
+/// Anthropic reports cache tokens separately from ordinary input.
+pub(super) fn anthropic_usage(value: &Value, previous: UsageInfo) -> UsageInfo {
+    let cache = previous.prompt_cache;
+    let read = value["cache_read_input_tokens"]
+        .as_u64()
+        .or(cache.map(|usage| usage.cache_read_input_tokens));
+    let write = value["cache_creation_input_tokens"]
+        .as_u64()
+        .or(cache.map(|usage| usage.cache_write_input_tokens));
+    let prompt_tokens = value["input_tokens"]
+        .as_u64()
+        .unwrap_or(previous.prompt_tokens);
+    let output = value["output_tokens"].as_u64();
+    let completion_tokens = output.unwrap_or(previous.completion_tokens);
+    let prompt_cache = (read.is_some() || write.is_some()).then(|| {
+        let write = write.unwrap_or(0);
+        let long_write = value["cache_creation"]["ephemeral_1h_input_tokens"]
+            .as_u64()
+            .or_else(|| cache.and_then(|usage| usage.cache_write_long_input_tokens));
+        PromptCacheUsage {
+            uncached_input_tokens: prompt_tokens,
+            cache_read_input_tokens: read.unwrap_or(0),
+            cache_write_input_tokens: write,
+            cache_write_long_input_tokens: long_write.filter(|&count| count <= write),
+        }
+    });
+    UsageInfo {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        prompt_cache,
+        upstream_output_tokens: output.or(previous.upstream_output_tokens),
     }
 }
 
@@ -981,6 +1056,12 @@ pub fn translate_chat_request(
     upstream_model: &str,
 ) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
+        (IngressFormat::GeminiDecision, ProviderFormat::Gemini) => {
+            let mut payload = req["native_payload"].clone();
+            payload["model"] = json!(upstream_model.strip_prefix("models/").unwrap_or(upstream_model));
+            Ok(payload)
+        }
+        (IngressFormat::GeminiDecision, _) => anyhow::bail!("Gemini Decisions requires a Gemini provider"),
         (IngressFormat::Gemini, ProviderFormat::Gemini) => Ok(req["native_payload"].clone()),
         (IngressFormat::Gemini, _) => {
             anyhow::bail!("Gemini native requests require a Gemini provider")
@@ -1024,6 +1105,18 @@ pub fn translate_chat_request(
     }
 }
 
+pub(super) fn gemini_decision_usage(resp: &Value) -> UsageInfo {
+    let reported = &resp["usage"];
+    let completion = reported["total_output_tokens"].as_u64();
+    UsageInfo {
+        prompt_tokens: reported["total_input_tokens"].as_u64().unwrap_or_default(),
+        completion_tokens: completion.unwrap_or_default(),
+        total_tokens: reported["total_tokens"].as_u64().unwrap_or_default(),
+        upstream_output_tokens: completion,
+        ..UsageInfo::default()
+    }.normalize()
+}
+
 /// Translate a non-streaming upstream chat response back into the caller's ingress format
 pub fn translate_chat_response(
     ingress: IngressFormat,
@@ -1032,6 +1125,9 @@ pub fn translate_chat_response(
     requested_model: &str,
 ) -> (Value, UsageInfo) {
     match (ingress, provider_fmt) {
+        (IngressFormat::GeminiDecision, _) => {
+            (resp.clone(), gemini_decision_usage(resp))
+        }
         (IngressFormat::Gemini, _) => (resp.clone(), gemini_usage(resp, UsageInfo::default())),
         (IngressFormat::OpenAi, ProviderFormat::Openai | ProviderFormat::Jev) => {
             let mut out = resp.clone();
@@ -1052,31 +1148,16 @@ pub fn translate_chat_response(
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("model".to_string(), json!(requested_model));
             }
-            let in_t = out
-                .get("usage")
-                .and_then(|u| u.get("input_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let out_t = out
-                .get("usage")
-                .and_then(|u| u.get("output_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            (
-                out,
-                UsageInfo {
-                    prompt_tokens: in_t,
-                    completion_tokens: out_t,
-                    total_tokens: in_t + out_t,
-                },
-            )
+            let usage = anthropic_usage(&out["usage"], UsageInfo::default());
+            (out, usage)
         }
         (IngressFormat::Anthropic, ProviderFormat::Openai | ProviderFormat::Jev) => {
             openai_resp_to_anthropic(resp, requested_model)
         }
         (IngressFormat::Anthropic, ProviderFormat::Gemini) => {
-            let (openai_ir, _) = gemini_resp_to_openai(resp, requested_model);
-            openai_resp_to_anthropic(&openai_ir, requested_model)
+            let (openai_ir, usage) = gemini_resp_to_openai(resp, requested_model);
+            let (translated, _) = openai_resp_to_anthropic(&openai_ir, requested_model);
+            (translated, usage)
         }
     }
 }
@@ -1103,6 +1184,43 @@ pub fn maybe_encode_openai_embeddings_base64(resp: &mut Value, encoding_format: 
             }
         }
     }
+}
+
+/// Estimate token count for plain text using UTF-8 byte length (~4 bytes per token).
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        0
+    } else {
+        (text.len() as u64).div_ceil(4)
+    }
+}
+
+fn count_embedding_input_value(val: &Value) -> u64 {
+    match val {
+        Value::String(s) => estimate_text_tokens(s),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return 0;
+            }
+            if arr.iter().all(|v| v.is_u64() || v.is_i64()) {
+                return arr.len() as u64;
+            }
+            arr.iter().map(count_embedding_input_value).sum()
+        }
+        Value::Object(obj) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(estimate_text_tokens)
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Count or estimate input tokens for an OpenAI-style embeddings request payload.
+pub fn count_embedding_input_tokens(req: &Value) -> u64 {
+    req.get("input")
+        .map(count_embedding_input_value)
+        .unwrap_or(0)
 }
 
 /// Translate an OpenAI Embeddings request into Gemini `embedContent` or `batchEmbedContents` payload.
@@ -1159,6 +1277,7 @@ pub fn gemini_embedding_to_openai(
     resp: &Value,
     requested_model: &str,
     encoding_format: Option<&str>,
+    fallback_prompt_tokens: u64,
 ) -> (Value, UsageInfo) {
     let mut data: Vec<Value> = Vec::new();
     let format_vec = |values: &[Value]| -> Value {
@@ -1194,21 +1313,129 @@ pub fn gemini_embedding_to_openai(
         }));
     }
 
+    let upstream_tokens = resp["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .or_else(|| {
+            resp["embedding"]["statistics"]["tokenCount"]
+                .as_u64()
+                .or_else(|| resp["embedding"]["statistics"]["token_count"].as_u64())
+        })
+        .or_else(|| {
+            resp.get("embeddings")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|emb| {
+                            emb["statistics"]["tokenCount"]
+                                .as_u64()
+                                .or_else(|| emb["statistics"]["token_count"].as_u64())
+                                .unwrap_or(0)
+                        })
+                        .sum::<u64>()
+                })
+                .filter(|&sum| sum > 0)
+        });
+    let prompt_tokens = upstream_tokens.filter(|&t| t > 0).unwrap_or(fallback_prompt_tokens);
+
     let out = json!({
         "object": "list",
         "data": data,
         "model": requested_model,
         "usage": {
-            "prompt_tokens": 0,
-            "total_tokens": 0
+            "prompt_tokens": prompt_tokens,
+            "total_tokens": prompt_tokens
         }
     });
-    (out, UsageInfo::default())
+    let usage = UsageInfo {
+        prompt_tokens,
+        completion_tokens: 0,
+        total_tokens: prompt_tokens,
+        ..UsageInfo::default()
+    };
+    (out, usage)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_cache_usage_is_normalized_across_provider_formats() {
+        use crate::config::PromptCachePricing;
+
+        let openai = extract_openai_usage(&json!({"usage": {
+            "prompt_tokens": 900, "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 200}
+        }}));
+        let openai_cache = openai.prompt_cache.unwrap();
+        assert_eq!(openai_cache.uncached_input_tokens, 100);
+        assert_eq!(openai_cache.cache_read_input_tokens, 600);
+        assert_eq!(openai_cache.cache_write_input_tokens, 200);
+
+        let deepseek = extract_openai_usage(&json!({"usage": {
+            "prompt_tokens": 900, "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 600},
+            "prompt_cache_hit_tokens": 600, "prompt_cache_miss_tokens": 300
+        }}));
+        let deepseek_cache = deepseek.prompt_cache.unwrap();
+        assert_eq!(deepseek_cache.cache_read_input_tokens, 600);
+        assert_eq!(deepseek_cache.uncached_input_tokens, 300);
+
+        let start = anthropic_usage(
+            &json!({
+                "input_tokens": 100, "cache_read_input_tokens": 600,
+                "cache_creation_input_tokens": 200,
+                "cache_creation": {"ephemeral_5m_input_tokens": 150, "ephemeral_1h_input_tokens": 50}
+            }),
+            UsageInfo::default(),
+        );
+        let end = anthropic_usage(&json!({"output_tokens": 50}), start);
+        assert_eq!(
+            end.prompt_tokens, 100,
+            "retain the wallet's legacy input count"
+        );
+        assert_eq!(end.prompt_cache.unwrap().uncached_input_tokens, 100);
+        assert_eq!(
+            end.prompt_cache.unwrap().cache_write_long_input_tokens,
+            Some(50)
+        );
+        let pricing = PromptCachePricing {
+            input_per_million: 1.0,
+            cache_read_per_million: 0.1,
+            cache_write_per_million: Some(1.25),
+            cache_write_long_per_million: Some(2.0),
+            output_per_million: 3.0,
+        };
+        let priced = end.cache_accounting(Some(pricing)).unwrap();
+        assert!((priced.upstream_cost_estimate_usd.unwrap() - 0.0005975).abs() < 1e-10);
+        assert!((priced.cache_savings_estimate_usd.unwrap() - 0.0004525).abs() < 1e-10);
+        assert!(start
+            .cache_accounting(Some(pricing))
+            .unwrap()
+            .upstream_cost_estimate_usd
+            .is_none());
+        assert!(openai
+            .cache_accounting(Some(pricing))
+            .unwrap()
+            .upstream_cost_estimate_usd
+            .is_none());
+
+        let no_cache_usage = extract_openai_usage(&json!({"usage": {
+            "prompt_tokens": 900, "completion_tokens": 50
+        }}));
+        assert!(no_cache_usage.prompt_cache.is_none());
+        assert!(openai_usage(&Value::Null, UsageInfo::default())
+            .prompt_cache
+            .is_none());
+        let cold = openai_usage(
+            &json!({
+                "prompt_tokens": 900, "completion_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 0}
+            }),
+            UsageInfo::default(),
+        );
+        assert_eq!(cold.prompt_cache.unwrap().cache_read_input_tokens, 0);
+    }
 
     #[test]
     fn test_openai_to_anthropic_roundtrip() {
@@ -1322,5 +1549,69 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 7);
         assert_eq!(usage.completion_tokens, 4);
         assert_eq!(usage.total_tokens, 11);
+    }
+
+    #[test]
+    fn test_count_embedding_input_tokens_and_gemini_usage() {
+        assert_eq!(count_embedding_input_tokens(&json!({})), 0);
+        assert_eq!(count_embedding_input_tokens(&json!({"input": ""})), 0);
+        assert_eq!(count_embedding_input_tokens(&json!({"input": "abcd"})), 1);
+        assert_eq!(count_embedding_input_tokens(&json!({"input": "abcde"})), 2);
+        assert_eq!(
+            count_embedding_input_tokens(&json!({"input": ["first doc", "second doc"]})),
+            3 + 3
+        );
+        // Vietnamese UTF-8 text: 12+ bytes -> ceil(bytes / 4)
+        let vi = "Xin chào thế giới";
+        assert_eq!(
+            count_embedding_input_tokens(&json!({"input": vi})),
+            (vi.len() as u64).div_ceil(4)
+        );
+        // Token-ID arrays and nested token-ID arrays
+        assert_eq!(count_embedding_input_tokens(&json!({"input": [1, 2, 3]})), 3);
+        assert_eq!(
+            count_embedding_input_tokens(&json!({"input": [[1, 2], [3, 4, 5]]})),
+            5
+        );
+
+        // Fallback when upstream omits usage
+        let (out_fallback, u_fallback) = gemini_embedding_to_openai(
+            &json!({"embedding": {"values": [0.1, 0.2]}}),
+            "gemini-embedding-2",
+            None,
+            42,
+        );
+        assert_eq!(u_fallback.prompt_tokens, 42);
+        assert_eq!(u_fallback.total_tokens, 42);
+        assert_eq!(out_fallback["usage"]["prompt_tokens"], 42);
+        assert_eq!(out_fallback["usage"]["total_tokens"], 42);
+
+        // Prefer upstream usageMetadata
+        let (out_meta, u_meta) = gemini_embedding_to_openai(
+            &json!({
+                "embedding": {"values": [0.1, 0.2]},
+                "usageMetadata": {"promptTokenCount": 77}
+            }),
+            "gemini-embedding-2",
+            None,
+            42,
+        );
+        assert_eq!(u_meta.prompt_tokens, 77);
+        assert_eq!(out_meta["usage"]["prompt_tokens"], 77);
+
+        // Prefer batch statistics.tokenCount sum when present
+        let (out_stats, u_stats) = gemini_embedding_to_openai(
+            &json!({
+                "embeddings": [
+                    {"values": [0.1], "statistics": {"tokenCount": 12}},
+                    {"values": [0.2], "statistics": {"token_count": 18}}
+                ]
+            }),
+            "gemini-embedding-2",
+            None,
+            5,
+        );
+        assert_eq!(u_stats.prompt_tokens, 30);
+        assert_eq!(out_stats["usage"]["total_tokens"], 30);
     }
 }

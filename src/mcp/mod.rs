@@ -1557,12 +1557,14 @@ mod tests {
                     ProviderApiKeyConfig {
                         label: Some("m1".into()),
                         key: "tok-11111111".into(),
+                        limits: Default::default(),
                         weight: 1,
                         enabled: true,
                     },
                     ProviderApiKeyConfig {
                         label: Some("m2".into()),
                         key: "tok-22222222".into(),
+                        limits: Default::default(),
                         weight: 1,
                         enabled: true,
                     },
