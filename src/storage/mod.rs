@@ -1,6 +1,12 @@
 //! SQLite persistence layer for Virtual API Keys and LLM usage logs
 
+mod combo_slo;
 mod upstream_quota;
+pub use combo_slo::{
+    compute_combo_slo, nearest_rank_percentile, resolve_slo_window, ComboDef, ComboSloQuery,
+    ComboSloReport, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, SloSample,
+    SloStatus, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
+};
 pub use upstream_quota::{UpstreamCounter, UpstreamQuotaCounter};
 pub(crate) use upstream_quota::UpstreamQuotaTicket;
 
@@ -565,6 +571,14 @@ impl Storage {
                 latency_ms REAL NOT NULL,
                 timestamp TEXT,
                 PRIMARY KEY (request_id, ordinal)
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_combo_slo_thresholds (
+                combo TEXT PRIMARY KEY,
+                success_target_pct REAL NOT NULL,
+                p95_target_ms REAL,
+                min_samples INTEGER NOT NULL,
+                updated_at TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_llm_logs_request ON llm_usage_logs(request_id);

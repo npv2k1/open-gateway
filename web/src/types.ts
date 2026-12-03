@@ -752,3 +752,40 @@ export interface ConfigPreview {
   impacted_routes: string[];
   impacted_models: string[];
 }
+
+export interface ComboSloThreshold {
+  combo: string;
+  success_target_pct: number;
+  p95_target_ms: number | null;
+  min_samples: number;
+  updated_at: string | null;
+}
+
+export type ComboSloStatus = 'ok' | 'breach' | 'insufficient_data';
+
+export interface ComboSloReport {
+  combo: string;
+  samples: number;
+  successes: number;
+  failures: number;
+  fallback_successes: number;
+  success_rate_pct: number | null;
+  p95_latency_ms: number | null;
+  threshold: ComboSloThreshold & { source: 'combo' | 'default' };
+  status: ComboSloStatus;
+  breaches: ('success_rate' | 'p95_latency')[];
+}
+
+export interface ComboSloResponse {
+  from: string;
+  to: string;
+  method: { sample: string; success: string; combo: string; p95: string; window: string };
+  default_threshold: ComboSloThreshold;
+  combos: ComboSloReport[];
+}
+
+export interface ComboSloThresholdInput {
+  success_target_pct: number;
+  p95_target_ms: number | null;
+  min_samples: number;
+}
