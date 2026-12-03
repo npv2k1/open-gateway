@@ -17,7 +17,9 @@ use tracing::info;
 use crate::config::{ApiKeyStrategy, GatewayConfig, ProtocolType};
 use crate::metrics::DetailedMetrics;
 use crate::storage::{
-    usage_logs_to_csv, CreateVirtualKeyRequest, UpdateVirtualKeyRequest, UsageLogFilter,
+    compute_combo_slo, resolve_slo_window, usage_logs_to_csv, ComboDef, ComboSloQuery,
+    ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, CreateVirtualKeyRequest,
+    DEFAULT_THRESHOLD_KEY, SLO_METHOD, UpdateVirtualKeyRequest, UsageLogFilter,
     UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
 };
 use crate::AppState;
@@ -89,6 +91,15 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(
         &format!("{}/api/llm/usage/timeseries", base),
         get(llm_usage_timeseries_handler),
+    )
+    .route(&format!("{}/api/llm/slo", base), get(llm_slo_handler))
+    .route(
+        &format!("{}/api/llm/slo/thresholds", base),
+        get(llm_slo_thresholds_handler),
+    )
+    .route(
+        &format!("{}/api/llm/slo/thresholds/:combo", base),
+        put(llm_slo_threshold_put_handler).delete(llm_slo_threshold_delete_handler),
     )
     .route(&format!("{}/api/llm/logs", base), get(llm_logs_handler))
     .route(
@@ -610,6 +621,114 @@ async fn llm_logs_handler(
     match state.storage.query_usage_logs(&filter) {
         Ok(page) => Json(page).into_response(),
         Err(e) => usage_query_error_response(e),
+    }
+}
+
+fn combo_defs(config: &GatewayConfig) -> Vec<ComboDef> {
+    config
+        .llm
+        .models
+        .iter()
+        .map(|m| ComboDef { id: m.id.clone(), aliases: m.aliases.clone() })
+        .collect()
+}
+
+/// `GET {ui.path}/api/llm/slo` — success rate, p95 latency and sample count per combo,
+/// judged against the saved thresholds. See `storage::combo_slo` for the measurement rules.
+async fn llm_slo_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ComboSloQuery>,
+) -> Response {
+    let (from, to) = match resolve_slo_window(&q) {
+        Ok(window) => window,
+        Err(e) => return usage_query_error_response(e),
+    };
+    let mut combos = combo_defs(&state.config);
+    if let Some(only) = q.combo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        combos.retain(|c| c.id == only);
+        if combos.is_empty() {
+            return (StatusCode::NOT_FOUND, format!("Unknown combo '{}'", only)).into_response();
+        }
+    }
+    let models: Vec<String> = combos
+        .iter()
+        .flat_map(|c| std::iter::once(c.id.clone()).chain(c.aliases.iter().cloned()))
+        .collect();
+    let storage = state.storage.clone();
+    let (window_from, window_to) = (from.clone(), to.clone());
+    let loaded = tokio::task::spawn_blocking(move || {
+        let samples = storage.combo_slo_samples(&window_from, &window_to, &models)?;
+        let thresholds = storage.list_combo_slo_thresholds()?;
+        Ok::<_, UsageQueryError>((samples, thresholds))
+    })
+    .await;
+    let (samples, thresholds) = match loaded {
+        Ok(Ok(data)) => data,
+        Ok(Err(e)) => return usage_query_error_response(e),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let default_threshold = thresholds
+        .iter()
+        .find(|t| t.combo == DEFAULT_THRESHOLD_KEY)
+        .cloned()
+        .unwrap_or_else(ComboSloThreshold::builtin_default);
+    Json(ComboSloResponse {
+        from,
+        to,
+        method: SLO_METHOD,
+        default_threshold,
+        combos: compute_combo_slo(&samples, &combos, &thresholds),
+    })
+    .into_response()
+}
+
+/// `GET {ui.path}/api/llm/slo/thresholds` — the default (`*`) and per-combo thresholds.
+async fn llm_slo_thresholds_handler(State(state): State<AppState>) -> Response {
+    match state.storage.list_combo_slo_thresholds() {
+        Ok(rows) => {
+            let default = rows
+                .iter()
+                .find(|t| t.combo == DEFAULT_THRESHOLD_KEY)
+                .cloned()
+                .unwrap_or_else(ComboSloThreshold::builtin_default);
+            let combos: Vec<_> = rows.into_iter().filter(|t| t.combo != DEFAULT_THRESHOLD_KEY).collect();
+            Json(serde_json::json!({ "default": default, "combos": combos })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `PUT {ui.path}/api/llm/slo/thresholds/:combo` — save a threshold; `*` is the default.
+async fn llm_slo_threshold_put_handler(
+    State(state): State<AppState>,
+    Path(combo): Path<String>,
+    Json(input): Json<ComboSloThresholdInput>,
+) -> Response {
+    let threshold = ComboSloThreshold {
+        combo: combo.trim().to_string(),
+        success_target_pct: input.success_target_pct,
+        p95_target_ms: input.p95_target_ms,
+        min_samples: input.min_samples,
+        updated_at: None,
+    };
+    if let Err(message) = threshold.validate() {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    match state.storage.upsert_combo_slo_threshold(&threshold) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `DELETE {ui.path}/api/llm/slo/thresholds/:combo` — drop an override (or reset the default).
+async fn llm_slo_threshold_delete_handler(
+    State(state): State<AppState>,
+    Path(combo): Path<String>,
+) -> Response {
+    match state.storage.delete_combo_slo_threshold(combo.trim()) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "No saved threshold for this combo").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

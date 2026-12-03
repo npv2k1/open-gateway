@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Code2,
   Cpu,
+  Gauge,
   GitFork,
   KeyRound,
   Layers,
@@ -48,6 +49,7 @@ export type NavTab =
   | 'tasks'
   | 'usage'
   | 'flow-graph'
+  | 'combo-slo'
   | 'plugins'
   | 'routes'
   | 'key-pools'
@@ -78,6 +80,7 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
       { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
+      { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
     ],
   },
   {

@@ -1,5 +1,8 @@
 import type {
   CatalogProvider,
+  ComboSloResponse,
+  ComboSloThreshold,
+  ComboSloThresholdInput,
   ConfigPreview,
   CreatedVirtualKey,
   DiscoverModelsResult,
@@ -219,6 +222,24 @@ export const api = {
       `${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}/reset-spend`,
       { method: 'POST' },
     ),
+  getComboSlo: (
+    params: { hours?: number; from?: string; to?: string; combo?: string },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v));
+    return requestJson<ComboSloResponse>(`${getBasePath()}/api/llm/slo?${qs}`, { signal });
+  },
+  saveComboSloThreshold: (combo: string, input: ComboSloThresholdInput) =>
+    requestJson<ComboSloThreshold>(
+      `${getBasePath()}/api/llm/slo/thresholds/${encodeURIComponent(combo)}`,
+      { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) },
+    ),
+  deleteComboSloThreshold: async (combo: string) => {
+    await request(`${getBasePath()}/api/llm/slo/thresholds/${encodeURIComponent(combo)}`, {
+      method: 'DELETE',
+    });
+  },
   deleteVirtualKey: (id: string) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',

@@ -6,6 +6,7 @@ import { Modal } from './components/Drawer';
 import { Layout, type NavTab } from './components/Layout';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
 import { AutoRoutingPage } from './pages/AutoRoutingPage';
+import { ComboSloPage } from './pages/ComboSloPage';
 import { FlowGraphPage } from './pages/FlowGraphPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
@@ -285,6 +286,7 @@ export function App() {
         <TasksPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
       {tab === 'usage' && <UsageLogsPage onToast={showToast} />}
+      {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
       {tab === 'flow-graph' && (
         <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />
       )}
