@@ -39,7 +39,7 @@ export const LS_TOKEN = 'open-gateway.token';
 export const LS_HEADER = 'open-gateway.header';
 
 export function getBasePath(): string {
-  if (typeof window !== 'undefined' && window.__OPEN_GATEWAY_BASE__) {
+  if (typeof window !== 'undefined' && typeof window.__OPEN_GATEWAY_BASE__ === 'string') {
     return window.__OPEN_GATEWAY_BASE__.replace(/\/+$/, '');
   }
   return '/_gateway';

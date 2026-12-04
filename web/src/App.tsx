@@ -3,8 +3,9 @@ import { SandboxPlayground } from './components/SandboxPlayground';
 import { SandboxesPage } from './pages/SandboxesPage';
 import { useEffect, useRef, useState } from 'react';
 import { Modal } from './components/Drawer';
-import { Layout, type NavTab } from './components/Layout';
+import { Layout } from './components/Layout';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
+import { useRouter } from './lib/router';
 import { AutoRoutingPage } from './pages/AutoRoutingPage';
 import { ComboSloPage } from './pages/ComboSloPage';
 import { FlowGraphPage } from './pages/FlowGraphPage';
@@ -36,8 +37,8 @@ function clone<T>(v: T): T {
 }
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>('overview');
-  const [playgroundTarget, setPlaygroundTarget] = useState<PlaygroundTarget | null>(null);
+  const { route, navigate, updateQuery } = useRouter();
+  const tab = route.tab;
   const [status, setStatus] = useState<UiStatus | null>(null);
   const [config, setConfig] = useState<GatewayConfig | null>(null);
   const [revision, setRevision] = useState<string | null>(null);
@@ -111,6 +112,16 @@ export function App() {
 
   const dirty = !!(draft && config && JSON.stringify(draft) !== JSON.stringify(config));
 
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
   const updateDraft = (updater: (d: GatewayConfig) => void) => {
     setDraft((prev) => {
       if (!prev) return prev;
@@ -121,8 +132,26 @@ export function App() {
   };
 
   const openInPlayground = (target: PlaygroundTarget) => {
-    setPlaygroundTarget(target);
-    setTab('playground');
+    if (target.mode === 'combo') {
+      navigate('playground', {
+        combo: target.comboId || null,
+        verify: target.autoVerify ? '1' : null,
+      });
+    } else {
+      navigate('playground', {
+        provider: target.providerId || null,
+        model: target.providerModel || null,
+        verify: target.autoVerify ? '1' : null,
+      });
+    }
+  };
+
+  const handleEditIdChange = (id: string | null) => {
+    if (id) {
+      updateQuery({ edit: id }, { replace: false });
+    } else {
+      updateQuery({ edit: null }, { replace: true });
+    }
   };
 
   const reportReviewError = (err: unknown) => {
@@ -209,7 +238,7 @@ export function App() {
   return (
     <Layout
       activeTab={tab}
-      onNavigate={setTab}
+      onNavigate={navigate}
       status={status}
       authError={authError}
       dirty={dirty}
@@ -227,13 +256,15 @@ export function App() {
           status={status}
           healthSnapshots={healthSnapshots}
           rpsSeries={rpsSeries}
-          onNavigate={setTab}
+          onNavigate={navigate}
           onResetAllCooldowns={() => handleResetCooldown()}
         />
       )}
       {tab === 'providers' && (
         <ProvidersPage
           draft={draft}
+          editId={route.query.edit || null}
+          onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
           onToast={showToast}
           onTestInPlayground={openInPlayground}
@@ -243,6 +274,8 @@ export function App() {
         <ModelsPage
           draft={draft}
           healthSnapshots={healthSnapshots}
+          editId={route.query.edit || null}
+          onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
           onResetCooldown={handleResetCooldown}
           onTestInPlayground={openInPlayground}
@@ -253,7 +286,7 @@ export function App() {
           draft={draft}
           activeConfig={config}
           onChangeDraft={updateDraft}
-          onOpenModels={() => setTab('models')}
+          onOpenModels={() => navigate('models')}
           onTest={() => openInPlayground({ mode: 'combo', comboId: 'auto' })}
         />
       )}
@@ -274,8 +307,8 @@ export function App() {
           draft={draft}
           status={status}
           dirty={dirty}
-          initialTarget={playgroundTarget}
-          onConsumeTarget={() => setPlaygroundTarget(null)}
+          query={route.query}
+          onUpdateQuery={updateQuery}
           onToast={showToast}
         />
       )}

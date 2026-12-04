@@ -178,23 +178,48 @@ pub fn render_index(config: &GatewayConfig) -> String {
     inject_base_script(&raw_html, config)
 }
 
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn inject_base_script(html: &str, config: &GatewayConfig) -> String {
+    let raw_base = config.ui.base_path();
+    let escaped_base = escape_html_attr(&raw_base);
     // JSON string literal, with "</" escaped so it cannot close the <script> tag
-    let base = serde_json::to_string(&config.ui.base_path())
+    let base = serde_json::to_string(&raw_base)
         .unwrap_or_else(|_| "\"\"".to_string())
         .replace("</", "<\\/");
     let script = format!("<script>window.__OPEN_GATEWAY_BASE__ = {};</script>", base);
+    let injected = format!("<base href=\"{}/\">{script}", escaped_base);
 
     if html.contains(BASE_SCRIPT_PLACEHOLDER) {
-        html.replace(BASE_SCRIPT_PLACEHOLDER, &script)
+        html.replace(BASE_SCRIPT_PLACEHOLDER, &injected)
+    } else if let Some(idx) = html.find("<head>") {
+        let insert_at = idx + "<head>".len();
+        let mut out = String::with_capacity(html.len() + injected.len());
+        out.push_str(&html[..insert_at]);
+        out.push_str(&injected);
+        out.push_str(&html[insert_at..]);
+        out
     } else if let Some(idx) = html.find("</head>") {
-        let mut out = String::with_capacity(html.len() + script.len());
+        let mut out = String::with_capacity(html.len() + injected.len());
         out.push_str(&html[..idx]);
-        out.push_str(&script);
+        out.push_str(&injected);
         out.push_str(&html[idx..]);
         out
     } else {
-        format!("{}{}", script, html)
+        format!("{}{}", injected, html)
     }
 }
 
@@ -960,6 +985,8 @@ mod tests {
         assert!(is_ui_asset(&config, "/_gateway"));
         assert!(is_ui_asset(&config, "/_gateway/"));
         assert!(is_ui_asset(&config, "/_gateway/providers"));
+        assert!(is_ui_asset(&config, "/_gateway/models/x"));
+        assert!(is_ui_asset(&config, "/_gateway/llm/models"));
         assert!(is_ui_asset(&config, "/_gateway/assets/app.js"));
         assert!(!is_ui_asset(&config, "/_gateway/api/status"));
         assert!(!is_ui_asset(&config, "/_gateway/api/llm/keys"));
@@ -974,14 +1001,47 @@ mod tests {
     fn test_inject_base_script() {
         let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head><body></body></html>";
         let html = inject_base_script(tpl, &ui_config("/console/"));
+        assert!(html.contains("<base href=\"/console/\">"));
         assert!(html.contains("window.__OPEN_GATEWAY_BASE__ = \"/console\";"));
         assert!(!html.contains(BASE_SCRIPT_PLACEHOLDER));
     }
 
     #[test]
+    fn test_inject_base_tag_default_and_root() {
+        let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head><body></body></html>";
+        let default_html = inject_base_script(tpl, &ui_config("/_gateway"));
+        assert!(default_html.contains("<base href=\"/_gateway/\">"));
+        assert!(default_html.contains("window.__OPEN_GATEWAY_BASE__ = \"/_gateway\";"));
+
+        let nested_html = inject_base_script(tpl, &ui_config("/custom/ui/"));
+        assert!(nested_html.contains("<base href=\"/custom/ui/\">"));
+        assert!(nested_html.contains("window.__OPEN_GATEWAY_BASE__ = \"/custom/ui\";"));
+
+        let root_html = inject_base_script(tpl, &ui_config("/"));
+        assert!(root_html.contains("<base href=\"/\">"));
+        assert!(root_html.contains("window.__OPEN_GATEWAY_BASE__ = \"\";"));
+    }
+
+    #[test]
+    fn test_inject_base_tag_precedes_relative_assets() {
+        let with_placeholder = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
+        let html1 = inject_base_script(with_placeholder, &ui_config("/_gateway"));
+        let base_pos1 = html1.find("<base href=\"/_gateway/\">").unwrap();
+        let asset_pos1 = html1.find("src=\"./assets/index.js\"").unwrap();
+        assert!(base_pos1 < asset_pos1);
+
+        let without_placeholder = "<html><head><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
+        let html2 = inject_base_script(without_placeholder, &ui_config("/_gateway"));
+        let base_pos2 = html2.find("<base href=\"/_gateway/\">").unwrap();
+        let asset_pos2 = html2.find("src=\"./assets/index.js\"").unwrap();
+        assert!(base_pos2 < asset_pos2);
+    }
+
+    #[test]
     fn test_inject_base_script_escapes_script_close() {
         let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head></html>";
-        let html = inject_base_script(tpl, &ui_config("/x</script><script>alert(1)"));
-        assert!(!html.contains("/x</script>"));
+        let html = inject_base_script(tpl, &ui_config("/x\"</script><script>alert(1)"));
+        assert!(!html.contains("/x\"</script>"));
+        assert!(html.contains("&quot;&lt;/script&gt;&lt;script&gt;alert(1)/\">"));
     }
 }

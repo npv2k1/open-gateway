@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -33,12 +33,16 @@ import type {
 export function ModelsPage({
   draft,
   healthSnapshots,
+  editId = null,
+  onEditIdChange,
   onChangeDraft,
   onResetCooldown,
   onTestInPlayground,
 }: {
   draft: GatewayConfig | null;
   healthSnapshots: TargetHealthSnapshot[];
+  editId?: string | null;
+  onEditIdChange?: (id: string | null) => void;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
   onResetCooldown: (provider?: string, model?: string) => void;
   onTestInPlayground?: (target: PlaygroundTarget) => void;
@@ -49,6 +53,7 @@ export function ModelsPage({
 
   const [editIdx, setEditIdx] = useState<number | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const prevEditIdRef = useRef<string | null>(null);
   const [form, setForm] = useState<LlmModelConfig>({
     id: '',
     aliases: [],
@@ -73,6 +78,27 @@ export function ModelsPage({
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!draft) return;
+    if (editId) {
+      const idx = draft.llm.models.findIndex((m) => m.id === editId);
+      if (idx >= 0 && (!drawerOpen || editIdx !== idx)) {
+        const m = JSON.parse(JSON.stringify(draft.llm.models[idx])) as LlmModelConfig;
+        m.targets = [...m.targets].sort((a, b) => a.priority - b.priority);
+        setEditIdx(idx);
+        setForm(m);
+        setAliasesInput((m.aliases || []).join(', '));
+        setFormErr(null);
+        setDragFormIdx(null);
+        setOverFormIdx(null);
+        setDrawerOpen(true);
+      }
+    } else if (prevEditIdRef.current) {
+      setDrawerOpen(false);
+    }
+    prevEditIdRef.current = editId;
+  }, [editId, draft]);
+
   if (!draft) {
     return (
       <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
@@ -96,7 +122,13 @@ export function ModelsPage({
     );
   };
 
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    if (editId) onEditIdChange?.(null);
+  };
+
   const openNew = () => {
+    if (editId) onEditIdChange?.(null);
     setEditIdx(null);
     const defaultProvider = providerNames[0] || '';
     const cat = defaultProvider ? findCatalogForProvider(defaultProvider) : undefined;
@@ -136,6 +168,7 @@ export function ModelsPage({
   };
 
   const openFallbackComboTemplate = () => {
+    if (editId) onEditIdChange?.(null);
     setEditIdx(null);
     const orderedProviders = [...providerNames].sort((a, b) => {
       const rank = (k: string) =>
@@ -189,6 +222,7 @@ export function ModelsPage({
     setDragFormIdx(null);
     setOverFormIdx(null);
     setDrawerOpen(true);
+    onEditIdChange?.(m.id);
   };
 
   const reorderFormTargets = (fromIdx: number, toIdx: number) => {
@@ -302,7 +336,7 @@ export function ModelsPage({
       if (editIdx === null) d.llm.models.push(finalModel);
       else d.llm.models[editIdx] = finalModel;
     });
-    setDrawerOpen(false);
+    closeDrawer();
   };
 
   return (
@@ -548,11 +582,11 @@ export function ModelsPage({
         width="max-w-2xl"
         title={editIdx === null ? 'Add Virtual Model / Combo' : `Edit Model: ${form.id}`}
         subtitle="Configure aliases, routing strategy, and ordered fallback targets with auto-filled pricing."
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeDrawer}
         footer={
           <>
             <button
-              onClick={() => setDrawerOpen(false)}
+              onClick={closeDrawer}
               className="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700"
             >
               Cancel

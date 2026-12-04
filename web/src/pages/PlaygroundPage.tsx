@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -26,7 +26,6 @@ import { api, getAuthHeaders } from '../lib/api';
 import type {
   CatalogProvider,
   GatewayConfig,
-  PlaygroundTarget,
   UiStatus,
 } from '../types';
 
@@ -115,15 +114,18 @@ export function PlaygroundPage({
   draft,
   status,
   dirty = false,
-  initialTarget = null,
-  onConsumeTarget,
+  query,
+  onUpdateQuery,
   onToast,
 }: {
   draft: GatewayConfig | null;
   status: UiStatus | null;
   dirty?: boolean;
-  initialTarget?: PlaygroundTarget | null;
-  onConsumeTarget?: () => void;
+  query?: Record<string, string>;
+  onUpdateQuery?: (
+    patch: Record<string, string | null | undefined>,
+    opts?: { replace?: boolean },
+  ) => void;
   onToast: (msg: string) => void;
 }) {
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
@@ -135,13 +137,20 @@ export function PlaygroundPage({
     a.localeCompare(b),
   );
 
-  const [targetMode, setTargetMode] = useState<'combo' | 'provider'>(
-    combos.length > 0 ? 'combo' : 'provider',
+  const [targetMode, setTargetMode] = useState<'combo' | 'provider'>(() => {
+    if (query?.provider) return 'provider';
+    if (query?.combo) return 'combo';
+    return combos.length > 0 ? 'combo' : 'provider';
+  });
+  const [selectedCombo, setSelectedCombo] = useState(
+    () => query?.combo || combos[0]?.id || '',
   );
-  const [selectedCombo, setSelectedCombo] = useState(combos[0]?.id || '');
-  const [selectedProvider, setSelectedProvider] = useState(providerEntries[0]?.[0] || '');
-  const [providerModel, setProviderModel] = useState('');
+  const [selectedProvider, setSelectedProvider] = useState(
+    () => query?.provider || providerEntries[0]?.[0] || '',
+  );
+  const [providerModel, setProviderModel] = useState(() => query?.model || '');
   const [customModel, setCustomModel] = useState('');
+  const autoVerifyDoneRef = useRef(false);
 
   const [format, setFormat] = useState<'openai' | 'anthropic'>('openai');
   const [stream, setStream] = useState(true);
@@ -235,16 +244,19 @@ export function PlaygroundPage({
     );
   };
 
-  // Keep defaults aligned when config loads
+  // Keep defaults aligned when config loads (without overriding deep-linked query params)
   useEffect(() => {
-    if (!selectedCombo && combos.length > 0) {
+    if (!query?.combo && !selectedCombo && combos.length > 0) {
       setSelectedCombo(combos[0].id);
     }
-    if (!selectedProvider && providerEntries.length > 0) {
+    if (!query?.provider && !selectedProvider && providerEntries.length > 0) {
       const enabledFirst = providerEntries.find(([, p]) => p.enabled)?.[0] || providerEntries[0][0];
       setSelectedProvider(enabledFirst);
     }
-  }, [combos.length, providerEntries.length]);
+    if (!query?.combo && !query?.provider && combos.length === 0 && providerEntries.length > 0) {
+      setTargetMode('provider');
+    }
+  }, [combos.length, providerEntries.length, query?.combo, query?.provider]);
 
   // Auto-fill default model when provider changes (unless explicitly set)
   useEffect(() => {
@@ -256,38 +268,41 @@ export function PlaygroundPage({
     }
   }, [selectedProvider, catalog.length, targetMode]);
 
-  // Consume deep-link target from ProvidersPage / ModelsPage
+  // Sync state from URL query params (deep links & Back/Forward)
   useEffect(() => {
-    if (!initialTarget) return;
-    setVerifyResult(null);
-    setCustomModel('');
-    if (initialTarget.mode === 'combo') {
-      setTargetMode('combo');
-      if (initialTarget.comboId) setSelectedCombo(initialTarget.comboId);
-    } else {
+    const qCombo = query?.combo;
+    const qProvider = query?.provider;
+    const qModel = query?.model;
+    if (qProvider) {
+      setVerifyResult(null);
+      setCustomModel('');
       setTargetMode('provider');
-      if (initialTarget.providerId) {
-        setSelectedProvider(initialTarget.providerId);
-        const fallbackModel =
-          initialTarget.providerModel ||
-          findCatalogForProvider(initialTarget.providerId)?.models[0]?.id ||
-          '';
-        setProviderModel(fallbackModel);
-      }
+      setSelectedProvider(qProvider);
+      const fallbackModel =
+        qModel || findCatalogForProvider(qProvider)?.models[0]?.id || '';
+      if (fallbackModel) setProviderModel(fallbackModel);
+    } else if (qCombo) {
+      setVerifyResult(null);
+      setCustomModel('');
+      setTargetMode('combo');
+      setSelectedCombo(qCombo);
     }
-    onConsumeTarget?.();
-    if (initialTarget.autoVerify) {
-      const m =
-        initialTarget.mode === 'combo'
-          ? initialTarget.comboId || ''
-          : initialTarget.providerId && (initialTarget.providerModel || findCatalogForProvider(initialTarget.providerId)?.models[0]?.id)
-            ? `${initialTarget.providerId}/${initialTarget.providerModel || findCatalogForProvider(initialTarget.providerId)?.models[0]?.id}`
-            : '';
-      if (m) {
-        void runVerifyConnection(m);
+
+    if (query?.verify === '1' && !autoVerifyDoneRef.current) {
+      const verifyModel = qCombo
+        ? qCombo
+        : qProvider
+          ? `${qProvider}/${qModel || findCatalogForProvider(qProvider)?.models[0]?.id || ''}`
+          : '';
+      if (verifyModel && !verifyModel.endsWith('/')) {
+        autoVerifyDoneRef.current = true;
+        onUpdateQuery?.({ verify: null }, { replace: true });
+        void runVerifyConnection(verifyModel);
       }
+    } else if (query?.verify !== '1') {
+      autoVerifyDoneRef.current = false;
     }
-  }, [initialTarget]);
+  }, [query?.combo, query?.provider, query?.model, query?.verify, catalog.length]);
 
   const effectiveModel = (() => {
     if (customModel.trim()) return customModel.trim();
@@ -902,6 +917,12 @@ export function PlaygroundPage({
             onClick={() => {
               setTargetMode('combo');
               setVerifyResult(null);
+              const nextCombo = selectedCombo || combos[0]?.id || '';
+              if (nextCombo) setSelectedCombo(nextCombo);
+              onUpdateQuery?.(
+                { combo: nextCombo || null, provider: null, model: null },
+                { replace: true },
+              );
             }}
             className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
               targetMode === 'combo'
@@ -917,6 +938,16 @@ export function PlaygroundPage({
             onClick={() => {
               setTargetMode('provider');
               setVerifyResult(null);
+              const nextP = selectedProvider || providerEntries[0]?.[0] || '';
+              const nextM =
+                providerModel ||
+                (nextP ? findCatalogForProvider(nextP)?.models[0]?.id || liveModels[nextP]?.[0] || '' : '');
+              if (nextP) setSelectedProvider(nextP);
+              if (nextM && !providerModel) setProviderModel(nextM);
+              onUpdateQuery?.(
+                { combo: null, provider: nextP || null, model: nextM || null },
+                { replace: true },
+              );
             }}
             className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
               targetMode === 'provider'
@@ -940,6 +971,10 @@ export function PlaygroundPage({
                 onChange={(e) => {
                   setSelectedCombo(e.target.value);
                   setVerifyResult(null);
+                  onUpdateQuery?.(
+                    { combo: e.target.value || null, provider: null, model: null },
+                    { replace: true },
+                  );
                 }}
                 className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
@@ -989,7 +1024,12 @@ export function PlaygroundPage({
                   setSelectedProvider(nextP);
                   setVerifyResult(null);
                   const cat = findCatalogForProvider(nextP);
-                  setProviderModel(cat?.models[0]?.id || liveModels[nextP]?.[0] || '');
+                  const nextM = cat?.models[0]?.id || liveModels[nextP]?.[0] || '';
+                  setProviderModel(nextM);
+                  onUpdateQuery?.(
+                    { combo: null, provider: nextP || null, model: nextM || null },
+                    { replace: true },
+                  );
                 }}
                 className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
@@ -1045,7 +1085,13 @@ export function PlaygroundPage({
                 <select
                   value={combinedProviderModels.includes(providerModel) ? providerModel : ''}
                   onChange={(e) => {
-                    if (e.target.value) setProviderModel(e.target.value);
+                    if (e.target.value) {
+                      setProviderModel(e.target.value);
+                      onUpdateQuery?.(
+                        { combo: null, provider: selectedProvider || null, model: e.target.value },
+                        { replace: true },
+                      );
+                    }
                   }}
                   className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 >
@@ -1060,7 +1106,17 @@ export function PlaygroundPage({
 
               <input
                 value={providerModel}
-                onChange={(e) => setProviderModel(e.target.value)}
+                onChange={(e) => {
+                  setProviderModel(e.target.value);
+                  onUpdateQuery?.(
+                    {
+                      combo: null,
+                      provider: selectedProvider || null,
+                      model: e.target.value.trim() || null,
+                    },
+                    { replace: true },
+                  );
+                }}
                 placeholder="gpt-4o / claude-sonnet-4-20250514 / qwen2.5-coder:7b"
                 className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />

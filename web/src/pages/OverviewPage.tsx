@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import type { NavTab } from '../components/Layout';
+import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
 import type { TargetHealthSnapshot, UiStatus } from '../types';
 
 export function OverviewPage({
@@ -142,10 +142,15 @@ export function OverviewPage({
         {entityCounters.map((c) => {
           const Icon = c.icon;
           return (
-            <button
+            <a
               key={c.label}
-              onClick={() => onNavigate(c.tab)}
-              className="group text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
+              href={buildHref(c.tab)}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate(c.tab);
+              }}
+              className="group block text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
             >
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="font-medium">{c.label}</span>
@@ -160,7 +165,7 @@ export function OverviewPage({
               <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 {c.sub}
               </div>
-            </button>
+            </a>
           );
         })}
       </div>
@@ -199,12 +204,17 @@ export function OverviewPage({
               {(u.most_failing_key.error_rate * 100).toFixed(1)}%)
             </span>
           </div>
-          <button
-            onClick={() => onNavigate('usage')}
+          <a
+            href={buildHref('usage')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('usage');
+            }}
             className="text-xs font-medium text-red-700 dark:text-red-300 hover:underline"
           >
             View key analytics →
-          </button>
+          </a>
         </div>
       )}
 
@@ -218,12 +228,17 @@ export function OverviewPage({
               </h2>
               <p className="text-xs text-slate-500">Hourly token consumption from SQLite</p>
             </div>
-            <button
-              onClick={() => onNavigate('usage')}
+            <a
+              href={buildHref('usage')}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate('usage');
+              }}
               className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
             >
               View analytics →
-            </button>
+            </a>
           </div>
           <BarSeries buckets={u?.timeseries || []} valueKey="tokens" height={110} />
         </div>
@@ -260,12 +275,17 @@ export function OverviewPage({
                 Requests, errors, and embedding input tokens per consumer key
               </p>
             </div>
-            <button
-              onClick={() => onNavigate('usage')}
+            <a
+              href={buildHref('usage')}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate('usage');
+              }}
               className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
             >
               Account &amp; key charts →
-            </button>
+            </a>
           </div>
           <HorizontalBarChart
             items={u.by_account.slice(0, 5).map((a) => ({
@@ -338,12 +358,17 @@ export function OverviewPage({
             ) : (
               <div className="p-6 text-center text-xs text-slate-400">
                 No LLM model targets configured yet.{' '}
-                <button
-                  onClick={() => onNavigate('models')}
+                <a
+                  href={buildHref('models')}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('models');
+                  }}
                   className="text-[#1155CB] hover:underline"
                 >
                   Configure models
-                </button>
+                </a>
               </div>
             )}
           </div>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -23,6 +23,7 @@ import {
   Route,
   RotateCcw,
   Save,
+  Search,
   Settings,
   Split,
   ShieldAlert,
@@ -31,40 +32,30 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
 import type { UiStatus } from '../types';
+import { QuickJumpModal, type QuickJumpItem } from './QuickJumpModal';
 
-export type NavTab =
-  | 'overview'
-  | 'providers'
-  | 'models'
-  | 'auto-routing'
-  | 'virtual-keys'
-  | 'simulator'
-  | 'route-preview'
-  | 'playground'
-  | 'sandboxes'
-  | 'sandbox-playground'
-  | 'sandbox-providers'
-  | 'mcp'
-  | 'tasks'
-  | 'usage'
-  | 'flow-graph'
-  | 'combo-slo'
-  | 'plugins'
-  | 'routes'
-  | 'key-pools'
-  | 'settings'
-  | 'raw';
+export type { NavTab };
+
+interface NavItem {
+  id: NavTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  keywords?: string[];
+}
 
 interface NavGroup {
   label: string;
-  items: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[];
+  items: NavItem[];
 }
 
 const NAV_GROUPS: NavGroup[] = [
   {
     label: 'OVERVIEW',
-    items: [{ id: 'overview', label: 'Workspace Dashboard', icon: Activity }],
+    items: [
+      { id: 'overview', label: 'Workspace Dashboard', icon: Activity, keywords: ['home', 'dashboard'] },
+    ],
   },
   {
     label: 'AI GATEWAY',
@@ -132,7 +123,7 @@ export function Layout({
   children,
 }: {
   activeTab: NavTab;
-  onNavigate: (tab: NavTab) => void;
+  onNavigate: (tab: NavTab, query?: Record<string, string>) => void;
   status: UiStatus | null;
   authError: boolean;
   dirty: boolean;
@@ -148,8 +139,36 @@ export function Layout({
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   // The drawer always shows full labels; collapse only applies to the desktop rail.
   const compact = collapsed && !mobileOpen;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickJumpOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const quickJumpItems: QuickJumpItem[] = useMemo(
+    () =>
+      NAV_GROUPS.flatMap((g) =>
+        g.items.map((item) => ({
+          id: item.id,
+          label: item.label,
+          group: g.label,
+          href: buildHref(item.id),
+          tab: item.id,
+          icon: item.icon,
+          keywords: item.keywords,
+        })),
+      ),
+    [],
+  );
 
   const currentLabel =
     NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Dashboard';
@@ -180,7 +199,16 @@ export function Layout({
         } lg:translate-x-0 fixed lg:sticky inset-y-0 left-0 z-50 lg:z-auto shrink-0 bg-[#0B172D] text-slate-300 flex flex-col border-r border-slate-800/80 transition-all duration-200 top-0 h-screen select-none`}
       >
         <div className="h-14 px-4 flex items-center justify-between border-b border-white/10">
-          <div className="flex items-center gap-2.5 overflow-hidden">
+          <a
+            href={buildHref('overview')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('overview');
+              setMobileOpen(false);
+            }}
+            className="flex items-center gap-2.5 overflow-hidden"
+          >
             <div className="w-8 h-8 rounded-lg bg-[#1155CB] flex items-center justify-center shrink-0 shadow-sm">
               <Bot className="w-4.5 h-4.5 text-white" />
             </div>
@@ -192,7 +220,7 @@ export function Layout({
                 </div>
               </div>
             )}
-          </div>
+          </a>
           <button
             onClick={() => setCollapsed((v) => !v)}
             className="hidden lg:block p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
@@ -222,9 +250,13 @@ export function Layout({
                   const Icon = item.icon;
                   const active = activeTab === item.id;
                   return (
-                    <button
+                    <a
                       key={item.id}
-                      onClick={() => {
+                      href={buildHref(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={(e) => {
+                        if (isModifiedEvent(e)) return;
+                        e.preventDefault();
                         onNavigate(item.id);
                         setMobileOpen(false);
                       }}
@@ -237,7 +269,7 @@ export function Layout({
                     >
                       <Icon className="w-4 h-4 shrink-0" />
                       {!compact && <span className="truncate">{item.label}</span>}
-                    </button>
+                    </a>
                   );
                 })}
               </div>
@@ -293,6 +325,19 @@ export function Layout({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setQuickJumpOpen(true)}
+              title="Quick Jump (Ctrl+K)"
+              className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-lg text-xs text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:border-[#1155CB] transition-colors"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Jump</span>
+              <kbd className="text-[10px] font-mono px-1 py-0.2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                Ctrl+K
+              </kbd>
+            </button>
+
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${healthColor}`}
             >
@@ -402,6 +447,16 @@ export function Layout({
           </button>
         </div>
       )}
+
+      <QuickJumpModal
+        open={quickJumpOpen}
+        items={quickJumpItems}
+        onClose={() => setQuickJumpOpen(false)}
+        onSelect={(tab, query) => {
+          onNavigate(tab, query);
+          setMobileOpen(false);
+        }}
+      />
     </div>
   );
 }

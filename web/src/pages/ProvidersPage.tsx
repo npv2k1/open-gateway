@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Edit2,
@@ -44,11 +44,15 @@ type CredMode = 'single' | 'multi' | 'pool';
 
 export function ProvidersPage({
   draft,
+  editId = null,
+  onEditIdChange,
   onChangeDraft,
   onToast,
   onTestInPlayground,
 }: {
   draft: GatewayConfig | null;
+  editId?: string | null;
+  onEditIdChange?: (id: string | null) => void;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
   onTestInPlayground?: (target: PlaygroundTarget) => void;
@@ -60,6 +64,7 @@ export function ProvidersPage({
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const prevEditIdRef = useRef<string | null>(null);
   const [activeCatalogEntry, setActiveCatalogEntry] = useState<CatalogProvider | null>(null);
   const [nameInput, setNameInput] = useState('');
   const [credMode, setCredMode] = useState<CredMode>('single');
@@ -101,6 +106,40 @@ export function ProvidersPage({
     const interval = window.setInterval(refreshKeyHealth, 5000);
     return () => window.clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (!draft) return;
+    if (editId && draft.llm.providers[editId]) {
+      if (!drawerOpen || editingKey !== editId) {
+        const p = draft.llm.providers[editId];
+        setEditingKey(editId);
+        setActiveCatalogEntry(catalog.find((c) => c.id === editId) || null);
+        setNameInput(editId);
+        setCredMode(
+          p.api_keys && p.api_keys.length > 0 ? 'multi' : p.api_key_pool ? 'pool' : 'single',
+        );
+        setForm({
+          ...p,
+          api_keys: (p.api_keys || []).map((k) => ({ ...k })),
+          key_strategy: p.key_strategy || 'round_robin',
+          headers: { ...(p.headers || {}) },
+        });
+        setHeadersText(
+          Object.entries(p.headers || {})
+            .map(([k, v]) => `${k}: ${v}`)
+            .join('\n'),
+        );
+        setBulkOpen(false);
+        setBulkText('');
+        setRevealedKeys({});
+        setFormErr(null);
+        setDrawerOpen(true);
+      }
+    } else if (!editId && prevEditIdRef.current) {
+      setDrawerOpen(false);
+    }
+    prevEditIdRef.current = editId;
+  }, [editId, draft, catalog]);
 
   if (!draft) {
     return (
@@ -192,6 +231,11 @@ export function ProvidersPage({
     setDrawerOpen(true);
   };
 
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    if (editId) onEditIdChange?.(null);
+  };
+
   const openEdit = (key: string) => {
     const p = draft.llm.providers[key];
     setEditingKey(key);
@@ -214,6 +258,7 @@ export function ProvidersPage({
     setRevealedKeys({});
     setFormErr(null);
     setDrawerOpen(true);
+    onEditIdChange?.(key);
   };
 
   const addEmptyKeyRow = () => {
@@ -333,7 +378,7 @@ export function ProvidersPage({
       }
       d.llm.providers[cleanName] = updated;
     });
-    setDrawerOpen(false);
+    closeDrawer();
   };
 
   const deleteProvider = (key: string) => {
@@ -708,11 +753,11 @@ export function ProvidersPage({
         width="max-w-2xl"
         title={editingKey ? `Edit Provider: ${editingKey}` : 'Add LLM Provider'}
         subtitle="Changes apply to draft; click Review changes to validate and apply."
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeDrawer}
         footer={
           <>
             <button
-              onClick={() => setDrawerOpen(false)}
+              onClick={closeDrawer}
               className="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700"
             >
               Cancel
