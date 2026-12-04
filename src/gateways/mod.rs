@@ -73,6 +73,29 @@ impl GatewayRegistry {
         metrics: Arc<GatewayMetrics>,
         live_logs: Arc<LiveLogHub>,
     ) -> Self {
+        let capture = crate::capture::CaptureService::new(
+            config.capture.clone(),
+            storage.clone(),
+            metrics.clone(),
+        );
+        Self::from_config_with_capture(
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+            live_logs,
+            capture,
+        )
+    }
+
+    pub fn from_config_with_capture(
+        config: &GatewayConfig,
+        api_key_selectors: &HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+        live_logs: Arc<LiveLogHub>,
+        capture: Arc<crate::capture::CaptureService>,
+    ) -> Self {
         let mut groups = IndexMap::new();
         for (id, group) in &config.gateways {
             let llm_cfg = LlmConfig::from_gateway_group(id, group, &config.llm);
@@ -84,21 +107,25 @@ impl GatewayRegistry {
                     storage.clone(),
                     metrics.clone(),
                 )
-                .with_live_logs(live_logs.clone()),
+                .with_live_logs(live_logs.clone())
+                .with_capture(capture.clone()),
             );
             let tasks = match group.kind {
                 GatewayKind::Stt | GatewayKind::Tts | GatewayKind::Image | GatewayKind::Rerank => {
                     let task_cfg =
                         TaskGatewayConfig::from_gateway_group(id, group, &config.tasks);
-                    Some(Arc::new(TaskGateway::new_for_gateway(
-                        id.clone(),
-                        group,
-                        task_cfg,
-                        llm.clone(),
-                        api_key_selectors.clone(),
-                        storage.clone(),
-                        metrics.clone(),
-                    )))
+                    Some(Arc::new(
+                        TaskGateway::new_for_gateway(
+                            id.clone(),
+                            group,
+                            task_cfg,
+                            llm.clone(),
+                            api_key_selectors.clone(),
+                            storage.clone(),
+                            metrics.clone(),
+                        )
+                        .with_capture(capture.clone()),
+                    ))
                 }
                 GatewayKind::Llm | GatewayKind::Embedding | GatewayKind::Decision => None,
             };

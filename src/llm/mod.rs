@@ -20,8 +20,10 @@ pub mod translate;
 pub mod types;
 
 use crate::api_key::SharedApiKeySelector;
+use crate::capture::{redact::header_map_to_redacted_json, CaptureCollector, CaptureService};
 use crate::config::{
-    ApiKeyPool, GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig, PromptCachePricing, ProviderFormat,
+    ApiKeyPool, CaptureConfig, GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig,
+    PromptCachePricing, ProviderFormat,
 };
 mod shop;
 use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
@@ -201,6 +203,7 @@ pub struct LlmRouter {
     storage: Arc<Storage>,
     metrics: Arc<GatewayMetrics>,
     live_logs: Arc<LiveLogHub>,
+    capture: Arc<CaptureService>,
     gateway_lookup: Arc<std::sync::OnceLock<std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>>>,
     client: reqwest::Client,
     probe_client: Option<reqwest::Client>,
@@ -250,9 +253,10 @@ impl LlmRouter {
             api_key_selectors,
             selector,
             key_balancer,
-            storage,
-            metrics,
+            storage: storage.clone(),
+            metrics: metrics.clone(),
             live_logs: Arc::new(LiveLogHub::new()),
+            capture: CaptureService::new(CaptureConfig::default(), storage, metrics),
             gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             client,
             probe_client,
@@ -263,6 +267,89 @@ impl LlmRouter {
     pub fn with_live_logs(mut self, hub: Arc<LiveLogHub>) -> Self {
         self.live_logs = hub;
         self
+    }
+
+    pub fn with_capture(mut self, capture: Arc<CaptureService>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    pub fn capture(&self) -> &Arc<CaptureService> {
+        &self.capture
+    }
+
+    async fn execute_captured_upstream(
+        &self,
+        collector: &mut CaptureCollector,
+        attempt_no: u32,
+        provider: &str,
+        model: &str,
+        req_builder: reqwest::RequestBuilder,
+        payload_bytes: &[u8],
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        if collector.is_active() {
+            let built = req_builder.build()?;
+            let hdrs_json =
+                header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
+            collector.record_attempt_request(
+                attempt_no,
+                provider,
+                model,
+                built.url().as_str(),
+                hdrs_json,
+                payload_bytes,
+                "application/json",
+            );
+            return self.client.execute(built).await;
+        }
+        req_builder.send().await
+    }
+
+    /// Replay a previously captured upstream attempt payload directly against `(provider, model)`.
+    pub(crate) async fn replay_provider_attempt(
+        &self,
+        provider_name: &str,
+        model: &str,
+        endpoint_hint: &str,
+        body_bytes: &[u8],
+    ) -> Result<(u16, String, f64), (StatusCode, String)> {
+        let provider_cfg = self.config.providers.get(provider_name).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Unknown provider '{}'", provider_name),
+            )
+        })?;
+        let keys =
+            self.key_balancer
+                .candidate_keys(provider_name, provider_cfg, &self.api_key_selectors);
+        let key = keys.first().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("No enabled key available for provider '{}'", provider_name),
+            )
+        })?;
+        let endpoint = if endpoint_hint.contains("/decisions") {
+            UpstreamEndpoint::Decisions
+        } else if endpoint_hint.contains("/systemone") {
+            UpstreamEndpoint::Jev
+        } else if endpoint_hint.contains("/embeddings") {
+            UpstreamEndpoint::Embeddings
+        } else {
+            UpstreamEndpoint::Chat
+        };
+        let req_builder = self
+            .build_upstream_request(provider_cfg, key, endpoint, model, false)
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let payload: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+        let started = Instant::now();
+        let resp = req_builder
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.without_url().to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        Ok((status, text, started.elapsed().as_secs_f64() * 1000.0))
     }
 
     pub(crate) fn set_gateway_registry(
@@ -747,7 +834,14 @@ impl LlmRouter {
         if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
             return format_error_response(ingress, status, err_type, &msg);
         }
-        self.execute_chat_inner(ingress, client, req_body, true, None).await
+        let path = match ingress {
+            IngressFormat::Anthropic => "/v1/messages",
+            IngressFormat::Gemini => "/v1beta/generateContent",
+            IngressFormat::GeminiDecision => "/v1/decisions",
+            IngressFormat::OpenAi => "/v1/chat/completions",
+        };
+        self.execute_chat_inner(ingress, headers, path, client, req_body, true, None)
+            .await
     }
 
     /// Execute an internal non-streaming OpenAI helper chat call (no recursion into modality bridge)
@@ -756,8 +850,11 @@ impl LlmRouter {
             obj.insert("model".to_string(), json!(helper_model));
             obj.insert("stream".to_string(), json!(false));
         }
+        let empty_hdrs = HeaderMap::new();
         let future = Box::pin(self.execute_chat_inner(
             IngressFormat::OpenAi,
+            &empty_hdrs,
+            "/internal/helper",
             AuthenticatedClient::Master,
             req_body,
             false,
@@ -854,6 +951,8 @@ impl LlmRouter {
     async fn execute_chat_inner(
         &self,
         ingress: IngressFormat,
+        ingress_headers: &HeaderMap,
+        ingress_path: &str,
         client: AuthenticatedClient,
         req_body: Value,
         allow_modality_bridge: bool,
@@ -904,6 +1003,25 @@ impl LlmRouter {
             client: client_display_name(&client),
             ingress: ingress.as_str().to_string(),
         });
+
+        let mut collector = self.capture.begin_request(
+            &request_id,
+            &self.gateway_id,
+            &route.virtual_model_id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            ingress_headers,
+        );
+        if collector.is_active() {
+            let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+            collector.record_ingress_request(
+                "POST",
+                ingress_path,
+                ingress_headers,
+                &body_bytes,
+                "application/json",
+            );
+        }
 
         let is_combo_auto =
             route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();
@@ -1215,7 +1333,22 @@ impl LlmRouter {
                 )
                 .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
-                let upstream_resp = match req_builder.send().await {
+                let upstream_bytes = if collector.is_active() {
+                    serde_json::to_vec(&upstream_payload).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let upstream_resp = match self
+                    .execute_captured_upstream(
+                        &mut collector,
+                        ordinal,
+                        &target.provider,
+                        &target.model,
+                        req_builder,
+                        &upstream_bytes,
+                    )
+                    .await
+                {
                     Ok(resp) => resp,
                     Err(e) => {
                         let is_timeout = e.is_timeout();
@@ -1226,6 +1359,17 @@ impl LlmRouter {
                             StatusCode::BAD_GATEWAY
                         };
                         last_error = e.without_url().to_string();
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &target.provider,
+                                &target.model,
+                                None,
+                                "{}".to_string(),
+                                last_error.as_bytes(),
+                                "text/plain",
+                            );
+                        }
                         warn!(
                             "LLM target {}:{} (key={}) failed (attempt {}): {}",
                             target.provider,
@@ -1295,6 +1439,11 @@ impl LlmRouter {
                                 metrics: self.metrics.clone(),
                                 live_logs: self.live_logs.clone(),
                                 rate_limiter: self.rate_limiter.clone(),
+                                capture: if collector.is_active() {
+                                    Some((self.capture.clone(), collector.clone(), ordinal))
+                                } else {
+                                    None
+                                },
                             },
                         );
                         let mut resp = Response::new(body);
@@ -1329,6 +1478,20 @@ impl LlmRouter {
                     }
 
                     // Non-streaming JSON response
+                    let upstream_resp_hdrs = if collector.is_active() {
+                        header_map_to_redacted_json(
+                            upstream_resp.headers(),
+                            collector.redact_headers_config(),
+                        )
+                    } else {
+                        "{}".to_string()
+                    };
+                    let upstream_resp_mime = upstream_resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
                     let raw_text = match upstream_resp.text().await {
                         Ok(t) => t,
                         Err(e) => {
@@ -1336,10 +1499,32 @@ impl LlmRouter {
                             attempt.finish("body_error");
                             last_error =
                                 format!("Failed reading upstream body: {}", e.without_url());
+                            if collector.is_active() {
+                                collector.record_attempt_response(
+                                    ordinal,
+                                    &target.provider,
+                                    &target.model,
+                                    Some(status_code),
+                                    upstream_resp_hdrs,
+                                    last_error.as_bytes(),
+                                    "text/plain",
+                                );
+                            }
                             provider_had_retryable_failure = true;
                             continue;
                         }
                     };
+                    if collector.is_active() {
+                        collector.record_attempt_response(
+                            ordinal,
+                            &target.provider,
+                            &target.model,
+                            Some(status_code),
+                            upstream_resp_hdrs,
+                            raw_text.as_bytes(),
+                            &upstream_resp_mime,
+                        );
+                    }
                     let parsed: Value = match serde_json::from_str(&raw_text) {
                         Ok(v) => v,
                         Err(e) => {
@@ -1368,7 +1553,55 @@ impl LlmRouter {
                         target.output_cost_per_million,
                     );
 
-                    self.record_completed_usage(
+                    if let Some(h) = &shop_hold { h.finish(usage,false).await; }
+                    let mut resp = (StatusCode::OK, Json(translated)).into_response();
+                    attach_gateway_headers(
+                        resp.headers_mut(),
+                        &request_id,
+                        &target.provider,
+                        &target.model,
+                        fallback_count,
+                        key_label_opt,
+                    );
+                    auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
+                    if let Some(ref b) = bridge_header {
+                        if let Ok(v) = HeaderValue::from_str(b) {
+                            resp.headers_mut().insert(
+                                HeaderName::from_static("x-open-gateway-modality-bridge"),
+                                v,
+                            );
+                        }
+                    }
+                    let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                    let capture_id = if collector.is_active() {
+                        let resp_bytes = resp
+                            .headers()
+                            .get("content-type")
+                            .map(|_| serde_json::to_vec(&parsed).unwrap_or_default())
+                            .unwrap_or_default();
+                        let _ = resp_bytes;
+                        // Record translated ingress body directly from serialized translated JSON
+                        let body_bytes = serde_json::to_vec(
+                            &translate_chat_response(
+                                ingress,
+                                provider_cfg.format,
+                                &parsed,
+                                &requested_model,
+                            )
+                            .0,
+                        )
+                        .unwrap_or_default();
+                        collector.record_ingress_response(
+                            StatusCode::OK.as_u16(),
+                            resp.headers(),
+                            &body_bytes,
+                            "application/json",
+                        );
+                        collector.finish(&self.capture, StatusCode::OK.as_u16(), latency_ms, fallback_count)
+                    } else {
+                        None
+                    };
+                    self.record_completed_usage_with_capture(
                         &client,
                         reservation,
                         NewUsageLog {
@@ -1389,41 +1622,50 @@ impl LlmRouter {
                             total_tokens: usage.total_tokens,
                             cost_usd,
                             prompt_cache: usage.cache_accounting(pricing),
-                            latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                            latency_ms,
                             ttft_ms: None,
                             error_message: None,
                         },
+                        capture_id,
                     );
-
-                    if let Some(h) = &shop_hold { h.finish(usage,false).await; }
-                    let mut resp = (StatusCode::OK, Json(translated)).into_response();
-                    attach_gateway_headers(
-                        resp.headers_mut(),
-                        &request_id,
-                        &target.provider,
-                        &target.model,
-                        fallback_count,
-                        key_label_opt,
-                    );
-                    auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
-                    if let Some(ref b) = bridge_header {
-                        if let Ok(v) = HeaderValue::from_str(b) {
-                            resp.headers_mut().insert(
-                                HeaderName::from_static("x-open-gateway-modality-bridge"),
-                                v,
-                            );
-                        }
-                    }
                     return resp;
                 }
 
                 last_status = status;
+                let err_resp_hdrs = if collector.is_active() {
+                    header_map_to_redacted_json(
+                        upstream_resp.headers(),
+                        collector.redact_headers_config(),
+                    )
+                } else {
+                    "{}".to_string()
+                };
+                let err_body_raw = if provider_cfg.format == ProviderFormat::Gemini && !collector.is_active() {
+                    String::new()
+                } else {
+                    upstream_resp.text().await.unwrap_or_default()
+                };
+                if collector.is_active() {
+                    let stored_err = if provider_cfg.format == ProviderFormat::Gemini {
+                        format!("Gemini upstream returned HTTP {}", status_code)
+                    } else {
+                        err_body_raw.clone()
+                    };
+                    collector.record_attempt_response(
+                        ordinal,
+                        &target.provider,
+                        &target.model,
+                        Some(status_code),
+                        err_resp_hdrs,
+                        stored_err.as_bytes(),
+                        "text/plain",
+                    );
+                }
                 last_error = if provider_cfg.format == ProviderFormat::Gemini {
                     // Google error messages may include the API key or other credential details.
                     format!("Gemini upstream returned HTTP {}", status_code)
                 } else {
-                    let err_body = upstream_resp.text().await.unwrap_or_default();
-                    truncate_error(&err_body)
+                    truncate_error(&err_body_raw)
                 };
 
                 let retryable = is_retryable_status(status_code);
@@ -1450,7 +1692,23 @@ impl LlmRouter {
                 }
 
                 // Non-retryable 4xx error — log & propagate immediately
-                self.record_completed_usage(
+                if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
+                let mut response = format_error_response(ingress, last_status, "upstream_error", &last_error);
+                attach_gateway_headers(response.headers_mut(), &request_id, &target.provider, &target.model, attempt_idx as u32, None);
+                let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                let capture_id = if collector.is_active() {
+                    let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
+                    collector.record_ingress_response(
+                        last_status.as_u16(),
+                        response.headers(),
+                        &err_json,
+                        "application/json",
+                    );
+                    collector.finish(&self.capture, last_status.as_u16(), latency_ms, attempt_idx as u32)
+                } else {
+                    None
+                };
+                self.record_completed_usage_with_capture(
                     &client,
                     reservation,
                     NewUsageLog {
@@ -1471,14 +1729,12 @@ impl LlmRouter {
                         total_tokens: 0,
                         cost_usd: 0.0,
                         prompt_cache: None,
-                        latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                        latency_ms,
                         ttft_ms: None,
                         error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
                     },
+                    capture_id,
                 );
-                if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
-                let mut response = format_error_response(ingress, last_status, "upstream_error", &last_error);
-                attach_gateway_headers(response.headers_mut(), &request_id, &target.provider, &target.model, attempt_idx as u32, None);
                 return response;
             }
 
@@ -1495,7 +1751,28 @@ impl LlmRouter {
 
         // All attempts exhausted
         let fallback_count = max_attempts.saturating_sub(1) as u32;
-        self.record_completed_usage(
+        if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
+        let mut resp =
+            format_error_response(ingress, last_status, "upstream_error", &last_error);
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
+        }
+        auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
+        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+        let capture_id = if collector.is_active() {
+            let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
+            collector.record_ingress_response(
+                last_status.as_u16(),
+                resp.headers(),
+                &err_json,
+                "application/json",
+            );
+            collector.finish(&self.capture, last_status.as_u16(), latency_ms, fallback_count)
+        } else {
+            None
+        };
+        self.record_completed_usage_with_capture(
             &client,
             None,
             NewUsageLog {
@@ -1516,20 +1793,12 @@ impl LlmRouter {
                 total_tokens: 0,
                 cost_usd: 0.0,
                 prompt_cache: None,
-                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                latency_ms,
                 ttft_ms: None,
                 error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
             },
+            capture_id,
         );
-
-        if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
-        let mut resp =
-            format_error_response(ingress, last_status, "upstream_error", &last_error);
-        if let Ok(v) = HeaderValue::from_str(&request_id) {
-            resp.headers_mut()
-                .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
-        }
-        auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
         resp
     }
 
@@ -1590,6 +1859,25 @@ impl LlmRouter {
             return openai_error_response(
                 StatusCode::BAD_REQUEST, "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
+            );
+        }
+
+        let mut collector = self.capture.begin_request(
+            &request_id,
+            &self.gateway_id,
+            &route.virtual_model_id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            headers,
+        );
+        if collector.is_active() {
+            let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+            collector.record_ingress_request(
+                "POST",
+                "/v1/embeddings",
+                headers,
+                &body_bytes,
+                "application/json",
             );
         }
 
@@ -1739,7 +2027,22 @@ impl LlmRouter {
                 )
                 .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
-                match req_builder.send().await {
+                let payload_bytes = if collector.is_active() {
+                    serde_json::to_vec(&payload).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                match self
+                    .execute_captured_upstream(
+                        &mut collector,
+                        ordinal,
+                        &target.provider,
+                        &target.model,
+                        req_builder,
+                        &payload_bytes,
+                    )
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);
@@ -1749,7 +2052,27 @@ impl LlmRouter {
                         if let Some(ref secret) = key.secret {
                             self.metrics.record_api_key_usage(secret, &target.provider);
                         }
-                        let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        let resp_hdrs = if collector.is_active() {
+                            header_map_to_redacted_json(
+                                resp.headers(),
+                                collector.redact_headers_config(),
+                            )
+                        } else {
+                            "{}".to_string()
+                        };
+                        let raw_resp_txt = resp.text().await.unwrap_or_default();
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &target.provider,
+                                &target.model,
+                                Some(status_code),
+                                resp_hdrs,
+                                raw_resp_txt.as_bytes(),
+                                "application/json",
+                            );
+                        }
+                        let parsed: Value = serde_json::from_str(&raw_resp_txt).unwrap_or_else(|_| json!({}));
                         let (out, usage): (Value, UsageInfo) = match provider_cfg.format {
                             ProviderFormat::Gemini => gemini_embedding_to_openai(
                                 &parsed,
@@ -1788,7 +2111,34 @@ impl LlmRouter {
                             target.input_cost_per_million,
                             target.output_cost_per_million,
                         );
-                        self.record_completed_usage(
+                        let mut http_resp = (StatusCode::OK, Json(out.clone())).into_response();
+                        attach_gateway_headers(
+                            http_resp.headers_mut(),
+                            &request_id,
+                            &target.provider,
+                            &target.model,
+                            attempt_idx as u32,
+                            key.key_index.map(|_| key.label.as_str()),
+                        );
+                        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                        let capture_id = if collector.is_active() {
+                            let body_bytes = serde_json::to_vec(&out).unwrap_or_default();
+                            collector.record_ingress_response(
+                                StatusCode::OK.as_u16(),
+                                http_resp.headers(),
+                                &body_bytes,
+                                "application/json",
+                            );
+                            collector.finish(
+                                &self.capture,
+                                StatusCode::OK.as_u16(),
+                                latency_ms,
+                                attempt_idx as u32,
+                            )
+                        } else {
+                            None
+                        };
+                        self.record_completed_usage_with_capture(
                             &client,
                             None,
                             NewUsageLog {
@@ -1809,19 +2159,11 @@ impl LlmRouter {
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
                                 prompt_cache: None,
-                                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                                latency_ms,
                                 ttft_ms: None,
                                 error_message: None,
                             },
-                        );
-                        let mut http_resp = (StatusCode::OK, Json(out)).into_response();
-                        attach_gateway_headers(
-                            http_resp.headers_mut(),
-                            &request_id,
-                            &target.provider,
-                            &target.model,
-                            attempt_idx as u32,
-                            key.key_index.map(|_| key.label.as_str()),
+                            capture_id,
                         );
                         return http_resp;
                     }
@@ -1961,6 +2303,7 @@ impl LlmRouter {
         req_body: Value,
         timeout_override: Option<Duration>,
         request_id_override: Option<String>,
+        ingress_headers: Option<&HeaderMap>,
     ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
         let request_id = request_id_override
@@ -2016,6 +2359,27 @@ impl LlmRouter {
             client: client_display_name(&client),
             ingress: "decision".to_string(),
         });
+
+        let empty_hdrs = HeaderMap::new();
+        let hdr_ref = ingress_headers.unwrap_or(&empty_hdrs);
+        let mut collector = self.capture.begin_request(
+            &request_id,
+            &self.gateway_id,
+            &route.virtual_model_id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            hdr_ref,
+        );
+        if collector.is_active() {
+            let body_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+            collector.record_ingress_request(
+                "POST",
+                "/v1/decisions",
+                hdr_ref,
+                &body_bytes,
+                "application/json",
+            );
+        }
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0u32;
@@ -2147,11 +2511,54 @@ impl LlmRouter {
                 )
                 .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
-                match req_builder.send().await {
+                let payload_bytes = if collector.is_active() {
+                    serde_json::to_vec(&payload).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                match self
+                    .execute_captured_upstream(
+                        &mut collector,
+                        ordinal,
+                        &target.provider,
+                        &target.model,
+                        req_builder,
+                        &payload_bytes,
+                    )
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);
-                        let parsed: Value = match resp.json().await {
+                        let resp_hdrs = if collector.is_active() {
+                            header_map_to_redacted_json(
+                                resp.headers(),
+                                collector.redact_headers_config(),
+                            )
+                        } else {
+                            "{}".to_string()
+                        };
+                        let raw_text = match resp.text().await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                attempt.finish("invalid_json");
+                                last_error = format!("Invalid decision response body: {}", e);
+                                provider_had_retryable_failure = true;
+                                continue;
+                            }
+                        };
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &target.provider,
+                                &target.model,
+                                Some(status_code),
+                                resp_hdrs,
+                                raw_text.as_bytes(),
+                                "application/json",
+                            );
+                        }
+                        let parsed: Value = match serde_json::from_str(&raw_text) {
                             Ok(v) => v,
                             Err(e) => {
                                 attempt.finish("invalid_json");
@@ -2211,33 +2618,6 @@ impl LlmRouter {
                             target.input_cost_per_million,
                             target.output_cost_per_million,
                         );
-                        self.record_completed_usage(
-                            &client,
-                            None,
-                            NewUsageLog {
-                                request_id: request_id.clone(),
-                                gateway: self.gateway_id.clone(),
-                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
-                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                                ingress_format: "decision".to_string(),
-                                requested_model: requested_model.clone(),
-                                resolved_provider: target.provider.clone(),
-                                resolved_model: target.model.clone(),
-                                upstream_key_label: Some(key.label.clone()),
-                                fallback_count: attempt_idx as u32,
-                                stream: false,
-                                status_code,
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                                cost_usd,
-                                prompt_cache: None,
-                                latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
-                                ttft_ms: None,
-                                error_message: None,
-                            },
-                        );
-
                         let dec_id = format!(
                             "dec_{}",
                             request_id.strip_prefix("req_").unwrap_or(&request_id)
@@ -2260,13 +2640,78 @@ impl LlmRouter {
                             attempt_idx as u32,
                             key.key_index.map(|_| key.label.as_str()),
                         );
+                        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                        let capture_id = if collector.is_active() {
+                            let body_bytes = serde_json::to_vec(&out).unwrap_or_default();
+                            collector.record_ingress_response(
+                                status_code,
+                                &hdrs,
+                                &body_bytes,
+                                "application/json",
+                            );
+                            collector.finish(
+                                &self.capture,
+                                status_code,
+                                latency_ms,
+                                attempt_idx as u32,
+                            )
+                        } else {
+                            None
+                        };
+                        self.record_completed_usage_with_capture(
+                            &client,
+                            None,
+                            NewUsageLog {
+                                request_id: request_id.clone(),
+                                gateway: self.gateway_id.clone(),
+                                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                                ingress_format: "decision".to_string(),
+                                requested_model: requested_model.clone(),
+                                resolved_provider: target.provider.clone(),
+                                resolved_model: target.model.clone(),
+                                upstream_key_label: Some(key.label.clone()),
+                                fallback_count: attempt_idx as u32,
+                                stream: false,
+                                status_code,
+                                prompt_tokens: usage.prompt_tokens,
+                                completion_tokens: usage.completion_tokens,
+                                total_tokens: usage.total_tokens,
+                                cost_usd,
+                                prompt_cache: None,
+                                latency_ms,
+                                ttft_ms: None,
+                                error_message: None,
+                            },
+                            capture_id,
+                        );
                         return Ok(json!({ "body": out, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }));
                     }
                     Ok(resp) => {
                         let sc = resp.status().as_u16();
                         attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
-                        last_error = truncate_error(&resp.text().await.unwrap_or_default());
+                        let resp_hdrs = if collector.is_active() {
+                            header_map_to_redacted_json(
+                                resp.headers(),
+                                collector.redact_headers_config(),
+                            )
+                        } else {
+                            "{}".to_string()
+                        };
+                        let err_txt = resp.text().await.unwrap_or_default();
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &target.provider,
+                                &target.model,
+                                Some(sc),
+                                resp_hdrs,
+                                err_txt.as_bytes(),
+                                "text/plain",
+                            );
+                        }
+                        last_error = truncate_error(&err_txt);
                         let retryable = is_retryable_status(sc);
                         attempt.finish(if retryable {
                             "retryable_http_error"
@@ -2322,6 +2767,22 @@ impl LlmRouter {
             }
         }
 
+        if collector.is_active() {
+            let err_json =
+                serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
+            collector.record_ingress_response(
+                last_status.as_u16(),
+                &HeaderMap::new(),
+                &err_json,
+                "application/json",
+            );
+            let _ = collector.finish(
+                &self.capture,
+                last_status.as_u16(),
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                max_attempts.saturating_sub(1) as u32,
+            );
+        }
         Err((last_status, "upstream_error", last_error, None))
     }
 
@@ -2342,7 +2803,10 @@ impl LlmRouter {
         if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
             return openai_error_response(status, err_type, &msg);
         }
-        match self.execute_decision_internal(client, req_body, None, None).await {
+        match self
+            .execute_decision_internal(client, req_body, None, None, Some(&hdrs))
+            .await
+        {
             Ok(res) => {
                 let mut http_resp = (StatusCode::OK, Json(res["body"].clone())).into_response();
                 let kl = res["key_label"].as_str();
@@ -2661,7 +3125,22 @@ impl LlmRouter {
         )
     }
 
-    fn record_completed_usage(&self, client: &AuthenticatedClient, reservation: Option<BudgetReservation>, entry: NewUsageLog) {
+    fn record_completed_usage(
+        &self,
+        client: &AuthenticatedClient,
+        reservation: Option<BudgetReservation>,
+        entry: NewUsageLog,
+    ) {
+        self.record_completed_usage_with_capture(client, reservation, entry, None);
+    }
+
+    fn record_completed_usage_with_capture(
+        &self,
+        client: &AuthenticatedClient,
+        reservation: Option<BudgetReservation>,
+        entry: NewUsageLog,
+        capture_id: Option<String>,
+    ) {
         self.metrics.record_llm_usage(
             &entry.requested_model,
             &entry.resolved_provider,
@@ -2697,6 +3176,8 @@ impl LlmRouter {
             cost_usd: entry.cost_usd,
             latency_ms: entry.latency_ms,
             error: entry.error_message,
+            captured: capture_id.is_some(),
+            capture_id,
         });
     }
 
@@ -3048,9 +3529,28 @@ pub(crate) async fn handle_chat_completions_with(
             Ok(h) => h, Err(response) => return response,
         };
         let router = llm.clone();
+        let req_hdrs = headers.clone();
         return tokio::spawn(async move {
-            router.execute_chat_inner(IngressFormat::OpenAi, AuthenticatedClient::Retail, request, true, Some(hold)).await
-        }).await.unwrap_or_else(|_| openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Request interrupted"));
+            router
+                .execute_chat_inner(
+                    IngressFormat::OpenAi,
+                    &req_hdrs,
+                    "/v1/chat/completions",
+                    AuthenticatedClient::Retail,
+                    request,
+                    true,
+                    Some(hold),
+                )
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Request interrupted",
+            )
+        });
     }
     llm.execute_chat(
         IngressFormat::OpenAi,

@@ -82,6 +82,11 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         metrics.clone(),
         std::time::Duration::from_secs(10),
     ));
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -96,6 +101,7 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         tasks,
         gateways,
         live_logs: hub,
+        capture,
         live: None,
     };
     (build_inner_router(state, &cfg), storage)

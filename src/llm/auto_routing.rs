@@ -323,6 +323,7 @@ impl LlmRouter {
                 req_body,
                 Some(timeout),
                 Some(decision_id),
+                None,
             )
             .await
         {

@@ -1,0 +1,317 @@
+//! Body & header redaction, JSONPath masking, pattern scrubbing, and binary metadata summaries.
+
+use crate::config::CaptureConfig;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+pub const MANDATORY_SECRET_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+    "set-cookie",
+    "x-auth-token",
+];
+
+fn email_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b").expect("valid email regex")
+    })
+}
+
+fn phone_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\+?\d{1,3}[\s.\-]?)?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}\b")
+            .expect("valid phone regex")
+    })
+}
+
+fn card_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:\d[ \-]*?){13,19}\b").expect("valid card regex")
+    })
+}
+
+/// Redact headers unconditionally including mandatory credential headers + configured headers.
+/// Mask secret-bearing query parameters in upstream URLs (e.g. `?key=...`, `?api_key=...`, `?token=...`).
+pub fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        return raw.to_string();
+    }
+    let has_sensitive = pairs.iter().any(|(k, _)| {
+        let low = k.to_ascii_lowercase();
+        low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("auth")
+    });
+    if !has_sensitive {
+        return raw.to_string();
+    }
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            let low = k.to_ascii_lowercase();
+            if low.contains("key")
+                || low.contains("token")
+                || low.contains("secret")
+                || low.contains("auth")
+            {
+                qp.append_pair(&k, "[REDACTED]");
+            } else {
+                qp.append_pair(&k, &v);
+            }
+        }
+    }
+    url.to_string()
+}
+
+pub fn redact_headers<'a, I>(headers: I, extra_redact: &[String]) -> Value
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut sensitive: HashSet<String> = MANDATORY_SECRET_HEADERS
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for h in extra_redact {
+        let low = h.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            sensitive.insert(low);
+        }
+    }
+
+    let mut out = Map::new();
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if sensitive.contains(&lower) {
+            out.insert(lower, Value::String("[REDACTED]".to_string()));
+        } else {
+            out.insert(lower, Value::String(v.to_string()));
+        }
+    }
+    Value::Object(out)
+}
+
+pub fn header_map_to_redacted_json(
+    headers: &axum::http::HeaderMap,
+    extra_redact: &[String],
+) -> String {
+    let pairs = headers
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)));
+    serde_json::to_string(&redact_headers(pairs, extra_redact)).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[derive(Debug, Clone)]
+enum PathSeg {
+    Key(String),
+    Wildcard,
+    Index(usize),
+}
+
+fn parse_json_path(path: &str) -> Vec<PathSeg> {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix("$.").or_else(|| trimmed.strip_prefix('$')).unwrap_or(trimmed);
+    let mut segs = Vec::new();
+    for raw in stripped.split('.').filter(|s| !s.is_empty()) {
+        if let Some((name, bracket)) = raw.split_once('[') {
+            if !name.is_empty() {
+                segs.push(PathSeg::Key(name.to_string()));
+            }
+            let inner = bracket.trim_end_matches(']');
+            if inner == "*" {
+                segs.push(PathSeg::Wildcard);
+            } else if let Ok(idx) = inner.parse::<usize>() {
+                segs.push(PathSeg::Index(idx));
+            }
+        } else if raw == "*" {
+            segs.push(PathSeg::Wildcard);
+        } else {
+            segs.push(PathSeg::Key(raw.to_string()));
+        }
+    }
+    segs
+}
+
+fn redact_at_segments(val: &mut Value, segs: &[PathSeg]) {
+    if segs.is_empty() {
+        return;
+    }
+    let is_last = segs.len() == 1;
+    match (&segs[0], val) {
+        (PathSeg::Key(k), Value::Object(map)) => {
+            if is_last {
+                if map.contains_key(k) {
+                    map.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                }
+            } else if let Some(child) = map.get_mut(k) {
+                redact_at_segments(child, &segs[1..]);
+            }
+        }
+        (PathSeg::Wildcard, Value::Array(arr)) => {
+            for item in arr.iter_mut() {
+                if is_last {
+                    *item = Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_at_segments(item, &segs[1..]);
+                }
+            }
+        }
+        (PathSeg::Wildcard, Value::Object(map)) => {
+            for (_, v) in map.iter_mut() {
+                if is_last {
+                    *v = Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_at_segments(v, &segs[1..]);
+                }
+            }
+        }
+        (PathSeg::Index(idx), Value::Array(arr)) => {
+            if let Some(child) = arr.get_mut(*idx) {
+                if is_last {
+                    *child = Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_at_segments(child, &segs[1..]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn compile_custom_patterns(patterns: &[String]) -> Vec<(&'static str, Regex)> {
+    let mut out = Vec::new();
+    for pat in patterns {
+        let p = pat.trim();
+        if p.is_empty() {
+            continue;
+        }
+        match p {
+            "email" => out.push(("[REDACTED:email]", email_regex().clone())),
+            "phone" => out.push(("[REDACTED:phone]", phone_regex().clone())),
+            "card" => out.push(("[REDACTED:card]", card_regex().clone())),
+            custom => {
+                if let Ok(re) = Regex::new(custom) {
+                    out.push(("[REDACTED]", re));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scrub_string(input: &str, compiled: &[(&'static str, Regex)]) -> String {
+    let mut s = input.to_string();
+    for (replacement, re) in compiled {
+        if re.is_match(&s) {
+            s = re.replace_all(&s, *replacement).into_owned();
+        }
+    }
+    s
+}
+
+fn scrub_json_strings(val: &mut Value, compiled: &[(&'static str, Regex)]) {
+    match val {
+        Value::String(s) => {
+            let next = scrub_string(s, compiled);
+            if next != *s {
+                *s = next;
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                scrub_json_strings(v, compiled);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_json_strings(v, compiled);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_binary_mime(mime: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    m.starts_with("audio/")
+        || m.starts_with("image/")
+        || m.starts_with("video/")
+        || m == "application/octet-stream"
+}
+
+fn truncate_utf8_prefix(raw: &[u8], max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (String::from_utf8_lossy(raw).into_owned(), false);
+    }
+    let slice = &raw[..max_bytes];
+    let text = String::from_utf8_lossy(slice).into_owned();
+    (text, true)
+}
+
+/// Apply JSONPath + pattern redaction and `max_body_kb` limit to a payload before zstd storage.
+pub fn redact_and_bound_body(
+    raw: &[u8],
+    mime: &str,
+    cfg: &CaptureConfig,
+    include_binary: bool,
+) -> (Vec<u8>, String, bool) {
+    let max_bytes = cfg.max_body_kb.max(1).saturating_mul(1024);
+
+    if is_binary_mime(mime) {
+        let mut hasher = Sha256::new();
+        hasher.update(raw);
+        let sha256 = format!("{:x}", hasher.finalize());
+
+        if include_binary && raw.len() <= max_bytes {
+            return (raw.to_vec(), mime.to_string(), false);
+        }
+        let summary = json!({
+            "binary": true,
+            "mime": mime,
+            "size_bytes": raw.len(),
+            "sha256": sha256,
+            "truncated": raw.len() > max_bytes,
+        });
+        let bytes = serde_json::to_vec(&summary).unwrap_or_default();
+        return (bytes, "application/json".to_string(), raw.len() > max_bytes);
+    }
+
+    let (text, was_truncated) = truncate_utf8_prefix(raw, max_bytes);
+    let compiled = compile_custom_patterns(&cfg.redact_patterns);
+
+    if !was_truncated {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&text) {
+            for path in &cfg.redact_json_paths {
+                let segs = parse_json_path(path);
+                redact_at_segments(&mut parsed, &segs);
+            }
+            if !compiled.is_empty() {
+                scrub_json_strings(&mut parsed, &compiled);
+            }
+            let bytes = serde_json::to_vec(&parsed).unwrap_or_else(|_| text.into_bytes());
+            return (bytes, mime.to_string(), false);
+        }
+    }
+
+    let scrubbed = if compiled.is_empty() {
+        text
+    } else {
+        scrub_string(&text, &compiled)
+    };
+    (scrubbed.into_bytes(), mime.to_string(), was_truncated)
+}

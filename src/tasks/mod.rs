@@ -536,6 +536,7 @@ pub struct TaskGateway {
     llm_config: LlmConfig,
     llm: Option<std::sync::Arc<LlmRouter>>,
     live_logs: std::sync::Arc<LiveLogHub>,
+    capture: std::sync::Arc<crate::capture::CaptureService>,
     unit_costs: HashMap<(String, usize), f64>,
     combo_aliases: HashMap<String, String>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
@@ -591,6 +592,7 @@ impl TaskGateway {
         }
         let llm_config = llm.config().clone();
         let live_logs = llm.live_logs().clone();
+        let capture = llm.capture().clone();
         let mut gw = Self::new_internal(
             gateway_id,
             config,
@@ -603,11 +605,17 @@ impl TaskGateway {
             metrics,
         );
         gw.live_logs = live_logs;
+        gw.capture = capture;
         gw
     }
 
     pub fn with_live_logs(mut self, hub: std::sync::Arc<LiveLogHub>) -> Self {
         self.live_logs = hub;
+        self
+    }
+
+    pub fn with_capture(mut self, capture: std::sync::Arc<crate::capture::CaptureService>) -> Self {
+        self.capture = capture;
         self
     }
 
@@ -638,6 +646,11 @@ impl TaskGateway {
             llm_config,
             llm,
             live_logs: std::sync::Arc::new(LiveLogHub::new()),
+            capture: crate::capture::CaptureService::new(
+                crate::config::CaptureConfig::default(),
+                storage.clone(),
+                metrics.clone(),
+            ),
             unit_costs,
             combo_aliases,
             api_key_selectors,
@@ -1049,7 +1062,7 @@ impl TaskGateway {
         };
 
         match self
-            .execute_task_structured(task_id, &client, state, input)
+            .execute_task_structured_with_headers(task_id, Some(headers), &client, state, input)
             .await
         {
             Ok(ok) => {
@@ -1099,6 +1112,18 @@ impl TaskGateway {
         state: &AppState,
         input: Value,
     ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
+        self.execute_task_structured_with_headers(task_id, None, client, state, input)
+            .await
+    }
+
+    pub(crate) async fn execute_task_structured_with_headers(
+        &self,
+        task_id: &str,
+        ingress_headers: Option<&HeaderMap>,
+        client: &AuthenticatedClient,
+        state: &AppState,
+        input: Value,
+    ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
@@ -1138,6 +1163,32 @@ impl TaskGateway {
                     format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id),
                 ));
             }
+        }
+
+        let empty_headers = HeaderMap::new();
+        let req_headers = ingress_headers.unwrap_or(&empty_headers);
+        let mut collector = self.capture.begin_request(
+            &request_id,
+            &self.gateway_id,
+            &pipeline.id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            req_headers,
+        );
+        let input_bytes = if collector.is_active() {
+            serde_json::to_vec(&input).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if collector.is_active() {
+            let path = format!("/v1/tasks/{}", task_id);
+            collector.record_ingress_request(
+                "POST",
+                &path,
+                req_headers,
+                &input_bytes,
+                "application/json",
+            );
         }
 
         let ordered = self.order_targets(pipeline);
@@ -1219,6 +1270,30 @@ impl TaskGateway {
                     None
                 };
 
+                if collector.is_active() {
+                    let req_url = format!(
+                        "{}{}",
+                        base_url.trim_end_matches('/'),
+                        target.endpoint_path.as_deref().unwrap_or("")
+                    );
+                    let hdr_json = serde_json::to_string(&crate::capture::redact::redact_headers(
+                        static_headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                        collector.redact_headers_config(),
+                    ))
+                    .unwrap_or_else(|_| "{}".to_string());
+                    collector.record_attempt_request(
+                        ordinal,
+                        &provider_label,
+                        &target.model,
+                        &req_url,
+                        hdr_json,
+                        &input_bytes,
+                        "application/json",
+                    );
+                }
+
                 match self
                     .invoke_adapter(
                         target,
@@ -1279,7 +1354,59 @@ impl TaskGateway {
                             &adapter_res,
                             None,
                         );
-                        self.record_usage(
+                        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                        let capture_id = if collector.is_active() {
+                            match &adapter_res {
+                                AdapterResult::Json(val) => {
+                                    let raw = serde_json::to_vec(val).unwrap_or_default();
+                                    collector.record_attempt_response(
+                                        ordinal,
+                                        &provider_label,
+                                        &target.model,
+                                        Some(status_code),
+                                        "{}".to_string(),
+                                        &raw,
+                                        "application/json",
+                                    );
+                                    collector.record_ingress_response(
+                                        status_code,
+                                        &HeaderMap::new(),
+                                        &raw,
+                                        "application/json",
+                                    );
+                                }
+                                AdapterResult::Binary {
+                                    bytes,
+                                    content_type,
+                                    ..
+                                } => {
+                                    collector.record_attempt_response(
+                                        ordinal,
+                                        &provider_label,
+                                        &target.model,
+                                        Some(status_code),
+                                        "{}".to_string(),
+                                        bytes,
+                                        content_type.as_str(),
+                                    );
+                                    collector.record_ingress_response(
+                                        status_code,
+                                        &HeaderMap::new(),
+                                        bytes,
+                                        content_type.as_str(),
+                                    );
+                                }
+                            }
+                            collector.finish(
+                                &self.capture,
+                                status_code,
+                                latency_ms,
+                                attempt_idx as u32,
+                            )
+                        } else {
+                            None
+                        };
+                        self.record_usage_with_capture(
                             client,
                             &request_id,
                             pipeline,
@@ -1292,8 +1419,9 @@ impl TaskGateway {
                             completion_tokens,
                             total_tokens,
                             cost_usd,
-                            started_at.elapsed().as_secs_f64() * 1000.0,
+                            latency_ms,
                             None,
+                            capture_id,
                         );
 
                         return Ok(TaskExecutionSuccess {
@@ -1310,6 +1438,17 @@ impl TaskGateway {
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &provider_label,
+                                &target.model,
+                                status_opt,
+                                "{}".to_string(),
+                                err_msg.as_bytes(),
+                                "text/plain",
+                            );
+                        }
                         self.live_logs.emit(LiveLogEvent::Attempt {
                             request_id: request_id.clone(),
                             timestamp: now_iso(),
@@ -1368,7 +1507,31 @@ impl TaskGateway {
                                 break;
                             }
                             AdapterFailureKind::ClientInvalid => {
-                                self.record_usage(
+                                let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                                let capture_id = if collector.is_active() {
+                                    let err_json = serde_json::to_vec(&json!({
+                                        "error": {
+                                            "type": "invalid_request_error",
+                                            "message": &last_error
+                                        }
+                                    }))
+                                    .unwrap_or_default();
+                                    collector.record_ingress_response(
+                                        last_status.as_u16(),
+                                        &HeaderMap::new(),
+                                        &err_json,
+                                        "application/json",
+                                    );
+                                    collector.finish(
+                                        &self.capture,
+                                        last_status.as_u16(),
+                                        latency_ms,
+                                        attempt_idx as u32,
+                                    )
+                                } else {
+                                    None
+                                };
+                                self.record_usage_with_capture(
                                     client,
                                     &request_id,
                                     pipeline,
@@ -1381,8 +1544,9 @@ impl TaskGateway {
                                     0,
                                     0,
                                     0.0,
-                                    started_at.elapsed().as_secs_f64() * 1000.0,
+                                    latency_ms,
                                     Some(last_error.clone()),
+                                    capture_id,
                                 );
                                 return Err((last_status, "invalid_request_error", last_error));
                             }
@@ -1402,7 +1566,31 @@ impl TaskGateway {
             }
         }
 
-        self.record_usage(
+        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+        let capture_id = if collector.is_active() {
+            let err_json = serde_json::to_vec(&json!({
+                "error": {
+                    "type": "upstream_error",
+                    "message": &last_error
+                }
+            }))
+            .unwrap_or_default();
+            collector.record_ingress_response(
+                last_status.as_u16(),
+                &HeaderMap::new(),
+                &err_json,
+                "application/json",
+            );
+            collector.finish(
+                &self.capture,
+                last_status.as_u16(),
+                latency_ms,
+                max_attempts.saturating_sub(1) as u32,
+            )
+        } else {
+            None
+        };
+        self.record_usage_with_capture(
             client,
             &request_id,
             pipeline,
@@ -1415,8 +1603,9 @@ impl TaskGateway {
             0,
             0,
             0.0,
-            started_at.elapsed().as_secs_f64() * 1000.0,
+            latency_ms,
             Some(last_error.clone()),
+            capture_id,
         );
         Err((last_status, "upstream_error", last_error))
     }
@@ -1523,6 +1712,44 @@ impl TaskGateway {
         latency_ms: f64,
         error_message: Option<String>,
     ) {
+        self.record_usage_with_capture(
+            client,
+            request_id,
+            pipeline,
+            provider,
+            model,
+            upstream_key_label,
+            fallback_count,
+            status_code,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            latency_ms,
+            error_message,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage_with_capture(
+        &self,
+        client: &AuthenticatedClient,
+        request_id: &str,
+        pipeline: &TaskPipelineConfig,
+        provider: &str,
+        model: &str,
+        upstream_key_label: Option<String>,
+        fallback_count: u32,
+        status_code: u16,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        cost_usd: f64,
+        latency_ms: f64,
+        error_message: Option<String>,
+        capture_id: Option<String>,
+    ) {
         let model_label = if self.llm.is_some() {
             pipeline.id.clone()
         } else {
@@ -1556,6 +1783,8 @@ impl TaskGateway {
             cost_usd,
             latency_ms,
             error: error_message.clone(),
+            captured: capture_id.is_some(),
+            capture_id,
         });
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),

@@ -51,6 +51,7 @@ pub struct LiveGateway {
     health: Arc<HealthChecker>,
     listener_addr: (String, u16),
     storage_slot: RwLock<(String, Arc<Storage>)>,
+    capture: Arc<crate::capture::CaptureService>,
     active_router: RwLock<Router>,
     last_applied_toml: RwLock<Option<String>>,
     restart_tx: watch::Sender<bool>,
@@ -68,6 +69,11 @@ impl LiveGateway {
         let metrics = Arc::new(GatewayMetrics::new());
         let health = Arc::new(HealthChecker::new());
         let storage = Arc::new(Storage::open(&initial_config.llm.db_path)?);
+        let capture = crate::capture::CaptureService::new(
+            initial_config.capture.clone(),
+            storage.clone(),
+            metrics.clone(),
+        );
         let listener_addr = (
             initial_config.server.host.clone(),
             initial_config.server.port,
@@ -79,6 +85,7 @@ impl LiveGateway {
             health,
             listener_addr,
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
+            capture,
             active_router: RwLock::new(Router::new()),
             last_applied_toml: RwLock::new(initial_toml),
             restart_tx,
@@ -206,6 +213,7 @@ impl LiveGateway {
             .map(|(name, pool)| (name.clone(), create_selector(pool)))
             .collect();
 
+        self.capture.update_config(config.capture.clone());
         let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
         let llm = Arc::new(
             LlmRouter::new(
@@ -214,7 +222,8 @@ impl LiveGateway {
                 storage.clone(),
                 self.metrics.clone(),
             )
-            .with_live_logs(live_logs.clone()),
+            .with_live_logs(live_logs.clone())
+            .with_capture(self.capture.clone()),
         );
         let mcp = Arc::new(McpGateway::new(
             config.mcp.clone(),
@@ -228,14 +237,16 @@ impl LiveGateway {
                 storage.clone(),
                 self.metrics.clone(),
             )
-            .with_live_logs(live_logs.clone()),
+            .with_live_logs(live_logs.clone())
+            .with_capture(self.capture.clone()),
         );
-        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_with_logs(
+        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_with_capture(
             &config,
             &api_key_selectors,
             storage.clone(),
             self.metrics.clone(),
             live_logs.clone(),
+            self.capture.clone(),
         ));
 
         let server = config.get_server();
@@ -290,6 +301,7 @@ impl LiveGateway {
             tasks,
             gateways,
             live_logs,
+            capture: self.capture.clone(),
             live: Some(self.clone()),
         };
 

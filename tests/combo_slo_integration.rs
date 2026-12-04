@@ -99,6 +99,11 @@ async fn build_app() -> (Router, Arc<Storage>) {
         storage.clone(),
         metrics.clone(),
     ));
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy: Arc::new(ProxyService::new(
             ProxyService::routes_from_config(&[], &HashMap::new()),
@@ -117,6 +122,7 @@ async fn build_app() -> (Router, Arc<Storage>) {
         tasks: Arc::new(TaskGateway::new(cfg.tasks.clone(), cfg.llm.clone(), HashMap::new(), storage.clone(), metrics)),
         gateways,
         live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        capture,
         live: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)

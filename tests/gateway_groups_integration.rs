@@ -70,6 +70,11 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         metrics.clone(),
         std::time::Duration::from_secs(10),
     ));
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -84,6 +89,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         tasks,
         gateways,
         live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        capture,
         live: None,
     };
     let app = build_inner_router(state, &cfg);
@@ -606,6 +612,7 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
             name: "only-llm".into(),
             allowed_models: vec![],
             allowed_gateways: vec!["llm".into()],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,

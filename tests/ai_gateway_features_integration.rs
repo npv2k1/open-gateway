@@ -76,6 +76,11 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -90,6 +95,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         tasks,
         gateways,
         live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        capture,
         live: None,
     };
 
@@ -1271,6 +1277,11 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -1285,6 +1296,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         tasks,
         gateways,
         live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        capture,
         live: None,
     };
 
@@ -1410,6 +1422,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
             name: "memory".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1681,6 +1694,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
             name: "acct-1".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1694,6 +1708,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
             name: "acct-2".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,

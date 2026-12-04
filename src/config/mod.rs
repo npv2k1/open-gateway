@@ -1033,6 +1033,119 @@ fn default_model_list_ttl_hours() -> u64 {
     24
 }
 
+fn default_capture_retention_days() -> u32 {
+    7
+}
+
+fn default_capture_max_storage_mb() -> u64 {
+    1024
+}
+
+fn default_capture_max_body_kb() -> usize {
+    256
+}
+
+fn default_capture_queue_size() -> usize {
+    1000
+}
+
+fn default_capture_sample_rate() -> f64 {
+    1.0
+}
+
+fn default_capture_redact_headers() -> Vec<String> {
+    vec![
+        "authorization".to_string(),
+        "x-api-key".to_string(),
+        "api-key".to_string(),
+        "x-goog-api-key".to_string(),
+        "cookie".to_string(),
+    ]
+}
+
+fn default_capture_redact_patterns() -> Vec<String> {
+    vec![
+        "email".to_string(),
+        "phone".to_string(),
+        "card".to_string(),
+    ]
+}
+
+/// Rule matching which requests to capture when `[capture]` is enabled
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRuleConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default = "default_capture_sample_rate")]
+    pub sample_rate: f64,
+    #[serde(default)]
+    pub only_errors: bool,
+    #[serde(default)]
+    pub include_stream_chunks: bool,
+    #[serde(default)]
+    pub include_binary: bool,
+}
+
+impl Default for CaptureRuleConfig {
+    fn default() -> Self {
+        Self {
+            gateway: None,
+            combo: None,
+            virtual_key: None,
+            status: None,
+            sample_rate: 1.0,
+            only_errors: false,
+            include_stream_chunks: false,
+            include_binary: false,
+        }
+    }
+}
+
+/// Opt-in full request/response & upstream attempt capture settings (`[capture]`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_capture_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_capture_max_storage_mb")]
+    pub max_storage_mb: u64,
+    #[serde(default = "default_capture_max_body_kb")]
+    pub max_body_kb: usize,
+    #[serde(default = "default_capture_queue_size")]
+    pub queue_size: usize,
+    #[serde(default = "default_capture_redact_headers")]
+    pub redact_headers: Vec<String>,
+    #[serde(default)]
+    pub redact_json_paths: Vec<String>,
+    #[serde(default = "default_capture_redact_patterns")]
+    pub redact_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<CaptureRuleConfig>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: default_capture_retention_days(),
+            max_storage_mb: default_capture_max_storage_mb(),
+            max_body_kb: default_capture_max_body_kb(),
+            queue_size: default_capture_queue_size(),
+            redact_headers: default_capture_redact_headers(),
+            redact_json_paths: Vec::new(),
+            redact_patterns: default_capture_redact_patterns(),
+            rules: Vec::new(),
+        }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -1081,6 +1194,9 @@ pub struct GatewayConfig {
     /// Task-based Gateway module configuration (legacy fallback)
     #[serde(default)]
     pub tasks: TaskGatewayConfig,
+    /// Opt-in request/response capture log configuration (`[capture]`)
+    #[serde(default)]
+    pub capture: CaptureConfig,
 }
 
 impl Default for GatewayConfig {
@@ -1101,6 +1217,7 @@ impl Default for GatewayConfig {
             llm: LlmConfig::default(),
             mcp: McpGatewayConfig::default(),
             tasks: TaskGatewayConfig::default(),
+            capture: CaptureConfig::default(),
         }
     }
 }
@@ -1172,6 +1289,34 @@ impl GatewayConfig {
                         .unwrap_or(&format!("{}:{}", self.server.host, self.server.port)),
                     route_ref
                 );
+            }
+        }
+
+        // Validate capture configuration
+        if self.capture.max_body_kb == 0 {
+            anyhow::bail!("capture.max_body_kb must be >= 1");
+        }
+        if self.capture.queue_size == 0 {
+            anyhow::bail!("capture.queue_size must be >= 1");
+        }
+        for (idx, rule) in self.capture.rules.iter().enumerate() {
+            if !rule.sample_rate.is_finite() || !(0.0..=1.0).contains(&rule.sample_rate) {
+                anyhow::bail!(
+                    "capture.rules[{}].sample_rate must be between 0.0 and 1.0, got {}",
+                    idx,
+                    rule.sample_rate
+                );
+            }
+        }
+        for pat in &self.capture.redact_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !matches!(trimmed, "email" | "phone" | "card") {
+                if let Err(e) = regex::Regex::new(trimmed) {
+                    anyhow::bail!("Invalid regex in capture.redact_patterns ('{}'): {}", pat, e);
+                }
             }
         }
 

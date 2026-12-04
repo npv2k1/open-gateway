@@ -68,6 +68,10 @@ pub enum LiveLogEvent {
         cost_usd: f64,
         latency_ms: f64,
         error: Option<String>,
+        #[serde(default)]
+        captured: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_id: Option<String>,
     },
 }
 

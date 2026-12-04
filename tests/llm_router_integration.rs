@@ -92,6 +92,11 @@ fn build_test_router_with_config(
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -106,6 +111,7 @@ fn build_test_router_with_config(
         tasks,
         gateways,
         live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        capture,
         live: None,
     };
 

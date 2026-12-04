@@ -77,6 +77,11 @@ fn build_app_from_toml(toml: &str) -> Router {
         metrics.clone(),
         std::time::Duration::from_secs(10),
     ));
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -91,6 +96,7 @@ fn build_app_from_toml(toml: &str) -> Router {
         tasks,
         gateways,
         live_logs,
+        capture,
         live: None,
     };
     build_inner_router(state, &cfg)

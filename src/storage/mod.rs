@@ -1,5 +1,6 @@
 //! SQLite persistence layer for Virtual API Keys and LLM usage logs
 
+pub mod captures;
 mod combo_slo;
 mod upstream_quota;
 pub use combo_slo::{
@@ -36,6 +37,8 @@ pub struct VirtualKeyRecord {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
+    #[serde(default = "default_capture_policy")]
+    pub capture: String,
     pub max_budget_usd: Option<f64>,
     pub spend_usd: f64,
     pub rpm_limit: Option<u32>,
@@ -63,6 +66,8 @@ pub struct CreateVirtualKeyRequest {
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
     #[serde(default)]
+    pub capture: Option<String>,
+    #[serde(default)]
     pub max_budget_usd: Option<f64>,
     #[serde(default)]
     pub rpm_limit: Option<u32>,
@@ -85,6 +90,8 @@ pub struct UpdateVirtualKeyRequest {
     pub allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_gateways: Option<Vec<String>>,
+    #[serde(default)]
+    pub capture: Option<String>,
     #[serde(default)]
     pub max_budget_usd: Option<Option<f64>>,
     #[serde(default)]
@@ -196,6 +203,23 @@ pub struct UsageLogRow {
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+}
+
+fn default_capture_policy() -> String {
+    "allow".to_string()
+}
+
+fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
+    let v = raw.unwrap_or("allow").trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return Ok("allow".to_string());
+    }
+    match v.as_str() {
+        "never" | "allow" | "always" => Ok(v),
+        _ => anyhow::bail!("Invalid capture policy '{}' (expected 'never', 'allow', or 'always')", v),
+    }
 }
 
 /// Filter options when querying usage logs
@@ -537,6 +561,7 @@ impl Storage {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
 
@@ -547,6 +572,7 @@ impl Storage {
                 key_hash TEXT NOT NULL UNIQUE,
                 allowed_models TEXT NOT NULL DEFAULT '[]',
                 allowed_gateways TEXT NOT NULL DEFAULT '[]',
+                capture_policy TEXT NOT NULL DEFAULT 'allow',
                 max_budget_usd REAL,
                 spend_usd REAL NOT NULL DEFAULT 0.0,
                 rpm_limit INTEGER,
@@ -633,6 +659,41 @@ impl Storage {
                 PRIMARY KEY (gateway, provider)
             );
 
+            CREATE TABLE IF NOT EXISTS captures (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                gateway TEXT NOT NULL,
+                combo TEXT NOT NULL,
+                virtual_key_id TEXT,
+                status INTEGER NOT NULL,
+                latency_ms REAL NOT NULL,
+                fallback_count INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                truncated INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS capture_parts (
+                capture_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                attempt_no INTEGER NOT NULL DEFAULT 0,
+                provider TEXT,
+                model TEXT,
+                status INTEGER,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                body BLOB NOT NULL,
+                body_mime TEXT NOT NULL DEFAULT 'application/json',
+                truncated INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (capture_id, seq),
+                FOREIGN KEY (capture_id) REFERENCES captures(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_captures_request_id ON captures(request_id);
+            CREATE INDEX IF NOT EXISTS idx_captures_created_at ON captures(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_captures_gateway ON captures(gateway);
+
             CREATE INDEX IF NOT EXISTS idx_llm_logs_request ON llm_usage_logs(request_id);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_ts ON llm_usage_logs(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_model ON llm_usage_logs(requested_model);
@@ -646,6 +707,7 @@ impl Storage {
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         for (table, column, col_type) in [
             ("virtual_keys", "allowed_gateways", "TEXT NOT NULL DEFAULT '[]'"),
+            ("virtual_keys", "capture_policy", "TEXT NOT NULL DEFAULT 'allow'"),
             ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
@@ -734,6 +796,7 @@ impl Storage {
             key_prefix: row.get(2)?,
             allowed_models,
             allowed_gateways,
+            capture: row.get::<_, String>(14).unwrap_or_else(|_| "allow".to_string()),
             max_budget_usd: row.get(4)?,
             spend_usd: row.get(5)?,
             rpm_limit: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
@@ -765,6 +828,7 @@ impl Storage {
         let metadata_json = serde_json::to_string(&metadata_val)?;
         let created_at = chrono::Utc::now().to_rfc3339();
 
+        let capture = normalize_capture_policy(req.capture.as_deref())?;
         let conn = self
             .conn
             .lock()
@@ -773,9 +837,9 @@ impl Storage {
         conn.execute(
             "INSERT INTO virtual_keys (
                 id, name, key_prefix, key_hash, allowed_models, allowed_gateways,
-                max_budget_usd, spend_usd, rpm_limit, tpm_limit,
+                capture_policy, max_budget_usd, spend_usd, rpm_limit, tpm_limit,
                 enabled, expires_at, metadata, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0.0, ?8, ?9, ?10, ?11, ?12, ?13)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 name,
@@ -783,6 +847,7 @@ impl Storage {
                 key_hash,
                 allowed_models_json,
                 allowed_gateways_json,
+                capture,
                 req.max_budget_usd,
                 req.rpm_limit.map(|v| v as i64),
                 req.tpm_limit.map(|v| v as i64),
@@ -799,6 +864,7 @@ impl Storage {
             key_prefix,
             allowed_models: req.allowed_models,
             allowed_gateways: req.allowed_gateways,
+            capture,
             max_budget_usd: req.max_budget_usd,
             spend_usd: 0.0,
             rpm_limit: req.rpm_limit,
@@ -823,7 +889,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                     rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                    allowed_gateways
+                    allowed_gateways, capture_policy
              FROM virtual_keys
              ORDER BY created_at DESC",
         )?;
@@ -848,7 +914,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways
+                        allowed_gateways, capture_policy
                  FROM virtual_keys
                  WHERE key_hash = ?1",
                 params![hash],
@@ -869,7 +935,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways
+                        allowed_gateways, capture_policy
                  FROM virtual_keys
                  WHERE id = ?1",
                 params![id],
@@ -897,6 +963,10 @@ impl Storage {
             .unwrap_or(existing.name);
         let allowed_models = req.allowed_models.unwrap_or(existing.allowed_models);
         let allowed_gateways = req.allowed_gateways.unwrap_or(existing.allowed_gateways);
+        let capture = match req.capture.as_deref() {
+            Some(c) => normalize_capture_policy(Some(c))?,
+            None => existing.capture,
+        };
         let max_budget_usd = req.max_budget_usd.unwrap_or(existing.max_budget_usd);
         let rpm_limit = req.rpm_limit.unwrap_or(existing.rpm_limit);
         let tpm_limit = req.tpm_limit.unwrap_or(existing.tpm_limit);
@@ -911,14 +981,15 @@ impl Storage {
 
         conn.execute(
             "UPDATE virtual_keys
-             SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, max_budget_usd = ?4,
-                 rpm_limit = ?5, tpm_limit = ?6, enabled = ?7,
-                 expires_at = ?8, metadata = ?9
-             WHERE id = ?10",
+             SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, capture_policy = ?4,
+                 max_budget_usd = ?5, rpm_limit = ?6, tpm_limit = ?7, enabled = ?8,
+                 expires_at = ?9, metadata = ?10
+             WHERE id = ?11",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,
                 serde_json::to_string(&allowed_gateways)?,
+                capture,
                 max_budget_usd,
                 rpm_limit.map(|v| v as i64),
                 tpm_limit.map(|v| v as i64),
@@ -1250,7 +1321,8 @@ impl Storage {
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
-                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1)
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1304,7 +1376,8 @@ impl Storage {
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
-                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1)
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1343,6 +1416,7 @@ impl Storage {
             latency_ms: row.get(16)?,
             ttft_ms: row.get(17)?,
             error_message: row.get(18)?,
+            capture_id: row.get(24)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))
@@ -2293,6 +2367,7 @@ mod tests {
                 name: "dev-team".to_string(),
                 allowed_models: vec!["smart-coding".to_string()],
                 allowed_gateways: vec!["llm".to_string()],
+                capture: None,
                 max_budget_usd: Some(10.0),
                 rpm_limit: Some(60),
                 tpm_limit: Some(100_000),
@@ -2336,6 +2411,7 @@ mod tests {
                     name: Some("prod-team".to_string()),
                     allowed_models: None,
                     allowed_gateways: None,
+                    capture: None,
                     max_budget_usd: Some(Some(25.0)),
                     rpm_limit: None,
                     tpm_limit: None,

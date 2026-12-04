@@ -1,5 +1,6 @@
 //! SSE streaming transformers and post-stream telemetry recording
 
+use crate::capture::{CaptureCollector, CaptureService};
 use crate::config::{PromptCachePricing, ProviderFormat};
 use crate::live_logs::{now_iso, LiveLogEvent, LiveLogHub};
 use crate::llm::translate::{anthropic_usage, gemini_usage, openai_usage};
@@ -7,6 +8,7 @@ use crate::llm::types::{estimate_cost_usd, IngressFormat, RateLimiterMap, UsageI
 use crate::metrics::GatewayMetrics;
 use crate::storage::{NewUsageLog, Storage};
 use axum::body::Body;
+use axum::http::HeaderMap;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -38,6 +40,7 @@ pub struct StreamLogContext {
     pub metrics: Arc<GatewayMetrics>,
     pub live_logs: Arc<LiveLogHub>,
     pub rate_limiter: RateLimiterMap,
+    pub capture: Option<(Arc<CaptureService>, CaptureCollector, u32)>,
 }
 
 /// Build an Axum streaming `Body` from an upstream `reqwest::Response`
@@ -47,11 +50,29 @@ pub(super) fn spawn_sse_stream(
     attempt: super::ProviderAttempt,
     reservation: Option<super::BudgetReservation>,
     hold: Option<super::shop::Hold>,
-    ctx: StreamLogContext,
+    mut ctx: StreamLogContext,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
-    let tx = StreamOutput { sender: tx, drain_for_usage: hold.is_some() };
+    let capture_slot = ctx.capture.take();
+    let tee = capture_slot.as_ref().and_then(|(svc, coll, _)| {
+        if !coll.is_active() {
+            return None;
+        }
+        let max_bytes = svc.config().max_body_kb.max(1).saturating_mul(1024);
+        Some(Arc::new(std::sync::Mutex::new(StreamCaptureTee {
+            max_bytes,
+            include_chunks: coll.include_stream_chunks(),
+            assembled_text: String::new(),
+            raw_chunks: Vec::new(),
+        })))
+    });
+
+    let tx = StreamOutput {
+        sender: tx,
+        drain_for_usage: hold.is_some(),
+        tee: tee.clone(),
+    };
     tokio::spawn(async move {
         let mut state = StreamState::new(ctx.requested_model.clone());
         let mut buffer = BytesMut::new();
@@ -152,6 +173,48 @@ pub(super) fn spawn_sse_stream(
             .or_else(|| (tx.drain_for_usage && tx.sender.is_closed()).then(|| "Client disconnected".into()))
             .or_else(|| state.provider_reported_error.then(|| "Provider stream error".into()));
         let failed = stream_err.is_some();
+        let final_status = if failed && ctx.status_code < 400 {
+            502
+        } else {
+            ctx.status_code
+        };
+        let capture_id = if let Some((service, mut collector, att_no)) = capture_slot {
+            if collector.is_active() {
+                let (assembled, chunks) = tee
+                    .as_ref()
+                    .and_then(|t| t.lock().ok())
+                    .map(|g| (g.assembled_text.clone(), g.raw_chunks.clone()))
+                    .unwrap_or_default();
+                collector.record_attempt_response(
+                    att_no,
+                    &ctx.resolved_provider,
+                    &ctx.resolved_model,
+                    Some(final_status),
+                    "{}".to_string(),
+                    assembled.as_bytes(),
+                    "text/plain",
+                );
+                if collector.include_stream_chunks() && !chunks.is_empty() {
+                    collector.record_stream_chunks(
+                        att_no,
+                        &ctx.resolved_provider,
+                        &ctx.resolved_model,
+                        &chunks,
+                    );
+                }
+                collector.record_ingress_response(
+                    final_status,
+                    &HeaderMap::new(),
+                    assembled.as_bytes(),
+                    "text/plain",
+                );
+                collector.finish(&service, final_status, latency_ms, ctx.fallback_count)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         ctx.live_logs.emit(LiveLogEvent::RequestFinished {
             request_id: ctx.request_id.clone(),
             timestamp: now_iso(),
@@ -159,17 +222,15 @@ pub(super) fn spawn_sse_stream(
             combo: ctx.combo.clone(),
             provider: ctx.resolved_provider.clone(),
             model: ctx.resolved_model.clone(),
-            status: if failed && ctx.status_code < 400 {
-                502
-            } else {
-                ctx.status_code
-            },
+            status: final_status,
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
             latency_ms,
             error: stream_err.clone(),
+            captured: capture_id.is_some(),
+            capture_id,
         });
         let _ = ctx.storage.insert_usage_log(&NewUsageLog {
             request_id: ctx.request_id,
@@ -245,15 +306,96 @@ impl StreamState {
     }
 }
 
+struct StreamCaptureTee {
+    max_bytes: usize,
+    include_chunks: bool,
+    assembled_text: String,
+    raw_chunks: Vec<u8>,
+}
+
+impl StreamCaptureTee {
+    fn push_sse_payload(&mut self, payload: &str) {
+        if self.include_chunks && self.raw_chunks.len() < self.max_bytes {
+            let rem = self.max_bytes - self.raw_chunks.len();
+            let b = payload.as_bytes();
+            let take = rem.min(b.len());
+            self.raw_chunks.extend_from_slice(&b[..take]);
+        }
+        if self.assembled_text.len() >= self.max_bytes {
+            return;
+        }
+        for line in payload.lines() {
+            let Some(raw) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    self.append_text(delta);
+                } else if let Some(delta) = v
+                    .get("delta")
+                    .and_then(|d| d.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    self.append_text(delta);
+                } else if let Some(parts) = v
+                    .get("candidates")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            self.append_text(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn append_text(&mut self, delta: &str) {
+        if delta.is_empty() || self.assembled_text.len() >= self.max_bytes {
+            return;
+        }
+        let rem = self.max_bytes - self.assembled_text.len();
+        if delta.len() <= rem {
+            self.assembled_text.push_str(delta);
+        } else {
+            let mut idx = rem;
+            while idx > 0 && !delta.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            self.assembled_text.push_str(&delta[..idx]);
+        }
+    }
+}
+
 struct StreamOutput {
     sender: mpsc::Sender<Result<Bytes, std::io::Error>>,
     drain_for_usage: bool,
+    tee: Option<Arc<std::sync::Mutex<StreamCaptureTee>>>,
 }
 
 async fn send_sse(
     tx: &StreamOutput,
     payload: String,
 ) -> Result<(), String> {
+    if let Some(ref tee) = tx.tee {
+        if let Ok(mut g) = tee.lock() {
+            g.push_sse_payload(&payload);
+        }
+    }
     if tx.sender.send(Ok(Bytes::from(payload))).await.is_err() && !tx.drain_for_usage {
         return Err("Client disconnected".into());
     }
