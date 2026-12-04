@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 /// Context passed into the streaming task to persist metrics & usage logs on completion
 pub struct StreamLogContext {
     pub request_id: String,
+    pub gateway: String,
     pub virtual_key_id: Option<String>,
     pub virtual_key_name: Option<String>,
     pub ingress_format: IngressFormat,
@@ -150,6 +151,7 @@ pub(super) fn spawn_sse_stream(
         let failed = stream_err.is_some();
         let _ = ctx.storage.insert_usage_log(&NewUsageLog {
             request_id: ctx.request_id,
+            gateway: ctx.gateway,
             virtual_key_id: ctx.virtual_key_id,
             virtual_key_name: ctx.virtual_key_name,
             ingress_format: ctx.ingress_format.as_str().to_string(),

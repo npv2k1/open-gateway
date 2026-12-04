@@ -223,6 +223,12 @@ impl LiveGateway {
             storage.clone(),
             self.metrics.clone(),
         ));
+        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config(
+            &config,
+            &api_key_selectors,
+            storage.clone(),
+            self.metrics.clone(),
+        ));
 
         let server = config.get_server();
         let server_routes: Vec<_> = config
@@ -274,6 +280,7 @@ impl LiveGateway {
             llm,
             mcp,
             tasks,
+            gateways,
             live: Some(self.clone()),
         };
 
@@ -295,7 +302,10 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
             .route(&format!("{}/route-preview", config.admin.path.trim_end_matches('/')), post(route_preview_handler));
     }
 
-    app = add_llm_routes(app, config);
+    app = crate::gateways::add_gateway_routes(app, config);
+    if config.gateways.is_empty() {
+        app = add_llm_routes(app, config);
+    }
     app = add_mcp_routes(app, config);
     app = add_task_routes(app, config);
     app = crate::sandbox::add_routes(app, &state);

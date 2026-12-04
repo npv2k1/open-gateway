@@ -137,6 +137,38 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     )
     .route(&format!("{}/api/mcp/call", base), post(mcp_call_handler))
     .route(
+        &format!("{}/api/gateways/:gw/health", base),
+        get(gw_health_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/provider-keys/health", base),
+        get(gw_provider_keys_health_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/provider-keys/quota/reset", base),
+        post(gw_upstream_quota_reset_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/cooldown/reset", base),
+        post(gw_cooldown_reset_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/test", base),
+        post(gw_provider_test_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/keys", base),
+        get(gw_provider_probe_keys_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/test-keys", base),
+        post(gw_provider_test_keys_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/discover", base),
+        post(gw_provider_discover_handler),
+    )
+    .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),
     )
@@ -291,6 +323,20 @@ pub struct UiStatus {
     pub llm: LlmStatusSummary,
     pub mcp: McpStatusSummary,
     pub tasks: TasksStatusSummary,
+    pub gateways: Vec<GatewayGroupStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GatewayGroupStatus {
+    pub id: String,
+    pub kind: crate::config::GatewayKind,
+    pub path: String,
+    pub enabled: bool,
+    pub default: bool,
+    pub providers_count: usize,
+    pub combos_count: usize,
+    pub requests_24h: u64,
+    pub errors_24h: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -421,6 +467,28 @@ pub fn build_status(state: &AppState) -> UiStatus {
 
     let virtual_keys_count = state.storage.count_virtual_keys().unwrap_or(0);
     let usage_24h = state.storage.get_usage_summary(24).ok();
+    let gw_usage_24h = state
+        .storage
+        .get_gateway_usage_counts(24)
+        .unwrap_or_default();
+    let gateways = config
+        .gateways
+        .iter()
+        .map(|(id, g)| {
+            let (requests_24h, errors_24h) = gw_usage_24h.get(id).copied().unwrap_or((0, 0));
+            GatewayGroupStatus {
+                id: id.clone(),
+                kind: g.kind,
+                path: g.effective_path(id),
+                enabled: g.enabled,
+                default: g.default,
+                providers_count: g.providers.len(),
+                combos_count: g.combos.len(),
+                requests_24h,
+                errors_24h,
+            }
+        })
+        .collect();
 
     UiStatus {
         version: health.version,
@@ -488,6 +556,7 @@ pub fn build_status(state: &AppState) -> UiStatus {
             pipelines_count: config.tasks.pipelines.len(),
             enabled_pipelines_count: config.tasks.pipelines.iter().filter(|p| p.enabled).count(),
         },
+        gateways,
     }
 }
 
@@ -614,6 +683,147 @@ async fn llm_provider_discover_handler(
     Json(res).into_response()
 }
 
+fn gateway_llm_or_404<'a>(
+    state: &'a AppState,
+    gw: &str,
+) -> Result<&'a crate::llm::LlmRouter, Response> {
+    state
+        .gateways
+        .llm_for(gw)
+        .map(|arc| arc.as_ref())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Unknown gateway '{}'", gw)).into_response())
+}
+
+async fn gw_health_handler(State(state): State<AppState>, Path(gw): Path<String>) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    Json(llm.health_snapshot()).into_response()
+}
+
+async fn gw_provider_keys_health_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    Json(llm.provider_key_health_snapshot()).into_response()
+}
+
+async fn gw_upstream_quota_reset_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<UpstreamQuotaResetPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm.reset_provider_key_quota(&payload.quota_id, payload.counter) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Upstream key quota not found").into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to reset upstream key quota",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_cooldown_reset_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    payload: Option<Json<CooldownResetPayload>>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    if let Some(Json(p)) = payload {
+        llm.reset_cooldown(p.provider.as_deref(), p.model.as_deref());
+    } else {
+        llm.reset_cooldown(None, None);
+    }
+    if let Some(tasks) = state.gateways.tasks_for(&gw) {
+        tasks.reset_cooldown(None);
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn gw_provider_test_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let res = llm.test_provider(&payload.provider).await;
+    Json(res).into_response()
+}
+
+async fn gw_provider_probe_keys_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Query(payload): Query<ProviderTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm.list_provider_probe_keys(&payload.provider, &state.config.api_key_pools) {
+        Some(keys) => Json(keys).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_provider_test_keys_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderKeyTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm
+        .test_provider_keys(
+            &payload.provider,
+            &state.config.api_key_pools,
+            payload.key_index,
+        )
+        .await
+    {
+        Some(results) => Json(results).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider or key is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_provider_discover_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let res = llm.discover_provider_models(&payload.provider).await;
+    Json(res).into_response()
+}
+
 #[derive(Deserialize)]
 struct SummaryQuery {
     hours: Option<u32>,
@@ -649,7 +859,23 @@ async fn llm_logs_handler(
     }
 }
 
-fn combo_defs(config: &GatewayConfig) -> Vec<ComboDef> {
+fn combo_defs(config: &GatewayConfig, gateway: Option<&str>) -> Vec<ComboDef> {
+    if !config.gateways.is_empty() {
+        return config
+            .gateways
+            .iter()
+            .filter(|(id, _)| gateway.is_none_or(|g| g == id.as_str()))
+            .flat_map(|(_, group)| {
+                group
+                    .combos
+                    .iter()
+                    .map(|c| ComboDef {
+                        id: c.id.clone(),
+                        aliases: c.aliases.clone(),
+                    })
+            })
+            .collect();
+    }
     config
         .llm
         .models
@@ -668,7 +894,13 @@ async fn llm_slo_handler(
         Ok(window) => window,
         Err(e) => return usage_query_error_response(e),
     };
-    let mut combos = combo_defs(&state.config);
+    let gw_filter = q
+        .gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut combos = combo_defs(&state.config, gw_filter.as_deref());
     if let Some(only) = q.combo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         combos.retain(|c| c.id == only);
         if combos.is_empty() {
@@ -682,7 +914,12 @@ async fn llm_slo_handler(
     let storage = state.storage.clone();
     let (window_from, window_to) = (from.clone(), to.clone());
     let loaded = tokio::task::spawn_blocking(move || {
-        let samples = storage.combo_slo_samples(&window_from, &window_to, &models)?;
+        let samples = storage.combo_slo_samples(
+            &window_from,
+            &window_to,
+            &models,
+            gw_filter.as_deref(),
+        )?;
         let thresholds = storage.list_combo_slo_thresholds()?;
         Ok::<_, UsageQueryError>((samples, thresholds))
     })

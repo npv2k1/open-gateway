@@ -265,6 +265,7 @@ impl LlmRouter {
                 None,
                 NewUsageLog {
                     request_id: decision_id,
+                    gateway: self.gateway_id.clone(),
                     virtual_key_id: None,
                     virtual_key_name: None,
                     ingress_format: "auto_routing".into(),

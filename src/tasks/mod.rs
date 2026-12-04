@@ -10,8 +10,9 @@ pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{
-    ApiKeyStrategy, GatewayConfig, LlmConfig, LlmRoutingStrategy, ProviderApiKeyConfig,
-    TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
+    ApiKeyStrategy, GatewayConfig, GatewayGroupConfig, LlmConfig, LlmRoutingStrategy,
+    ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
+    TaskTargetConfig, TaskType,
 };
 use crate::llm::jev::normalize_jev_response;
 use crate::llm::key_balancer::{QuotaKey, ResolvedProviderKey};
@@ -529,8 +530,12 @@ pub(crate) struct TaskExecutionSuccess {
 
 /// Core Unified Task Gateway service
 pub struct TaskGateway {
+    gateway_id: String,
     config: TaskGatewayConfig,
     llm_config: LlmConfig,
+    llm: Option<std::sync::Arc<LlmRouter>>,
+    unit_costs: HashMap<(String, usize), f64>,
+    combo_aliases: HashMap<String, String>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     storage: std::sync::Arc<Storage>,
     metrics: std::sync::Arc<GatewayMetrics>,
@@ -548,6 +553,66 @@ impl TaskGateway {
         storage: std::sync::Arc<Storage>,
         metrics: std::sync::Arc<GatewayMetrics>,
     ) -> Self {
+        Self::new_internal(
+            "tasks".to_string(),
+            config,
+            llm_config,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            api_key_selectors,
+            storage,
+            metrics,
+        )
+    }
+
+    pub fn new_for_gateway(
+        gateway_id: String,
+        group: &GatewayGroupConfig,
+        config: TaskGatewayConfig,
+        llm: std::sync::Arc<LlmRouter>,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: std::sync::Arc<Storage>,
+        metrics: std::sync::Arc<GatewayMetrics>,
+    ) -> Self {
+        let mut unit_costs = HashMap::new();
+        let mut combo_aliases = HashMap::new();
+        for combo in &group.combos {
+            for alias in &combo.aliases {
+                combo_aliases.insert(alias.clone(), combo.id.clone());
+            }
+            for (idx, t) in combo.targets.iter().enumerate() {
+                if let Some(cost) = t.unit_cost {
+                    unit_costs.insert((combo.id.clone(), idx), cost);
+                }
+            }
+        }
+        let llm_config = llm.config().clone();
+        Self::new_internal(
+            gateway_id,
+            config,
+            llm_config,
+            Some(llm),
+            unit_costs,
+            combo_aliases,
+            api_key_selectors,
+            storage,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_internal(
+        gateway_id: String,
+        config: TaskGatewayConfig,
+        llm_config: LlmConfig,
+        llm: Option<std::sync::Arc<LlmRouter>>,
+        unit_costs: HashMap<(String, usize), f64>,
+        combo_aliases: HashMap<String, String>,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: std::sync::Arc<Storage>,
+        metrics: std::sync::Arc<GatewayMetrics>,
+    ) -> Self {
         let mut rr_counters = HashMap::new();
         for p in &config.pipelines {
             rr_counters.insert(p.id.clone(), AtomicUsize::new(0));
@@ -558,8 +623,12 @@ impl TaskGateway {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
+            gateway_id,
             config,
             llm_config,
+            llm,
+            unit_costs,
+            combo_aliases,
             api_key_selectors,
             storage,
             metrics,
@@ -568,6 +637,57 @@ impl TaskGateway {
             standalone_key_rr: RwLock::new(HashMap::new()),
             target_states: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn gateway_id(&self) -> &str {
+        &self.gateway_id
+    }
+
+    pub fn config(&self) -> &TaskGatewayConfig {
+        &self.config
+    }
+
+    pub(crate) fn effective_llm<'a>(&'a self, fallback: &'a LlmRouter) -> &'a LlmRouter {
+        self.llm.as_deref().unwrap_or(fallback)
+    }
+
+    pub(crate) fn find_pipeline(&self, task_id: &str) -> Option<&TaskPipelineConfig> {
+        let canonical = self
+            .combo_aliases
+            .get(task_id)
+            .map(String::as_str)
+            .unwrap_or(task_id);
+        self.config
+            .pipelines
+            .iter()
+            .find(|p| p.enabled && p.id == canonical)
+    }
+
+    pub(crate) fn find_pipeline_for_shorthand(
+        &self,
+        task_type: TaskType,
+        hint: Option<&str>,
+    ) -> Option<&str> {
+        if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical = self.combo_aliases.get(h).map(String::as_str).unwrap_or(h);
+            if let Some(found) = self
+                .config
+                .pipelines
+                .iter()
+                .find(|p| p.enabled && p.id == canonical)
+            {
+                return Some(found.id.as_str());
+            }
+        }
+        self.config
+            .pipelines
+            .iter()
+            .find(|p| p.enabled && p.task_type == task_type)
+            .map(|p| p.id.as_str())
+    }
+
+    pub(crate) fn unit_cost(&self, pipeline_id: &str, target_idx: usize) -> Option<f64> {
+        self.unit_costs.get(&(pipeline_id.to_string(), target_idx)).copied()
     }
 
     pub fn health_snapshot(&self) -> Vec<TaskTargetHealthSnapshot> {
@@ -724,10 +844,12 @@ impl TaskGateway {
         llm: &LlmRouter,
     ) -> anyhow::Result<ResolvedTargetConn> {
         if let Some(ref prov_name) = target.provider {
-            let prov = self
-                .llm_config
+            let active_llm = self.effective_llm(llm);
+            let prov = active_llm
+                .config()
                 .providers
                 .get(prov_name)
+                .or_else(|| self.llm_config.providers.get(prov_name))
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider '{}'", prov_name))?;
             let keys = if !target.api_keys.is_empty() || target.api_key.is_some() || target.api_key_pool.is_some() {
                 self.candidate_keys_for_standalone(
@@ -738,10 +860,10 @@ impl TaskGateway {
                     target.api_key_pool.as_deref(),
                 )
             } else {
-                llm.key_balancer().candidate_keys(
+                active_llm.key_balancer().candidate_keys(
                     prov_name,
                     prov,
-                    llm.api_key_selectors(),
+                    active_llm.api_key_selectors(),
                 )
             };
             let base = target
@@ -897,8 +1019,8 @@ impl TaskGateway {
         input: Value,
         want_raw_binary: bool,
     ) -> Response {
-        let client = match state
-            .llm
+        let client = match self
+            .effective_llm(&state.llm)
             .authenticate(headers, &state.master_access_token)
         {
             Ok(c) => c,
@@ -907,12 +1029,7 @@ impl TaskGateway {
             }
         };
 
-        let Some(pipeline) = self
-            .config
-            .pipelines
-            .iter()
-            .find(|p| p.enabled && p.id == task_id)
-        else {
+        let Some(pipeline) = self.find_pipeline(task_id) else {
             return openai_error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -974,12 +1091,7 @@ impl TaskGateway {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
-        let Some(pipeline) = self
-            .config
-            .pipelines
-            .iter()
-            .find(|p| p.enabled && p.id == task_id)
-        else {
+        let Some(pipeline) = self.find_pipeline(task_id) else {
             return Err((
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -988,11 +1100,26 @@ impl TaskGateway {
         };
 
         if let Some(vk) = client.virtual_key() {
+            if !vk.allowed_gateways.is_empty()
+                && !vk
+                    .allowed_gateways
+                    .iter()
+                    .any(|g| g == "*" || g == &self.gateway_id)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    format!(
+                        "Virtual key '{}' is not permitted to access gateway '{}'",
+                        vk.name, self.gateway_id
+                    ),
+                ));
+            }
             if !vk.allowed_models.is_empty()
                 && !vk
                     .allowed_models
                     .iter()
-                    .any(|m| m == "*" || m == task_id)
+                    .any(|m| m == "*" || m == task_id || m == &pipeline.id)
             {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -1078,12 +1205,10 @@ impl TaskGateway {
                     .await
                 {
                     Ok((status_code, adapter_res)) => {
-                        self.record_target_success(task_id, target_idx, status_code);
+                        self.record_target_success(&pipeline.id, target_idx, status_code);
+                        let active_llm = self.effective_llm(&state.llm);
                         if let Some(ref prov) = target.provider {
-                            state
-                                .llm
-                                .key_balancer()
-                                .record_key_success(prov, key);
+                            active_llm.key_balancer().record_key_success(prov, key);
                         }
 
                         let (prompt_tokens, completion_tokens, total_tokens, audio_seconds) =
@@ -1107,6 +1232,13 @@ impl TaskGateway {
                             );
                         }
 
+                        let cost_usd = compute_task_unit_cost(
+                            pipeline.task_type,
+                            self.unit_cost(&pipeline.id, target_idx),
+                            &input,
+                            &adapter_res,
+                            None,
+                        );
                         self.record_usage(
                             client,
                             &request_id,
@@ -1119,6 +1251,7 @@ impl TaskGateway {
                             prompt_tokens,
                             completion_tokens,
                             total_tokens,
+                            cost_usd,
                             started_at.elapsed().as_secs_f64() * 1000.0,
                             None,
                         );
@@ -1149,8 +1282,9 @@ impl TaskGateway {
                                     key.label,
                                     err_msg
                                 );
+                                let active_llm = self.effective_llm(&state.llm);
                                 if let Some(ref prov) = target.provider {
-                                    state.llm.key_balancer().record_key_failure(
+                                    active_llm.key_balancer().record_key_failure(
                                         prov,
                                         key,
                                         status_opt,
@@ -1187,6 +1321,7 @@ impl TaskGateway {
                                     0,
                                     0,
                                     0,
+                                    0.0,
                                     started_at.elapsed().as_secs_f64() * 1000.0,
                                     Some(last_error.clone()),
                                 );
@@ -1199,7 +1334,7 @@ impl TaskGateway {
 
             if target_had_failure {
                 self.record_target_failure(
-                    task_id,
+                    &pipeline.id,
                     target_idx,
                     Some(last_status.as_u16()),
                     last_error.clone(),
@@ -1220,6 +1355,7 @@ impl TaskGateway {
             0,
             0,
             0,
+            0.0,
             started_at.elapsed().as_secs_f64() * 1000.0,
             Some(last_error.clone()),
         );
@@ -1324,10 +1460,15 @@ impl TaskGateway {
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
+        cost_usd: f64,
         latency_ms: f64,
         error_message: Option<String>,
     ) {
-        let model_label = format!("task:{}", pipeline.id);
+        let model_label = if self.llm.is_some() {
+            pipeline.id.clone()
+        } else {
+            format!("task:{}", pipeline.id)
+        };
         let ingress = format!(
             "task_{}",
             serde_json::to_string(&pipeline.task_type)
@@ -1344,6 +1485,7 @@ impl TaskGateway {
         );
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),
+            gateway: self.gateway_id.clone(),
             virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
             virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
             ingress_format: ingress,
@@ -1357,7 +1499,7 @@ impl TaskGateway {
             prompt_tokens,
             completion_tokens,
             total_tokens,
-            cost_usd: 0.0,
+            cost_usd,
             prompt_cache: None,
             latency_ms,
             ttft_ms: None,
@@ -2364,38 +2506,45 @@ fn truncate_err(s: &str) -> String {
     }
 }
 
-/// Mount unified Task Gateway endpoints + OpenAI-compatible shorthands when `config.tasks.enabled`
+/// Mount unified Task Gateway endpoints + legacy shorthands when `config.gateways` is empty
 pub fn add_task_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
     if !config.tasks.enabled {
         return app;
     }
     let base = config.tasks.base_path();
-    let llm_prefix = config.llm.base_path();
     info!("  Task Gateway endpoints at {}/*", base);
 
-    app.route(&base, get(list_tasks_handler))
+    let mut router = app
+        .route(&base, get(list_tasks_handler))
         .route(&format!("{}/:task_id", base), post(run_task_handler))
         .route(
             &format!("{}/:task_id/stream", base),
             get(realtime::task_stream_handler),
-        )
-        .route(
-            &format!("{}/audio/speech", llm_prefix),
-            post(openai_speech_shorthand),
-        )
-        .route(
-            &format!("{}/audio/transcriptions", llm_prefix),
-            post(openai_transcription_shorthand),
-        )
-        .route(
-            &format!("{}/audio/stream", llm_prefix),
-            get(realtime::audio_stream_shorthand),
-        )
-        .route(
-            &format!("{}/images/generations", llm_prefix),
-            post(openai_images_shorthand),
-        )
-        .route(&format!("{}/rerank", llm_prefix), post(rerank_shorthand))
+        );
+
+    if config.gateways.is_empty() {
+        let llm_prefix = config.llm.base_path();
+        router = router
+            .route(
+                &format!("{}/audio/speech", llm_prefix),
+                post(openai_speech_shorthand),
+            )
+            .route(
+                &format!("{}/audio/transcriptions", llm_prefix),
+                post(openai_transcription_shorthand),
+            )
+            .route(
+                &format!("{}/audio/stream", llm_prefix),
+                get(realtime::audio_stream_shorthand),
+            )
+            .route(
+                &format!("{}/images/generations", llm_prefix),
+                post(openai_images_shorthand),
+            )
+            .route(&format!("{}/rerank", llm_prefix), post(rerank_shorthand));
+    }
+
+    router
 }
 
 /// Whether an incoming path targets the Task Gateway endpoints
@@ -2404,14 +2553,18 @@ pub fn is_task_path(config: &GatewayConfig, path: &str) -> bool {
         return false;
     }
     let base = config.tasks.base_path();
-    let llm_prefix = config.llm.base_path();
-    path == base
-        || path.starts_with(&format!("{}/", base))
-        || path == format!("{}/audio/speech", llm_prefix)
-        || path == format!("{}/audio/transcriptions", llm_prefix)
-        || path == format!("{}/audio/stream", llm_prefix)
-        || path == format!("{}/images/generations", llm_prefix)
-        || path == format!("{}/rerank", llm_prefix)
+    if path == base || path.starts_with(&format!("{}/", base)) {
+        return true;
+    }
+    if config.gateways.is_empty() {
+        let llm_prefix = config.llm.base_path();
+        return path == format!("{}/audio/speech", llm_prefix)
+            || path == format!("{}/audio/transcriptions", llm_prefix)
+            || path == format!("{}/audio/stream", llm_prefix)
+            || path == format!("{}/images/generations", llm_prefix)
+            || path == format!("{}/rerank", llm_prefix);
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -2477,25 +2630,62 @@ async fn run_task_handler(
         .await
 }
 
-pub(crate) fn find_task_id_by_type_or_model<'a>(
-    pipelines: &'a [TaskPipelineConfig],
+pub(crate) fn compute_task_unit_cost(
     task_type: TaskType,
-    hint: Option<&str>,
-) -> Option<&'a str> {
-    if let Some(h) = hint.filter(|s| !s.is_empty()) {
-        if let Some(found) = pipelines.iter().find(|p| p.enabled && p.id == h) {
-            return Some(found.id.as_str());
+    unit_cost: Option<f64>,
+    input: &Value,
+    adapter_res: &AdapterResult,
+    override_audio_secs: Option<f64>,
+) -> f64 {
+    let Some(uc) = unit_cost.filter(|c| *c > 0.0) else {
+        return 0.0;
+    };
+    let units = match task_type {
+        TaskType::AudioToText => {
+            if let Some(secs) = override_audio_secs {
+                secs
+            } else if let AdapterResult::Json(val) = adapter_res {
+                val.get("duration_seconds")
+                    .and_then(Value::as_f64)
+                    .or_else(|| val.get("duration").and_then(Value::as_f64))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
         }
-    }
-    pipelines
-        .iter()
-        .find(|p| p.enabled && p.task_type == task_type)
-        .map(|p| p.id.as_str())
+        TaskType::TextToAudio => input
+            .get("text")
+            .or_else(|| input.get("input"))
+            .and_then(Value::as_str)
+            .map(|s| s.chars().count() as f64)
+            .unwrap_or(0.0),
+        TaskType::TextToImage => {
+            if let AdapterResult::Json(val) = adapter_res {
+                val.get("data")
+                    .or_else(|| val.get("images"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.len() as f64)
+                    .unwrap_or_else(|| input.get("n").and_then(Value::as_u64).unwrap_or(1) as f64)
+            } else {
+                input.get("n").and_then(Value::as_u64).unwrap_or(1) as f64
+            }
+        }
+        TaskType::Rerank => input
+            .get("documents")
+            .and_then(Value::as_array)
+            .map(|arr| arr.len() as f64)
+            .unwrap_or(1.0),
+        TaskType::Embedding | TaskType::JevDecision | TaskType::ImageToText | TaskType::Custom => {
+            1.0
+        }
+    };
+    units.max(0.0) * uc
 }
 
-async fn openai_speech_shorthand(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+pub(crate) async fn execute_speech_shorthand_with(
+    tasks: &TaskGateway,
+    state: &AppState,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = match serde_json::from_slice(&body) {
@@ -2509,9 +2699,9 @@ async fn openai_speech_shorthand(
         }
     };
     let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) =
-        find_task_id_by_type_or_model(&state.config.tasks.pipelines, TaskType::TextToAudio, model_hint)
-            .map(str::to_string)
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::TextToAudio, model_hint)
+        .map(str::to_string)
     else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
@@ -2531,15 +2721,23 @@ async fn openai_speech_shorthand(
             canonical["format"] = rf;
         }
     }
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, canonical, true)
+    tasks
+        .execute_task(&task_id, headers, state, canonical, true)
         .await
 }
 
-async fn openai_transcription_shorthand(
+async fn openai_speech_shorthand(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    execute_speech_shorthand_with(&state.tasks, &state, &headers, body).await
+}
+
+pub(crate) async fn execute_transcription_shorthand_with(
+    tasks: &TaskGateway,
+    state: &AppState,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let ct = headers
@@ -2594,12 +2792,10 @@ async fn openai_transcription_shorthand(
     };
 
     let model_hint = canonical.get("model").and_then(Value::as_str);
-    let Some(task_id) = find_task_id_by_type_or_model(
-        &state.config.tasks.pipelines,
-        TaskType::AudioToText,
-        model_hint,
-    )
-    .map(str::to_string) else {
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::AudioToText, model_hint)
+        .map(str::to_string)
+    else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -2607,9 +2803,48 @@ async fn openai_transcription_shorthand(
         );
     };
 
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, canonical, false)
+    tasks
+        .execute_task(&task_id, headers, state, canonical, false)
+        .await
+}
+
+async fn openai_transcription_shorthand(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    execute_transcription_shorthand_with(&state.tasks, &state, &headers, body).await
+}
+
+pub(crate) async fn execute_images_shorthand_with(
+    tasks: &TaskGateway,
+    state: &AppState,
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON: {}", e),
+            );
+        }
+    };
+    let model_hint = parsed.get("model").and_then(Value::as_str);
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::TextToImage, model_hint)
+        .map(str::to_string)
+    else {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "No enabled text_to_image task pipeline configured",
+        );
+    };
+    tasks
+        .execute_task(&task_id, headers, state, parsed, false)
         .await
 }
 
@@ -2618,38 +2853,13 @@ async fn openai_images_shorthand(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("Invalid JSON: {}", e),
-            );
-        }
-    };
-    let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) = find_task_id_by_type_or_model(
-        &state.config.tasks.pipelines,
-        TaskType::TextToImage,
-        model_hint,
-    )
-    .map(str::to_string) else {
-        return openai_error_response(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "No enabled text_to_image task pipeline configured",
-        );
-    };
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, parsed, false)
-        .await
+    execute_images_shorthand_with(&state.tasks, &state, &headers, body).await
 }
 
-async fn rerank_shorthand(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+pub(crate) async fn execute_rerank_shorthand_with(
+    tasks: &TaskGateway,
+    state: &AppState,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = match serde_json::from_slice(&body) {
@@ -2663,9 +2873,9 @@ async fn rerank_shorthand(
         }
     };
     let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) =
-        find_task_id_by_type_or_model(&state.config.tasks.pipelines, TaskType::Rerank, model_hint)
-            .map(str::to_string)
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::Rerank, model_hint)
+        .map(str::to_string)
     else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
@@ -2673,8 +2883,15 @@ async fn rerank_shorthand(
             "No enabled rerank task pipeline configured",
         );
     };
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, parsed, false)
+    tasks
+        .execute_task(&task_id, headers, state, parsed, false)
         .await
+}
+
+async fn rerank_shorthand(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    execute_rerank_shorthand_with(&state.tasks, &state, &headers, body).await
 }

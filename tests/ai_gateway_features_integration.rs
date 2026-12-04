@@ -63,6 +63,12 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         vec![],
@@ -82,6 +88,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         llm,
         mcp,
         tasks,
+        gateways,
         live: None,
     };
 
@@ -1247,6 +1254,12 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         vec![],
@@ -1266,6 +1279,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         llm,
         mcp,
         tasks,
+        gateways,
         live: None,
     };
 
@@ -1388,6 +1402,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "memory".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1656,6 +1671,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "acct-1".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1668,6 +1684,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "acct-2".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,

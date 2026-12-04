@@ -93,6 +93,12 @@ async fn build_app() -> (Router, Arc<Storage>) {
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let metrics = Arc::new(GatewayMetrics::new());
     let llm = Arc::new(LlmRouter::new(cfg.llm.clone(), HashMap::new(), storage.clone(), metrics.clone()));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let state = AppState {
         proxy: Arc::new(ProxyService::new(
             ProxyService::routes_from_config(&[], &HashMap::new()),
@@ -109,6 +115,7 @@ async fn build_app() -> (Router, Arc<Storage>) {
         llm,
         mcp: Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new())),
         tasks: Arc::new(TaskGateway::new(cfg.tasks.clone(), cfg.llm.clone(), HashMap::new(), storage.clone(), metrics)),
+        gateways,
         live: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)

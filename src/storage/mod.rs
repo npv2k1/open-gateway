@@ -34,6 +34,8 @@ pub struct VirtualKeyRecord {
     pub name: String,
     pub key_prefix: String,
     pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_gateways: Vec<String>,
     pub max_budget_usd: Option<f64>,
     pub spend_usd: f64,
     pub rpm_limit: Option<u32>,
@@ -59,6 +61,8 @@ pub struct CreateVirtualKeyRequest {
     #[serde(default)]
     pub allowed_models: Vec<String>,
     #[serde(default)]
+    pub allowed_gateways: Vec<String>,
+    #[serde(default)]
     pub max_budget_usd: Option<f64>,
     #[serde(default)]
     pub rpm_limit: Option<u32>,
@@ -79,6 +83,8 @@ pub struct UpdateVirtualKeyRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_gateways: Option<Vec<String>>,
     #[serde(default)]
     pub max_budget_usd: Option<Option<f64>>,
     #[serde(default)]
@@ -114,6 +120,7 @@ pub struct NewProviderAttempt {
 #[derive(Debug, Clone)]
 pub struct NewUsageLog {
     pub request_id: String,
+    pub gateway: String,
     pub virtual_key_id: Option<String>,
     pub virtual_key_name: Option<String>,
     pub ingress_format: String,
@@ -139,6 +146,7 @@ pub struct NewUsageLog {
 pub struct UsageLogRow {
     pub id: i64,
     pub request_id: String,
+    pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
     pub virtual_key_name: Option<String>,
@@ -167,6 +175,7 @@ pub struct UsageLogRow {
 pub struct UsageLogFilter {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    pub gateway: Option<String>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub virtual_key_id: Option<String>,
@@ -421,6 +430,7 @@ pub struct UpstreamKeyUsageRow {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageTimeSeriesFilter {
     pub hours: Option<u32>,
+    pub gateway: Option<String>,
     pub account_id: Option<String>,
     pub provider: Option<String>,
     pub key_label: Option<String>,
@@ -508,6 +518,7 @@ impl Storage {
                 key_prefix TEXT NOT NULL,
                 key_hash TEXT NOT NULL UNIQUE,
                 allowed_models TEXT NOT NULL DEFAULT '[]',
+                allowed_gateways TEXT NOT NULL DEFAULT '[]',
                 max_budget_usd REAL,
                 spend_usd REAL NOT NULL DEFAULT 0.0,
                 rpm_limit INTEGER,
@@ -530,6 +541,7 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS llm_usage_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 request_id TEXT NOT NULL,
+                gateway TEXT NOT NULL DEFAULT '',
                 timestamp TEXT NOT NULL,
                 virtual_key_id TEXT,
                 virtual_key_name TEXT,
@@ -593,6 +605,8 @@ impl Storage {
         let migration =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         for (table, column, col_type) in [
+            ("virtual_keys", "allowed_gateways", "TEXT NOT NULL DEFAULT '[]'"),
+            ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
             ("llm_provider_attempts", "key_label", "TEXT"),
@@ -614,6 +628,8 @@ impl Storage {
 
         conn.execute_batch(
             "
+            CREATE INDEX IF NOT EXISTS idx_llm_logs_gateway
+                ON llm_usage_logs(gateway);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_upstream_key
                 ON llm_usage_logs(resolved_provider, upstream_key_label);
             CREATE INDEX IF NOT EXISTS idx_llm_attempts_ts
@@ -665,8 +681,10 @@ impl Storage {
 
     fn row_to_virtual_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualKeyRecord> {
         let allowed_raw: String = row.get(3)?;
+        let allowed_gw_raw: String = row.get(13)?;
         let metadata_raw: String = row.get(10)?;
         let allowed_models: Vec<String> = serde_json::from_str(&allowed_raw).unwrap_or_default();
+        let allowed_gateways: Vec<String> = serde_json::from_str(&allowed_gw_raw).unwrap_or_default();
         let metadata: serde_json::Value =
             serde_json::from_str(&metadata_raw).unwrap_or_else(|_| serde_json::json!({}));
 
@@ -675,6 +693,7 @@ impl Storage {
             name: row.get(1)?,
             key_prefix: row.get(2)?,
             allowed_models,
+            allowed_gateways,
             max_budget_usd: row.get(4)?,
             spend_usd: row.get(5)?,
             rpm_limit: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
@@ -701,6 +720,7 @@ impl Storage {
         let (raw_key, key_prefix) = Self::generate_raw_key();
         let key_hash = Self::hash_virtual_key(&raw_key);
         let allowed_models_json = serde_json::to_string(&req.allowed_models)?;
+        let allowed_gateways_json = serde_json::to_string(&req.allowed_gateways)?;
         let metadata_val = req.metadata.unwrap_or_else(|| serde_json::json!({}));
         let metadata_json = serde_json::to_string(&metadata_val)?;
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -712,16 +732,17 @@ impl Storage {
 
         conn.execute(
             "INSERT INTO virtual_keys (
-                id, name, key_prefix, key_hash, allowed_models,
+                id, name, key_prefix, key_hash, allowed_models, allowed_gateways,
                 max_budget_usd, spend_usd, rpm_limit, tpm_limit,
                 enabled, expires_at, metadata, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0.0, ?7, ?8, ?9, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0.0, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 name,
                 key_prefix,
                 key_hash,
                 allowed_models_json,
+                allowed_gateways_json,
                 req.max_budget_usd,
                 req.rpm_limit.map(|v| v as i64),
                 req.tpm_limit.map(|v| v as i64),
@@ -737,6 +758,7 @@ impl Storage {
             name,
             key_prefix,
             allowed_models: req.allowed_models,
+            allowed_gateways: req.allowed_gateways,
             max_budget_usd: req.max_budget_usd,
             spend_usd: 0.0,
             rpm_limit: req.rpm_limit,
@@ -760,7 +782,8 @@ impl Storage {
 
         let mut stmt = conn.prepare(
             "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
-                    rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at
+                    rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
+                    allowed_gateways
              FROM virtual_keys
              ORDER BY created_at DESC",
         )?;
@@ -784,7 +807,8 @@ impl Storage {
         let record = conn
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
-                        rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at
+                        rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
+                        allowed_gateways
                  FROM virtual_keys
                  WHERE key_hash = ?1",
                 params![hash],
@@ -804,7 +828,8 @@ impl Storage {
         let record = conn
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
-                        rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at
+                        rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
+                        allowed_gateways
                  FROM virtual_keys
                  WHERE id = ?1",
                 params![id],
@@ -831,6 +856,7 @@ impl Storage {
             .filter(|n| !n.is_empty())
             .unwrap_or(existing.name);
         let allowed_models = req.allowed_models.unwrap_or(existing.allowed_models);
+        let allowed_gateways = req.allowed_gateways.unwrap_or(existing.allowed_gateways);
         let max_budget_usd = req.max_budget_usd.unwrap_or(existing.max_budget_usd);
         let rpm_limit = req.rpm_limit.unwrap_or(existing.rpm_limit);
         let tpm_limit = req.tpm_limit.unwrap_or(existing.tpm_limit);
@@ -845,13 +871,14 @@ impl Storage {
 
         conn.execute(
             "UPDATE virtual_keys
-             SET name = ?1, allowed_models = ?2, max_budget_usd = ?3,
-                 rpm_limit = ?4, tpm_limit = ?5, enabled = ?6,
-                 expires_at = ?7, metadata = ?8
-             WHERE id = ?9",
+             SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, max_budget_usd = ?4,
+                 rpm_limit = ?5, tpm_limit = ?6, enabled = ?7,
+                 expires_at = ?8, metadata = ?9
+             WHERE id = ?10",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,
+                serde_json::to_string(&allowed_gateways)?,
                 max_budget_usd,
                 rpm_limit.map(|v| v as i64),
                 tpm_limit.map(|v| v as i64),
@@ -1012,14 +1039,15 @@ impl Storage {
 
         conn.execute(
             "INSERT INTO llm_usage_logs (
-                request_id, timestamp, virtual_key_id, virtual_key_name,
+                request_id, gateway, timestamp, virtual_key_id, virtual_key_name,
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
                 cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 entry.request_id,
+                entry.gateway,
                 timestamp,
                 entry.virtual_key_id,
                 entry.virtual_key_name,
@@ -1051,6 +1079,11 @@ impl Storage {
     ) -> Result<(String, Vec<rusqlite::types::Value>), UsageQueryError> {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(gw) = filter.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            values.push(rusqlite::types::Value::Text(gw.to_string()));
+            clauses.push(format!("gateway = ?{}", values.len()));
+        }
 
         if let Some(model) = filter.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             values.push(rusqlite::types::Value::Text(model.to_string()));
@@ -1177,7 +1210,7 @@ impl Storage {
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
-                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1231,7 +1264,7 @@ impl Storage {
                     fallback_count, stream, status_code,
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
-                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label
+                    {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1249,6 +1282,7 @@ impl Storage {
         Ok(UsageLogRow {
             id: row.get(0)?,
             request_id: row.get(1)?,
+            gateway: row.get(23)?,
             timestamp: row.get(2)?,
             virtual_key_id: row.get(3)?,
             virtual_key_name: row.get(4)?,
@@ -1551,6 +1585,7 @@ impl Storage {
         let key_filter = filter.key_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let provider_filter = filter.provider.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let account_filter = filter.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let gateway_filter = filter.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(klabel) = key_filter {
             let mut map: BTreeMap<String, TimeSeriesBucket> = BTreeMap::new();
@@ -1567,6 +1602,10 @@ impl Storage {
             if let Some(prov) = provider_filter {
                 att_vals.push(rusqlite::types::Value::Text(prov.to_string()));
                 att_clauses.push(format!("a.provider = ?{}", att_vals.len()));
+            }
+            if let Some(gw) = gateway_filter {
+                att_vals.push(rusqlite::types::Value::Text(gw.to_string()));
+                att_clauses.push(format!("l.gateway = ?{}", att_vals.len()));
             }
             let att_sql = format!(
                 "SELECT
@@ -1616,6 +1655,10 @@ impl Storage {
             if let Some(prov) = provider_filter {
                 log_vals.push(rusqlite::types::Value::Text(prov.to_string()));
                 log_clauses.push(format!("resolved_provider = ?{}", log_vals.len()));
+            }
+            if let Some(gw) = gateway_filter {
+                log_vals.push(rusqlite::types::Value::Text(gw.to_string()));
+                log_clauses.push(format!("gateway = ?{}", log_vals.len()));
             }
             let log_sql = format!(
                 "SELECT
@@ -1692,6 +1735,10 @@ impl Storage {
             vals.push(rusqlite::types::Value::Text(prov.to_string()));
             clauses.push(format!("resolved_provider = ?{}", vals.len()));
         }
+        if let Some(gw) = gateway_filter {
+            vals.push(rusqlite::types::Value::Text(gw.to_string()));
+            clauses.push(format!("gateway = ?{}", vals.len()));
+        }
 
         let sql = format!(
             "SELECT
@@ -1729,6 +1776,40 @@ impl Storage {
             window_hours,
             buckets,
         })
+    }
+
+    /// Per-gateway `(requests, errors)` in the last `hours` hours.
+    pub fn get_gateway_usage_counts(
+        &self,
+        hours: u32,
+    ) -> anyhow::Result<std::collections::HashMap<String, (u64, u64)>> {
+        let window_hours = hours.clamp(1, 24 * 90);
+        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+        let mut stmt = conn.prepare(
+            "SELECT gateway,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0)
+             FROM llm_usage_logs
+             WHERE timestamp >= ?1 AND gateway != ''
+             GROUP BY gateway",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (gw, reqs, errs) = row?;
+            out.insert(gw, (reqs, errs));
+        }
+        Ok(out)
     }
 
     /// Aggregate usage summary over the last `hours` hours
@@ -2094,6 +2175,7 @@ mod tests {
             .create_virtual_key(CreateVirtualKeyRequest {
                 name: "dev-team".to_string(),
                 allowed_models: vec!["smart-coding".to_string()],
+                allowed_gateways: vec!["llm".to_string()],
                 max_budget_usd: Some(10.0),
                 rpm_limit: Some(60),
                 tpm_limit: Some(100_000),
@@ -2136,6 +2218,7 @@ mod tests {
                 UpdateVirtualKeyRequest {
                     name: Some("prod-team".to_string()),
                     allowed_models: None,
+                    allowed_gateways: None,
                     max_budget_usd: Some(Some(25.0)),
                     rpm_limit: None,
                     tpm_limit: None,
@@ -2167,6 +2250,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "req-1".to_string(),
+                gateway: "llm".to_string(),
                 virtual_key_id: Some("vk-1".to_string()),
                 virtual_key_name: Some("team-a".to_string()),
                 ingress_format: "openai".to_string(),
@@ -2191,6 +2275,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "req-2".to_string(),
+                gateway: "llm".to_string(),
                 virtual_key_id: None,
                 virtual_key_name: None,
                 ingress_format: "anthropic".to_string(),
@@ -2446,6 +2531,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "r1".into(),
+                gateway: "llm".into(),
                 virtual_key_id: Some("vk-1".into()),
                 virtual_key_name: Some("acct-1".into()),
                 ingress_format: "openai".into(),
@@ -2483,6 +2569,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "r2".into(),
+                gateway: "llm".into(),
                 virtual_key_id: Some("vk-1".into()),
                 virtual_key_name: Some("acct-1".into()),
                 ingress_format: "openai".into(),
@@ -2520,6 +2607,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "r3".into(),
+                gateway: "embedding".into(),
                 virtual_key_id: Some("vk-2".into()),
                 virtual_key_name: Some("memory".into()),
                 ingress_format: "openai_embeddings".into(),
@@ -2545,6 +2633,7 @@ mod tests {
         storage
             .insert_usage_log(&NewUsageLog {
                 request_id: "r4".into(),
+                gateway: "llm".into(),
                 virtual_key_id: None,
                 virtual_key_name: None,
                 ingress_format: "openai".into(),

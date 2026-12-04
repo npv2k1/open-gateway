@@ -1,9 +1,10 @@
 //! Gateway Group schema types (`[gateways.<id>]`)
 
 use super::{
-    default_enabled, default_priority, default_weight, ApiKeyStrategy, AutoRoutingRule,
+    default_enabled, default_priority, default_weight, ApiKeyStrategy, AutoRoutingRule, LlmConfig,
     LlmModelConfig, LlmModelTarget, LlmProviderConfig, LlmRoutingStrategy, ProviderApiKeyConfig,
-    ProviderFormat, TaskAdapter, TaskOutputMode, UpstreamKeyLimits,
+    ProviderFormat, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
+    TaskTargetConfig, TaskType, UpstreamKeyLimits,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -544,6 +545,124 @@ impl GatewayGroupConfig {
             self.kind.default_ingress()
         } else {
             self.ingress.clone()
+        }
+    }
+}
+
+impl GatewayKind {
+    pub fn to_task_type(self) -> TaskType {
+        match self {
+            Self::Tts => TaskType::TextToAudio,
+            Self::Stt => TaskType::AudioToText,
+            Self::Image => TaskType::TextToImage,
+            Self::Embedding => TaskType::Embedding,
+            Self::Rerank => TaskType::Rerank,
+            Self::Decision => TaskType::JevDecision,
+            Self::Llm => TaskType::Custom,
+        }
+    }
+}
+
+impl GatewayComboConfig {
+    pub fn to_task_pipeline(
+        &self,
+        kind: GatewayKind,
+        providers: &IndexMap<String, GatewayProviderConfig>,
+    ) -> TaskPipelineConfig {
+        let targets = self
+            .targets
+            .iter()
+            .map(|t| {
+                let prov_fmt = providers
+                    .get(&t.provider)
+                    .map(|p| p.format)
+                    .unwrap_or(GatewayProviderFormat::Openai);
+                TaskTargetConfig {
+                    provider: Some(t.provider.clone()),
+                    url: None,
+                    api_key: None,
+                    api_keys: Vec::new(),
+                    key_strategy: ApiKeyStrategy::default(),
+                    api_key_pool: None,
+                    auth_header: providers.get(&t.provider).and_then(|p| p.auth_header.clone()),
+                    auth_prefix: providers.get(&t.provider).and_then(|p| p.auth_prefix.clone()),
+                    adapter: t.adapter.unwrap_or_else(|| prov_fmt.to_task_adapter(kind)),
+                    model: t.model.clone(),
+                    priority: t.priority,
+                    weight: t.weight,
+                    method: t.method.clone(),
+                    endpoint_path: t.endpoint_path.clone(),
+                    headers: t.headers.clone(),
+                    static_params: t.static_params.clone(),
+                    param_value_map: t.param_value_map.clone(),
+                    request_template: t.request_template.clone(),
+                    response_map: t.response_map.clone(),
+                    output_mode: t.output_mode,
+                    timeout_seconds: t.timeout_seconds,
+                    enabled: t.enabled,
+                }
+            })
+            .collect();
+        TaskPipelineConfig {
+            id: self.id.clone(),
+            task_type: kind.to_task_type(),
+            description: self.description.clone(),
+            strategy: self.strategy,
+            input_schema: None,
+            output_schema: None,
+            targets,
+            cooldown_seconds: self.cooldown_seconds,
+            max_retries: self.max_retries,
+            enabled: self.enabled,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Build a group-scoped `LlmConfig` inheriting global defaults/pricing/db settings.
+    pub fn from_gateway_group(id: &str, group: &GatewayGroupConfig, global: &LlmConfig) -> Self {
+        let providers = group
+            .providers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_llm_provider()))
+            .collect();
+        let models = group.combos.iter().map(GatewayComboConfig::to_llm_model).collect();
+        Self {
+            enabled: group.enabled,
+            path_prefix: group.effective_path(id),
+            db_path: global.db_path.clone(),
+            default_timeout_seconds: global.default_timeout_seconds,
+            default_cooldown_seconds: global.default_cooldown_seconds,
+            default_max_retries: global.default_max_retries,
+            default_vision_fallback_model: global.default_vision_fallback_model.clone(),
+            default_audio_fallback_model: global.default_audio_fallback_model.clone(),
+            providers,
+            prompt_cache_pricing: global.prompt_cache_pricing.clone(),
+            auto_routing: None,
+            models,
+        }
+    }
+}
+
+impl TaskGatewayConfig {
+    /// Build a group-scoped `TaskGatewayConfig` inheriting global defaults.
+    pub fn from_gateway_group(
+        id: &str,
+        group: &GatewayGroupConfig,
+        global: &TaskGatewayConfig,
+    ) -> Self {
+        let pipelines = group
+            .combos
+            .iter()
+            .map(|c| c.to_task_pipeline(group.kind, &group.providers))
+            .collect();
+        Self {
+            enabled: group.enabled,
+            path_prefix: group.effective_path(id),
+            default_timeout_seconds: global.default_timeout_seconds,
+            default_cooldown_seconds: global.default_cooldown_seconds,
+            default_max_retries: global.default_max_retries,
+            pipelines,
         }
     }
 }

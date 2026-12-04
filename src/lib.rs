@@ -12,6 +12,7 @@
 pub mod api_key;
 pub mod cli;
 pub mod config;
+pub mod gateways;
 pub mod handlers;
 pub mod health;
 pub mod llm;
@@ -47,6 +48,7 @@ pub struct AppState {
     pub llm: Arc<llm::LlmRouter>,
     pub mcp: Arc<mcp::McpGateway>,
     pub tasks: Arc<tasks::TaskGateway>,
+    pub gateways: Arc<gateways::GatewayRegistry>,
     pub live: Option<Arc<server::LiveGateway>>,
 }
 

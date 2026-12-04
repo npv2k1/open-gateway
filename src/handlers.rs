@@ -311,6 +311,7 @@ pub async fn master_access_token_guard(
         || (req.method() == axum::http::Method::GET
             && crate::ui::is_ui_asset(&state.config, path))
         || crate::llm::is_llm_path(&state.config, path)
+        || crate::gateways::is_gateway_path(&state.config, path)
         || crate::mcp::is_mcp_path(&state.config, path)
         || crate::tasks::is_task_path(&state.config, path)
     {

@@ -166,6 +166,7 @@ impl UpstreamQuotaCharge {
 /// Core LLM Router service
 #[derive(Clone)]
 pub struct LlmRouter {
+    gateway_id: String,
     shop: Option<shop::Shop>,
     config: LlmConfig,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
@@ -186,6 +187,23 @@ impl LlmRouter {
         storage: Arc<Storage>,
         metrics: Arc<GatewayMetrics>,
     ) -> Self {
+        Self::new_for_gateway(
+            "llm".to_string(),
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+        )
+    }
+
+    /// Construct an LLM router scoped to a specific Gateway Group ID
+    pub fn new_for_gateway(
+        gateway_id: String,
+        config: LlmConfig,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Self {
         let key_balancer = Arc::new(ProviderKeyBalancer::new(&config));
         let selector = Arc::new(LlmSelector::new(config.clone()));
         let client = reqwest::Client::builder()
@@ -198,6 +216,7 @@ impl LlmRouter {
             .build()
             .ok();
         Self {
+            gateway_id,
             shop: shop::Shop::configured(storage.clone()),
             config,
             api_key_selectors,
@@ -209,6 +228,10 @@ impl LlmRouter {
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn gateway_id(&self) -> &str {
+        &self.gateway_id
     }
 
     pub fn selector(&self) -> &Arc<LlmSelector> {
@@ -627,6 +650,30 @@ impl LlmRouter {
         Ok(())
     }
 
+    pub fn check_gateway_acl(
+        &self,
+        client: &AuthenticatedClient,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        if let Some(vk) = client.virtual_key() {
+            if !vk.allowed_gateways.is_empty()
+                && !vk
+                    .allowed_gateways
+                    .iter()
+                    .any(|g| g == "*" || g == &self.gateway_id)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    format!(
+                        "Virtual key '{}' is not permitted to access gateway '{}'",
+                        vk.name, self.gateway_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Execute chat completion / messages request with fallback across tiers and modality bridging
     pub async fn execute_chat(
         &self,
@@ -641,6 +688,9 @@ impl LlmRouter {
                 return format_error_response(ingress, status, err_type, &msg);
             }
         };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            return format_error_response(ingress, status, err_type, &msg);
+        }
         self.execute_chat_inner(ingress, client, req_body, true, None).await
     }
 
@@ -1142,6 +1192,7 @@ impl LlmRouter {
                             shop_hold.take(),
                             StreamLogContext {
                                 request_id: request_id.clone(),
+                                gateway: self.gateway_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                                 ingress_format: ingress,
@@ -1237,6 +1288,7 @@ impl LlmRouter {
                         reservation,
                         NewUsageLog {
                             request_id: request_id.clone(),
+                            gateway: self.gateway_id.clone(),
                             virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                             virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                             ingress_format: ingress.as_str().to_string(),
@@ -1318,6 +1370,7 @@ impl LlmRouter {
                     reservation,
                     NewUsageLog {
                         request_id: request_id.clone(),
+                        gateway: self.gateway_id.clone(),
                         virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                         virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                         ingress_format: ingress.as_str().to_string(),
@@ -1362,6 +1415,7 @@ impl LlmRouter {
             None,
             NewUsageLog {
                 request_id: request_id.clone(),
+                gateway: self.gateway_id.clone(),
                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                 ingress_format: ingress.as_str().to_string(),
@@ -1410,6 +1464,9 @@ impl LlmRouter {
                 return openai_error_response(status, err_type, &msg);
             }
         };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            return openai_error_response(status, err_type, &msg);
+        }
 
         let requested_model = req_body
             .get("model")
@@ -1638,6 +1695,7 @@ impl LlmRouter {
                             None,
                             NewUsageLog {
                                 request_id: request_id.clone(),
+                                gateway: self.gateway_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                                 ingress_format: "openai_embeddings".to_string(),
@@ -1696,6 +1754,7 @@ impl LlmRouter {
                             None,
                             NewUsageLog {
                                 request_id: request_id.clone(),
+                                gateway: self.gateway_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                                 ingress_format: "openai_embeddings".to_string(),
@@ -1765,6 +1824,7 @@ impl LlmRouter {
             None,
             NewUsageLog {
                 request_id: request_id.clone(),
+                gateway: self.gateway_id.clone(),
                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                 ingress_format: "openai_embeddings".to_string(),
@@ -1810,6 +1870,9 @@ impl LlmRouter {
                 return openai_error_response(status, err_type, &msg);
             }
         };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            return openai_error_response(status, err_type, &msg);
+        }
 
         if let Err(e) = validate_jev_request(&req_body) {
             return openai_error_response(
@@ -2014,6 +2077,7 @@ impl LlmRouter {
                             None,
                             NewUsageLog {
                                 request_id: request_id.clone(),
+                                gateway: self.gateway_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                                 ingress_format: "jev_systemone".to_string(),
@@ -2113,6 +2177,9 @@ impl LlmRouter {
                 return openai_error_response(status, err_type, &msg);
             }
         };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            return openai_error_response(status, err_type, &msg);
+        }
 
         let mut data: Vec<Value> = Vec::new();
         for m in self.config.models.iter().filter(|m| m.enabled) {
@@ -2534,7 +2601,7 @@ pub fn is_llm_path(config: &GatewayConfig, path: &str) -> bool {
             })
 }
 
-fn gemini_model_and_action(segment: &str) -> Option<(&str, bool)> {
+pub(crate) fn gemini_model_and_action(segment: &str) -> Option<(&str, bool)> {
     let (model, action) = segment.rsplit_once(':')?;
     if model.is_empty() {
         return None;
@@ -2546,13 +2613,14 @@ fn gemini_model_and_action(segment: &str) -> Option<(&str, bool)> {
     }
 }
 
-async fn gemini_handler(
-    State(state): State<AppState>,
-    Path(model_action): Path<String>,
+pub(crate) async fn handle_gemini_with(
+    llm: &LlmRouter,
+    state: &AppState,
+    model_action: &str,
     request: Request,
 ) -> Response {
-    let Some((model, stream)) = gemini_model_and_action(&model_action) else {
-        return crate::handlers::proxy_handler(State(state), request)
+    let Some((model, stream)) = gemini_model_and_action(model_action) else {
+        return crate::handlers::proxy_handler(State(state.clone()), request)
             .await
             .into_response();
     };
@@ -2562,7 +2630,7 @@ async fn gemini_handler(
 
     let ingress = IngressFormat::Gemini;
     let mut headers = request.headers().clone();
-    let body = match axum::body::Bytes::from_request(request, &state).await {
+    let body = match axum::body::Bytes::from_request(request, state).await {
         Ok(body) => body,
         Err(error) => {
             return format_error_response(
@@ -2585,15 +2653,21 @@ async fn gemini_handler(
         }
     };
     apply_gemini_client_key(&mut headers);
-    state
-        .llm
-        .execute_chat(
-            ingress,
-            &headers,
-            &state.master_access_token,
-            json!({"model": model, "stream": stream, "native_payload": payload}),
-        )
-        .await
+    llm.execute_chat(
+        ingress,
+        &headers,
+        &state.master_access_token,
+        json!({"model": model, "stream": stream, "native_payload": payload}),
+    )
+    .await
+}
+
+async fn gemini_handler(
+    State(state): State<AppState>,
+    Path(model_action): Path<String>,
+    request: Request,
+) -> Response {
+    handle_gemini_with(&state.llm, &state, &model_action, request).await
 }
 
 fn apply_gemini_client_key(headers: &mut HeaderMap) {
@@ -2604,8 +2678,9 @@ fn apply_gemini_client_key(headers: &mut HeaderMap) {
     }
 }
 
-async fn gemini_decisions_handler(
-    State(state): State<AppState>,
+pub(crate) async fn handle_decisions_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
     mut headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2625,26 +2700,41 @@ async fn gemini_decisions_handler(
 
     apply_gemini_client_key(&mut headers);
     let model = payload.get("model").and_then(Value::as_str);
-    state.llm.execute_chat(
-        ingress, &headers, &state.master_access_token,
+    llm.execute_chat(
+        ingress, &headers, master,
         json!({"model": model, "native_payload": payload}),
     ).await
 }
 
-async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let (Some(shop),Some(raw)) = (&state.llm.shop,shop::token(&headers)) {
+async fn gemini_decisions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    handle_decisions_with(&state.llm, &state.master_access_token, headers, body).await
+}
+
+pub(crate) async fn handle_models_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
+    headers: HeaderMap,
+) -> Response {
+    if let (Some(shop), Some(raw)) = (&llm.shop, shop::token(&headers)) {
         return match shop.models(raw).await {
-            Ok(ids) => Json(json!({"object":"list","data":ids.iter().filter(|id|state.llm.selector.resolve_targets(id).is_ok()).map(|id|json!({"object":"model","id":id,"owned_by":"ai-shop"})).collect::<Vec<_>>() })).into_response(),
+            Ok(ids) => Json(json!({"object":"list","data":ids.iter().filter(|id|llm.selector.resolve_targets(id).is_ok()).map(|id|json!({"object":"model","id":id,"owned_by":"ai-shop"})).collect::<Vec<_>>() })).into_response(),
             Err(response) => response,
         };
     }
-    state
-        .llm
-        .list_models_response(&headers, &state.master_access_token)
+    llm.list_models_response(&headers, master)
 }
 
-async fn chat_completions_handler(
-    State(state): State<AppState>,
+async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    handle_models_with(&state.llm, &state.master_access_token, headers).await
+}
+
+pub(crate) async fn handle_chat_completions_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2658,10 +2748,10 @@ async fn chat_completions_handler(
             );
         }
     };
-    if let (Some(shop),Some(raw)) = (&state.llm.shop,shop::token(&headers)) {
+    if let (Some(shop), Some(raw)) = (&llm.shop, shop::token(&headers)) {
         if let Some(model) = parsed.get("model").and_then(Value::as_str) {
-            if state.llm.config.auto_routing.is_some()
-                && state.llm.selector.is_virtual_model(model, "auto")
+            if llm.config.auto_routing.is_some()
+                && llm.selector.is_virtual_model(model, "auto")
             {
                 return openai_error_response(
                     StatusCode::FORBIDDEN, "permission_error",
@@ -2671,27 +2761,34 @@ async fn chat_completions_handler(
         }
         let id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let mut request = parsed;
-        let hold = match shop.reserve(raw,&id,&mut request).await {
+        let hold = match shop.reserve(raw, &id, &mut request).await {
             Ok(h) => h, Err(response) => return response,
         };
-        let router = state.llm.clone();
+        let router = llm.clone();
         return tokio::spawn(async move {
             router.execute_chat_inner(IngressFormat::OpenAi, AuthenticatedClient::Retail, request, true, Some(hold)).await
         }).await.unwrap_or_else(|_| openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Request interrupted"));
     }
-    state
-        .llm
-        .execute_chat(
-            IngressFormat::OpenAi,
-            &headers,
-            &state.master_access_token,
-            parsed,
-        )
-        .await
+    llm.execute_chat(
+        IngressFormat::OpenAi,
+        &headers,
+        master,
+        parsed,
+    )
+    .await
 }
 
-async fn messages_handler(
+async fn chat_completions_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    handle_chat_completions_with(&state.llm, &state.master_access_token, headers, body).await
+}
+
+pub(crate) async fn handle_messages_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2706,15 +2803,40 @@ async fn messages_handler(
             );
         }
     };
-    state
-        .llm
-        .execute_chat(
-            IngressFormat::Anthropic,
-            &headers,
-            &state.master_access_token,
-            parsed,
-        )
-        .await
+    llm.execute_chat(
+        IngressFormat::Anthropic,
+        &headers,
+        master,
+        parsed,
+    )
+    .await
+}
+
+async fn messages_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    handle_messages_with(&state.llm, &state.master_access_token, headers, body).await
+}
+
+pub(crate) async fn handle_embeddings_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON body: {}", e),
+            );
+        }
+    };
+    llm.execute_embeddings(&headers, master, parsed).await
 }
 
 async fn embeddings_handler(
@@ -2722,24 +2844,12 @@ async fn embeddings_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("Invalid JSON body: {}", e),
-            );
-        }
-    };
-    state
-        .llm
-        .execute_embeddings(&headers, &state.master_access_token, parsed)
-        .await
+    handle_embeddings_with(&state.llm, &state.master_access_token, headers, body).await
 }
 
-async fn jev_decide_handler(
-    State(state): State<AppState>,
+pub(crate) async fn handle_jev_decide_with(
+    llm: &LlmRouter,
+    master: &MasterAccessTokenConfig,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2753,10 +2863,15 @@ async fn jev_decide_handler(
             );
         }
     };
-    state
-        .llm
-        .execute_jev(&headers, &state.master_access_token, parsed)
-        .await
+    llm.execute_jev(&headers, master, parsed).await
+}
+
+async fn jev_decide_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    handle_jev_decide_with(&state.llm, &state.master_access_token, headers, body).await
 }
 
 /// Result of discovering models from an upstream provider

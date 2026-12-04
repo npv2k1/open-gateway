@@ -79,6 +79,12 @@ fn build_test_router_with_config(
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         ProxyService::routes_from_config(&[], &HashMap::new()),
@@ -98,6 +104,7 @@ fn build_test_router_with_config(
         llm,
         mcp,
         tasks,
+        gateways,
         live: None,
     };
 
