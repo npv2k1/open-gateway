@@ -35,7 +35,7 @@ function clone<T>(v: T): T {
 }
 
 export function App() {
-  const { route, navigate, updateQuery } = useRouter();
+  const { route, navigate, updateQuery, openEdit, closeEdit } = useRouter();
   const tab = route.tab;
   const [status, setStatus] = useState<UiStatus | null>(null);
   const [config, setConfig] = useState<GatewayConfig | null>(null);
@@ -146,9 +146,9 @@ export function App() {
 
   const handleEditIdChange = (id: string | null) => {
     if (id) {
-      updateQuery({ edit: id }, { replace: false });
+      openEdit(id);
     } else {
-      updateQuery({ edit: null }, { replace: true });
+      closeEdit();
     }
   };
 

@@ -12,7 +12,7 @@ const TEST_TABS: {
   label: string;
   icon: typeof Play;
 }[] = [
-  { id: 'chat', label: 'Chat & Playground', icon: Play },
+  { id: 'chat', label: 'Playground', icon: Play },
   { id: 'simulate', label: 'Request Simulator', icon: Activity },
   { id: 'route-preview', label: 'Routing Preview', icon: Route },
 ];
@@ -48,6 +48,7 @@ export function TestHubPage({
       id === 'chat'
         ? {
             tab: 'chat',
+            mode: query.mode || null,
             combo: query.combo || null,
             provider: query.provider || null,
             model: query.model || null,
@@ -60,7 +61,7 @@ export function TestHubPage({
       onUpdateQuery({ tab: 'chat' }, { replace: false });
     } else {
       onUpdateQuery(
-        { tab: id, combo: null, provider: null, model: null, verify: null },
+        { tab: id, mode: null, combo: null, provider: null, model: null, verify: null },
         { replace: false },
       );
     }

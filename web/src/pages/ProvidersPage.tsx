@@ -64,7 +64,7 @@ export function ProvidersPage({
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const prevEditIdRef = useRef<string | null>(null);
+  const appliedEditIdRef = useRef<string | null>(null);
   const [activeCatalogEntry, setActiveCatalogEntry] = useState<CatalogProvider | null>(null);
   const [nameInput, setNameInput] = useState('');
   const [credMode, setCredMode] = useState<CredMode>('single');
@@ -109,8 +109,8 @@ export function ProvidersPage({
 
   useEffect(() => {
     if (!draft) return;
-    if (editId && draft.llm.providers[editId]) {
-      if (!drawerOpen || editingKey !== editId) {
+    if (editId) {
+      if (appliedEditIdRef.current !== editId && draft.llm.providers[editId]) {
         const p = draft.llm.providers[editId];
         setEditingKey(editId);
         setActiveCatalogEntry(catalog.find((c) => c.id === editId) || null);
@@ -133,12 +133,13 @@ export function ProvidersPage({
         setBulkText('');
         setRevealedKeys({});
         setFormErr(null);
+        appliedEditIdRef.current = editId;
         setDrawerOpen(true);
       }
-    } else if (!editId && prevEditIdRef.current) {
+    } else if (appliedEditIdRef.current !== null) {
+      appliedEditIdRef.current = null;
       setDrawerOpen(false);
     }
-    prevEditIdRef.current = editId;
   }, [editId, draft, catalog]);
 
   if (!draft) {
@@ -257,6 +258,7 @@ export function ProvidersPage({
     setBulkText('');
     setRevealedKeys({});
     setFormErr(null);
+    appliedEditIdRef.current = key;
     setDrawerOpen(true);
     onEditIdChange?.(key);
   };

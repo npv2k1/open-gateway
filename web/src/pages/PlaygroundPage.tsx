@@ -23,6 +23,7 @@ import {
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
+import { playModeFromQuery, playModeToQuery, type PlayMode } from '../lib/router';
 import type {
   CatalogProvider,
   GatewayConfig,
@@ -163,7 +164,7 @@ export function PlaygroundPage({
   const [sending, setSending] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
 
-  const [playTab, setPlayTab] = useState<'chat' | 'embeddings' | 'jev' | 'compare'>('chat');
+  const [playTab, setPlayTab] = useState<PlayMode>(() => playModeFromQuery(query?.mode));
   const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
   const [pendingAudio, setPendingAudio] = useState<{
     name: string;
@@ -228,6 +229,10 @@ export function PlaygroundPage({
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
   const [showRawVerify, setShowRawVerify] = useState(false);
+
+  useEffect(() => {
+    setPlayTab(playModeFromQuery(query?.mode));
+  }, [query?.mode]);
 
   useEffect(() => {
     api
@@ -1245,7 +1250,10 @@ export function PlaygroundPage({
             <button
               key={id}
               type="button"
-              onClick={() => setPlayTab(id)}
+              onClick={() => {
+                setPlayTab(id);
+                onUpdateQuery?.({ mode: playModeToQuery(id) }, { replace: false });
+              }}
               disabled={isGeminiDecision && id !== 'jev' && id !== 'compare'}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                 activeTab === id

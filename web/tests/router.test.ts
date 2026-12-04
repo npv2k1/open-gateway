@@ -1,5 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { buildHref, isModifiedEvent, parseRoute, TAB_PATHS } from '../src/lib/router';
+import {
+  buildHref,
+  isModifiedEvent,
+  mergeQuery,
+  parseRoute,
+  playModeFromQuery,
+  playModeToQuery,
+  resolveCloseEditAction,
+  TAB_PATHS,
+} from '../src/lib/router';
 
 describe('buildHref', () => {
   test('builds overview and Phase 2 IA paths with default /_gateway base', () => {
@@ -143,5 +152,62 @@ describe('isModifiedEvent', () => {
     expect(
       isModifiedEvent({ metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, button: 1 }),
     ).toBe(true);
+  });
+});
+
+describe('mergeQuery', () => {
+  test('adds, updates, and deletes keys without mutating original object', () => {
+    const initial = { tab: 'chat', edit: 'gpt-4o' };
+    const next = mergeQuery(initial, { edit: null, mode: 'embeddings', empty: '' });
+    expect(next).toEqual({ tab: 'chat', mode: 'embeddings' });
+    expect(initial).toEqual({ tab: 'chat', edit: 'gpt-4o' });
+  });
+});
+
+describe('edit drawer history helpers', () => {
+  test('resolveCloseEditAction uses back only when editPushed is true', () => {
+    expect(resolveCloseEditAction({ editPushed: true })).toBe('back');
+    expect(resolveCloseEditAction({ editPushed: false })).toBe('replace');
+    expect(resolveCloseEditAction({})).toBe('replace');
+    expect(resolveCloseEditAction(null)).toBe('replace');
+    expect(resolveCloseEditAction(undefined)).toBe('replace');
+  });
+
+  test('simulates in-session push+close vs direct ?edit deep link', () => {
+    // 1. In-session flow: / -> /llm/models -> openEdit -> closeEdit -> Back
+    const stack: { url: string; state: unknown }[] = [
+      { url: '/_gateway/', state: null },
+      { url: '/_gateway/llm/models', state: null },
+    ];
+    // openEdit pushes ?edit=smart-combo with editPushed: true
+    stack.push({ url: '/_gateway/llm/models?edit=smart-combo', state: { editPushed: true } });
+    // closeEdit sees 'back' and pops back to /llm/models
+    expect(resolveCloseEditAction(stack[stack.length - 1].state)).toBe('back');
+    stack.pop();
+    expect(stack[stack.length - 1].url).toBe('/_gateway/llm/models');
+    // Subsequent browser Back returns directly to /_gateway/ (no duplicate /llm/models)
+    stack.pop();
+    expect(stack[stack.length - 1].url).toBe('/_gateway/');
+
+    // 2. Direct deep link: /llm/models?edit=smart-combo (state: null) -> closeEdit replaces
+    const direct = [{ url: '/_gateway/llm/models?edit=smart-combo', state: null }];
+    expect(resolveCloseEditAction(direct[0].state)).toBe('replace');
+  });
+});
+
+describe('playMode query mapping', () => {
+  test('maps URL mode values and Playground tabs symmetrically', () => {
+    expect(playModeFromQuery(undefined)).toBe('chat');
+    expect(playModeFromQuery('chat')).toBe('chat');
+    expect(playModeFromQuery('unknown')).toBe('chat');
+    expect(playModeFromQuery('embeddings')).toBe('embeddings');
+    expect(playModeFromQuery('decision')).toBe('jev');
+    expect(playModeFromQuery('jev')).toBe('jev');
+    expect(playModeFromQuery('compare')).toBe('compare');
+
+    expect(playModeToQuery('chat')).toBeNull();
+    expect(playModeToQuery('embeddings')).toBe('embeddings');
+    expect(playModeToQuery('jev')).toBe('decision');
+    expect(playModeToQuery('compare')).toBe('compare');
   });
 });

@@ -56,7 +56,7 @@ export function ModelsPage({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [kindFilter, setKindFilter] = useState<'all' | 'combo' | 'single'>('all');
   const [search, setSearch] = useState('');
-  const prevEditIdRef = useRef<string | null>(null);
+  const appliedEditIdRef = useRef<string | null>(null);
   const [form, setForm] = useState<LlmModelConfig>({
     id: '',
     aliases: [],
@@ -84,22 +84,25 @@ export function ModelsPage({
   useEffect(() => {
     if (!draft) return;
     if (editId) {
-      const idx = draft.llm.models.findIndex((m) => m.id === editId);
-      if (idx >= 0 && (!drawerOpen || editIdx !== idx)) {
-        const m = JSON.parse(JSON.stringify(draft.llm.models[idx])) as LlmModelConfig;
-        m.targets = [...m.targets].sort((a, b) => a.priority - b.priority);
-        setEditIdx(idx);
-        setForm(m);
-        setAliasesInput((m.aliases || []).join(', '));
-        setFormErr(null);
-        setDragFormIdx(null);
-        setOverFormIdx(null);
-        setDrawerOpen(true);
+      if (appliedEditIdRef.current !== editId) {
+        const idx = draft.llm.models.findIndex((m) => m.id === editId);
+        if (idx >= 0) {
+          const m = JSON.parse(JSON.stringify(draft.llm.models[idx])) as LlmModelConfig;
+          m.targets = [...m.targets].sort((a, b) => a.priority - b.priority);
+          setEditIdx(idx);
+          setForm(m);
+          setAliasesInput((m.aliases || []).join(', '));
+          setFormErr(null);
+          setDragFormIdx(null);
+          setOverFormIdx(null);
+          setDrawerOpen(true);
+          appliedEditIdRef.current = editId;
+        }
       }
-    } else if (prevEditIdRef.current) {
+    } else if (appliedEditIdRef.current !== null) {
+      appliedEditIdRef.current = null;
       setDrawerOpen(false);
     }
-    prevEditIdRef.current = editId;
   }, [editId, draft]);
 
   if (!draft) {
@@ -224,6 +227,7 @@ export function ModelsPage({
     setFormErr(null);
     setDragFormIdx(null);
     setOverFormIdx(null);
+    appliedEditIdRef.current = m.id;
     setDrawerOpen(true);
     onEditIdChange?.(m.id);
   };
@@ -367,8 +371,8 @@ export function ModelsPage({
       key={`${m.id}-${idx}`}
       className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
               {m.id}
@@ -388,7 +392,7 @@ export function ModelsPage({
               </Badge>
             ))}
           </div>
-          {m.description && <p className="text-xs text-slate-500">{m.description}</p>}
+          {m.description && <p className="text-xs text-slate-500 break-words">{m.description}</p>}
           {(m.vision_fallback_model || m.audio_fallback_model) && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
               {m.vision_fallback_model && (
@@ -405,7 +409,7 @@ export function ModelsPage({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {onTestInPlayground && (
             <button
               onClick={() =>

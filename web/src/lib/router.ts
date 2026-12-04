@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBasePath } from './api';
 
 export type NavTab =
@@ -170,22 +170,71 @@ export function isModifiedEvent(e: {
   return e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0;
 }
 
+export function mergeQuery(
+  current: Record<string, string>,
+  patch: Record<string, string | null | undefined>,
+): Record<string, string> {
+  const nextQuery: Record<string, string> = { ...current };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null || v === undefined || v === '') {
+      delete nextQuery[k];
+    } else {
+      nextQuery[k] = v;
+    }
+  }
+  return nextQuery;
+}
+
+export interface EditHistoryState {
+  editPushed?: boolean;
+}
+
+export type CloseEditAction = 'back' | 'replace';
+
+export function resolveCloseEditAction(historyState: unknown): CloseEditAction {
+  return (historyState as EditHistoryState | null | undefined)?.editPushed === true
+    ? 'back'
+    : 'replace';
+}
+
+export type PlayMode = 'chat' | 'embeddings' | 'jev' | 'compare';
+
+export function playModeFromQuery(raw?: string): PlayMode {
+  if (raw === 'embeddings') return 'embeddings';
+  if (raw === 'decision' || raw === 'jev') return 'jev';
+  if (raw === 'compare') return 'compare';
+  return 'chat';
+}
+
+export function playModeToQuery(tab: PlayMode): string | null {
+  if (tab === 'embeddings') return 'embeddings';
+  if (tab === 'jev') return 'decision';
+  if (tab === 'compare') return 'compare';
+  return null;
+}
+
 export function useRouter() {
   const [route, setRoute] = useState<ParsedRoute>(() =>
     parseRoute(window.location.pathname, window.location.search),
   );
+  const routeRef = useRef<ParsedRoute>(route);
 
   useEffect(() => {
     const current = parseRoute(window.location.pathname, window.location.search);
     if (!current.canonical) {
       const targetUrl = buildHref(current.tab, current.query);
-      window.history.replaceState(null, '', targetUrl);
+      window.history.replaceState(window.history.state, '', targetUrl);
+      const normalized: ParsedRoute = { ...current, canonical: true };
+      routeRef.current = normalized;
+      setRoute(normalized);
     }
   }, []);
 
   useEffect(() => {
     const onPopState = () => {
-      setRoute(parseRoute(window.location.pathname, window.location.search));
+      const next = parseRoute(window.location.pathname, window.location.search);
+      routeRef.current = next;
+      setRoute(next);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -206,15 +255,10 @@ export function useRouter() {
           window.history.pushState(null, '', targetUrl);
         }
       }
-      const nextQuery: Record<string, string> = {};
-      if (query) {
-        for (const [k, v] of Object.entries(query)) {
-          if (v !== null && v !== undefined && v !== '') {
-            nextQuery[k] = v;
-          }
-        }
-      }
-      setRoute({ tab, query: nextQuery, canonical: true });
+      const nextQuery = mergeQuery({}, query || {});
+      const nextRoute: ParsedRoute = { tab, query: nextQuery, canonical: true };
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
     },
     [],
   );
@@ -222,31 +266,47 @@ export function useRouter() {
   const updateQuery = useCallback(
     (
       patch: Record<string, string | null | undefined>,
-      opts?: { replace?: boolean },
+      opts?: { replace?: boolean; state?: unknown },
     ) => {
-      setRoute((prev) => {
-        const nextQuery: Record<string, string> = { ...prev.query };
-        for (const [k, v] of Object.entries(patch)) {
-          if (v === null || v === undefined || v === '') {
-            delete nextQuery[k];
-          } else {
-            nextQuery[k] = v;
-          }
+      const prev = routeRef.current;
+      const nextQuery = mergeQuery(prev.query, patch);
+      const targetUrl = buildHref(prev.tab, nextQuery);
+      const currentUrl = window.location.pathname + window.location.search;
+      const nextState =
+        opts?.state !== undefined ? opts.state : nextQuery.edit ? window.history.state : null;
+      if (targetUrl !== currentUrl) {
+        if (opts?.replace ?? true) {
+          window.history.replaceState(nextState, '', targetUrl);
+        } else {
+          window.history.pushState(nextState, '', targetUrl);
         }
-        const targetUrl = buildHref(prev.tab, nextQuery);
-        const currentUrl = window.location.pathname + window.location.search;
-        if (targetUrl !== currentUrl) {
-          if (opts?.replace ?? true) {
-            window.history.replaceState(null, '', targetUrl);
-          } else {
-            window.history.pushState(null, '', targetUrl);
-          }
-        }
-        return { tab: prev.tab, query: nextQuery, canonical: true };
-      });
+      }
+      const nextRoute: ParsedRoute = { tab: prev.tab, query: nextQuery, canonical: true };
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
     },
     [],
   );
 
-  return { route, navigate, updateQuery };
+  const openEdit = useCallback(
+    (id: string) => {
+      if (routeRef.current.query.edit) {
+        updateQuery({ edit: id }, { replace: true });
+      } else {
+        updateQuery({ edit: id }, { replace: false, state: { editPushed: true } satisfies EditHistoryState });
+      }
+    },
+    [updateQuery],
+  );
+
+  const closeEdit = useCallback(() => {
+    if (!routeRef.current.query.edit) return;
+    if (resolveCloseEditAction(window.history.state) === 'back') {
+      window.history.back();
+    } else {
+      updateQuery({ edit: null }, { replace: true, state: null });
+    }
+  }, [updateQuery]);
+
+  return { route, navigate, updateQuery, openEdit, closeEdit };
 }
