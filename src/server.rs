@@ -52,6 +52,7 @@ pub struct LiveGateway {
     listener_addr: (String, u16),
     storage_slot: RwLock<(String, Arc<Storage>)>,
     capture: Arc<crate::capture::CaptureService>,
+    oauth: Arc<crate::oauth::OAuthManager>,
     active_router: RwLock<Router>,
     last_applied_toml: RwLock<Option<String>>,
     restart_tx: watch::Sender<bool>,
@@ -74,6 +75,14 @@ impl LiveGateway {
             storage.clone(),
             metrics.clone(),
         );
+        let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let oauth = crate::oauth::OAuthManager::new(
+            &initial_config,
+            storage.clone(),
+            metrics.clone(),
+            live_logs,
+        );
+        oauth.start_background_refresh();
         let listener_addr = (
             initial_config.server.host.clone(),
             initial_config.server.port,
@@ -86,6 +95,7 @@ impl LiveGateway {
             listener_addr,
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
             capture,
+            oauth,
             active_router: RwLock::new(Router::new()),
             last_applied_toml: RwLock::new(initial_toml),
             restart_tx,
@@ -214,6 +224,7 @@ impl LiveGateway {
             .collect();
 
         self.capture.update_config(config.capture.clone());
+        self.oauth.update_config(&config);
         let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
         let llm = Arc::new(
             LlmRouter::new(
@@ -223,7 +234,8 @@ impl LiveGateway {
                 self.metrics.clone(),
             )
             .with_live_logs(live_logs.clone())
-            .with_capture(self.capture.clone()),
+            .with_capture(self.capture.clone())
+            .with_oauth(self.oauth.clone()),
         );
         let mcp = Arc::new(McpGateway::new(
             config.mcp.clone(),
@@ -238,15 +250,17 @@ impl LiveGateway {
                 self.metrics.clone(),
             )
             .with_live_logs(live_logs.clone())
-            .with_capture(self.capture.clone()),
+            .with_capture(self.capture.clone())
+            .with_oauth(self.oauth.clone()),
         );
-        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_with_capture(
+        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_full(
             &config,
             &api_key_selectors,
             storage.clone(),
             self.metrics.clone(),
             live_logs.clone(),
             self.capture.clone(),
+            Some(self.oauth.clone()),
         ));
 
         let server = config.get_server();
@@ -258,11 +272,10 @@ impl LiveGateway {
 
         let proxy_routes = ProxyService::routes_from_config(&server_routes, &api_key_selectors);
         let request_timeout = Duration::from_secs(config.server.timeout);
-        let proxy = Arc::new(ProxyService::new(
-            proxy_routes,
-            self.metrics.clone(),
-            request_timeout,
-        ));
+        let proxy = Arc::new(
+            ProxyService::new(proxy_routes, self.metrics.clone(), request_timeout)
+                .with_oauth(self.oauth.clone()),
+        );
 
         info!("Gateway router compiled:");
         info!("  Routes: {}, API key pools: {}", config.routes.len(), config.api_key_pools.len());
@@ -302,6 +315,7 @@ impl LiveGateway {
             gateways,
             live_logs,
             capture: self.capture.clone(),
+            oauth: self.oauth.clone(),
             live: Some(self.clone()),
         };
 

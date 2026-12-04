@@ -75,6 +75,13 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         storage.clone(),
         metrics.clone(),
     );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -88,8 +95,9 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         mcp,
         tasks,
         gateways,
-        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        live_logs,
         capture,
+        oauth,
         live: None,
     };
     let app = build_inner_router(state, &cfg);

@@ -138,6 +138,9 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     /// API key pool name to use for this route
     pub api_key_pool: Option<String>,
+    /// OAuth pool name to use for this route (mutually exclusive with `api_key_pool`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Additional headers to add to the request
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -436,6 +439,9 @@ pub struct LlmProviderConfig {
     /// Reference to `[api_key_pools.<name>]` for key rotation
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Reference to `[oauth_pools.<name>]` (mutually exclusive with API keys / key pool)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Extra headers added when calling this provider
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -756,6 +762,9 @@ pub struct McpServerConfig {
     /// Reference to `[api_key_pools.<name>]`
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Reference to `[oauth_pools.<name>]` (mutually exclusive with API keys / key pool)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Additional static HTTP headers forwarded upstream
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -898,6 +907,9 @@ pub struct TaskTargetConfig {
     /// Optional API key pool name for standalone target
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Optional OAuth pool name for standalone target
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Optional auth header override (defaults to Authorization)
     #[serde(default)]
     pub auth_header: Option<String>,
@@ -1146,6 +1158,152 @@ impl Default for CaptureConfig {
     }
 }
 
+fn default_oauth_refresh_interval() -> u64 {
+    30
+}
+
+fn default_oauth_inject_header() -> String {
+    "Authorization".to_string()
+}
+
+fn default_oauth_inject_prefix() -> String {
+    "Bearer ".to_string()
+}
+
+/// Global OAuth settings (`[oauth]`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthGlobalConfig {
+    /// External base URL used to construct browser OAuth callback `redirect_uri` (`{public_base_url}{ui.path}/oauth/callback`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    /// Background proactive refresh check interval in seconds (default: 30)
+    #[serde(default = "default_oauth_refresh_interval")]
+    pub refresh_interval_seconds: u64,
+}
+
+impl Default for OAuthGlobalConfig {
+    fn default() -> Self {
+        Self {
+            public_base_url: None,
+            refresh_interval_seconds: default_oauth_refresh_interval(),
+        }
+    }
+}
+
+/// Supported OAuth 2.0 / OAuth 2.1 grant types for `[oauth_pools.<id>]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrantType {
+    #[default]
+    AuthorizationCode,
+    McpDiscovery,
+    ClientCredentials,
+    GoogleServiceAccount,
+    StaticToken,
+}
+
+impl OAuthGrantType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AuthorizationCode => "authorization_code",
+            Self::McpDiscovery => "mcp_discovery",
+            Self::ClientCredentials => "client_credentials",
+            Self::GoogleServiceAccount => "google_service_account",
+            Self::StaticToken => "static_token",
+        }
+    }
+
+    pub fn requires_browser(&self) -> bool {
+        matches!(self, Self::AuthorizationCode | Self::McpDiscovery)
+    }
+}
+
+/// Strategy to select among active connections in an OAuth pool
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthPoolStrategy {
+    #[default]
+    Failover,
+    RoundRobin,
+    LeastUsed,
+}
+
+/// How an OAuth access token is injected into upstream HTTP requests
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthInjectConfig {
+    #[serde(default = "default_oauth_inject_header")]
+    pub header: String,
+    #[serde(default = "default_oauth_inject_prefix")]
+    pub prefix: String,
+}
+
+impl Default for OAuthInjectConfig {
+    fn default() -> Self {
+        Self {
+            header: default_oauth_inject_header(),
+            prefix: default_oauth_inject_prefix(),
+        }
+    }
+}
+
+/// Configuration for a single `[oauth_pools.<id>]` pool.
+/// Secrets like access tokens / refresh tokens / private keys live encrypted in SQLite, never here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthPoolConfig {
+    #[serde(default)]
+    pub grant: OAuthGrantType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub strategy: OAuthPoolStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub inject: OAuthInjectConfig,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for OAuthPoolConfig {
+    fn default() -> Self {
+        Self {
+            grant: OAuthGrantType::default(),
+            preset: None,
+            strategy: OAuthPoolStrategy::default(),
+            client_id: None,
+            client_secret: None,
+            authorize_url: None,
+            token_url: None,
+            revoke_url: None,
+            userinfo_url: None,
+            resource: None,
+            scopes: Vec::new(),
+            inject: OAuthInjectConfig::default(),
+            extra_headers: HashMap::new(),
+            description: None,
+            enabled: true,
+        }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -1197,6 +1355,12 @@ pub struct GatewayConfig {
     /// Opt-in request/response capture log configuration (`[capture]`)
     #[serde(default)]
     pub capture: CaptureConfig,
+    /// Global OAuth settings (`[oauth]`)
+    #[serde(default)]
+    pub oauth: OAuthGlobalConfig,
+    /// OAuth credential pools (`[oauth_pools.<id>]`)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub oauth_pools: IndexMap<String, OAuthPoolConfig>,
 }
 
 impl Default for GatewayConfig {
@@ -1218,6 +1382,8 @@ impl Default for GatewayConfig {
             mcp: McpGatewayConfig::default(),
             tasks: TaskGatewayConfig::default(),
             capture: CaptureConfig::default(),
+            oauth: OAuthGlobalConfig::default(),
+            oauth_pools: IndexMap::new(),
         }
     }
 }
@@ -1249,9 +1415,85 @@ impl GatewayConfig {
             .map(|(id, g)| (id.as_str(), g))
     }
 
+    /// Validate an `oauth_pool` reference for mutual exclusivity and grant compatibility
+    fn validate_oauth_pool_ref(
+        &self,
+        owner: &str,
+        oauth_pool: Option<&str>,
+        has_api_key: bool,
+        has_api_keys: bool,
+        has_api_key_pool: bool,
+        allow_mcp_discovery: bool,
+    ) -> anyhow::Result<()> {
+        let Some(pool_id) = oauth_pool.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(pool) = self.oauth_pools.get(pool_id) else {
+            anyhow::bail!("{} references unknown OAuth pool '{}'", owner, pool_id);
+        };
+        if has_api_key || has_api_keys || has_api_key_pool {
+            anyhow::bail!(
+                "{} cannot combine 'oauth_pool' with api_key, api_keys, or api_key_pool",
+                owner
+            );
+        }
+        if !allow_mcp_discovery && pool.grant == OAuthGrantType::McpDiscovery {
+            anyhow::bail!(
+                "{} cannot use OAuth pool '{}' with grant 'mcp_discovery' (only MCP servers support mcp_discovery)",
+                owner,
+                pool_id
+            );
+        }
+        Ok(())
+    }
+
     /// Validate the configuration
     pub fn validate(&self) -> anyhow::Result<()> {
-        // Check that all routes reference valid API key pools
+        // Validate [oauth] and [oauth_pools]
+        if let Some(ref base) = self.oauth.public_base_url {
+            let trimmed = base.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                anyhow::bail!(
+                    "oauth.public_base_url must start with http:// or https://, got '{}'",
+                    base
+                );
+            }
+        }
+        for (pool_id, pool) in &self.oauth_pools {
+            if pool_id.trim().is_empty() {
+                anyhow::bail!("OAuth pool id cannot be empty");
+            }
+            if pool.inject.header.trim().is_empty() {
+                anyhow::bail!("OAuth pool '{}' inject.header cannot be empty", pool_id);
+            }
+            for (label, maybe_url) in [
+                ("authorize_url", &pool.authorize_url),
+                ("token_url", &pool.token_url),
+                ("revoke_url", &pool.revoke_url),
+                ("userinfo_url", &pool.userinfo_url),
+                ("resource", &pool.resource),
+            ] {
+                if let Some(raw) = maybe_url {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("http://")
+                        && !trimmed.starts_with("https://")
+                    {
+                        anyhow::bail!(
+                            "OAuth pool '{}' {} must start with http:// or https://, got '{}'",
+                            pool_id,
+                            label,
+                            raw
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check that all routes reference valid API key pools / OAuth pools
         for route in &self.routes {
             for plugin in &route.plugins {
                 plugin.validate().map_err(|err| anyhow::anyhow!("Route '{}': {}", route.path, err))?;
@@ -1265,6 +1507,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("Route '{}'", route.path),
+                route.oauth_pool.as_deref(),
+                false,
+                false,
+                route.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                false,
+            )?;
         }
 
         // Check that all API key pools have at least one enabled key
@@ -1390,6 +1640,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("LLM provider '{}'", name),
+                provider.oauth_pool.as_deref(),
+                provider.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                !provider.api_keys.is_empty(),
+                provider.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                false,
+            )?;
             if !provider.api_keys.is_empty() {
                 for (idx, k) in provider.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
@@ -1522,6 +1780,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("MCP server '{}'", name),
+                server.oauth_pool.as_deref(),
+                server.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                !server.api_keys.is_empty(),
+                server.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                true,
+            )?;
             if !server.api_keys.is_empty() {
                 for (idx, k) in server.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
@@ -1606,6 +1872,14 @@ impl GatewayConfig {
                         );
                     }
                 }
+                self.validate_oauth_pool_ref(
+                    &format!("Task '{}' target[{}]", pipeline.id, idx),
+                    target.oauth_pool.as_deref(),
+                    target.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    !target.api_keys.is_empty(),
+                    target.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    false,
+                )?;
                 for (k_idx, k) in target.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
                         anyhow::bail!(
@@ -1730,6 +2004,14 @@ impl GatewayConfig {
                         );
                     }
                 }
+                self.validate_oauth_pool_ref(
+                    &format!("Gateway '{}' provider '{}'", group_id, prov_name),
+                    prov.oauth_pool.as_deref(),
+                    prov.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    !prov.api_keys.is_empty(),
+                    prov.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    false,
+                )?;
                 for (k_idx, k) in prov.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
                         anyhow::bail!(

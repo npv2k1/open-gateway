@@ -20,6 +20,7 @@ pub mod live_logs;
 pub mod llm;
 pub mod mcp;
 pub mod metrics;
+pub mod oauth;
 pub mod plugins;
 pub mod proxy;
 pub mod sandbox;
@@ -53,6 +54,7 @@ pub struct AppState {
     pub gateways: Arc<gateways::GatewayRegistry>,
     pub live_logs: Arc<live_logs::LiveLogHub>,
     pub capture: Arc<capture::CaptureService>,
+    pub oauth: Arc<oauth::OAuthManager>,
     pub live: Option<Arc<server::LiveGateway>>,
 }
 

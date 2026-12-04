@@ -92,6 +92,12 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>, Arc<CaptureService>
     ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(vec![], metrics.clone(), Duration::from_secs(10)));
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics: metrics.clone(),
@@ -107,6 +113,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>, Arc<CaptureService>
         gateways,
         live_logs,
         capture: capture.clone(),
+        oauth,
         live: None,
     };
     (build_inner_router(state, &cfg), storage, capture, metrics)

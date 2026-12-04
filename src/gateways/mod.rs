@@ -101,36 +101,60 @@ impl GatewayRegistry {
         live_logs: Arc<LiveLogHub>,
         capture: Arc<crate::capture::CaptureService>,
     ) -> Self {
+        Self::from_config_full(
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+            live_logs,
+            capture,
+            None,
+        )
+    }
+
+    pub fn from_config_full(
+        config: &GatewayConfig,
+        api_key_selectors: &HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+        live_logs: Arc<LiveLogHub>,
+        capture: Arc<crate::capture::CaptureService>,
+        oauth: Option<Arc<crate::oauth::OAuthManager>>,
+    ) -> Self {
         let mut groups = IndexMap::new();
         for (id, group) in &config.gateways {
             let llm_cfg = LlmConfig::from_gateway_group(id, group, &config.llm);
-            let llm = Arc::new(
-                LlmRouter::new_for_gateway(
-                    id.clone(),
-                    llm_cfg,
-                    api_key_selectors.clone(),
-                    storage.clone(),
-                    metrics.clone(),
-                )
-                .with_live_logs(live_logs.clone())
-                .with_capture(capture.clone()),
-            );
+            let mut llm_router = LlmRouter::new_for_gateway(
+                id.clone(),
+                llm_cfg,
+                api_key_selectors.clone(),
+                storage.clone(),
+                metrics.clone(),
+            )
+            .with_live_logs(live_logs.clone())
+            .with_capture(capture.clone());
+            if let Some(ref oauth_mgr) = oauth {
+                llm_router = llm_router.with_oauth(oauth_mgr.clone());
+            }
+            let llm = Arc::new(llm_router);
             let tasks = match group.kind {
                 GatewayKind::Stt | GatewayKind::Tts | GatewayKind::Image | GatewayKind::Rerank => {
                     let task_cfg =
                         TaskGatewayConfig::from_gateway_group(id, group, &config.tasks);
-                    Some(Arc::new(
-                        TaskGateway::new_for_gateway(
-                            id.clone(),
-                            group,
-                            task_cfg,
-                            llm.clone(),
-                            api_key_selectors.clone(),
-                            storage.clone(),
-                            metrics.clone(),
-                        )
-                        .with_capture(capture.clone()),
-                    ))
+                    let mut tg = TaskGateway::new_for_gateway(
+                        id.clone(),
+                        group,
+                        task_cfg,
+                        llm.clone(),
+                        api_key_selectors.clone(),
+                        storage.clone(),
+                        metrics.clone(),
+                    )
+                    .with_capture(capture.clone());
+                    if let Some(ref oauth_mgr) = oauth {
+                        tg = tg.with_oauth(oauth_mgr.clone());
+                    }
+                    Some(Arc::new(tg))
                 }
                 GatewayKind::Llm | GatewayKind::Embedding | GatewayKind::Decision => None,
             };

@@ -97,6 +97,13 @@ fn build_test_router_with_config(
         storage.clone(),
         metrics.clone(),
     );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -110,8 +117,9 @@ fn build_test_router_with_config(
         mcp,
         tasks,
         gateways,
-        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        live_logs,
         capture,
+        oauth,
         live: None,
     };
 
@@ -226,6 +234,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -242,6 +251,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -258,6 +268,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -274,6 +285,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -751,6 +763,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -936,6 +949,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             }],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,

@@ -84,11 +84,12 @@ fn credential_fingerprint(p: &GatewayProviderConfig) -> String {
         .map(|k| format!("{}:{}:{}", k.label.as_deref().unwrap_or(""), k.key, k.weight))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         p.format.as_str(),
         p.base_url.trim().trim_end_matches('/'),
         p.api_key.as_deref().unwrap_or(""),
         p.api_key_pool.as_deref().unwrap_or(""),
+        p.oauth_pool.as_deref().unwrap_or(""),
         keys_part.join(",")
     )
 }
@@ -317,14 +318,22 @@ fn resolve_task_target_provider(
                 gp.key_strategy = target.key_strategy.clone();
                 gp.api_key = None;
                 gp.api_key_pool = None;
+                gp.oauth_pool = None;
             } else if target.api_key.is_some() {
                 gp.api_key = target.api_key.clone();
                 gp.api_keys.clear();
                 gp.api_key_pool = None;
+                gp.oauth_pool = None;
             } else if target.api_key_pool.is_some() {
                 gp.api_key_pool = target.api_key_pool.clone();
                 gp.api_keys.clear();
                 gp.api_key = None;
+                gp.oauth_pool = None;
+            } else if target.oauth_pool.is_some() {
+                gp.oauth_pool = target.oauth_pool.clone();
+                gp.api_keys.clear();
+                gp.api_key = None;
+                gp.api_key_pool = None;
             }
             Some((prov_name.clone(), gp))
         } else {
@@ -340,6 +349,7 @@ fn resolve_task_target_provider(
             api_keys: target.api_keys.clone(),
             key_strategy: target.key_strategy.clone(),
             api_key_pool: target.api_key_pool.clone(),
+            oauth_pool: target.oauth_pool.clone(),
             auth_header: target.auth_header.clone(),
             auth_prefix: target.auth_prefix.clone(),
             headers: target.headers.clone(),

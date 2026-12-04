@@ -1625,6 +1625,7 @@ dependencies = [
  "ratatui",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rust-embed",
  "serde",

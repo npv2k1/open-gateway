@@ -239,14 +239,16 @@ fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Update configuration with zero-downtime in-place router hot-swap
-pub async fn update_config_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(mut new_config): Json<GatewayConfig>,
-) -> impl IntoResponse {
+pub(crate) fn load_current_config(state: &AppState) -> Result<GatewayConfig, Response> {
+    current_config(state)
+}
+
+pub(crate) async fn persist_and_apply_config(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut new_config: GatewayConfig,
+) -> Response {
     new_config.normalize_gateways();
-    // Validate new config
     if let Err(e) = new_config.validate() {
         return (
             StatusCode::BAD_REQUEST,
@@ -256,7 +258,6 @@ pub async fn update_config_handler(
     }
 
     let disk_config = new_config.to_canonical_for_save();
-    // Serialize canonical Gateway Groups schema to TOML
     let toml_string = match toml::to_string_pretty(&disk_config) {
         Ok(s) => s,
         Err(e) => {
@@ -270,11 +271,11 @@ pub async fn update_config_handler(
 
     let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     if headers.contains_key(header::IF_MATCH) {
-        let current = match current_config(&state) {
+        let current = match current_config(state) {
             Ok(config) => config,
             Err(response) => return response,
         };
-        if let Err(response) = check_revision(&headers, &current) {
+        if let Err(response) = check_revision(headers, &current) {
             return response;
         }
     }
@@ -327,6 +328,7 @@ pub async fn update_config_handler(
             .into_response();
     }
 
+    state.oauth.update_config(&new_config);
     info!("Configuration updated via API, triggering reload...");
     let _ = state.reload_tx.send(true);
 
@@ -339,6 +341,15 @@ pub async fn update_config_handler(
         })),
     )
         .into_response()
+}
+
+/// Update configuration with zero-downtime in-place router hot-swap
+pub async fn update_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(new_config): Json<GatewayConfig>,
+) -> impl IntoResponse {
+    persist_and_apply_config(&state, &headers, new_config).await
 }
 
 /// Proxy handler - forwards requests to target services

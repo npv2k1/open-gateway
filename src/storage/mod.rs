@@ -2,11 +2,17 @@
 
 pub mod captures;
 mod combo_slo;
+pub mod oauth;
 mod upstream_quota;
 pub use combo_slo::{
     compute_combo_slo, nearest_rank_percentile, resolve_slo_window, ComboDef, ComboSloQuery,
     ComboSloReport, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, SloSample,
     SloStatus, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
+};
+pub use oauth::{
+    OAuthAuditEntry, OAuthConnectionRow, OAuthConnectionSecret, OAuthConnectionSummary,
+    OAUTH_STATE_ACTIVE, OAUTH_STATE_ERROR, OAUTH_STATE_EXPIRING, OAUTH_STATE_NEEDS_REAUTH,
+    OAUTH_STATE_REFRESHING, OAUTH_STATE_REVOKED,
 };
 pub use upstream_quota::{UpstreamCounter, UpstreamQuotaCounter};
 pub(crate) use upstream_quota::UpstreamQuotaTicket;
@@ -699,6 +705,43 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_llm_logs_model ON llm_usage_logs(requested_model);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_provider ON llm_usage_logs(resolved_provider);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_vkey ON llm_usage_logs(virtual_key_id);
+
+            CREATE TABLE IF NOT EXISTS oauth_connections (
+                id TEXT PRIMARY KEY,
+                pool_id TEXT NOT NULL,
+                owner TEXT,
+                label TEXT,
+                subject TEXT,
+                email TEXT,
+                scopes TEXT NOT NULL DEFAULT '[]',
+                state TEXT NOT NULL DEFAULT 'active',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                token_preview TEXT NOT NULL DEFAULT '',
+                secret_ciphertext BLOB NOT NULL,
+                issued_at INTEGER,
+                expires_at INTEGER,
+                last_refreshed_at INTEGER,
+                last_used_at INTEGER,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_conn_pool ON oauth_connections(pool_id);
+            CREATE INDEX IF NOT EXISTS idx_oauth_conn_state ON oauth_connections(state);
+
+            CREATE TABLE IF NOT EXISTS oauth_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                pool_id TEXT NOT NULL,
+                connection_id TEXT,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_audit_ts ON oauth_audit(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_oauth_audit_pool ON oauth_audit(pool_id);
             ",
         )?;
 

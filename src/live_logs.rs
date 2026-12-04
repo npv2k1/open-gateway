@@ -73,6 +73,28 @@ pub enum LiveLogEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture_id: Option<String>,
     },
+    #[serde(rename = "oauth_refreshed")]
+    OAuthRefreshed {
+        timestamp: String,
+        pool: String,
+        connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_in: Option<i64>,
+    },
+    #[serde(rename = "oauth_refresh_failed")]
+    OAuthRefreshFailed {
+        timestamp: String,
+        pool: String,
+        connection_id: String,
+        error: String,
+    },
+    #[serde(rename = "oauth_needs_reauth")]
+    OAuthNeedsReauth {
+        timestamp: String,
+        pool: String,
+        connection_id: String,
+        reason: String,
+    },
 }
 
 impl LiveLogEvent {
@@ -82,6 +104,9 @@ impl LiveLogEvent {
             Self::Attempt { .. } => "attempt",
             Self::AutoDecision { .. } => "auto_decision",
             Self::RequestFinished { .. } => "request_finished",
+            Self::OAuthRefreshed { .. } => "oauth_refreshed",
+            Self::OAuthRefreshFailed { .. } => "oauth_refresh_failed",
+            Self::OAuthNeedsReauth { .. } => "oauth_needs_reauth",
         }
     }
 
@@ -91,6 +116,9 @@ impl LiveLogEvent {
             | Self::Attempt { gateway, .. }
             | Self::AutoDecision { gateway, .. }
             | Self::RequestFinished { gateway, .. } => gateway,
+            Self::OAuthRefreshed { .. }
+            | Self::OAuthRefreshFailed { .. }
+            | Self::OAuthNeedsReauth { .. } => "oauth",
         }
     }
 
@@ -100,6 +128,9 @@ impl LiveLogEvent {
             | Self::Attempt { combo, .. }
             | Self::AutoDecision { combo, .. }
             | Self::RequestFinished { combo, .. } => combo,
+            Self::OAuthRefreshed { pool, .. }
+            | Self::OAuthRefreshFailed { pool, .. }
+            | Self::OAuthNeedsReauth { pool, .. } => pool,
         }
     }
 
@@ -126,6 +157,7 @@ impl LiveLogEvent {
                 status, outcome, ..
             } => status.is_some_and(|s| s >= 400) || (outcome != "success" && outcome != "ok"),
             Self::RequestFinished { status, error, .. } => *status >= 400 || error.is_some(),
+            Self::OAuthRefreshFailed { .. } | Self::OAuthNeedsReauth { .. } => true,
             _ => false,
         }
     }

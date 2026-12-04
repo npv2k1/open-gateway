@@ -30,6 +30,7 @@ pub struct ProxyService {
     routes: Vec<ProxyRoute>,
     metrics: Arc<GatewayMetrics>,
     request_timeout: Duration,
+    oauth: Option<Arc<crate::oauth::OAuthManager>>,
 }
 
 /// A compiled proxy route with its selector
@@ -48,6 +49,8 @@ pub struct ProxyRoute {
     pub methods: Vec<String>,
     /// API key selector
     pub api_key_selector: Option<SharedApiKeySelector>,
+    /// OAuth pool name
+    pub oauth_pool: Option<String>,
     /// Additional headers
     pub headers: HashMap<String, String>,
     /// Route description
@@ -161,7 +164,13 @@ impl ProxyService {
             routes,
             metrics,
             request_timeout,
+            oauth: None,
         }
+    }
+
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuthManager>) -> Self {
+        self.oauth = Some(oauth);
+        self
     }
 
     /// Create proxy routes from configuration
@@ -186,6 +195,7 @@ impl ProxyService {
                     strip_prefix: route.strip_prefix,
                     methods: route.methods.clone(),
                     api_key_selector,
+                    oauth_pool: route.oauth_pool.clone(),
                     headers: route.headers.clone(),
                     description: route.description.clone(),
                     protocol: route.protocol,
@@ -222,23 +232,43 @@ impl ProxyService {
             }
         }
 
-        // Get the query string
-        let query = req.uri().query();
+        // Convert incoming body bytes up front so 401 refresh/failover can retry the full request
+        let (parts, body) = req.into_parts();
+        let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.metrics
+                    .record_request(&method, &path, 500, start.elapsed());
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to read request body: {}", e),
+                ));
+            }
+        };
 
-        // Get the API key selector from route config
+        // Determine credentials: OAuth pool takes precedence over api_key_pool (validated mutually exclusive)
+        let query = parts.uri.query();
+        let oauth_candidates = if let Some(ref pool_id) = route.oauth_pool {
+            let oauth = self.oauth.as_ref().ok_or_else(|| {
+                self.metrics.record_request(&method, &path, 502, start.elapsed());
+                (StatusCode::BAD_GATEWAY, "OAuth manager not configured".to_string())
+            })?;
+            oauth.acquire_pool_candidates(pool_id).await.map_err(|e| {
+                self.metrics.record_request(&method, &path, 502, start.elapsed());
+                (StatusCode::BAD_GATEWAY, e.to_string())
+            })?
+        } else {
+            Vec::new()
+        };
+
         let api_key_selector = route.api_key_selector.as_ref();
-
-        // Get the API key if a selector is configured
         let api_key = api_key_selector.and_then(|s| s.get_key().map(|k| k.to_string()));
 
-        // Build target URL, optionally inject API key as query parameter
-        let target_url = {
+        // Helper closure to build upstream Request for one attempt
+        let build_forward_req = |oauth_tok: Option<&crate::oauth::ResolvedOAuthToken>| -> Result<Request<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>, (StatusCode, String)> {
             let base_url = route.get_target_url(&path, query);
-
-            // If API key should be injected as query parameter, append it
-            if let (Some(selector), Some(ref key)) = (api_key_selector, &api_key) {
+            let target_url = if let (None, Some(selector), Some(ref key)) = (oauth_tok, api_key_selector, &api_key) {
                 if let Some(ref query_param_name) = selector.query_param_name {
-                    // URL-encode the API key value for safe inclusion in query string
                     let encoded_key = percent_encoding::utf8_percent_encode(
                         key,
                         percent_encoding::NON_ALPHANUMERIC,
@@ -254,144 +284,172 @@ impl ProxyService {
                 }
             } else {
                 base_url
-            }
-        };
+            };
 
-        // Build new request
-        let (parts, body) = req.into_parts();
-
-        let mut builder = Request::builder().method(parts.method).uri(&target_url);
-
-        // Copy headers
-        if let Some(headers) = builder.headers_mut() {
-            for (key, value) in parts.headers.iter() {
-                // Skip hop-by-hop headers (including Host, which we'll set from target URL)
-                if !is_hop_by_hop_header(key.as_str()) {
-                    headers.insert(key.clone(), value.clone());
-                }
-            }
-
-            // Set Host header from target URL to ensure HTTPS targets work correctly
-            match extract_host_from_url(&target_url) {
-                Some(target_host) => match target_host.parse::<axum::http::header::HeaderValue>() {
-                    Ok(header_value) => {
-                        headers.insert(axum::http::header::HOST, header_value);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to parse target host '{}' as header value: {}",
-                            target_host, e
-                        );
-                    }
-                },
-                None => {
-                    warn!(
-                        "Failed to extract host from target URL '{}', Host header may be incorrect",
-                        target_url
-                    );
-                }
-            }
-
-            // Add custom headers
-            for (key, value) in &route.headers {
-                if let Ok(header_name) = key.parse::<axum::http::header::HeaderName>() {
-                    if let Ok(header_value) = value.parse::<axum::http::header::HeaderValue>() {
-                        headers.insert(header_name, header_value);
+            let mut builder = Request::builder().method(parts.method.clone()).uri(&target_url);
+            if let Some(headers) = builder.headers_mut() {
+                for (key, value) in parts.headers.iter() {
+                    if !is_hop_by_hop_header(key.as_str()) {
+                        headers.insert(key.clone(), value.clone());
                     }
                 }
-            }
-
-            // For MCP protocol, ensure Accept header includes text/event-stream
-            if route.protocol == ProtocolType::Mcp {
-                if let Ok(header_value) = "text/event-stream, application/json, */*"
-                    .parse::<axum::http::header::HeaderValue>()
-                {
-                    headers.insert(axum::http::header::ACCEPT, header_value);
+                match extract_host_from_url(&target_url) {
+                    Some(target_host) => {
+                        if let Ok(header_value) = target_host.parse::<axum::http::header::HeaderValue>() {
+                            headers.insert(axum::http::header::HOST, header_value);
+                        }
+                    }
+                    None => {
+                        warn!("Failed to extract host from target URL '{}'", target_url);
+                    }
                 }
-                // Keep connections alive for streaming
-                if let Ok(header_value) = "keep-alive".parse::<axum::http::header::HeaderValue>() {
-                    headers.insert(axum::http::header::CONNECTION, header_value);
+                for (key, value) in &route.headers {
+                    if let Ok(header_name) = key.parse::<axum::http::header::HeaderName>() {
+                        if let Ok(header_value) = value.parse::<axum::http::header::HeaderValue>() {
+                            headers.insert(header_name, header_value);
+                        }
+                    }
                 }
-            }
-
-            // Inject API key as header if configured (only when query_param_name is NOT set)
-            if let Some(selector) = api_key_selector {
-                // Only inject as header if query_param_name is not set
-                if selector.query_param_name.is_none() {
-                    if let Some(ref key) = api_key {
-                        if let Ok(header_name) = selector
-                            .header_name
-                            .parse::<axum::http::header::HeaderName>()
-                        {
-                            if let Ok(header_value) = key.parse::<axum::http::header::HeaderValue>()
-                            {
-                                headers.insert(header_name, header_value);
+                if route.protocol == ProtocolType::Mcp {
+                    if let Ok(header_value) = "text/event-stream, application/json, */*".parse::<axum::http::header::HeaderValue>() {
+                        headers.insert(axum::http::header::ACCEPT, header_value);
+                    }
+                    if let Ok(header_value) = "keep-alive".parse::<axum::http::header::HeaderValue>() {
+                        headers.insert(axum::http::header::CONNECTION, header_value);
+                    }
+                }
+                if let Some(tok) = oauth_tok {
+                    if let Ok(hn) = tok.header_name.parse::<axum::http::header::HeaderName>() {
+                        if let Ok(hv) = tok.formatted_header_value().parse::<axum::http::header::HeaderValue>() {
+                            headers.insert(hn, hv);
+                        }
+                    }
+                    for (ek, ev) in &tok.extra_headers {
+                        if let (Ok(hn), Ok(hv)) = (
+                            ek.parse::<axum::http::header::HeaderName>(),
+                            ev.parse::<axum::http::header::HeaderValue>(),
+                        ) {
+                            headers.insert(hn, hv);
+                        }
+                    }
+                } else if let Some(selector) = api_key_selector {
+                    if selector.query_param_name.is_none() {
+                        if let Some(ref key) = api_key {
+                            if let Ok(header_name) = selector.header_name.parse::<axum::http::header::HeaderName>() {
+                                if let Ok(header_value) = key.parse::<axum::http::header::HeaderValue>() {
+                                    headers.insert(header_name, header_value);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-
-        // Convert body to the expected type
-        let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.metrics
-                    .record_request(&method, &path, 500, start.elapsed());
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to read request body: {}", e),
-                ));
-            }
+            let boxed_body = http_body_util::Full::new(body_bytes.clone())
+                .map_err(|e| match e {})
+                .boxed();
+            builder.body(boxed_body).map_err(|e| {
+                self.metrics.record_request(&method, &path, 500, start.elapsed());
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to build request: {}", e))
+            })
         };
 
-        let boxed_body = http_body_util::Full::new(body_bytes)
-            .map_err(|e| match e {})
-            .boxed();
-
-        let new_req = builder.body(boxed_body).map_err(|e| {
-            self.metrics
-                .record_request(&method, &path, 500, start.elapsed());
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to build request: {}", e),
-            )
-        })?;
-
-        // Determine the timeout to use (route-specific or global)
         let timeout = route.timeout.unwrap_or(self.request_timeout);
 
-        // Send request
-        let response = match tokio::time::timeout(timeout, self.client.request(new_req)).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                self.metrics
-                    .record_request(&method, &path, 502, start.elapsed());
-                warn!(
-                    "Proxy request failed: method={} path={} target={} error={}",
-                    method, path, target_url, e
-                );
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("Failed to forward request: {}", e),
-                ));
+        let response = if !oauth_candidates.is_empty() {
+            let oauth = self.oauth.as_ref().expect("oauth present");
+            let mut final_resp = None;
+            let mut last_err: Option<(StatusCode, String)> = None;
+            for tok in &oauth_candidates {
+                oauth.mark_connection_used(&tok.connection_id);
+                let req1 = build_forward_req(Some(tok))?;
+                match tokio::time::timeout(timeout, self.client.request(req1)).await {
+                    Ok(Ok(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
+                        if let Ok(refreshed) = oauth
+                            .force_refresh_connection(
+                                &tok.connection_id,
+                                Some("runtime_401"),
+                                Some(&tok.access_token),
+                            )
+                            .await
+                        {
+                            let req2 = build_forward_req(Some(&refreshed))?;
+                            match tokio::time::timeout(timeout, self.client.request(req2)).await {
+                                Ok(Ok(r2)) if r2.status() != StatusCode::UNAUTHORIZED => {
+                                    final_resp = Some(r2);
+                                    break;
+                                }
+                                Ok(Ok(r2)) => {
+                                    final_resp = Some(r2);
+                                    // Keep last 401 in case no further candidate succeeds
+                                    continue;
+                                }
+                                Ok(Err(e)) => {
+                                    last_err = Some((StatusCode::BAD_GATEWAY, format!("Failed to forward request: {}", e)));
+                                    continue;
+                                }
+                                Err(_) => {
+                                    last_err = Some((StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out".to_string()));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            final_resp = Some(resp);
+                            continue;
+                        }
+                    }
+                    Ok(Ok(resp)) => {
+                        final_resp = Some(resp);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some((StatusCode::BAD_GATEWAY, format!("Failed to forward request: {}", e)));
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some((StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out".to_string()));
+                        continue;
+                    }
+                }
             }
-            Err(_) => {
-                self.metrics
-                    .record_request(&method, &path, 504, start.elapsed());
-                warn!(
-                        "Proxy request timed out: method={} path={} target={} timeout_ms={} protocol={:?}",
+            match final_resp {
+                Some(r) => r,
+                None => {
+                    let (st, msg) = last_err.unwrap_or((StatusCode::BAD_GATEWAY, "No OAuth candidate succeeded".to_string()));
+                    self.metrics.record_request(&method, &path, st.as_u16(), start.elapsed());
+                    return Err((st, msg));
+                }
+            }
+        } else {
+            let new_req = build_forward_req(None)?;
+            match tokio::time::timeout(timeout, self.client.request(new_req)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    self.metrics
+                        .record_request(&method, &path, 502, start.elapsed());
+                    warn!(
+                        "Proxy request failed: method={} path={} error={}",
+                        method, path, e
+                    );
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to forward request: {}", e),
+                    ));
+                }
+                Err(_) => {
+                    self.metrics
+                        .record_request(&method, &path, 504, start.elapsed());
+                    warn!(
+                        "Proxy request timed out: method={} path={} timeout_ms={} protocol={:?}",
                         method,
                         path,
-                        target_url,
                         timeout.as_millis(),
                         route.protocol
                     );
-                return Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Upstream request timed out".to_string(),
-                ));
+                    return Err((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Upstream request timed out".to_string(),
+                    ));
+                }
             }
         };
 
@@ -432,7 +490,7 @@ impl ProxyService {
                         "Proxy response timed out: method={} path={} target={} timeout_ms={}",
                         method,
                         path,
-                        target_url,
+                        route.target,
                         timeout.as_millis()
                     );
                     return Err((
@@ -498,6 +556,7 @@ mod tests {
             strip_prefix: true,
             methods: vec![],
             api_key_selector: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             description: Some("Test route".to_string()),
             protocol: ProtocolType::Http,

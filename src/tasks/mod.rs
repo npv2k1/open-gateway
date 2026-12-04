@@ -537,6 +537,7 @@ pub struct TaskGateway {
     llm: Option<std::sync::Arc<LlmRouter>>,
     live_logs: std::sync::Arc<LiveLogHub>,
     capture: std::sync::Arc<crate::capture::CaptureService>,
+    oauth: Option<std::sync::Arc<crate::oauth::OAuthManager>>,
     unit_costs: HashMap<(String, usize), f64>,
     combo_aliases: HashMap<String, String>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
@@ -593,6 +594,7 @@ impl TaskGateway {
         let llm_config = llm.config().clone();
         let live_logs = llm.live_logs().clone();
         let capture = llm.capture().clone();
+        let oauth = llm.oauth().cloned();
         let mut gw = Self::new_internal(
             gateway_id,
             config,
@@ -606,6 +608,7 @@ impl TaskGateway {
         );
         gw.live_logs = live_logs;
         gw.capture = capture;
+        gw.oauth = oauth;
         gw
     }
 
@@ -616,6 +619,11 @@ impl TaskGateway {
 
     pub fn with_capture(mut self, capture: std::sync::Arc<crate::capture::CaptureService>) -> Self {
         self.capture = capture;
+        self
+    }
+
+    pub fn with_oauth(mut self, oauth: std::sync::Arc<crate::oauth::OAuthManager>) -> Self {
+        self.oauth = Some(oauth);
         self
     }
 
@@ -651,6 +659,7 @@ impl TaskGateway {
                 storage.clone(),
                 metrics.clone(),
             ),
+            oauth: None,
             unit_costs,
             combo_aliases,
             api_key_selectors,
@@ -875,7 +884,10 @@ impl TaskGateway {
                 .get(prov_name)
                 .or_else(|| self.llm_config.providers.get(prov_name))
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider '{}'", prov_name))?;
-            let keys = if !target.api_keys.is_empty() || target.api_key.is_some() || target.api_key_pool.is_some() {
+            let keys = if !target.api_keys.is_empty()
+                || target.api_key.is_some()
+                || target.api_key_pool.is_some()
+            {
                 self.candidate_keys_for_standalone(
                     &format!("task:{}:{}", task_id, target_idx),
                     target.api_key.as_deref(),
@@ -911,6 +923,47 @@ impl TaskGateway {
             target.api_key_pool.as_deref(),
         );
         Ok((base, target.headers.clone(), keys, target.timeout_seconds))
+    }
+
+    async fn resolve_target_conn_async(
+        &self,
+        task_id: &str,
+        target_idx: usize,
+        target: &TaskTargetConfig,
+        state: &AppState,
+    ) -> anyhow::Result<ResolvedTargetConn> {
+        let mut conn = self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)?;
+        let oauth_pool = if let Some(ref p) = target.oauth_pool {
+            Some(p.clone())
+        } else if target.api_keys.is_empty()
+            && target.api_key.is_none()
+            && target.api_key_pool.is_none()
+        {
+            if let Some(ref prov_name) = target.provider {
+                let active_llm = self.effective_llm(&state.llm);
+                active_llm
+                    .config()
+                    .providers
+                    .get(prov_name)
+                    .or_else(|| self.llm_config.providers.get(prov_name))
+                    .and_then(|p| p.oauth_pool.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pool_id) = oauth_pool {
+            let oauth_mgr = self
+                .oauth
+                .as_ref()
+                .or_else(|| state.llm.oauth())
+                .unwrap_or(&state.oauth);
+            let tokens = oauth_mgr.acquire_pool_candidates(&pool_id).await?;
+            conn.2 = tokens.iter().map(ResolvedProviderKey::from_oauth).collect();
+        }
+        Ok(conn)
     }
 
     fn candidate_keys_for_standalone(
@@ -985,6 +1038,9 @@ impl TaskGateway {
                         secret: Some(sec),
                         header_name: None,
                         query_param_name: None,
+                        oauth_connection_id: None,
+                        oauth_header_prefix: None,
+                        oauth_extra_headers: HashMap::new(),
                     })
                     .collect();
             }
@@ -1008,6 +1064,9 @@ impl TaskGateway {
                                 secret: Some(sec),
                                 header_name: Some(sel.header_name.clone()),
                                 query_param_name: sel.query_param_name.clone(),
+                                oauth_connection_id: None,
+                                oauth_header_prefix: None,
+                                oauth_extra_headers: HashMap::new(),
                             });
                         }
                     }
@@ -1031,6 +1090,9 @@ impl TaskGateway {
             secret: sec,
             header_name: None,
             query_param_name: None,
+            oauth_connection_id: None,
+            oauth_header_prefix: None,
+            oauth_extra_headers: HashMap::new(),
         }]
     }
 
@@ -1098,6 +1160,7 @@ impl TaskGateway {
                     api_keys: vec![],
                     key_strategy: ApiKeyStrategy::RoundRobin,
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: None,
                     auth_prefix: None,
                     adapter: TaskAdapter::Template,
@@ -1297,10 +1360,15 @@ impl TaskGateway {
         for (attempt_idx, (target_idx, target)) in
             ordered.into_iter().take(max_attempts).enumerate()
         {
-            let Ok((base_url, static_headers, keys, timeout_override)) =
-                self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)
-            else {
-                continue;
+            let (base_url, static_headers, keys, timeout_override) = match self
+                .resolve_target_conn_async(task_id, target_idx, target, state)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    last_error = e.to_string();
+                    continue;
+                }
             };
 
             let provider_label = target
@@ -1364,17 +1432,53 @@ impl TaskGateway {
                     );
                 }
 
-                match self
+                let oauth_mgr = self
+                    .oauth
+                    .as_ref()
+                    .or_else(|| state.llm.oauth())
+                    .unwrap_or(&state.oauth);
+                if let Some(ref cid) = key.oauth_connection_id {
+                    oauth_mgr.mark_connection_used(cid);
+                }
+
+                let mut active_key = key.clone();
+                let mut invoke_res = self
                     .invoke_adapter(
                         target,
                         &base_url,
                         &static_headers,
-                        key,
+                        &active_key,
                         &input,
                         timeout,
                     )
-                    .await
-                {
+                    .await;
+                if let Err((Some(401), _, _)) = &invoke_res {
+                    if let Some(ref cid) = key.oauth_connection_id {
+                        if let Ok(refreshed) = oauth_mgr
+                            .force_refresh_connection(
+                                cid,
+                                Some("runtime_401"),
+                                key.secret.as_deref(),
+                            )
+                            .await
+                        {
+                            active_key = ResolvedProviderKey::from_oauth(&refreshed);
+                            invoke_res = self
+                                .invoke_adapter(
+                                    target,
+                                    &base_url,
+                                    &static_headers,
+                                    &active_key,
+                                    &input,
+                                    timeout,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                let key = &active_key;
+
+                match invoke_res {
                     Ok((status_code, adapter_res)) => {
                         self.live_logs.emit(LiveLogEvent::Attempt {
                             request_id: request_id.clone(),
@@ -1933,7 +2037,11 @@ impl TaskGateway {
                 .as_deref()
                 .or(key.header_name.as_deref())
                 .unwrap_or(def_hdr);
-            let prefix = target.auth_prefix.as_deref().unwrap_or(def_prefix);
+            let prefix = target
+                .auth_prefix
+                .as_deref()
+                .or(key.oauth_header_prefix.as_deref())
+                .unwrap_or(def_prefix);
             let val = if prefix.is_empty()
                 || sec
                     .to_ascii_lowercase()
@@ -1959,6 +2067,9 @@ impl TaskGateway {
 
         let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
             for (k, v) in static_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in &key.oauth_extra_headers {
                 req = req.header(k.as_str(), v.as_str());
             }
             req.timeout(timeout)
@@ -2401,10 +2512,11 @@ impl TaskGateway {
                     )
                 };
 
-                let use_bearer = key.secret.as_deref().is_some_and(|s| {
-                    s.starts_with("ya29.")
-                        || (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer "))
-                });
+                let use_bearer = key.oauth_connection_id.is_some()
+                    || key.secret.as_deref().is_some_and(|s| {
+                        s.starts_with("ya29.")
+                            || (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer "))
+                    });
                 let req = self.client.post(&url);
                 let req = if use_bearer {
                     default_auth(req, "Authorization", "Bearer ")

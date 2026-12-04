@@ -42,11 +42,13 @@ fn resources(config: &GatewayConfig) -> Resources {
         "static_files",
         "tasks",
         "mcp",
+        "oauth",
     ] {
         items.insert((section, section.to_owned()), root[section].clone());
     }
     for (section, values) in [
         ("api_key_pools", &root["api_key_pools"]),
+        ("oauth_pools", &root["oauth_pools"]),
         ("providers", &root["llm"]["providers"]),
     ] {
         if let Some(obj) = values.as_object() {
@@ -111,6 +113,7 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
     let mut models = BTreeSet::new();
     let mut providers = BTreeSet::new();
     let mut pools = BTreeSet::new();
+    let mut oauth_pools = BTreeSet::new();
     let mut all_models = false;
     let mut all_routes = false;
     for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
@@ -146,6 +149,9 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
             "gateway" => all_models = true,
             "api_key_pools" => {
                 pools.insert(name.clone());
+            }
+            "oauth_pools" => {
+                oauth_pools.insert(name.clone());
             }
             "llm" => all_models = true,
             "server" | "master_access_token" => {
@@ -194,6 +200,10 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                 .api_key_pool
                 .as_ref()
                 .is_some_and(|p| pools.contains(p))
+                || provider
+                    .oauth_pool
+                    .as_ref()
+                    .is_some_and(|p| oauth_pools.contains(p))
             {
                 providers.insert(name.clone());
             }
@@ -204,6 +214,10 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                     .api_key_pool
                     .as_ref()
                     .is_some_and(|p| pools.contains(p))
+                    || provider
+                        .oauth_pool
+                        .as_ref()
+                        .is_some_and(|p| oauth_pools.contains(p))
                 {
                     providers.insert(format!("{}/{}", gw_id, prov_name));
                     providers.insert(prov_name.clone());
@@ -216,6 +230,10 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                     .api_key_pool
                     .as_ref()
                     .is_some_and(|p| pools.contains(p))
+                || route
+                    .oauth_pool
+                    .as_ref()
+                    .is_some_and(|p| oauth_pools.contains(p))
             {
                 routes.insert(route.path.clone());
             }

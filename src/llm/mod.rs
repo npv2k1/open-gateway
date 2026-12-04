@@ -204,10 +204,16 @@ pub struct LlmRouter {
     metrics: Arc<GatewayMetrics>,
     live_logs: Arc<LiveLogHub>,
     capture: Arc<CaptureService>,
+    oauth: Option<Arc<crate::oauth::OAuthManager>>,
     gateway_lookup: Arc<std::sync::OnceLock<std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>>>,
     client: reqwest::Client,
     probe_client: Option<reqwest::Client>,
     rate_limiter: RateLimiterMap,
+}
+
+enum UpstreamSendErr {
+    Build(anyhow::Error),
+    Transport(reqwest::Error),
 }
 
 impl LlmRouter {
@@ -257,6 +263,7 @@ impl LlmRouter {
             metrics: metrics.clone(),
             live_logs: Arc::new(LiveLogHub::new()),
             capture: CaptureService::new(CaptureConfig::default(), storage, metrics),
+            oauth: None,
             gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             client,
             probe_client,
@@ -272,6 +279,109 @@ impl LlmRouter {
     pub fn with_capture(mut self, capture: Arc<CaptureService>) -> Self {
         self.capture = capture;
         self
+    }
+
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuthManager>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
+    pub fn oauth(&self) -> Option<&Arc<crate::oauth::OAuthManager>> {
+        self.oauth.as_ref()
+    }
+
+    async fn resolve_candidate_keys(
+        &self,
+        provider_name: &str,
+        provider: &LlmProviderConfig,
+    ) -> Result<Vec<ResolvedProviderKey>, String> {
+        if let Some(ref pool_id) = provider.oauth_pool {
+            let Some(ref oauth) = self.oauth else {
+                return Err(format!("OAuth manager is unavailable for pool '{}'", pool_id));
+            };
+            let tokens = oauth
+                .acquire_pool_candidates(pool_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(tokens.iter().map(ResolvedProviderKey::from_oauth).collect());
+        }
+        Ok(self
+            .key_balancer
+            .candidate_keys(provider_name, provider, &self.api_key_selectors))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_upstream_with_oauth_retry(
+        &self,
+        collector: &mut CaptureCollector,
+        ordinal: u32,
+        provider_name: &str,
+        provider_cfg: &LlmProviderConfig,
+        key: &ResolvedProviderKey,
+        endpoint: UpstreamEndpoint,
+        upstream_model: &str,
+        stream: bool,
+        timeout_override: Option<Duration>,
+        payload: &Value,
+        payload_bytes: &[u8],
+    ) -> Result<(reqwest::Response, ResolvedProviderKey), UpstreamSendErr> {
+        if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
+            oauth.mark_connection_used(cid);
+        }
+        let mut req_builder = self
+            .build_upstream_request(provider_cfg, key, endpoint, upstream_model, stream)
+            .map_err(UpstreamSendErr::Build)?
+            .json(payload);
+        if let Some(t) = timeout_override {
+            req_builder = req_builder.timeout(t);
+        }
+        let resp = self
+            .execute_captured_upstream(
+                collector,
+                ordinal,
+                provider_name,
+                upstream_model,
+                req_builder,
+                payload_bytes,
+            )
+            .await
+            .map_err(UpstreamSendErr::Transport)?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
+                if let Ok(refreshed) = oauth
+                    .force_refresh_connection(cid, Some("runtime_401"), key.secret.as_deref())
+                    .await
+                {
+                    let next_key = ResolvedProviderKey::from_oauth(&refreshed);
+                    if let Ok(retry_builder) = self.build_upstream_request(
+                        provider_cfg,
+                        &next_key,
+                        endpoint,
+                        upstream_model,
+                        stream,
+                    ) {
+                        let mut retry_req = retry_builder.json(payload);
+                        if let Some(t) = timeout_override {
+                            retry_req = retry_req.timeout(t);
+                        }
+                        let retry_resp = self
+                            .execute_captured_upstream(
+                                collector,
+                                ordinal,
+                                provider_name,
+                                upstream_model,
+                                retry_req,
+                                payload_bytes,
+                            )
+                            .await
+                            .map_err(UpstreamSendErr::Transport)?;
+                        return Ok((retry_resp, next_key));
+                    }
+                }
+            }
+        }
+        Ok((resp, key.clone()))
     }
 
     pub fn capture(&self) -> &Arc<CaptureService> {
@@ -319,9 +429,10 @@ impl LlmRouter {
                 format!("Unknown provider '{}'", provider_name),
             )
         })?;
-        let keys =
-            self.key_balancer
-                .candidate_keys(provider_name, provider_cfg, &self.api_key_selectors);
+        let keys = self
+            .resolve_candidate_keys(provider_name, provider_cfg)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
         let key = keys.first().ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -580,29 +691,39 @@ impl LlmRouter {
         let mut req = self.client.request(method, &url);
 
         if pool_query_param.is_none() {
-            if let Some(ref key) = api_key {
-                match provider.format {
-                    ProviderFormat::Openai | ProviderFormat::Jev => {
-                        let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
-                        let val = if header_name.eq_ignore_ascii_case("authorization")
-                            && !key.to_ascii_lowercase().starts_with("bearer ")
-                        {
-                            format!("Bearer {}", key)
-                        } else {
-                            key.clone()
-                        };
-                        req = req.header(header_name, val);
-                    }
-                    ProviderFormat::Anthropic => {
-                        let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
-                        req = req.header(header_name, key.as_str());
-                    }
-                    ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
-                        let header_name = pool_header_name.as_deref().unwrap_or("x-goog-api-key");
-                        req = req.header(header_name, key.as_str());
+            if let Some(ref key_val) = api_key {
+                if key.oauth_connection_id.is_some() {
+                    let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
+                    let prefix = key.oauth_header_prefix.as_deref().unwrap_or("Bearer ");
+                    let val = format!("{}{}", prefix, key_val);
+                    req = req.header(header_name, val);
+                } else {
+                    match provider.format {
+                        ProviderFormat::Openai | ProviderFormat::Jev => {
+                            let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
+                            let val = if header_name.eq_ignore_ascii_case("authorization")
+                                && !key_val.to_ascii_lowercase().starts_with("bearer ")
+                            {
+                                format!("Bearer {}", key_val)
+                            } else {
+                                key_val.clone()
+                            };
+                            req = req.header(header_name, val);
+                        }
+                        ProviderFormat::Anthropic => {
+                            let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
+                            req = req.header(header_name, key_val.as_str());
+                        }
+                        ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
+                            let header_name = pool_header_name.as_deref().unwrap_or("x-goog-api-key");
+                            req = req.header(header_name, key_val.as_str());
+                        }
                     }
                 }
             }
+        }
+        for (hk, hv) in &key.oauth_extra_headers {
+            req = req.header(hk.as_str(), hv.as_str());
         }
 
         if provider.format == ProviderFormat::Anthropic
@@ -1311,48 +1432,21 @@ impl LlmRouter {
                 Err((status, kind, message)) => return format_error_response(ingress, status, kind, message),
             };
 
-            let candidate_keys = self.key_balancer.candidate_keys(
-                &target.provider,
-                provider_cfg,
-                &self.api_key_selectors,
-            );
+            let candidate_keys = match self
+                .resolve_candidate_keys(&target.provider, provider_cfg)
+                .await
+            {
+                Ok(k) => k,
+                Err(msg) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_error = msg;
+                    continue;
+                }
+            };
             let mut provider_had_retryable_failure = false;
             let mut target_attempted = false;
 
             for key in &candidate_keys {
-                let req_builder = match self.build_upstream_request(
-                    provider_cfg,
-                    key,
-                    endpoint,
-                    &target.model,
-                    stream,
-                ) {
-                    Ok(b) => b.json(&upstream_payload),
-                    Err(e) => {
-                        last_status = StatusCode::BAD_GATEWAY;
-                        ordinal += 1;
-                        ProviderAttempt::new(
-                            self.storage.clone(),
-                            &request_id,
-                            ordinal,
-                            target,
-                            Some(key.label.as_str()),
-                        )
-                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
-                        .finish("build_error");
-                        last_error = e.to_string();
-                        self.key_balancer.record_key_failure(
-                            &target.provider,
-                            key,
-                            None,
-                            last_error.clone(),
-                            route.cooldown_seconds,
-                        );
-                        provider_had_retryable_failure = true;
-                        continue;
-                    }
-                };
-
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -1383,19 +1477,38 @@ impl LlmRouter {
                 } else {
                     Vec::new()
                 };
-                let upstream_resp = match self
-                    .execute_captured_upstream(
+                let (upstream_resp, key) = match self
+                    .send_upstream_with_oauth_retry(
                         &mut collector,
                         ordinal,
                         &target.provider,
+                        provider_cfg,
+                        key,
+                        endpoint,
                         &target.model,
-                        req_builder,
+                        stream,
+                        None,
+                        &upstream_payload,
                         &upstream_bytes,
                     )
                     .await
                 {
-                    Ok(resp) => resp,
-                    Err(e) => {
+                    Ok(res) => res,
+                    Err(UpstreamSendErr::Build(e)) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        attempt.finish("build_error");
+                        last_error = e.to_string();
+                        self.key_balancer.record_key_failure(
+                            &target.provider,
+                            key,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                    Err(UpstreamSendErr::Transport(e)) => {
                         let is_timeout = e.is_timeout();
                         attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
                         last_status = if is_timeout {
@@ -1434,6 +1547,8 @@ impl LlmRouter {
                         continue;
                     }
                 };
+                let key = &key;
+                last_key_label = Some(key.label.clone());
 
                 let status = upstream_resp.status();
                 let status_code = status.as_u16();
@@ -2054,47 +2169,21 @@ impl LlmRouter {
                 ProviderFormat::Anthropic | ProviderFormat::Jev | ProviderFormat::GeminiDecision => continue,
             };
 
-            let candidate_keys = self.key_balancer.candidate_keys(
-                &target.provider,
-                provider_cfg,
-                &self.api_key_selectors,
-            );
+            let candidate_keys = match self
+                .resolve_candidate_keys(&target.provider, provider_cfg)
+                .await
+            {
+                Ok(k) => k,
+                Err(msg) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_error = msg;
+                    continue;
+                }
+            };
             let mut provider_had_retryable_failure = false;
             let mut target_attempted = false;
 
             for key in &candidate_keys {
-                let req_builder = match self.build_upstream_request(
-                    provider_cfg,
-                    key,
-                    upstream_endpoint,
-                    &target.model,
-                    false,
-                ) {
-                    Ok(b) => b.json(&payload),
-                    Err(e) => {
-                        ordinal += 1;
-                        ProviderAttempt::new(
-                            self.storage.clone(),
-                            &request_id,
-                            ordinal,
-                            target,
-                            Some(key.label.as_str()),
-                        )
-                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
-                        .finish("build_error");
-                        last_error = e.to_string();
-                        self.key_balancer.record_key_failure(
-                            &target.provider,
-                            key,
-                            None,
-                            last_error.clone(),
-                            route.cooldown_seconds,
-                        );
-                        provider_had_retryable_failure = true;
-                        continue;
-                    }
-                };
-
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -2125,17 +2214,41 @@ impl LlmRouter {
                 } else {
                     Vec::new()
                 };
-                match self
-                    .execute_captured_upstream(
+                let (emb_resp, eff_key) = match self
+                    .send_upstream_with_oauth_retry(
                         &mut collector,
                         ordinal,
                         &target.provider,
+                        provider_cfg,
+                        key,
+                        upstream_endpoint,
                         &target.model,
-                        req_builder,
+                        false,
+                        None,
+                        &payload,
                         &payload_bytes,
                     )
                     .await
                 {
+                    Ok((resp, k)) => (Ok(resp), k),
+                    Err(UpstreamSendErr::Build(e)) => {
+                        attempt.finish("build_error");
+                        last_error = e.to_string();
+                        self.key_balancer.record_key_failure(
+                            &target.provider,
+                            key,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                    Err(UpstreamSendErr::Transport(e)) => (Err(e), key.clone()),
+                };
+                let key = &eff_key;
+                last_key_label = Some(key.label.clone());
+                match emb_resp {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);
@@ -2586,50 +2699,21 @@ impl LlmRouter {
                 }
             };
 
-            let candidate_keys = self.key_balancer.candidate_keys(
-                &target.provider,
-                provider_cfg,
-                &self.api_key_selectors,
-            );
+            let candidate_keys = match self
+                .resolve_candidate_keys(&target.provider, provider_cfg)
+                .await
+            {
+                Ok(k) => k,
+                Err(msg) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_error = msg;
+                    continue;
+                }
+            };
             let mut provider_had_retryable_failure = false;
             let mut target_attempted = false;
 
             for key in &candidate_keys {
-                let mut req_builder = match self.build_upstream_request(
-                    provider_cfg,
-                    key,
-                    endpoint,
-                    &target.model,
-                    false,
-                ) {
-                    Ok(b) => b.json(&payload),
-                    Err(e) => {
-                        ordinal += 1;
-                        ProviderAttempt::new(
-                            self.storage.clone(),
-                            &request_id,
-                            ordinal,
-                            target,
-                            Some(key.label.as_str()),
-                        )
-                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
-                        .finish("build_error");
-                        last_error = e.to_string();
-                        self.key_balancer.record_key_failure(
-                            &target.provider,
-                            key,
-                            None,
-                            last_error.clone(),
-                            route.cooldown_seconds,
-                        );
-                        provider_had_retryable_failure = true;
-                        continue;
-                    }
-                };
-                if let Some(t) = timeout_override {
-                    req_builder = req_builder.timeout(t);
-                }
-
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -2657,17 +2741,40 @@ impl LlmRouter {
                 } else {
                     Vec::new()
                 };
-                match self
-                    .execute_captured_upstream(
+                let (dec_resp, eff_key) = match self
+                    .send_upstream_with_oauth_retry(
                         &mut collector,
                         ordinal,
                         &target.provider,
+                        provider_cfg,
+                        key,
+                        endpoint,
                         &target.model,
-                        req_builder,
+                        false,
+                        timeout_override,
+                        &payload,
                         &payload_bytes,
                     )
                     .await
                 {
+                    Ok((resp, k)) => (Ok(resp), k),
+                    Err(UpstreamSendErr::Build(e)) => {
+                        attempt.finish("build_error");
+                        last_error = e.to_string();
+                        self.key_balancer.record_key_failure(
+                            &target.provider,
+                            key,
+                            None,
+                            last_error.clone(),
+                            route.cooldown_seconds,
+                        );
+                        provider_had_retryable_failure = true;
+                        continue;
+                    }
+                    Err(UpstreamSendErr::Transport(e)) => (Err(e), key.clone()),
+                };
+                let key = &eff_key;
+                match dec_resp {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);

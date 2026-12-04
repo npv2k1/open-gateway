@@ -227,6 +227,38 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/captures/:id/replay", base),
         post(replay_capture_handler),
     )
+    .route(&format!("{}/api/oauth/presets", base), get(oauth_presets_handler))
+    .route(
+        &format!("{}/api/oauth/pools", base),
+        get(list_oauth_pools_handler).post(create_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id", base),
+        get(get_oauth_pool_handler)
+            .put(update_oauth_pool_handler)
+            .delete(delete_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id/connections", base),
+        get(list_oauth_pool_connections_handler).post(create_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/connections/:cid/refresh", base),
+        post(refresh_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/connections/:cid/disable", base),
+        post(disable_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/connections/:cid", base),
+        delete(delete_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id/test", base),
+        post(test_oauth_pool_handler),
+    )
+    .route(&format!("{}/api/oauth/audit", base), get(oauth_audit_handler))
     .route(&format!("{}/*path", base), get(asset_or_spa_handler))
 }
 
@@ -373,6 +405,9 @@ pub struct UiStatus {
     pub gateways: Vec<GatewayGroupStatus>,
     pub capturing: bool,
     pub active_capture_sessions: usize,
+    pub oauth_needs_reauth: usize,
+    pub oauth_secret_key_configured: bool,
+    pub oauth_public_base_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -448,6 +483,7 @@ pub struct RouteInfo {
     pub methods: Vec<String>,
     pub strip_prefix: bool,
     pub api_key_pool: Option<String>,
+    pub oauth_pool: Option<String>,
     pub description: Option<String>,
     pub enabled: bool,
     /// Whether the route is actually served by this server
@@ -490,6 +526,7 @@ pub fn build_status(state: &AppState) -> UiStatus {
             methods: r.methods.clone(),
             strip_prefix: r.strip_prefix,
             api_key_pool: r.api_key_pool.clone(),
+            oauth_pool: r.oauth_pool.clone(),
             description: r.description.clone(),
             enabled: r.enabled,
             active: active.iter().any(|a| std::ptr::eq(*a, r)),
@@ -608,6 +645,9 @@ pub fn build_status(state: &AppState) -> UiStatus {
         gateways,
         capturing: state.capture.is_capturing(),
         active_capture_sessions: state.capture.active_session_count(),
+        oauth_needs_reauth: state.oauth.count_needs_reauth(),
+        oauth_secret_key_configured: state.oauth.is_secret_key_configured(),
+        oauth_public_base_url: state.oauth.public_base_url(),
     }
 }
 
@@ -2040,6 +2080,255 @@ async fn replay_capture_handler(
         "body_json": body_json_out,
     }))
     .into_response()
+}
+
+// =========================================================================
+// OAuth Pools & Connections Management APIs
+// =========================================================================
+
+fn sanitize_pool_summary(mut summary: crate::oauth::OAuthPoolSummary) -> crate::oauth::OAuthPoolSummary {
+    if let Some(ref sec) = summary.config.client_secret {
+        if !sec.trim().starts_with('$') {
+            summary.config.client_secret = Some(crate::oauth::mask_token_preview(sec));
+        }
+    }
+    summary
+}
+
+async fn oauth_presets_handler() -> Response {
+    Json(serde_json::json!({
+        "presets": crate::oauth::builtin_oauth_presets(),
+    }))
+    .into_response()
+}
+
+async fn list_oauth_pools_handler(State(state): State<AppState>) -> Response {
+    let pools: Vec<_> = state
+        .oauth
+        .list_pools_summary(&state.config)
+        .into_iter()
+        .map(sanitize_pool_summary)
+        .collect();
+    Json(serde_json::json!({
+        "pools": pools,
+        "secret_key_configured": state.oauth.is_secret_key_configured(),
+        "public_base_url": state.oauth.public_base_url(),
+        "redirect_uri": state.oauth.redirect_uri(),
+    }))
+    .into_response()
+}
+
+async fn get_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let summary = state
+        .oauth
+        .list_pools_summary(&state.config)
+        .into_iter()
+        .find(|p| p.id == id);
+    let Some(summary) = summary else {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    };
+    let connections = state.oauth.list_connections(Some(&id)).unwrap_or_default();
+    let audit = state.oauth.list_audit(Some(&id), 50).unwrap_or_default();
+    Json(serde_json::json!({
+        "pool": sanitize_pool_summary(summary),
+        "connections": connections,
+        "audit": audit,
+        "secret_key_configured": state.oauth.is_secret_key_configured(),
+        "public_base_url": state.oauth.public_base_url(),
+        "redirect_uri": state.oauth.redirect_uri(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertOAuthPoolBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(flatten)]
+    pool: crate::config::OAuthPoolConfig,
+}
+
+async fn create_oauth_pool_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertOAuthPoolBody>,
+) -> Response {
+    let pool_id = body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(pool_id) = pool_id else {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Missing non-empty 'id' for new OAuth pool",
+        );
+    };
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if cfg.oauth_pools.contains_key(&pool_id) {
+        return openai_error_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!("OAuth pool '{}' already exists", pool_id),
+        );
+    }
+    cfg.oauth_pools.insert(pool_id.clone(), body.pool);
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn update_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<crate::config::OAuthPoolConfig>,
+) -> Response {
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !cfg.oauth_pools.contains_key(&id) {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    }
+    cfg.oauth_pools.insert(id, body);
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn delete_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if cfg.oauth_pools.shift_remove(&id).is_none() {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    }
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn list_oauth_pool_connections_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.oauth.list_connections(Some(&id)) {
+        Ok(connections) => Json(serde_json::json!({ "connections": connections })).into_response(),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn create_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::oauth::CreateOAuthConnectionRequest>,
+) -> Response {
+    match state.oauth.create_connection(&id, body, "admin").await {
+        Ok(conn) => (StatusCode::CREATED, Json(serde_json::json!({ "connection": conn }))).into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_error", &e.to_string()),
+    }
+}
+
+async fn refresh_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+) -> Response {
+    match state.oauth.force_refresh_connection(&cid, Some("admin"), None).await {
+        Ok(tok) => Json(serde_json::json!({
+            "ok": true,
+            "connection_id": tok.connection_id,
+            "token_preview": tok.token_preview,
+        }))
+        .into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_GATEWAY, "oauth_refresh_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DisableOAuthConnectionBody {
+    #[serde(default)]
+    enabled: bool,
+}
+
+async fn disable_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+    body: Option<Json<DisableOAuthConnectionBody>>,
+) -> Response {
+    let enabled = body.map(|b| b.enabled).unwrap_or(false);
+    match state.oauth.set_connection_enabled(&cid, enabled, "admin") {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "enabled": enabled })).into_response(),
+        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn delete_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+) -> Response {
+    match state.oauth.delete_connection(&cid, "admin").await {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
+        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn test_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.oauth.test_pool(&id).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => Json(crate::oauth::OAuthPoolTestResult {
+            ok: false,
+            pool_id: id,
+            connection_id: None,
+            token_preview: None,
+            status: None,
+            message: e.to_string(),
+        })
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthAuditQuery {
+    pool_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn oauth_audit_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthAuditQuery>,
+) -> Response {
+    match state
+        .oauth
+        .list_audit(q.pool_id.as_deref(), q.limit.unwrap_or(100))
+    {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
 }
 
 #[cfg(test)]

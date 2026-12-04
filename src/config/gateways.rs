@@ -239,6 +239,8 @@ pub struct GatewayProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_pool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_prefix: Option<String>,
@@ -262,6 +264,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             api_keys: p.api_keys.clone(),
             key_strategy: p.key_strategy.clone(),
             api_key_pool: p.api_key_pool.clone(),
+            oauth_pool: p.oauth_pool.clone(),
             auth_header: None,
             auth_prefix: None,
             headers: p.headers.clone(),
@@ -282,6 +285,7 @@ impl GatewayProviderConfig {
             api_keys: self.api_keys.clone(),
             key_strategy: self.key_strategy.clone(),
             api_key_pool: self.api_key_pool.clone(),
+            oauth_pool: self.oauth_pool.clone(),
             headers: self.headers.clone(),
             timeout_seconds: self.timeout_seconds,
             description: self.description.clone(),
@@ -589,6 +593,7 @@ impl GatewayComboConfig {
                     api_keys: Vec::new(),
                     key_strategy: ApiKeyStrategy::default(),
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: providers.get(&t.provider).and_then(|p| p.auth_header.clone()),
                     auth_prefix: providers.get(&t.provider).and_then(|p| p.auth_prefix.clone()),
                     adapter: t.adapter.unwrap_or_else(|| prov_fmt.to_task_adapter(kind)),

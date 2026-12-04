@@ -104,6 +104,13 @@ async fn build_app() -> (Router, Arc<Storage>) {
         storage.clone(),
         metrics.clone(),
     );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy: Arc::new(ProxyService::new(
             ProxyService::routes_from_config(&[], &HashMap::new()),
@@ -121,8 +128,9 @@ async fn build_app() -> (Router, Arc<Storage>) {
         mcp: Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new())),
         tasks: Arc::new(TaskGateway::new(cfg.tasks.clone(), cfg.llm.clone(), HashMap::new(), storage.clone(), metrics)),
         gateways,
-        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
+        live_logs,
         capture,
+        oauth,
         live: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)

@@ -87,6 +87,12 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         storage.clone(),
         metrics.clone(),
     );
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        hub.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -102,6 +108,7 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         gateways,
         live_logs: hub,
         capture,
+        oauth,
         live: None,
     };
     (build_inner_router(state, &cfg), storage)
