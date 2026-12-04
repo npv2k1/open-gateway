@@ -201,6 +201,7 @@ pub struct LlmRouter {
     storage: Arc<Storage>,
     metrics: Arc<GatewayMetrics>,
     live_logs: Arc<LiveLogHub>,
+    gateway_lookup: Arc<std::sync::OnceLock<std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>>>,
     client: reqwest::Client,
     probe_client: Option<reqwest::Client>,
     rate_limiter: RateLimiterMap,
@@ -252,6 +253,7 @@ impl LlmRouter {
             storage,
             metrics,
             live_logs: Arc::new(LiveLogHub::new()),
+            gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             client,
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
@@ -261,6 +263,20 @@ impl LlmRouter {
     pub fn with_live_logs(mut self, hub: Arc<LiveLogHub>) -> Self {
         self.live_logs = hub;
         self
+    }
+
+    pub(crate) fn set_gateway_registry(
+        &self,
+        registry: std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>,
+    ) {
+        let _ = self.gateway_lookup.set(registry);
+    }
+
+    pub(crate) fn lookup_gateway_llm(&self, gateway_id: &str) -> Option<Arc<LlmRouter>> {
+        self.gateway_lookup
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|groups| groups.get(gateway_id).map(|rt| rt.llm.clone()))
     }
 
     pub fn live_logs(&self) -> &Arc<LiveLogHub> {
@@ -886,9 +902,11 @@ impl LlmRouter {
             ingress: ingress.as_str().to_string(),
         });
 
-        let auto_outcome = if let Some(config) = self.config.auto_routing.as_ref()
-            .filter(|_| route.virtual_model_id == "auto")
-        {
+        let is_combo_auto =
+            route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();
+        let is_legacy_auto =
+            !is_combo_auto && self.config.auto_routing.is_some() && route.virtual_model_id == "auto";
+        let auto_outcome = if is_combo_auto || is_legacy_auto {
             if ingress != IngressFormat::OpenAi || !allow_modality_bridge {
                 return format_error_response(
                     ingress, StatusCode::BAD_REQUEST, "invalid_request_error",
@@ -901,11 +919,18 @@ impl LlmRouter {
                     "Auto routing requires a gateway master token or virtual key",
                 );
             }
-            let selection = match config.strategy {
-                crate::config::AutoRoutingStrategy::Difficulty => self
-                    .select_auto_tier(&mut route, config, &req_body, &request_id).await.map(str::to_owned),
-                crate::config::AutoRoutingStrategy::CustomRules => self
-                    .select_custom_route(&mut route, config, &req_body, &request_id).await,
+            let selection = if let Some(auto_cfg) = route.auto.clone() {
+                self.select_combo_auto(&mut route, &auto_cfg, &req_body, &request_id)
+                    .await
+            } else if let Some(config) = self.config.auto_routing.as_ref() {
+                match config.strategy {
+                    crate::config::AutoRoutingStrategy::Difficulty => self
+                        .select_auto_tier(&mut route, config, &req_body, &request_id).await.map(str::to_owned),
+                    crate::config::AutoRoutingStrategy::CustomRules => self
+                        .select_custom_route(&mut route, config, &req_body, &request_id).await,
+                }
+            } else {
+                Err("The auto model has no auto configuration")
             };
             match selection {
                 Ok(outcome) => Some(outcome),
@@ -1556,16 +1581,9 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
 
-        self.live_logs.emit(LiveLogEvent::RequestStarted {
-            request_id: request_id.clone(),
-            timestamp: now_iso(),
-            gateway: self.gateway_id.clone(),
-            combo: route.virtual_model_id.clone(),
-            client: client_display_name(&client),
-            ingress: "jev_systemone".to_string(),
-        });
-
-        if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
+        if route.strategy == crate::config::LlmRoutingStrategy::Auto
+            || (self.config.auto_routing.is_some() && route.virtual_model_id == "auto")
+        {
             return openai_error_response(
                 StatusCode::BAD_REQUEST, "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
@@ -1992,21 +2010,14 @@ impl LlmRouter {
             ingress: "jev_systemone".to_string(),
         });
 
-        if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
+        if route.strategy == crate::config::LlmRoutingStrategy::Auto
+            || (self.config.auto_routing.is_some() && route.virtual_model_id == "auto")
+        {
             return openai_error_response(
                 StatusCode::BAD_REQUEST, "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
             );
         }
-
-        self.live_logs.emit(LiveLogEvent::RequestStarted {
-            request_id: request_id.clone(),
-            timestamp: now_iso(),
-            gateway: self.gateway_id.clone(),
-            combo: route.virtual_model_id.clone(),
-            client: client_display_name(&client),
-            ingress: "openai_embeddings".to_string(),
-        });
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0u32;
@@ -2956,9 +2967,7 @@ pub(crate) async fn handle_chat_completions_with(
     };
     if let (Some(shop), Some(raw)) = (&llm.shop, shop::token(&headers)) {
         if let Some(model) = parsed.get("model").and_then(Value::as_str) {
-            if llm.config.auto_routing.is_some()
-                && llm.selector.is_virtual_model(model, "auto")
-            {
+            if llm.selector.is_auto_model(model) {
                 return openai_error_response(
                     StatusCode::FORBIDDEN, "permission_error",
                     "Auto routing requires a gateway master token or virtual key",

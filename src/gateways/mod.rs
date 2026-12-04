@@ -129,8 +129,14 @@ impl GatewayRegistry {
             }
         }
 
+        let groups = Arc::new(groups);
+        let weak_groups = Arc::downgrade(&groups);
+        for rt in groups.values() {
+            rt.llm.set_gateway_registry(weak_groups.clone());
+        }
+
         Self {
-            groups: Arc::new(groups),
+            groups,
             defaults: Arc::new(defaults),
         }
     }

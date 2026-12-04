@@ -962,6 +962,7 @@ export interface ConfigPreview {
 }
 
 export interface RouteSampleRequest {
+  gateway?: string;
   model: string;
   ingress: 'openai' | 'anthropic' | 'gemini' | 'gemini_decision';
   tools: boolean;

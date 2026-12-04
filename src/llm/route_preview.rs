@@ -99,6 +99,8 @@ pub fn no_target_message(ingress: IngressFormat, reasons: &[Exclusion]) -> &'sta
 /// Minimal sample request metadata entered by an administrator
 #[derive(Debug, Clone, Deserialize)]
 pub struct SampleRequest {
+    #[serde(default)]
+    pub gateway: Option<String>,
     pub model: String,
     #[serde(default = "default_ingress")]
     pub ingress: String,
@@ -247,7 +249,42 @@ pub fn preview(
         },
     };
 
-    if let Some(model) = model_cfg.filter(|m| m.id == "auto") {
+    if let Some(model) = model_cfg.filter(|m| m.strategy == LlmRoutingStrategy::Auto) {
+        if let Some(auto) = model.auto.as_ref() {
+            let mut combos: Vec<String> = match auto.mode {
+                crate::config::gateways::ComboAutoMode::Difficulty => [
+                    auto.fast_combo.clone(),
+                    auto.strong_combo.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                crate::config::gateways::ComboAutoMode::Rules => auto
+                    .rules
+                    .iter()
+                    .map(|r| r.combo.clone())
+                    .chain(auto.strong_combo.clone())
+                    .collect(),
+            };
+            combos.dedup();
+            out.candidate_combos = combos;
+            out.deterministic = false;
+            let mode_label = match auto.mode {
+                crate::config::gateways::ComboAutoMode::Difficulty => "difficulty",
+                crate::config::gateways::ComboAutoMode::Rules => "rules",
+            };
+            out.uncertainties.push(Uncertainty {
+                kind: "classifier",
+                message: format!(
+                    "Combo '{}' uses strategy 'auto' (mode={}, decision_gateway='{}', decision_combo='{}', shadow={}): a classifier call at request time picks the combo",
+                    model.id, mode_label, auto.decision_gateway, auto.decision_combo, auto.shadow
+                ),
+            });
+            if ingress != IngressFormat::OpenAi {
+                out.error = Some("Auto routing is supported only on /chat/completions".into());
+            }
+        }
+    } else if let Some(model) = model_cfg.filter(|m| m.id == "auto") {
         if let Some(auto) = config.auto_routing.as_ref() {
             let mut combos: Vec<String> = match auto.strategy {
                 AutoRoutingStrategy::Difficulty => {
@@ -422,7 +459,7 @@ mod tests {
     }
 
     fn sample(model: &str, tools: bool) -> SampleRequest {
-        SampleRequest { model: model.into(), ingress: "openai".into(), tools, image: false, audio: false }
+        SampleRequest { gateway: None, model: model.into(), ingress: "openai".into(), tools, image: false, audio: false }
     }
 
     #[test]

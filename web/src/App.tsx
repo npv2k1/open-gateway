@@ -277,6 +277,7 @@ export function App() {
           onSelectTab={(gTab) => route.gatewayId && navigateGateway(route.gatewayId, gTab)}
           onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
+          onOpenAutoLogs={() => navigate('usage', { tab: 'live', event: 'auto_decision' })}
           onToast={showToast}
         />
       )}

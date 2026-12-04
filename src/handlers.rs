@@ -1,4 +1,4 @@
-use crate::config::{preview, GatewayConfig};
+use crate::config::{preview, GatewayConfig, GatewayKind, LlmConfig};
 use crate::server::ReloadOutcome;
 use crate::AppState;
 use axum::{
@@ -120,7 +120,8 @@ pub async fn route_preview_handler(
         (RoutePreviewSource::Draft, None) => {
             return (StatusCode::BAD_REQUEST, "A draft preview needs a config").into_response()
         }
-        (RoutePreviewSource::Draft, Some(config)) => {
+        (RoutePreviewSource::Draft, Some(mut config)) => {
+            config.normalize_gateways();
             if let Err(e) = config.validate() {
                 let message = e.to_string();
                 let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
@@ -129,11 +130,64 @@ pub async fn route_preview_handler(
             Some(config)
         }
     };
-    let (source, llm) = match &draft {
-        Some(config) => ("draft", &config.llm),
-        None => ("active", state.llm.config()),
+    let requested_gw = body
+        .request
+        .gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (source, scoped_llm, selector) = match &draft {
+        Some(config) => {
+            if let Some(gw_id) = requested_gw {
+                let Some(grp) = config.gateways.get(gw_id) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown gateway group '{}'", gw_id),
+                    )
+                        .into_response();
+                };
+                (
+                    "draft",
+                    Some(LlmConfig::from_gateway_group(gw_id, grp, &config.llm)),
+                    None,
+                )
+            } else if !config.gateways.is_empty() {
+                if let Some((gw_id, grp)) = config.default_gateway_for_kind(GatewayKind::Llm) {
+                    (
+                        "draft",
+                        Some(LlmConfig::from_gateway_group(gw_id, grp, &config.llm)),
+                        None,
+                    )
+                } else {
+                    ("draft", None, None)
+                }
+            } else {
+                ("draft", None, None)
+            }
+        }
+        None => {
+            if let Some(gw_id) = requested_gw {
+                let Some(rt) = state.gateways.get(gw_id) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown gateway group '{}'", gw_id),
+                    )
+                        .into_response();
+                };
+                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+            } else if let Some(rt) = state.gateways.default_for_kind(GatewayKind::Llm) {
+                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+            } else {
+                ("active", None, Some(state.llm.selector()))
+            }
+        }
     };
-    let selector = state.llm.selector();
+    let llm = match (&scoped_llm, &draft) {
+        (Some(cfg), _) => cfg,
+        (None, Some(config)) => &config.llm,
+        (None, None) => state.llm.config(),
+    };
+    let selector = selector.unwrap_or_else(|| state.llm.selector());
     let cooling = |provider: &str, model: &str| selector.is_target_cooling_down(provider, model);
     match crate::llm::route_preview::preview(llm, source, &body.request, &cooling) {
         Ok(result) => Json(result).into_response(),

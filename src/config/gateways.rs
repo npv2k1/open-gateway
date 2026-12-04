@@ -456,7 +456,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             aliases: m.aliases.clone(),
             strategy: m.strategy,
             targets: m.targets.iter().map(GatewayTargetConfig::from).collect(),
-            auto: None,
+            auto: m.auto.clone(),
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
             vision_bridge_prompt: m.vision_bridge_prompt.clone(),
@@ -482,6 +482,7 @@ impl GatewayComboConfig {
             audio_bridge_prompt: self.audio_bridge_prompt.clone(),
             cooldown_seconds: self.cooldown_seconds,
             max_retries: self.max_retries,
+            auto: self.auto.clone(),
             description: self.description.clone(),
             enabled: self.enabled,
         }

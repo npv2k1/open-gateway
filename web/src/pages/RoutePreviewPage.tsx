@@ -48,7 +48,13 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
     setError('');
     try {
       const useDraft = source === 'draft' && draft ? draft : undefined;
-      setResult(await api.previewRoute(adminPath, sample, useDraft));
+      setResult(
+        await api.previewRoute(
+          adminPath,
+          { ...sample, gateway: gateway || undefined },
+          useDraft,
+        ),
+      );
     } catch (e) {
       setResult(null);
       setError(e instanceof Error ? e.message : 'Preview failed');
