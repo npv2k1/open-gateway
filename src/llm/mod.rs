@@ -825,6 +825,18 @@ impl LlmRouter {
         master: &MasterAccessTokenConfig,
         req_body: Value,
     ) -> Response {
+        self.execute_chat_with_path(ingress, None, headers, master, req_body)
+            .await
+    }
+
+    pub async fn execute_chat_with_path(
+        &self,
+        ingress: IngressFormat,
+        ingress_path: Option<&str>,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
         let req_model = req_body
             .get("model")
             .and_then(Value::as_str)
@@ -843,12 +855,13 @@ impl LlmRouter {
             self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
             return format_error_response(ingress, status, err_type, &msg);
         }
-        let path = match ingress {
+        let default_path = match ingress {
             IngressFormat::Anthropic => "/v1/messages",
             IngressFormat::Gemini => "/v1beta/generateContent",
             IngressFormat::GeminiDecision => "/v1/decisions",
             IngressFormat::OpenAi => "/v1/chat/completions",
         };
+        let path = ingress_path.unwrap_or(default_path);
         self.execute_chat_inner(ingress, headers, path, client, req_body, true, None)
             .await
     }
@@ -1841,6 +1854,17 @@ impl LlmRouter {
         master: &MasterAccessTokenConfig,
         req_body: Value,
     ) -> Response {
+        self.execute_embeddings_with_path(None, headers, master, req_body)
+            .await
+    }
+
+    pub async fn execute_embeddings_with_path(
+        &self,
+        ingress_path: Option<&str>,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let requested_model = req_body
@@ -1943,7 +1967,7 @@ impl LlmRouter {
             let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
             collector.record_ingress_request(
                 "POST",
-                "/v1/embeddings",
+                ingress_path.unwrap_or("/v1/embeddings"),
                 headers,
                 &body_bytes,
                 "application/json",
@@ -2374,6 +2398,26 @@ impl LlmRouter {
         request_id_override: Option<String>,
         ingress_headers: Option<&HeaderMap>,
     ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
+        self.execute_decision_internal_with_path(
+            client,
+            req_body,
+            timeout_override,
+            request_id_override,
+            ingress_headers,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_decision_internal_with_path(
+        &self,
+        client: AuthenticatedClient,
+        req_body: Value,
+        timeout_override: Option<Duration>,
+        request_id_override: Option<String>,
+        ingress_headers: Option<&HeaderMap>,
+        ingress_path: Option<&str>,
+    ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
         let request_id = request_id_override
             .unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
@@ -2471,7 +2515,7 @@ impl LlmRouter {
             let body_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
             collector.record_ingress_request(
                 "POST",
-                "/v1/decisions",
+                ingress_path.unwrap_or("/v1/decisions"),
                 hdr_ref,
                 &body_bytes,
                 "application/json",
@@ -2889,6 +2933,17 @@ impl LlmRouter {
         master: &MasterAccessTokenConfig,
         req_body: Value,
     ) -> Response {
+        self.execute_jev_with_path(None, headers, master, req_body)
+            .await
+    }
+
+    pub async fn execute_jev_with_path(
+        &self,
+        ingress_path: Option<&str>,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
         let mut hdrs = headers.clone();
         apply_gemini_client_key(&mut hdrs);
         let req_model = req_body
@@ -2910,7 +2965,14 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
         match self
-            .execute_decision_internal(client, req_body, None, None, Some(&hdrs))
+            .execute_decision_internal_with_path(
+                client,
+                req_body,
+                None,
+                None,
+                Some(&hdrs),
+                ingress_path,
+            )
             .await
         {
             Ok(res) => {
@@ -3547,6 +3609,11 @@ pub(crate) async fn handle_gemini_with(
     }
 
     let ingress = IngressFormat::Gemini;
+    let ingress_path = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
     let mut headers = request.headers().clone();
     let body = match axum::body::Bytes::from_request(request, state).await {
         Ok(body) => body,
@@ -3571,8 +3638,9 @@ pub(crate) async fn handle_gemini_with(
         }
     };
     apply_gemini_client_key(&mut headers);
-    llm.execute_chat(
+    llm.execute_chat_with_path(
         ingress,
+        Some(&ingress_path),
         &headers,
         &state.master_access_token,
         json!({"model": model, "stream": stream, "native_payload": payload}),
@@ -3596,21 +3664,25 @@ fn apply_gemini_client_key(headers: &mut HeaderMap) {
     }
 }
 
-pub(crate) async fn handle_decisions_with(
+pub(crate) async fn handle_decisions_with_path(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
+    ingress_path: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_jev_decide_with(llm, master, headers, body).await
+    handle_jev_decide_with_path(llm, master, ingress_path, headers, body).await
 }
 
 async fn gemini_decisions_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_decisions_with(&state.llm, &state.master_access_token, headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    handle_decisions_with_path(&state.llm, &state.master_access_token, Some(path), headers, body)
+        .await
 }
 
 pub(crate) async fn handle_models_with(
@@ -3631,9 +3703,10 @@ async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
     handle_models_with(&state.llm, &state.master_access_token, headers).await
 }
 
-pub(crate) async fn handle_chat_completions_with(
+pub(crate) async fn handle_chat_completions_with_path(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
+    ingress_path: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3663,12 +3736,13 @@ pub(crate) async fn handle_chat_completions_with(
         };
         let router = llm.clone();
         let req_hdrs = headers.clone();
+        let shop_path = ingress_path.unwrap_or("/v1/chat/completions").to_string();
         return tokio::spawn(async move {
             router
                 .execute_chat_inner(
                     IngressFormat::OpenAi,
                     &req_hdrs,
-                    "/v1/chat/completions",
+                    &shop_path,
                     AuthenticatedClient::Retail,
                     request,
                     true,
@@ -3685,8 +3759,9 @@ pub(crate) async fn handle_chat_completions_with(
             )
         });
     }
-    llm.execute_chat(
+    llm.execute_chat_with_path(
         IngressFormat::OpenAi,
+        ingress_path,
         &headers,
         master,
         parsed,
@@ -3696,15 +3771,25 @@ pub(crate) async fn handle_chat_completions_with(
 
 async fn chat_completions_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_chat_completions_with(&state.llm, &state.master_access_token, headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    handle_chat_completions_with_path(
+        &state.llm,
+        &state.master_access_token,
+        Some(path),
+        headers,
+        body,
+    )
+    .await
 }
 
-pub(crate) async fn handle_messages_with(
+pub(crate) async fn handle_messages_with_path(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
+    ingress_path: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3719,8 +3804,9 @@ pub(crate) async fn handle_messages_with(
             );
         }
     };
-    llm.execute_chat(
+    llm.execute_chat_with_path(
         IngressFormat::Anthropic,
+        ingress_path,
         &headers,
         master,
         parsed,
@@ -3730,15 +3816,25 @@ pub(crate) async fn handle_messages_with(
 
 async fn messages_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_messages_with(&state.llm, &state.master_access_token, headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    handle_messages_with_path(
+        &state.llm,
+        &state.master_access_token,
+        Some(path),
+        headers,
+        body,
+    )
+    .await
 }
 
-pub(crate) async fn handle_embeddings_with(
+pub(crate) async fn handle_embeddings_with_path(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
+    ingress_path: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3752,20 +3848,31 @@ pub(crate) async fn handle_embeddings_with(
             );
         }
     };
-    llm.execute_embeddings(&headers, master, parsed).await
+    llm.execute_embeddings_with_path(ingress_path, &headers, master, parsed)
+        .await
 }
 
 async fn embeddings_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_embeddings_with(&state.llm, &state.master_access_token, headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    handle_embeddings_with_path(
+        &state.llm,
+        &state.master_access_token,
+        Some(path),
+        headers,
+        body,
+    )
+    .await
 }
 
-pub(crate) async fn handle_jev_decide_with(
+pub(crate) async fn handle_jev_decide_with_path(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
+    ingress_path: Option<&str>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3779,15 +3886,25 @@ pub(crate) async fn handle_jev_decide_with(
             );
         }
     };
-    llm.execute_jev(&headers, master, parsed).await
+    llm.execute_jev_with_path(ingress_path, &headers, master, parsed)
+        .await
 }
 
 async fn jev_decide_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_jev_decide_with(&state.llm, &state.master_access_token, headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    handle_jev_decide_with_path(
+        &state.llm,
+        &state.master_access_token,
+        Some(path),
+        headers,
+        body,
+    )
+    .await
 }
 
 /// Result of discovering models from an upstream provider

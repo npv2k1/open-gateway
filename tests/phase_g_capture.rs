@@ -564,14 +564,14 @@ strategy = "priority"
         "VK capture=never must never capture even with session + x-og-capture"
     );
 
-    // 2. Send real request triggering fallback (fail #1 -> succeed #2)
+    // 2. Send real request triggering fallback (fail #1 -> succeed #2) with sensitive query param
     calls.store(0, Ordering::SeqCst);
     let chat_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/llm/v1/chat/completions")
+                .uri("/llm/v1/chat/completions?key=supersecret&foo=bar")
                 .header("Authorization", "Bearer master-secret-token")
                 .header("Content-Type", "application/json")
                 .body(Body::from(
@@ -673,6 +673,25 @@ strategy = "priority"
     );
     assert_eq!(detail["parts"][2]["status"], json!(500));
     assert_eq!(detail["parts"][4]["status"], json!(200));
+    assert_eq!(
+        detail["parts"][0]["model"],
+        json!("/llm/v1/chat/completions?key=%5BREDACTED%5D&foo=bar")
+    );
+    assert!(!detail_raw.contains("supersecret"));
+
+    // Unauthenticated detail API returns 401 cleanly
+    let unauth_detail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&format!("/_gateway/api/captures/{}", cap_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_detail.status(), StatusCode::UNAUTHORIZED);
 
     // Export curl: replaces auth with $OPEN_GATEWAY_KEY and leaks zero upstream keys
     let curl_resp = app
@@ -699,6 +718,8 @@ strategy = "priority"
     )
     .unwrap();
     assert!(curl_txt.contains("$OPEN_GATEWAY_KEY"), "curl output:\n{}", curl_txt);
+    assert!(curl_txt.contains("/llm/v1/chat/completions"), "curl output:\n{}", curl_txt);
+    assert!(!curl_txt.contains("supersecret"), "curl output leaked query secret:\n{}", curl_txt);
     assert!(!curl_txt.contains("UPSTREAM_OK_SECRET_ABC"));
     assert!(!curl_txt.contains("master-secret-token"));
 

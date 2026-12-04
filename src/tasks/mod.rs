@@ -1043,6 +1043,19 @@ impl TaskGateway {
         input: Value,
         want_raw_binary: bool,
     ) -> Response {
+        self.execute_task_with_path(task_id, None, headers, state, input, want_raw_binary)
+            .await
+    }
+
+    pub async fn execute_task_with_path(
+        &self,
+        task_id: &str,
+        ingress_path: Option<&str>,
+        headers: &HeaderMap,
+        state: &AppState,
+        input: Value,
+        want_raw_binary: bool,
+    ) -> Response {
         let client = match self
             .effective_llm(&state.llm)
             .authenticate(headers, &state.master_access_token)
@@ -1067,7 +1080,14 @@ impl TaskGateway {
         };
 
         match self
-            .execute_task_structured_with_headers(task_id, Some(headers), &client, state, input)
+            .execute_task_structured_with_context(
+                task_id,
+                ingress_path,
+                Some(headers),
+                &client,
+                state,
+                input,
+            )
             .await
         {
             Ok(ok) => {
@@ -1124,6 +1144,26 @@ impl TaskGateway {
     pub(crate) async fn execute_task_structured_with_headers(
         &self,
         task_id: &str,
+        ingress_headers: Option<&HeaderMap>,
+        client: &AuthenticatedClient,
+        state: &AppState,
+        input: Value,
+    ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
+        self.execute_task_structured_with_context(
+            task_id,
+            None,
+            ingress_headers,
+            client,
+            state,
+            input,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_task_structured_with_context(
+        &self,
+        task_id: &str,
+        ingress_path: Option<&str>,
         ingress_headers: Option<&HeaderMap>,
         client: &AuthenticatedClient,
         state: &AppState,
@@ -1210,10 +1250,11 @@ impl TaskGateway {
             Vec::new()
         };
         if collector.is_active() {
-            let path = format!("/v1/tasks/{}", task_id);
+            let fallback_path = format!("/v1/tasks/{}", task_id);
+            let path = ingress_path.unwrap_or(&fallback_path);
             collector.record_ingress_request(
                 "POST",
-                &path,
+                path,
                 req_headers,
                 &input_bytes,
                 "application/json",
@@ -2962,6 +3003,7 @@ async fn list_tasks_handler(State(state): State<AppState>, headers: HeaderMap) -
 
 async fn run_task_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     Path(task_id): Path<String>,
     Query(q): Query<TaskQuery>,
     headers: HeaderMap,
@@ -2983,9 +3025,10 @@ async fn run_task_handler(
         .map(|a| a.contains("audio/") || a.contains("image/") || a.contains("octet-stream"))
         .unwrap_or(false);
     let want_raw = q.raw.unwrap_or(false) || accept_raw;
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
     state
         .tasks
-        .execute_task(&task_id, &headers, &state, parsed, want_raw)
+        .execute_task_with_path(&task_id, Some(path), &headers, &state, parsed, want_raw)
         .await
 }
 
@@ -3041,9 +3084,10 @@ pub(crate) fn compute_task_unit_cost(
     units.max(0.0) * uc
 }
 
-pub(crate) async fn execute_speech_shorthand_with(
+pub(crate) async fn execute_speech_shorthand_with_path(
     tasks: &TaskGateway,
     state: &AppState,
+    ingress_path: Option<&str>,
     headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3081,21 +3125,24 @@ pub(crate) async fn execute_speech_shorthand_with(
         }
     }
     tasks
-        .execute_task(&task_id, headers, state, canonical, true)
+        .execute_task_with_path(&task_id, ingress_path, headers, state, canonical, true)
         .await
 }
 
 async fn openai_speech_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    execute_speech_shorthand_with(&state.tasks, &state, &headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_speech_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }
 
-pub(crate) async fn execute_transcription_shorthand_with(
+pub(crate) async fn execute_transcription_shorthand_with_path(
     tasks: &TaskGateway,
     state: &AppState,
+    ingress_path: Option<&str>,
     headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3163,21 +3210,25 @@ pub(crate) async fn execute_transcription_shorthand_with(
     };
 
     tasks
-        .execute_task(&task_id, headers, state, canonical, false)
+        .execute_task_with_path(&task_id, ingress_path, headers, state, canonical, false)
         .await
 }
 
 async fn openai_transcription_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    execute_transcription_shorthand_with(&state.tasks, &state, &headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_transcription_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body)
+        .await
 }
 
-pub(crate) async fn execute_images_shorthand_with(
+pub(crate) async fn execute_images_shorthand_with_path(
     tasks: &TaskGateway,
     state: &AppState,
+    ingress_path: Option<&str>,
     headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3203,21 +3254,24 @@ pub(crate) async fn execute_images_shorthand_with(
         );
     };
     tasks
-        .execute_task(&task_id, headers, state, parsed, false)
+        .execute_task_with_path(&task_id, ingress_path, headers, state, parsed, false)
         .await
 }
 
 async fn openai_images_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    execute_images_shorthand_with(&state.tasks, &state, &headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_images_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }
 
-pub(crate) async fn execute_rerank_shorthand_with(
+pub(crate) async fn execute_rerank_shorthand_with_path(
     tasks: &TaskGateway,
     state: &AppState,
+    ingress_path: Option<&str>,
     headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -3243,14 +3297,16 @@ pub(crate) async fn execute_rerank_shorthand_with(
         );
     };
     tasks
-        .execute_task(&task_id, headers, state, parsed, false)
+        .execute_task_with_path(&task_id, ingress_path, headers, state, parsed, false)
         .await
 }
 
 async fn rerank_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    execute_rerank_shorthand_with(&state.tasks, &state, &headers, body).await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_rerank_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }

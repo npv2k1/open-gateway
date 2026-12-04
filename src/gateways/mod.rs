@@ -5,9 +5,9 @@ use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LlmConfig, T
 use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
 use crate::llm::{
-    gemini_model_and_action, handle_chat_completions_with, handle_decisions_with,
-    handle_embeddings_with, handle_gemini_with, handle_messages_with, handle_models_with,
-    LlmRouter,
+    gemini_model_and_action, handle_chat_completions_with_path, handle_decisions_with_path,
+    handle_embeddings_with_path, handle_gemini_with, handle_messages_with_path,
+    handle_models_with, LlmRouter,
 };
 use crate::metrics::GatewayMetrics;
 use crate::storage::Storage;
@@ -15,8 +15,8 @@ use crate::tasks::realtime::{
     execute_audio_stream_shorthand_with, upgrade_realtime_stream, RealtimeStreamQuery,
 };
 use crate::tasks::{
-    execute_images_shorthand_with, execute_rerank_shorthand_with, execute_speech_shorthand_with,
-    execute_transcription_shorthand_with, TaskGateway,
+    execute_images_shorthand_with_path, execute_rerank_shorthand_with_path,
+    execute_speech_shorthand_with_path, execute_transcription_shorthand_with_path, TaskGateway,
 };
 use crate::AppState;
 use axum::extract::ws::WebSocketUpgrade;
@@ -239,14 +239,28 @@ fn resolve_tasks<'a>(
     state.tasks.clone()
 }
 
+fn uri_path_and_query(uri: &axum::http::Uri) -> &str {
+    uri.path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path())
+}
+
 async fn dispatch_chat_completions(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Llm);
-    handle_chat_completions_with(llm, &state.master_access_token, headers, body).await
+    handle_chat_completions_with_path(
+        llm,
+        &state.master_access_token,
+        Some(uri_path_and_query(&uri)),
+        headers,
+        body,
+    )
+    .await
 }
 
 static LAST_DECISION_DEPRECATION_WARN_SECS: AtomicU64 = AtomicU64::new(0);
@@ -288,11 +302,19 @@ fn attach_decision_deprecation_headers(
 async fn dispatch_messages(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Llm);
-    handle_messages_with(llm, &state.master_access_token, headers, body).await
+    handle_messages_with_path(
+        llm,
+        &state.master_access_token,
+        Some(uri_path_and_query(&uri)),
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn dispatch_models(state: AppState, gw_id: Option<String>, headers: HeaderMap) -> Response {
@@ -323,22 +345,38 @@ async fn dispatch_gemini(
 async fn dispatch_embeddings(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Embedding);
-    handle_embeddings_with(llm, &state.master_access_token, headers, body).await
+    handle_embeddings_with_path(
+        llm,
+        &state.master_access_token,
+        Some(uri_path_and_query(&uri)),
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn dispatch_decisions(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let is_legacy = gw_id.is_none();
     let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Decision);
-    let mut resp = handle_decisions_with(llm, &state.master_access_token, headers, body).await;
+    let mut resp = handle_decisions_with_path(
+        llm,
+        &state.master_access_token,
+        Some(uri_path_and_query(&uri)),
+        headers,
+        body,
+    )
+    .await;
     if is_legacy {
         attach_decision_deprecation_headers(resp.headers_mut(), &state, "/v1/decisions");
     }
@@ -348,11 +386,19 @@ async fn dispatch_decisions(
 async fn dispatch_legacy_decision_alias(
     state: AppState,
     legacy_path: &'static str,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let llm = resolve_llm(&state, None, GatewayKind::Decision);
-    let mut resp = handle_decisions_with(llm, &state.master_access_token, headers, body).await;
+    let mut resp = handle_decisions_with_path(
+        llm,
+        &state.master_access_token,
+        Some(uri_path_and_query(&uri)),
+        headers,
+        body,
+    )
+    .await;
     attach_decision_deprecation_headers(resp.headers_mut(), &state, legacy_path);
     resp
 }
@@ -360,11 +406,19 @@ async fn dispatch_legacy_decision_alias(
 async fn dispatch_stt(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let tasks = resolve_tasks(&state, gw_id.as_deref(), GatewayKind::Stt);
-    execute_transcription_shorthand_with(&tasks, &state, &headers, body).await
+    execute_transcription_shorthand_with_path(
+        &tasks,
+        &state,
+        Some(uri_path_and_query(&uri)),
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn dispatch_stt_stream(
@@ -381,31 +435,55 @@ async fn dispatch_stt_stream(
 async fn dispatch_tts(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let tasks = resolve_tasks(&state, gw_id.as_deref(), GatewayKind::Tts);
-    execute_speech_shorthand_with(&tasks, &state, &headers, body).await
+    execute_speech_shorthand_with_path(
+        &tasks,
+        &state,
+        Some(uri_path_and_query(&uri)),
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn dispatch_image(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let tasks = resolve_tasks(&state, gw_id.as_deref(), GatewayKind::Image);
-    execute_images_shorthand_with(&tasks, &state, &headers, body).await
+    execute_images_shorthand_with_path(
+        &tasks,
+        &state,
+        Some(uri_path_and_query(&uri)),
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn dispatch_rerank(
     state: AppState,
     gw_id: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let tasks = resolve_tasks(&state, gw_id.as_deref(), GatewayKind::Rerank);
-    execute_rerank_shorthand_with(&tasks, &state, &headers, body).await
+    execute_rerank_shorthand_with_path(
+        &tasks,
+        &state,
+        Some(uri_path_and_query(&uri)),
+        &headers,
+        body,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -531,10 +609,12 @@ fn find_non_llm_group_for_task<'a>(
 async fn dispatch_legacy_task_run(
     state: AppState,
     task_id: String,
+    uri: axum::http::Uri,
     q: LegacyTaskQuery,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let ingress_path = uri_path_and_query(&uri);
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -558,7 +638,7 @@ async fn dispatch_legacy_task_run(
         let successor = canonical_successor_for_group(&rt.id, &rt.config);
         let mut resp = if let Some(ref tasks) = rt.tasks {
             tasks
-                .execute_task(&task_id, &headers, &state, parsed, want_raw)
+                .execute_task_with_path(&task_id, Some(ingress_path), &headers, &state, parsed, want_raw)
                 .await
         } else {
             let mut body_val = parsed;
@@ -576,13 +656,20 @@ async fn dispatch_legacy_task_run(
                 axum::body::Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
             match rt.config.kind {
                 GatewayKind::Decision => {
-                    handle_decisions_with(&rt.llm, &state.master_access_token, headers, payload_bytes)
-                        .await
-                }
-                GatewayKind::Embedding => {
-                    handle_embeddings_with(
+                    handle_decisions_with_path(
                         &rt.llm,
                         &state.master_access_token,
+                        Some(ingress_path),
+                        headers,
+                        payload_bytes,
+                    )
+                    .await
+                }
+                GatewayKind::Embedding => {
+                    handle_embeddings_with_path(
+                        &rt.llm,
+                        &state.master_access_token,
+                        Some(ingress_path),
                         headers,
                         payload_bytes,
                     )
@@ -603,7 +690,7 @@ async fn dispatch_legacy_task_run(
 
     let mut resp = state
         .tasks
-        .execute_task(&task_id, &headers, &state, parsed, want_raw)
+        .execute_task_with_path(&task_id, Some(ingress_path), &headers, &state, parsed, want_raw)
         .await;
     attach_task_deprecation_headers(resp.headers_mut(), None);
     resp
@@ -673,8 +760,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &chat_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_chat_completions(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_chat_completions(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -687,8 +774,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                         app = app.route(
                             &msg_path,
                             post(
-                                move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                    dispatch_messages(state, Some(gid.clone()), headers, body)
+                                move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                    dispatch_messages(state, Some(gid.clone()), uri, headers, body)
                                 },
                             ),
                         );
@@ -715,8 +802,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &emb_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_embeddings(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_embeddings(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -729,8 +816,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &dec_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_decisions(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_decisions(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -743,8 +830,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &stt_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_stt(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_stt(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -774,8 +861,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &tts_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_tts(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_tts(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -788,8 +875,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &img_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_image(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_image(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -802,8 +889,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &rerank_path,
                         post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_rerank(state, Some(gid.clone()), headers, body)
+                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                dispatch_rerank(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
                     );
@@ -841,8 +928,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_chat,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_chat_completions(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_chat_completions(state, None, uri, headers, body)
                 },
             ),
         );
@@ -853,8 +940,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_msg,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_messages(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_messages(state, None, uri, headers, body)
                 },
             ),
         );
@@ -865,8 +952,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_emb,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_embeddings(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_embeddings(state, None, uri, headers, body)
                 },
             ),
         );
@@ -877,8 +964,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_dec,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_decisions(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_decisions(state, None, uri, headers, body)
                 },
             ),
         );
@@ -895,8 +982,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
             app = app.route(
                 &p,
                 post(
-                    move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                        dispatch_legacy_decision_alias(state, legacy_label, headers, body)
+                    move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                        dispatch_legacy_decision_alias(state, legacy_label, uri, headers, body)
                     },
                 ),
             );
@@ -908,8 +995,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_stt,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_stt(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_stt(state, None, uri, headers, body)
                 },
             ),
         );
@@ -935,8 +1022,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_tts,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_tts(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_tts(state, None, uri, headers, body)
                 },
             ),
         );
@@ -947,8 +1034,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_img,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_image(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_image(state, None, uri, headers, body)
                 },
             ),
         );
@@ -959,8 +1046,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_rerank,
             post(
-                |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                    dispatch_rerank(state, None, headers, body)
+                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    dispatch_rerank(state, None, uri, headers, body)
                 },
             ),
         );
@@ -986,11 +1073,12 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
             &tasks_item,
             post(
                 |State(state): State<AppState>,
+                 uri: axum::http::Uri,
                  Path(task_id): Path<String>,
                  Query(q): Query<LegacyTaskQuery>,
                  headers: HeaderMap,
                  body: axum::body::Bytes| {
-                    dispatch_legacy_task_run(state, task_id, q, headers, body)
+                    dispatch_legacy_task_run(state, task_id, uri, q, headers, body)
                 },
             ),
         );

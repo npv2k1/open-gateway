@@ -142,7 +142,11 @@ async fn unified_decision_endpoint_mixes_jev_gemini_llm_and_deprecates_v1_aliase
         )
         .route(
             "/v1/chat/completions",
-            post(|_req: Json<Value>| async move {
+            post(|Json(req): Json<Value>| async move {
+                assert_eq!(
+                    req["response_format"]["type"], "json_object",
+                    "OpenAI decision emulation must enable JSON object response_format"
+                );
                 Json(json!({
                     "id": "chatcmpl-dec",
                     "object": "chat.completion",
@@ -373,5 +377,88 @@ api_key = "k"
     assert_eq!(
         dec.providers.get("unused-jev").map(|p| p.format),
         Some(GatewayProviderFormat::Jev)
+    );
+}
+
+#[tokio::test]
+async fn decision_emulation_enforces_json_mode_on_gemini_and_redacts_invalid_json_preview() {
+    let seen_gemini_req = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+    let seen_gemini_srv = seen_gemini_req.clone();
+
+    let mock_upstream = Router::new().route(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        post(move |Json(payload): Json<Value>| {
+            let seen = seen_gemini_srv.clone();
+            async move {
+                *seen.lock().await = Some(payload);
+                Json(json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{ "text": "Sorry alice@example.com I cannot output json right now." }],
+                            "role": "model"
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 6, "totalTokenCount": 11 }
+                }))
+            }
+        }),
+    );
+
+    let mock_base = spawn_mock_upstream(mock_upstream).await;
+    let toml = format!(
+        r#"
+[master_access_token]
+enabled = true
+tokens = ["Bearer dec-master"]
+
+[gateways.decision]
+kind = "decision"
+
+[gateways.decision.providers.gem-llm]
+format = "gemini"
+base_url = "{mock_base}"
+api_key = "gem-k"
+
+[[gateways.decision.combos]]
+id = "gem-emulated"
+targets = [
+  {{ provider = "gem-llm", model = "gemini-2.5-flash", priority = 1 }},
+]
+"#
+    );
+
+    let app = build_app_from_toml(&toml);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/decision/v1/decisions")
+                .header("authorization", "Bearer dec-master")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gem-emulated",
+                        "input": "Hello",
+                        "questions": {
+                            "route": { "type": "choice", "criteria": { "a": "Option A", "b": "Option B" } }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let err_raw = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(err_raw.contains("Model did not return valid JSON"), "got: {err_raw}");
+    assert!(err_raw.contains("[REDACTED:email]"), "got: {err_raw}");
+    assert!(!err_raw.contains("alice@example.com"), "PII leaked in preview: {err_raw}");
+
+    let captured_req = seen_gemini_req.lock().await.clone().expect("gemini upstream hit");
+    assert_eq!(
+        captured_req["generationConfig"]["responseMimeType"],
+        "application/json"
     );
 }

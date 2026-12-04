@@ -79,6 +79,56 @@ pub fn redact_url(raw: &str) -> String {
     url.to_string()
 }
 
+/// Redact secret-bearing query parameters in a relative ingress path + query string.
+pub fn redact_path_and_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return redact_url(trimmed);
+    }
+    let normalized = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{}", trimmed)
+    };
+    let synthetic = format!("http://localhost{}", normalized);
+    let red = redact_url(&synthetic);
+    red.strip_prefix("http://localhost")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+fn secret_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\b(?:sk|AIza)[A-Za-z0-9_\-]{6,}\b)").expect("valid secret token regex")
+    })
+}
+
+/// Produce a redacted, truncated text preview suitable for error messages and diagnostics.
+pub fn redact_text_preview(raw: &str, max_chars: usize) -> String {
+    let mut scrubbed = raw.trim().to_string();
+    for (rep, re) in [
+        ("[REDACTED:email]", email_regex()),
+        ("[REDACTED:phone]", phone_regex()),
+        ("[REDACTED:card]", card_regex()),
+        ("[REDACTED:key]", secret_token_regex()),
+    ] {
+        if re.is_match(&scrubbed) {
+            scrubbed = re.replace_all(&scrubbed, rep).into_owned();
+        }
+    }
+    let count = scrubbed.chars().count();
+    if count <= max_chars {
+        scrubbed
+    } else {
+        let truncated: String = scrubbed.chars().take(max_chars).collect();
+        format!("{}...", truncated)
+    }
+}
+
 pub fn redact_headers<'a, I>(headers: I, extra_redact: &[String]) -> Value
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,

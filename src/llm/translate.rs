@@ -813,6 +813,14 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
             gen_cfg.insert("stopSequences".to_string(), Value::Array(seqs));
         }
     }
+    if req
+        .get("response_format")
+        .and_then(|rf| rf.get("type"))
+        .and_then(Value::as_str)
+        == Some("json_object")
+    {
+        gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+    }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   ListTree,
+  Lock,
   Play,
   RotateCcw,
   Terminal,
@@ -15,7 +16,7 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { Drawer, Modal } from '../components/Drawer';
-import { api } from '../lib/api';
+import { ApiAuthError, api } from '../lib/api';
 import type {
   CaptureDetail,
   CapturePartDetail,
@@ -217,15 +218,19 @@ export function CaptureDetailPage({
   captureId,
   onBack,
   onOpenPlayground,
+  onAuthError,
   onToast,
 }: {
   captureId: string;
   onBack: () => void;
   onOpenPlayground: (gateway: string) => void;
+  onAuthError?: () => void;
   onToast: (msg: string) => void;
 }) {
   const [detail, setDetail] = useState<CaptureDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'timeline' | 'compare'>('timeline');
   const [compareAttempt, setCompareAttempt] = useState<number | null>(null);
   const [replaying, setReplaying] = useState(false);
@@ -233,25 +238,38 @@ export function CaptureDetailPage({
   const [replayError, setReplayError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
+
   const load = useCallback(
     async (signal?: AbortSignal) => {
       setLoading(true);
+      setAuthRequired(false);
+      setLoadError(null);
       try {
         const res = await api.getCapture(captureId, signal);
         setDetail(res);
-        const attemptReqs = res.parts.filter((p) => p.kind === 'attempt_request');
+        const attemptReqs = (res.parts || []).filter((p) => p.kind === 'attempt_request');
         if (attemptReqs.length > 0) {
           setCompareAttempt(attemptReqs[attemptReqs.length - 1].attempt_no);
         }
       } catch (e) {
-        if ((e as Error).name !== 'AbortError') {
-          onToast('Failed to load capture: ' + (e as Error).message);
+        if ((e as Error).name === 'AbortError') return;
+        if (e instanceof ApiAuthError) {
+          setAuthRequired(true);
+          onAuthErrorRef.current?.();
+          return;
         }
+        const msg = e instanceof Error ? e.message : String(e);
+        setLoadError(msg);
+        onToastRef.current('Failed to load capture: ' + msg);
       } finally {
         setLoading(false);
       }
     },
-    [captureId, onToast],
+    [captureId],
   );
 
   useEffect(() => {
@@ -327,10 +345,46 @@ export function CaptureDetailPage({
     return <div className="p-8 text-center text-xs text-slate-400">Loading capture detail…</div>;
   }
 
+  if (authRequired) {
+    return (
+      <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+        <div className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
+          <Lock className="w-4 h-4 text-amber-500" />
+          <span>Access Token required to inspect capture</span>
+        </div>
+        <p className="text-slate-500">
+          Set your master access token in the top bar (Access Token button), then click Retry.
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => load()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1155CB] text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            Back to Captures
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!detail) {
     return (
       <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-        <p className="text-slate-500">Capture "{captureId}" was not found or has been deleted.</p>
+        <p className="text-slate-500">
+          {loadError
+            ? `Failed to load capture "${captureId}": ${loadError}`
+            : `Capture "${captureId}" was not found or has been deleted.`}
+        </p>
         <button
           type="button"
           onClick={onBack}
@@ -343,20 +397,21 @@ export function CaptureDetailPage({
     );
   }
 
-  const ingressReq = detail.parts.find((p) => p.kind === 'ingress_request');
-  const ingressResp = detail.parts.find((p) => p.kind === 'ingress_response');
+  const parts = Array.isArray(detail.parts) ? detail.parts : [];
+  const ingressReq = parts.find((p) => p.kind === 'ingress_request');
+  const ingressResp = parts.find((p) => p.kind === 'ingress_response');
   const attemptNumbers = Array.from(
     new Set(
-      detail.parts
+      parts
         .filter((p) => p.kind === 'attempt_request' || p.kind === 'attempt_response')
         .map((p) => p.attempt_no),
     ),
   ).sort((a, b) => a - b);
   const selectedAttemptNo = compareAttempt ?? attemptNumbers[attemptNumbers.length - 1] ?? 1;
-  const attemptReq = detail.parts.find(
+  const attemptReq = parts.find(
     (p) => p.kind === 'attempt_request' && p.attempt_no === selectedAttemptNo,
   );
-  const attemptResp = detail.parts.find(
+  const attemptResp = parts.find(
     (p) => p.kind === 'attempt_response' && p.attempt_no === selectedAttemptNo,
   );
 
@@ -384,7 +439,7 @@ export function CaptureDetailPage({
             </div>
             <div className="text-[11px] font-mono text-slate-400">
               {detail.id} · req {detail.request_id} · {new Date(detail.created_at).toLocaleString()} ·{' '}
-              {detail.latency_ms.toFixed(1)} ms · vk: {detail.virtual_key_id || 'master/anon'}
+              {(detail.latency_ms ?? 0).toFixed(1)} ms · vk: {detail.virtual_key_id || 'master/anon'}
             </div>
           </div>
         </div>
@@ -475,7 +530,7 @@ export function CaptureDetailPage({
 
       {viewMode === 'timeline' ? (
         <div className="space-y-3">
-          {detail.parts.map((part) => (
+          {parts.map((part) => (
             <PartPayloadViewer
               key={part.seq}
               part={part}

@@ -162,13 +162,14 @@ impl CaptureCollector {
             return;
         }
         let seq = self.alloc_seq();
+        let safe_path = redact::redact_path_and_query(path);
         let headers_json = redact::header_map_to_redacted_json(headers, &self.config.redact_headers);
         self.parts.push(PendingPart {
             seq,
             kind: "ingress_request".to_string(),
             attempt_no: 0,
             provider: Some(method.to_string()),
-            model: Some(path.to_string()),
+            model: Some(safe_path),
             status: None,
             headers_json,
             raw_body: raw_body.to_vec(),

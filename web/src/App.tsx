@@ -1,9 +1,10 @@
 import { SandboxProvidersPage } from './pages/SandboxProvidersPage';
 import { SandboxPlayground } from './components/SandboxPlayground';
 import { SandboxesPage } from './pages/SandboxesPage';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AddGatewayModal } from './components/AddGatewayModal';
 import { Modal } from './components/Drawer';
+import { PageErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { useLiveLogs } from './hooks/useLiveLogs';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
@@ -71,10 +72,10 @@ export function App() {
   const getLiveRpsRef = useRef(liveOverviewStream.getCurrentRps);
   getLiveRpsRef.current = liveOverviewStream.getCurrentRps;
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000);
-  };
+  }, []);
 
   useEffect(() => {
     if (tab !== 'overview' || !liveOverviewStream.connected) return;
@@ -258,6 +259,7 @@ export function App() {
       toastMessage={toast}
       onClearToast={() => setToast(null)}
     >
+      <PageErrorBoundary resetKey={`${tab}:${route.gatewayId || ''}:${route.captureId || ''}`}>
       {tab === 'overview' && (
         <OverviewPage
           status={status}
@@ -312,12 +314,14 @@ export function App() {
             onOpenPlayground={(gw) =>
               draft?.gateways?.[gw] ? navigateGateway(gw, 'playground') : navigate('playground')
             }
+            onAuthError={() => setAuthError(true)}
             onToast={showToast}
           />
         ) : (
           <CapturesPage
             draft={draft}
             onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
+            onAuthError={() => setAuthError(true)}
             onToast={showToast}
           />
         ))}
@@ -336,6 +340,7 @@ export function App() {
       {tab === 'raw' && (
         <RawConfigPage draft={draft} onReplaceDraft={(next) => setDraft(next)} onToast={showToast} />
       )}
+      </PageErrorBoundary>
 
       <Modal
         open={reviewOpen}

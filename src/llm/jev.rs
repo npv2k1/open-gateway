@@ -268,6 +268,7 @@ pub fn decision_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
         "model": target_model,
         "temperature": 0.0,
         "stream": false,
+        "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": sys },
             { "role": "user", "content": user }
@@ -297,7 +298,10 @@ pub fn llm_chat_text_to_decision_answers(text: &str, req: &Value) -> anyhow::Res
                 Err(serde_json::from_str::<Value>("").unwrap_err())
             }
         })
-        .map_err(|e| anyhow::anyhow!("Failed to parse emulated decision JSON: {}", e))?;
+        .map_err(|_| {
+            let preview = crate::capture::redact::redact_text_preview(text, 100);
+            anyhow::anyhow!("Model did not return valid JSON (preview: {:?})", preview)
+        })?;
 
     let raw_answers = parsed
         .get("answers")

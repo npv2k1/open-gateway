@@ -1916,12 +1916,13 @@ async fn replay_capture_handler(
     let ingress_path = ingress_part.model.as_deref().unwrap_or("");
     let (resp_status, resp_body) = if ingress_path.contains("/decisions") {
         match llm
-            .execute_decision_internal(
+            .execute_decision_internal_with_path(
                 AuthenticatedClient::Master,
                 body_json,
                 None,
                 None,
                 Some(&replay_headers),
+                Some(ingress_path),
             )
             .await
         {
@@ -1944,19 +1945,77 @@ async fn replay_capture_handler(
             obj.insert("stream".to_string(), serde_json::json!(false));
         }
         let resp = if ingress_path.contains("/embeddings") {
-            llm.execute_embeddings(&replay_headers, &state.master_access_token, payload)
-                .await
-        } else if ingress_path.contains("/v1/tasks/") {
+            llm.execute_embeddings_with_path(
+                Some(ingress_path),
+                &replay_headers,
+                &state.master_access_token,
+                payload,
+            )
+            .await
+        } else if ingress_path.contains("/v1/tasks/")
+            || ingress_path.contains("/audio/transcriptions")
+            || ingress_path.contains("/audio/speech")
+            || ingress_path.contains("/images/generations")
+            || ingress_path.contains("/rerank")
+        {
             let tasks = state
                 .gateways
                 .tasks_for(&detail.summary.gateway)
                 .unwrap_or(&state.tasks);
-            tasks
-                .execute_task(&detail.summary.combo, &replay_headers, &state, payload, false)
+            let body_bytes =
+                axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            if ingress_path.contains("/audio/transcriptions") {
+                crate::tasks::execute_transcription_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
                 .await
+            } else if ingress_path.contains("/audio/speech") {
+                crate::tasks::execute_speech_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else if ingress_path.contains("/images/generations") {
+                crate::tasks::execute_images_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else if ingress_path.contains("/rerank") {
+                crate::tasks::execute_rerank_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else {
+                tasks
+                    .execute_task_with_path(
+                        &detail.summary.combo,
+                        Some(ingress_path),
+                        &replay_headers,
+                        &state,
+                        payload,
+                        false,
+                    )
+                    .await
+            }
         } else {
-            llm.execute_chat(
+            llm.execute_chat_with_path(
                 IngressFormat::OpenAi,
+                Some(ingress_path),
                 &replay_headers,
                 &state.master_access_token,
                 payload,

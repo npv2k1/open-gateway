@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Download,
   ExternalLink,
+  Lock,
   Play,
   RefreshCw,
   Search,
@@ -11,7 +12,7 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { Modal } from '../components/Drawer';
-import { api } from '../lib/api';
+import { ApiAuthError, api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   CaptureSession,
@@ -38,18 +39,26 @@ export function CapturesPage({
   draft,
   gatewayFilter,
   onOpenCapture,
+  onAuthError,
   onToast,
 }: {
   draft: GatewayConfig | null;
   gatewayFilter?: string;
   onOpenCapture: (id: string) => void;
+  onAuthError?: () => void;
   onToast: (msg: string) => void;
 }) {
   const [items, setItems] = useState<CaptureSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [sessions, setSessions] = useState<CaptureSession[]>([]);
   const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   // Filters
   const [gateway, setGateway] = useState(gatewayFilter || '');
@@ -107,6 +116,7 @@ export function CapturesPage({
       } else {
         setLoading(true);
       }
+      setAuthRequired(false);
       try {
         const res = await api.listCaptures(
           {
@@ -123,9 +133,13 @@ export function CapturesPage({
         }
         setNextCursor(res.next_cursor);
       } catch (e) {
-        if ((e as Error).name !== 'AbortError') {
-          onToast('Failed to load captures: ' + (e as Error).message);
+        if ((e as Error).name === 'AbortError') return;
+        if (e instanceof ApiAuthError) {
+          setAuthRequired(true);
+          onAuthErrorRef.current?.();
+          return;
         }
+        onToastRef.current('Failed to load captures: ' + (e as Error).message);
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -376,6 +390,16 @@ export function CapturesPage({
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-xs text-slate-400">Loading captures…</div>
+        ) : authRequired ? (
+          <div className="p-8 text-center space-y-2 text-xs">
+            <div className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <Lock className="w-4 h-4 text-amber-500" />
+              <span>Access Token required to view captures</span>
+            </div>
+            <p className="text-slate-400">
+              Set your master access token using the button in the header and refresh.
+            </p>
+          </div>
         ) : items.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
