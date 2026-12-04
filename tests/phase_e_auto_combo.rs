@@ -131,8 +131,8 @@ async fn combo_strategy_auto_difficulty_shadow_rules_preview_and_sse() {
         .route(
             "/v1/chat/completions",
             post(|Json(payload): Json<Value>| async move {
-                // Schema-based decision gateway classifier
-                if payload["response_format"]["type"] == "json_schema" {
+                // Emulated LLM classifier target inside decision gateway
+                if payload["model"] == "gpt-4o-mini-judge" {
                     return Json(json!({
                         "id": "dec_chat",
                         "object": "chat.completion",
@@ -140,7 +140,7 @@ async fn combo_strategy_auto_difficulty_shadow_rules_preview_and_sse() {
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": r#"{"choice":"rule_1","confidence":0.95}"#
+                                "content": r#"{"route":{"type":"choice","choice":"rule_1","probabilities":{"rule_1":0.95,"default":0.05}}}"#
                             },
                             "finish_reason": "stop"
                         }],

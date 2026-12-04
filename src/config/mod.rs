@@ -373,6 +373,8 @@ pub enum ProviderFormat {
     Anthropic,
     /// Google Gemini API (`/v1beta/models/{model}:generateContent`)
     Gemini,
+    /// Google Gemini Decision API (`/v1beta/decisions`)
+    GeminiDecision,
     /// TypeSafe AI Jev System One structured decision API (`/v1/systemone`)
     Jev,
 }
@@ -679,7 +681,7 @@ impl LlmConfig {
         !model_id.trim().is_empty()
             && model.trim() == model
             && self.providers.get(provider).is_some_and(|provider| match provider.format {
-                ProviderFormat::Jev => false,
+                ProviderFormat::Jev | ProviderFormat::GeminiDecision => false,
                 ProviderFormat::Gemini => {
                     !crate::llm::catalog::is_gemini_decision_model(model)
                         && !model_id.starts_with("gemini-embedding")
@@ -1303,7 +1305,7 @@ impl GatewayConfig {
 
         if let Some(auto) = &self.llm.auto_routing {
             if !self.llm.providers.get(&auto.decision_provider)
-                .is_some_and(|provider| provider.format == ProviderFormat::Gemini)
+                .is_some_and(|provider| matches!(provider.format, ProviderFormat::Gemini | ProviderFormat::GeminiDecision))
             {
                 anyhow::bail!("LLM auto_routing.decision_provider must name a configured Gemini provider");
             }

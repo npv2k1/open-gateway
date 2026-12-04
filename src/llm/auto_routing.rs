@@ -1,12 +1,12 @@
 //! Classify an opt-in chat request before choosing its generation tier.
 
-use super::{catalog, LlmRouter, ProviderAttempt, UpstreamEndpoint};
+use super::{LlmRouter, ProviderAttempt, UpstreamEndpoint};
 use crate::config::gateways::{ComboAutoConfig, ComboAutoMode};
-use crate::config::{AutoRoutingConfig, LlmProviderConfig, ProviderFormat};
+use crate::config::{AutoRoutingConfig, LlmProviderConfig};
 use crate::live_logs::{now_iso, LiveLogEvent};
 use crate::llm::selector::{ResolvedRoute, ResolvedTarget};
 use crate::llm::translate::gemini_decision_usage;
-use crate::llm::types::{estimate_cost_usd, AuthenticatedClient, IngressFormat};
+use crate::llm::types::{estimate_cost_usd, AuthenticatedClient};
 use crate::storage::NewUsageLog;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Serialize;
@@ -309,149 +309,29 @@ impl LlmRouter {
         let decision_router = self
             .lookup_gateway_llm(&auto_cfg.decision_gateway)
             .ok_or("strong-decision-unavailable")?;
-        let decision_route = decision_router
-            .selector
-            .resolve_targets(&auto_cfg.decision_combo)
-            .map_err(|_| "strong-decision-unavailable")?;
-        let target = decision_route
-            .targets
-            .iter()
-            .find(|t| {
-                !decision_router.selector.is_cooling_down(t)
-                    && decision_router
-                        .config
-                        .providers
-                        .get(&t.provider)
-                        .is_some_and(|p| p.enabled)
-            })
-            .ok_or("strong-decision-unavailable")?;
-        let provider = decision_router
-            .config
-            .providers
-            .get(&target.provider)
-            .filter(|p| p.enabled)
-            .ok_or("strong-decision-unavailable")?;
-        let timeout = Duration::from_millis(auto_cfg.timeout_ms).min(Duration::from_secs(
-            provider
-                .timeout_seconds
-                .unwrap_or(decision_router.config.default_timeout_seconds)
-                .max(1),
-        ));
+        let timeout = Duration::from_millis(auto_cfg.timeout_ms);
         let decision_id = format!("{request_id}_decision");
-
-        if provider.format == ProviderFormat::Gemini && catalog::is_gemini_decision_model(&target.model) {
-            let payload = json!({
-                "model": target.model,
-                "input": input,
-                "questions": {"route": question}
-            });
-            return decision_router
-                .call_gemini_decision_target(
-                    provider,
-                    target,
-                    timeout,
-                    &payload,
-                    &decision_id,
-                    &auto_cfg.decision_combo,
-                )
-                .await;
-        }
-
-        decision_router
-            .call_schema_decision_target(
-                &auto_cfg.decision_combo,
-                timeout,
-                &input,
-                &question,
-            )
-            .await
-    }
-
-    async fn call_schema_decision_target(
-        &self,
-        decision_combo: &str,
-        timeout: Duration,
-        input: &str,
-        question: &Value,
-    ) -> Result<(String, f64), &'static str> {
-        let criteria = &question["criteria"];
-        let Some(criteria_obj) = criteria.as_object() else {
-            return Err("strong-decision-invalid");
-        };
-        let choices: Vec<Value> = criteria_obj.keys().map(|k| json!(k)).collect();
-        let instructions = question["instructions"].as_str().unwrap_or("");
-        let system_prompt = format!(
-            "{instructions}\n\nCriteria JSON:\n{}\nRespond with JSON {{\"choice\": string, \"confidence\": number}}.",
-            serde_json::to_string(criteria).unwrap_or_default()
-        );
         let req_body = json!({
-            "model": decision_combo,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": input}
-            ],
-            "temperature": 0,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "route_decision",
-                    "strict": true,
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "choice": {"type": "string", "enum": choices},
-                            "confidence": {"type": "number", "minimum": 0, "maximum": 1}
-                        },
-                        "required": ["choice", "confidence"],
-                        "additionalProperties": false
-                    }
-                }
-            }
+            "model": auto_cfg.decision_combo,
+            "input": input,
+            "questions": { "route": question }
         });
-        let resp = match tokio::time::timeout(
-            timeout,
-            Box::pin(self.execute_chat_inner(
-                IngressFormat::OpenAi,
+        let criteria = req_body["questions"]["route"]["criteria"].clone();
+        match decision_router
+            .execute_decision_internal(
                 AuthenticatedClient::Master,
                 req_body,
-                false,
-                None,
-            )),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(_) => return Err("strong-decision-timeout"),
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(if status == StatusCode::TOO_MANY_REQUESTS {
-                "strong-decision-rate-limited"
-            } else {
-                "strong-decision-error"
-            });
-        }
-        let bytes = axum::body::to_bytes(resp.into_body(), 1_048_576)
+                Some(timeout),
+                Some(decision_id),
+            )
             .await
-            .map_err(|_| "strong-decision-invalid")?;
-        let body: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "strong-decision-invalid")?;
-        let raw_content = &body["choices"][0]["message"]["content"];
-        let parsed: Value = match raw_content {
-            Value::String(s) => serde_json::from_str(s).map_err(|_| "strong-decision-invalid")?,
-            Value::Object(_) => raw_content.clone(),
-            _ => return Err("strong-decision-invalid"),
-        };
-        let choice = parsed["choice"]
-            .as_str()
-            .filter(|c| criteria.get(*c).is_some())
-            .ok_or("strong-decision-invalid")?;
-        let score = parsed["confidence"]
-            .as_f64()
-            .or_else(|| parsed["score"].as_f64())
-            .filter(|s| (0.0..=1.0).contains(s))
-            .ok_or("strong-decision-invalid")?;
-        Ok((choice.to_string(), score))
+        {
+            Ok(res) => parse_decision(&res["body"], &criteria),
+            Err((StatusCode::GATEWAY_TIMEOUT, _, _, _)) => Err("strong-decision-timeout"),
+            Err((StatusCode::TOO_MANY_REQUESTS, _, _, _)) => Err("strong-decision-rate-limited"),
+            Err((StatusCode::NOT_FOUND, _, _, _)) => Err("strong-decision-unavailable"),
+            Err(_) => Err("strong-decision-error"),
+        }
     }
 
     async fn classify_auto_request(

@@ -1056,7 +1056,7 @@ pub fn translate_chat_request(
     upstream_model: &str,
 ) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
-        (IngressFormat::GeminiDecision, ProviderFormat::Gemini) => {
+        (IngressFormat::GeminiDecision, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             let mut payload = req["native_payload"].clone();
             payload["model"] = json!(upstream_model.strip_prefix("models/").unwrap_or(upstream_model));
             Ok(payload)
@@ -1082,8 +1082,11 @@ pub fn translate_chat_request(
             openai_req_to_anthropic(req, upstream_model)
         }
         (IngressFormat::OpenAi, ProviderFormat::Gemini) => openai_req_to_gemini(req),
+        (IngressFormat::OpenAi, ProviderFormat::GeminiDecision) => {
+            anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
+        }
         (IngressFormat::OpenAi, ProviderFormat::Jev) => {
-            anyhow::bail!("Provider uses Jev System One format; send structured state + questions to /v1/jev/decide or configure an LLM target")
+            anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
         }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut body = req.clone();
@@ -1099,8 +1102,11 @@ pub fn translate_chat_request(
             let openai_ir = anthropic_req_to_openai(req, upstream_model)?;
             openai_req_to_gemini(&openai_ir)
         }
+        (IngressFormat::Anthropic, ProviderFormat::GeminiDecision) => {
+            anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
+        }
         (IngressFormat::Anthropic, ProviderFormat::Jev) => {
-            anyhow::bail!("Provider uses Jev System One format; send structured state + questions to /v1/jev/decide")
+            anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
         }
     }
 }
@@ -1140,7 +1146,7 @@ pub fn translate_chat_response(
         (IngressFormat::OpenAi, ProviderFormat::Anthropic) => {
             anthropic_resp_to_openai(resp, requested_model)
         }
-        (IngressFormat::OpenAi, ProviderFormat::Gemini) => {
+        (IngressFormat::OpenAi, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             gemini_resp_to_openai(resp, requested_model)
         }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
@@ -1154,7 +1160,7 @@ pub fn translate_chat_response(
         (IngressFormat::Anthropic, ProviderFormat::Openai | ProviderFormat::Jev) => {
             openai_resp_to_anthropic(resp, requested_model)
         }
-        (IngressFormat::Anthropic, ProviderFormat::Gemini) => {
+        (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             let (openai_ir, usage) = gemini_resp_to_openai(resp, requested_model);
             let (translated, _) = openai_resp_to_anthropic(&openai_ir, requested_model);
             (translated, usage)

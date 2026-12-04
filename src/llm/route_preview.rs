@@ -54,10 +54,11 @@ pub fn request_exclusion(
 ) -> Option<Exclusion> {
     let format = config.providers.get(provider).map(|p| p.format);
     if format == Some(ProviderFormat::Jev) {
-        return exclusion("jev_provider", "Jev providers serve /jev/decide only, not chat");
+        return exclusion("jev_provider", "Jev providers serve /decisions only, not chat");
     }
     let is_gemini = format == Some(ProviderFormat::Gemini);
-    let is_decision_model = is_gemini && catalog::is_gemini_decision_model(model);
+    let is_decision_model = format == Some(ProviderFormat::GeminiDecision)
+        || (is_gemini && catalog::is_gemini_decision_model(model));
     let is_decision = ingress == IngressFormat::GeminiDecision;
     if is_decision && !is_decision_model {
         return exclusion("ingress_mismatch", "Gemini /decisions requires a Gemini Decision 1 target");

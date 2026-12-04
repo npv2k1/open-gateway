@@ -35,9 +35,9 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     kind: 'decision',
     label: 'Decision & Classifier',
     shortLabel: 'Decision',
-    description: 'Structured json_schema /chat/completions and /decisions',
-    validFormats: ['gemini', 'openai', 'anthropic', 'jev', 'jev_systemone', 'template'],
-    endpoints: ['POST /decisions', 'POST /chat/completions (json_schema)', 'GET /models'],
+    description: 'Unified Decision endpoint (/decisions) across Gemini Decision, Jev, and LLM providers',
+    validFormats: ['gemini_decision', 'jev', 'jev_systemone', 'openai', 'anthropic', 'gemini', 'template'],
+    endpoints: ['POST /decisions', 'GET /models'],
     icon: Split,
   },
   stt: {

@@ -394,7 +394,8 @@ async fn process_sse_line(
             Ok(())
         }
 
-        (IngressFormat::Gemini | IngressFormat::GeminiDecision, _) | (_, ProviderFormat::Jev) => Ok(()),
+        (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
+        | (_, ProviderFormat::Jev | ProviderFormat::GeminiDecision) => Ok(()),
     }
 }
 

@@ -1,4 +1,4 @@
-export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'jev';
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev';
 export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
@@ -16,6 +16,7 @@ export type GatewayProviderFormat =
   | 'openai'
   | 'anthropic'
   | 'gemini'
+  | 'gemini_decision'
   | 'jev'
   | 'openai_tts'
   | 'elevenlabs_tts'

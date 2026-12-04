@@ -524,7 +524,13 @@ impl GatewayConfig {
                 emb_group.combos.extend(embedding_combos);
             }
 
-            if !decision_combos.is_empty() {
+            if !decision_combos.is_empty()
+                || self
+                    .llm
+                    .providers
+                    .values()
+                    .any(|p| p.format == ProviderFormat::Jev)
+            {
                 let dec_group = ensure_group(
                     &mut gateways,
                     "decision",
@@ -533,6 +539,14 @@ impl GatewayConfig {
                     true,
                 );
                 copy_needed_providers(&self.llm.providers, &decision_combos, dec_group);
+                for (pname, p) in &self.llm.providers {
+                    if p.format == ProviderFormat::Jev {
+                        dec_group
+                            .providers
+                            .entry(pname.clone())
+                            .or_insert_with(|| GatewayProviderConfig::from(p));
+                    }
+                }
                 dec_group.combos.extend(decision_combos);
             }
         }

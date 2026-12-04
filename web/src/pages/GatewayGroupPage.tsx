@@ -427,7 +427,7 @@ function GroupOverviewTab({
       case 'embedding':
         return `curl ${fullBase}/embeddings \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","input":"Hello Open Gateway"}'`;
       case 'decision':
-        return `curl ${fullBase}/chat/completions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","messages":[{"role":"user","content":"Return JSON"}],"response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}}}'`;
+        return `curl ${fullBase}/decisions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","input":"Customer asks for a refund on order #42","questions":{"route":{"type":"choice","criteria":{"billing":"Payments & refunds","tech":"Technical issue"}},"urgent":{"type":"noul","criteria":"Needs immediate attention"}}}'`;
       case 'stt':
         return `curl ${fullBase}/audio/transcriptions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -F "model=${sampleCombo}" -F "file=@sample.wav"`;
       case 'tts':
@@ -2083,7 +2083,24 @@ function GroupPlaygroundTab({
   const [model, setModel] = useState(combos[0]?.id || '');
   const [inputText, setInputText] = useState('Hello from Open Gateway playground!');
   const [secondaryText, setSecondaryText] = useState('Open Gateway is fast.\nRedis is an in-memory cache.');
-  const [schemaText, setSchemaText] = useState('{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}');
+  const [decisionQuestions, setDecisionQuestions] = useState<
+    { key: string; type: 'choice' | 'score' | 'noul'; criteria: string }[]
+  >([
+    {
+      key: 'route',
+      type: 'choice',
+      criteria: '{"billing":"Payments & refunds","tech":"Technical bug"}',
+    },
+    { key: 'risk', type: 'score', criteria: 'Rate risk from 0 to 1' },
+    { key: 'urgent', type: 'noul', criteria: 'Needs immediate attention?' },
+  ]);
+  const [decisionAnswers, setDecisionAnswers] = useState<{
+    provider?: string;
+    provider_model?: string;
+    emulated?: boolean;
+    answers?: Record<string, Record<string, unknown>>;
+    usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+  } | null>(null);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [running, setRunning] = useState(false);
   const [resultText, setResultText] = useState('');
@@ -2101,6 +2118,7 @@ function GroupPlaygroundTab({
     setRunning(true);
     setResultText('');
     setImageUrls([]);
+    setDecisionAnswers(null);
     if (audioUrl) {
       URL.revokeObjectURL(audioUrl);
       setAudioUrl(null);
@@ -2145,17 +2163,31 @@ function GroupPlaygroundTab({
           body: JSON.stringify({ model, query: inputText, documents }),
         });
       } else if (group.kind === 'decision') {
-        const schema = JSON.parse(schemaText);
-        res = await fetch(`${origin}${basePath}/chat/completions`, {
+        let parsedInput: unknown = inputText;
+        try {
+          parsedInput = JSON.parse(inputText);
+        } catch {
+          parsedInput = inputText;
+        }
+        const questionsObj: Record<string, unknown> = {};
+        for (const q of decisionQuestions) {
+          const k = q.key.trim();
+          if (!k) continue;
+          let criteriaVal: unknown = q.criteria;
+          try {
+            criteriaVal = JSON.parse(q.criteria);
+          } catch {
+            criteriaVal = q.criteria;
+          }
+          questionsObj[k] = { type: q.type, criteria: criteriaVal };
+        }
+        res = await fetch(`${origin}${basePath}/decisions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHdrs },
           body: JSON.stringify({
             model,
-            messages: [{ role: 'user', content: inputText }],
-            response_format: {
-              type: 'json_schema',
-              json_schema: { name: 'decision_output', schema },
-            },
+            input: parsedInput,
+            questions: questionsObj,
           }),
         });
       } else {
@@ -2187,6 +2219,9 @@ function GroupPlaygroundTab({
         setResultText(`Synthesized ${(blob.size / 1024).toFixed(1)} KB (${blob.type || 'audio/mpeg'})`);
       } else {
         const data = await res.json();
+        if (group.kind === 'decision' && data?.answers) {
+          setDecisionAnswers(data);
+        }
         if (group.kind === 'image' && Array.isArray(data?.data)) {
           const urls = data.data
             .map((d: { url?: string; b64_json?: string }) =>
@@ -2271,15 +2306,73 @@ function GroupPlaygroundTab({
         )}
 
         {group.kind === 'decision' && (
-          <label className="block">
-            <span className="font-medium text-slate-600 dark:text-slate-300">JSON Schema</span>
-            <textarea
-              rows={4}
-              value={schemaText}
-              onChange={(e) => setSchemaText(e.target.value)}
-              className="mt-1 w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Questions ({decisionQuestions.length})
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setDecisionQuestions((qs) => [
+                    ...qs,
+                    { key: `q${qs.length + 1}`, type: 'choice', criteria: '{"a":"Option A","b":"Option B"}' },
+                  ])
+                }
+                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700"
+              >
+                + Add Question
+              </button>
+            </div>
+            {decisionQuestions.map((q, qi) => (
+              <div key={qi} className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 space-y-1.5">
+                <div className="grid grid-cols-[1fr_100px_28px] gap-1.5 items-center">
+                  <input
+                    value={q.key}
+                    placeholder="question key"
+                    onChange={(e) =>
+                      setDecisionQuestions((qs) =>
+                        qs.map((item, idx) => (idx === qi ? { ...item, key: e.target.value } : item)),
+                      )
+                    }
+                    className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                  <select
+                    value={q.type}
+                    onChange={(e) =>
+                      setDecisionQuestions((qs) =>
+                        qs.map((item, idx) =>
+                          idx === qi ? { ...item, type: e.target.value as 'choice' | 'score' | 'noul' } : item,
+                        ),
+                      )
+                    }
+                    className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  >
+                    <option value="choice">choice</option>
+                    <option value="score">score</option>
+                    <option value="noul">noul</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setDecisionQuestions((qs) => qs.filter((_, idx) => idx !== qi))}
+                    className="p-1 text-red-500"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  value={q.criteria}
+                  placeholder='Criteria (JSON {"a":"..."} or prompt string)'
+                  onChange={(e) =>
+                    setDecisionQuestions((qs) =>
+                      qs.map((item, idx) => (idx === qi ? { ...item, criteria: e.target.value } : item)),
+                    )
+                  }
+                  className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </div>
+            ))}
+          </div>
         )}
 
         <button
@@ -2309,6 +2402,71 @@ function GroupPlaygroundTab({
             {imageUrls.map((u, i) => (
               <img key={i} src={u} alt={`Generated ${i + 1}`} className="rounded-lg border border-slate-200 dark:border-slate-700" />
             ))}
+          </div>
+        )}
+        {decisionAnswers?.answers && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {decisionAnswers.provider && (
+                <Badge tone="emerald">
+                  answered by: {decisionAnswers.provider}
+                  {decisionAnswers.provider_model ? `/${decisionAnswers.provider_model}` : ''}
+                </Badge>
+              )}
+              {decisionAnswers.emulated && <Badge tone="amber">LLM emulated</Badge>}
+              {decisionAnswers.usage?.total_tokens != null && (
+                <Badge tone="neutral">{decisionAnswers.usage.total_tokens} tok</Badge>
+              )}
+            </div>
+            <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500">
+                  <tr>
+                    <th className="px-2.5 py-1.5 font-medium">Question</th>
+                    <th className="px-2.5 py-1.5 font-medium">Type</th>
+                    <th className="px-2.5 py-1.5 font-medium">Answer / Probabilities</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {Object.entries(decisionAnswers.answers).map(([qKey, ans]) => {
+                    const probs = ans.probabilities as Record<string, number> | number[] | undefined;
+                    return (
+                      <tr key={qKey}>
+                        <td className="px-2.5 py-1.5 font-mono font-semibold">{qKey}</td>
+                        <td className="px-2.5 py-1.5 font-mono text-slate-500">{String(ans.type || '—')}</td>
+                        <td className="px-2.5 py-1.5 space-y-1">
+                          <div className="font-mono">
+                            {ans.choice != null && <Badge tone="blue">{String(ans.choice)}</Badge>}
+                            {ans.score != null && <Badge tone="purple">score: {String(ans.score)}</Badge>}
+                            {ans.noul != null && (
+                              <span>noul: {typeof ans.noul === 'number' ? (ans.noul * 100).toFixed(1) + '%' : String(ans.noul)}</span>
+                            )}
+                          </div>
+                          {probs && !Array.isArray(probs) && typeof probs === 'object' && (
+                            <div className="space-y-1 pt-0.5">
+                              {Object.entries(probs).map(([lbl, p]) => (
+                                <div key={lbl} className="flex items-center gap-2">
+                                  <span className="w-20 truncate font-mono text-[11px]">{lbl}</span>
+                                  <div className="flex-1 h-1.5 rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                                    <div
+                                      className="h-full bg-[#1155CB]"
+                                      style={{ width: `${Math.max(0, Math.min(100, Number(p) * 100))}%` }}
+                                    />
+                                  </div>
+                                  <span className="w-10 text-right font-mono text-[11px] tabular-nums">
+                                    {(Number(p) * 100).toFixed(0)}%
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
         <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] overflow-auto max-h-96 whitespace-pre-wrap">

@@ -464,14 +464,14 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         assert_eq!(emb_resp.status(), StatusCode::OK, "failed uri {}", uri);
     }
 
-    // 4. Decision group: chat/completions rejects missing json_schema (400), accepts json_schema (200), + native decisions (200)
-    let bad_dec = app
+    // 4. Decision group: only /decisions is mounted (/chat/completions and /jev/decide return 404)
+    let removed_chat = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/decision/v1/chat/completions")
-                .header("authorization", &auth)
+                .header("authorization", master_token)
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({ "model": "classifier-json", "messages": [{"role": "user", "content": "classify"}] })
@@ -481,24 +481,21 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         )
         .await
         .unwrap();
-    assert_eq!(bad_dec.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(removed_chat.status(), StatusCode::NOT_FOUND);
 
-    let ok_dec_chat = app
+    let removed_jev = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/decision/v1/chat/completions")
-                .header("authorization", &auth)
+                .uri("/decision/v1/jev/decide")
+                .header("authorization", master_token)
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "classifier-json",
-                        "messages": [{"role": "user", "content": "classify"}],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": { "name": "out", "schema": { "type": "object" } }
-                        }
+                        "model": "classifier-gem",
+                        "input": "hello?",
+                        "questions": { "q1": { "type": "noul", "criteria": "is greeting" } }
                     })
                     .to_string(),
                 ))
@@ -506,7 +503,7 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         )
         .await
         .unwrap();
-    assert_eq!(ok_dec_chat.status(), StatusCode::OK);
+    assert_eq!(removed_jev.status(), StatusCode::NOT_FOUND);
 
     let ok_dec_native = app
         .clone()
@@ -520,7 +517,7 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
                     json!({
                         "model": "classifier-gem",
                         "input": "hello?",
-                        "questions": { "q1": { "type": "boolean", "criteria": "is greeting" } }
+                        "questions": { "q1": { "type": "noul", "criteria": "is greeting" } }
                     })
                     .to_string(),
                 ))

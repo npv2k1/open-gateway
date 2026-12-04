@@ -41,7 +41,7 @@ impl GatewayKind {
         match self {
             Self::Llm => vec!["openai".to_string(), "anthropic".to_string()],
             Self::Embedding => vec!["openai".to_string()],
-            Self::Decision => vec!["openai".to_string(), "gemini_decision".to_string()],
+            Self::Decision => vec!["decisions".to_string()],
             Self::Stt | Self::Tts | Self::Image => vec!["openai".to_string()],
             Self::Rerank => vec!["rerank".to_string()],
         }
@@ -52,7 +52,7 @@ impl GatewayKind {
         match self {
             Self::Llm => &[Openai, Anthropic, Gemini],
             Self::Embedding => &[Openai, Gemini, OpenaiEmbedding, GeminiEmbedding, Template],
-            Self::Decision => &[Gemini, Jev, JevSystemone, Openai, Anthropic, Template],
+            Self::Decision => &[GeminiDecision, Gemini, Jev, JevSystemone, Openai, Anthropic, Template],
             Self::Stt => &[
                 Openai,
                 Gemini,
@@ -80,6 +80,7 @@ pub enum GatewayProviderFormat {
     Openai,
     Anthropic,
     Gemini,
+    GeminiDecision,
     Jev,
     OpenaiTts,
     ElevenlabsTts,
@@ -111,6 +112,7 @@ impl GatewayProviderFormat {
             ProviderFormat::Openai => Self::Openai,
             ProviderFormat::Anthropic => Self::Anthropic,
             ProviderFormat::Gemini => Self::Gemini,
+            ProviderFormat::GeminiDecision => Self::GeminiDecision,
             ProviderFormat::Jev => Self::Jev,
         }
     }
@@ -148,6 +150,7 @@ impl GatewayProviderFormat {
             | Self::GeminiLiveStt
             | Self::GeminiImage
             | Self::GeminiEmbedding => ProviderFormat::Gemini,
+            Self::GeminiDecision => ProviderFormat::GeminiDecision,
             Self::Jev | Self::JevSystemone => ProviderFormat::Jev,
             _ => ProviderFormat::Openai,
         }
@@ -186,7 +189,7 @@ impl GatewayProviderFormat {
             Self::GeminiEmbedding => TaskAdapter::GeminiEmbedding,
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
-            Self::Anthropic | Self::Template => TaskAdapter::Template,
+            Self::Anthropic | Self::GeminiDecision | Self::Template => TaskAdapter::Template,
         }
     }
 
@@ -195,6 +198,7 @@ impl GatewayProviderFormat {
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::GeminiDecision => "gemini_decision",
             Self::Jev => "jev",
             Self::OpenaiTts => "openai_tts",
             Self::ElevenlabsTts => "elevenlabs_tts",

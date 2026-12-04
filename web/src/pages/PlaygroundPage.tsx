@@ -22,8 +22,8 @@ import {
 } from 'lucide-react';
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { ModelComparePanel } from '../components/ModelComparePanel';
-import { api, getAuthHeaders } from '../lib/api';
-import { playModeFromQuery, playModeToQuery, type PlayMode } from '../lib/router';
+import { api, getAuthHeaders, getBasePath } from '../lib/api';
+import { buildHref, playModeFromQuery, playModeToQuery, type PlayMode } from '../lib/router';
 import type {
   CatalogProvider,
   GatewayConfig,
@@ -50,17 +50,6 @@ function isGeminiDecisionTarget(model: string, config: GatewayConfig | null): bo
   const format = config?.llm.providers[provider]?.format;
   return (format === 'gemini' || (!format && provider === 'gemini'))
     && isDecision(model.slice(separator + 1));
-}
-
-function geminiDecisionInput(input: unknown): unknown {
-  const isContent = (value: unknown) =>
-    value !== null && typeof value === 'object' && 'type' in value
-    && ['text', 'image', 'audio', 'video', 'document'].some((type) => value.type === type);
-  if (typeof input === 'string' || isContent(input)
-    || (Array.isArray(input) && input.length > 0 && input.every(isContent))) {
-    return input;
-  }
-  return JSON.stringify(input);
 }
 
 interface ChatMsg {
@@ -184,45 +173,6 @@ export function PlaygroundPage({
     model: string | null;
     latencyMs: number;
     vectors: number[][];
-    raw: string;
-  } | null>(null);
-
-  // Jev System One decision tester state
-  const [jevState, setJevState] = useState(
-    '{\n  "message": "I was charged twice on my card and need help urgently!",\n  "account_tier": "pro"\n}',
-  );
-  const [jevQuestions, setJevQuestions] = useState(
-    JSON.stringify(
-      {
-        topic: {
-          type: 'choice',
-          instructions: 'Primary support category',
-          criteria: {
-            billing: 'Double charge, refund, invoice',
-            technical: 'Bug, crash, API failure',
-          },
-        },
-        urgency: {
-          type: 'score',
-          instructions: 'Customer frustration level',
-          criteria: ['calm', 'annoyed', 'furious'],
-        },
-        escalate_human: {
-          type: 'noul',
-          instructions: 'Should this ticket escalate to a human immediately?',
-        },
-      },
-      null,
-      2,
-    ),
-  );
-  const [jevResult, setJevResult] = useState<{
-    ok: boolean;
-    status: number;
-    provider: string | null;
-    model: string | null;
-    latencyMs: number;
-    parsed: Record<string, unknown> | null;
     raw: string;
   } | null>(null);
 
@@ -651,60 +601,6 @@ export function PlaygroundPage({
         model: null,
         latencyMs: performance.now() - t0,
         vectors: [],
-        raw: (e as Error).message,
-      });
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const runJevTest = async () => {
-    if (!effectiveModel) return onToast('Select a decision model first.');
-    setSending(true);
-    setJevResult(null);
-    const t0 = performance.now();
-    try {
-      let stateVal: unknown = jevState;
-      try {
-        stateVal = JSON.parse(jevState);
-      } catch {
-        stateVal = jevState;
-      }
-      const questionsVal = JSON.parse(jevQuestions);
-      const path = isGeminiDecision ? '/decisions' : '/jev/decide';
-      const res = await fetch(`${llmPrefix}${path}`, {
-        method: 'POST',
-        headers: buildRequestHeaders(),
-        body: JSON.stringify({
-          model: effectiveModel,
-          ...(isGeminiDecision ? { input: geminiDecisionInput(stateVal) } : { state: stateVal }),
-          questions: questionsVal,
-        }),
-      });
-      const raw = await res.text();
-      let parsed: Record<string, unknown> | null = null;
-      try {
-        parsed = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-      setJevResult({
-        ok: res.ok,
-        status: res.status,
-        provider: res.headers.get('x-open-gateway-provider'),
-        model: res.headers.get('x-open-gateway-model'),
-        latencyMs: performance.now() - t0,
-        parsed,
-        raw,
-      });
-    } catch (e) {
-      setJevResult({
-        ok: false,
-        status: 0,
-        provider: null,
-        model: null,
-        latencyMs: performance.now() - t0,
-        parsed: null,
         raw: (e as Error).message,
       });
     } finally {
@@ -1243,7 +1139,6 @@ export function PlaygroundPage({
             [
               ['chat', 'Chat & Multimodal (Image/Audio)'],
               ['embeddings', 'Embeddings'],
-              ['jev', isGeminiDecision ? 'Gemini Decisions' : 'Structured Decision'],
               ['compare', 'Compare Models'],
             ] as const
           ).map(([id, label]) => (
@@ -1254,8 +1149,7 @@ export function PlaygroundPage({
                 setPlayTab(id);
                 onUpdateQuery?.({ mode: playModeToQuery(id) }, { replace: false });
               }}
-              disabled={isGeminiDecision && id !== 'jev' && id !== 'compare'}
-              className={`px-3 py-1.5 rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
                 activeTab === id
                   ? 'bg-[#1155CB] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1424,63 +1318,24 @@ export function PlaygroundPage({
         )}
 
         {activeTab === 'jev' && (
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold flex items-center gap-1.5">
-                <Braces className="w-4 h-4 text-[#1155CB]" />
-                POST {llmPrefix}{isGeminiDecision ? '/decisions — Gemini Decisions' : '/jev/decide — Jev System One'}
-              </span>
-              {effectiveModel && <Badge tone="cyan">{effectiveModel}</Badge>}
+          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs">
+            <div className="font-semibold flex items-center gap-1.5">
+              <Braces className="w-4 h-4 text-[#1155CB]" />
+              Decision &amp; Classifier Playground Moved
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="font-medium text-slate-500">
-                  {isGeminiDecision ? 'Input (Text or JSON)' : 'State (Text or JSON)'}
-                </span>
-                <textarea
-                  rows={8}
-                  value={jevState}
-                  onChange={(e) => setJevState(e.target.value)}
-                  className="mt-1 w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-              <label className="block">
-                <span className="font-medium text-slate-500">Questions (choice / score / noul)</span>
-                <textarea
-                  rows={8}
-                  value={jevQuestions}
-                  onChange={(e) => setJevQuestions(e.target.value)}
-                  className="mt-1 w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-            </div>
-            <button
-              type="button"
-              onClick={runJevTest}
-              disabled={sending}
-              className="px-4 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium disabled:opacity-50"
+            <p className="text-slate-500">
+              All Decision models (Gemini Decision, Jev System One, and LLM structured classifiers) now use
+              the unified <code className="font-mono">/decisions</code> endpoint inside your Decision gateway group.
+            </p>
+            <a
+              href={buildHref('gateway', undefined, getBasePath(), {
+                id: Object.entries(draft?.gateways || {}).find(([, g]) => g.kind === 'decision')?.[0] || 'decision',
+                tab: 'playground',
+              })}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium"
             >
-              {sending ? 'Deciding…' : isGeminiDecision ? 'Evaluate Gemini Decision' : 'Evaluate Jev Decision'}
-            </button>
-            {jevResult && (
-              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Badge tone={jevResult.ok ? 'emerald' : 'red'}>HTTP {jevResult.status}</Badge>
-                  {jevResult.provider && (
-                    <Badge tone="blue">
-                      {jevResult.provider}/{jevResult.model}
-                    </Badge>
-                  )}
-                  {Boolean(jevResult.parsed?.emulated) && (
-                    <Badge tone="amber">LLM fallback emulated</Badge>
-                  )}
-                  <Badge tone="neutral">{jevResult.latencyMs.toFixed(0)} ms</Badge>
-                </div>
-                <pre className="p-2.5 rounded bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-64">
-                  {jevResult.parsed ? JSON.stringify(jevResult.parsed, null, 2) : jevResult.raw}
-                </pre>
-              </div>
-            )}
+              Open Decision Playground →
+            </a>
           </div>
         )}
 

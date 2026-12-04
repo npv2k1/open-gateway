@@ -3,11 +3,10 @@
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LlmConfig, TaskGatewayConfig};
 use crate::live_logs::LiveLogHub;
-use crate::llm::types::openai_error_response;
 use crate::llm::{
     gemini_model_and_action, handle_chat_completions_with, handle_decisions_with,
-    handle_embeddings_with, handle_gemini_with, handle_jev_decide_with, handle_messages_with,
-    handle_models_with, LlmRouter,
+    handle_embeddings_with, handle_gemini_with, handle_messages_with, handle_models_with,
+    LlmRouter,
 };
 use crate::metrics::GatewayMetrics;
 use crate::storage::Storage;
@@ -19,15 +18,15 @@ use crate::tasks::{
 use crate::AppState;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header::HeaderValue, HeaderMap};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
 use indexmap::IndexMap;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Runtime services backing a single `[gateways.<id>]` group.
 pub struct GatewayRuntime {
@@ -218,38 +217,40 @@ async fn dispatch_chat_completions(
     handle_chat_completions_with(llm, &state.master_access_token, headers, body).await
 }
 
-async fn dispatch_decision_chat_completions(
-    state: AppState,
-    gw_id: Option<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("Invalid JSON body: {}", e),
-            );
-        }
-    };
-    let has_json_schema = parsed
-        .get("response_format")
-        .and_then(Value::as_object)
-        .is_some_and(|rf| {
-            rf.get("type").and_then(Value::as_str) == Some("json_schema")
-                && rf.get("json_schema").is_some_and(Value::is_object)
-        });
-    if !has_json_schema {
-        return openai_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Decision gateway /chat/completions requires response_format with type \"json_schema\" and a json_schema object",
+static LAST_DECISION_DEPRECATION_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn attach_decision_deprecation_headers(
+    headers: &mut HeaderMap,
+    state: &AppState,
+    legacy_path: &str,
+) {
+    let successor = state
+        .gateways
+        .default_for_kind(GatewayKind::Decision)
+        .map(|rt| join_prefix(&rt.config.effective_path(&rt.id), "/decisions"))
+        .unwrap_or_else(|| "/decision/v1/decisions".to_string());
+    headers.insert("Deprecation", HeaderValue::from_static("true"));
+    if let Ok(link_val) = HeaderValue::from_str(&format!("<{successor}>; rel=\"successor-version\""))
+    {
+        headers.insert("Link", link_val);
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_DECISION_DEPRECATION_WARN_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(last) >= 60
+        && LAST_DECISION_DEPRECATION_WARN_SECS
+            .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        warn!(
+            legacy_path,
+            successor,
+            "Deprecated decision endpoint called; migrate callers to canonical /decisions"
         );
     }
-    let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Decision);
-    handle_chat_completions_with(llm, &state.master_access_token, headers, body).await
 }
 
 async fn dispatch_messages(
@@ -303,23 +304,25 @@ async fn dispatch_decisions(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let is_legacy = gw_id.is_none();
     let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Decision);
-    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-        if val.get("questions").is_none() && val.get("options").is_some() {
-            return handle_jev_decide_with(llm, &state.master_access_token, headers, body).await;
-        }
+    let mut resp = handle_decisions_with(llm, &state.master_access_token, headers, body).await;
+    if is_legacy {
+        attach_decision_deprecation_headers(resp.headers_mut(), &state, "/v1/decisions");
     }
-    handle_decisions_with(llm, &state.master_access_token, headers, body).await
+    resp
 }
 
-async fn dispatch_jev_decide(
+async fn dispatch_legacy_decision_alias(
     state: AppState,
-    gw_id: Option<String>,
+    legacy_path: &'static str,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Decision);
-    handle_jev_decide_with(llm, &state.master_access_token, headers, body).await
+    let llm = resolve_llm(&state, None, GatewayKind::Decision);
+    let mut resp = handle_decisions_with(llm, &state.master_access_token, headers, body).await;
+    attach_decision_deprecation_headers(resp.headers_mut(), &state, legacy_path);
+    resp
 }
 
 async fn dispatch_stt(
@@ -463,24 +466,6 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                 }
             }
             GatewayKind::Decision => {
-                let chat_path = join_prefix(&prefix, "/chat/completions");
-                if registered.insert(chat_path.clone()) {
-                    let gid = id.clone();
-                    app = app.route(
-                        &chat_path,
-                        post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_decision_chat_completions(
-                                    state,
-                                    Some(gid.clone()),
-                                    headers,
-                                    body,
-                                )
-                            },
-                        ),
-                    );
-                }
-
                 let dec_path = join_prefix(&prefix, "/decisions");
                 if registered.insert(dec_path.clone()) {
                     let gid = id.clone();
@@ -489,19 +474,6 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                         post(
                             move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
                                 dispatch_decisions(state, Some(gid.clone()), headers, body)
-                            },
-                        ),
-                    );
-                }
-
-                let jev_path = join_prefix(&prefix, "/jev/decide");
-                if registered.insert(jev_path.clone()) {
-                    let gid = id.clone();
-                    app = app.route(
-                        &jev_path,
-                        post(
-                            move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_jev_decide(state, Some(gid.clone()), headers, body)
                             },
                         ),
                     );
@@ -658,11 +630,16 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
     for jev_suffix in ["/jev/decide", "/systemone"] {
         let p = join_prefix(&v1, jev_suffix);
         if registered.insert(p.clone()) {
+            let legacy_label = if jev_suffix == "/jev/decide" {
+                "/v1/jev/decide"
+            } else {
+                "/v1/systemone"
+            };
             app = app.route(
                 &p,
                 post(
-                    |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
-                        dispatch_jev_decide(state, None, headers, body)
+                    move |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
+                        dispatch_legacy_decision_alias(state, legacy_label, headers, body)
                     },
                 ),
             );
@@ -767,11 +744,7 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
                     || matches_gemini_action(&prefix, path)
             }
             GatewayKind::Embedding => path == join_prefix(&prefix, "/embeddings"),
-            GatewayKind::Decision => {
-                path == join_prefix(&prefix, "/chat/completions")
-                    || path == join_prefix(&prefix, "/decisions")
-                    || path == join_prefix(&prefix, "/jev/decide")
-            }
+            GatewayKind::Decision => path == join_prefix(&prefix, "/decisions"),
             GatewayKind::Stt => {
                 path == join_prefix(&prefix, "/audio/transcriptions")
                     || path == join_prefix(&prefix, "/audio/stream")

@@ -35,8 +35,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use jev::{
-    build_jev_upstream_url, jev_request_to_llm_chat, llm_chat_text_to_jev_response,
-    normalize_jev_response, validate_jev_request,
+    build_canonical_decision_response, build_jev_upstream_url, decision_request_to_llm_chat,
+    llm_chat_text_to_decision_answers, normalize_jev_response, validate_decision_request,
 };
 use key_balancer::{ProviderKeyBalancer, ProviderKeyHealthSnapshot, ResolvedProviderKey};
 use multimodal::{
@@ -398,7 +398,7 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::Embeddings) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini, UpstreamEndpoint::Decisions) => {
+            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Decisions) => {
                 if base.ends_with("/v1beta") {
                     format!("{base}/decisions")
                 } else {
@@ -408,6 +408,9 @@ impl LlmRouter {
             }
             (_, UpstreamEndpoint::Decisions) => {
                 anyhow::bail!("Gemini Decisions requires a Gemini provider")
+            }
+            (ProviderFormat::GeminiDecision, UpstreamEndpoint::Chat | UpstreamEndpoint::Embeddings | UpstreamEndpoint::EmbeddingsBatch) => {
+                anyhow::bail!("Gemini Decision provider only supports /decisions")
             }
             (ProviderFormat::Gemini, UpstreamEndpoint::Chat) => {
                 let action = if stream {
@@ -449,7 +452,7 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::EmbeddingsBatch) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini, UpstreamEndpoint::Models) => {
+            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Models) => {
                 if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models", base)
                 } else {
@@ -465,7 +468,7 @@ impl LlmRouter {
                 }
             }
             (ProviderFormat::Jev, _) => {
-                anyhow::bail!("Jev provider only supports /v1/jev/decide or /v1/systemone")
+                anyhow::bail!("Jev provider only supports /decisions")
             }
             (_, UpstreamEndpoint::Jev) => {
                 anyhow::bail!("Internal Jev endpoint requires chat fallback translation")
@@ -507,7 +510,7 @@ impl LlmRouter {
                         let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
                         req = req.header(header_name, key.as_str());
                     }
-                    ProviderFormat::Gemini => {
+                    ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
                         let header_name = pool_header_name.as_deref().unwrap_or("x-goog-api-key");
                         req = req.header(header_name, key.as_str());
                     }
@@ -1623,7 +1626,7 @@ impl LlmRouter {
             };
             if matches!(
                 provider_cfg.format,
-                ProviderFormat::Anthropic | ProviderFormat::Jev
+                ProviderFormat::Anthropic | ProviderFormat::Jev | ProviderFormat::GeminiDecision
             ) {
                 continue;
             }
@@ -1667,7 +1670,7 @@ impl LlmRouter {
                         }
                     }
                 }
-                ProviderFormat::Anthropic | ProviderFormat::Jev => continue,
+                ProviderFormat::Anthropic | ProviderFormat::Jev | ProviderFormat::GeminiDecision => continue,
             };
 
             let candidate_keys = self.key_balancer.candidate_keys(
@@ -1950,55 +1953,59 @@ impl LlmRouter {
 
     /// Execute a Jev ("System One") structured decision request (`/v1/jev/decide` or `/v1/systemone`).
     /// Routes directly to `ProviderFormat::Jev` upstreams or emulates cleanly on LLM fallback targets.
-    pub async fn execute_jev(
+    /// Execute a unified Decision request (`POST /decisions` and legacy aliases).
+    /// Supports `gemini_decision`, `jev`, `openai`, `anthropic`, and `gemini` providers in any combo.
+    pub(crate) async fn execute_decision_internal(
         &self,
-        headers: &HeaderMap,
-        master: &MasterAccessTokenConfig,
+        client: AuthenticatedClient,
         req_body: Value,
-    ) -> Response {
+        timeout_override: Option<Duration>,
+        request_id_override: Option<String>,
+    ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
-        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        let request_id = request_id_override
+            .unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
 
-        let client = match self.authenticate(headers, master) {
-            Ok(c) => c,
-            Err((status, err_type, msg)) => {
-                return openai_error_response(status, err_type, &msg);
-            }
-        };
-        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
-            return openai_error_response(status, err_type, &msg);
-        }
-
-        if let Err(e) = validate_jev_request(&req_body) {
-            return openai_error_response(
+        let canonical = validate_decision_request(&req_body).map_err(|e| {
+            (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                &e.to_string(),
-            );
-        }
+                e.to_string(),
+                None,
+            )
+        })?;
 
-        let requested_model = req_body
+        let requested_model = canonical
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_string();
 
-        let route = match self.selector.resolve_targets(&requested_model) {
-            Ok(r) => r,
-            Err(e) => {
-                return openai_error_response(
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    &e.to_string(),
-                );
-            }
-        };
+        let route = self.selector.resolve_targets(&requested_model).map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                e.to_string(),
+                None,
+            )
+        })?;
 
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
-            return openai_error_response(status, err_type, &msg);
+            return Err((status, err_type, msg, None));
+        }
+
+        if route.strategy == crate::config::LlmRoutingStrategy::Auto
+            || (self.config.auto_routing.is_some() && route.virtual_model_id == "auto")
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Auto routing is supported only on /chat/completions".to_string(),
+                None,
+            ));
         }
 
         self.live_logs.emit(LiveLogEvent::RequestStarted {
@@ -2007,24 +2014,15 @@ impl LlmRouter {
             gateway: self.gateway_id.clone(),
             combo: route.virtual_model_id.clone(),
             client: client_display_name(&client),
-            ingress: "jev_systemone".to_string(),
+            ingress: "decision".to_string(),
         });
-
-        if route.strategy == crate::config::LlmRoutingStrategy::Auto
-            || (self.config.auto_routing.is_some() && route.virtual_model_id == "auto")
-        {
-            return openai_error_response(
-                StatusCode::BAD_REQUEST, "invalid_request_error",
-                "Auto routing is supported only on /chat/completions",
-            );
-        }
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0u32;
         let mut last_status = StatusCode::BAD_GATEWAY;
-        let mut last_error = String::from("No Jev targets succeeded");
-
+        let mut last_error = String::from("No decision targets succeeded");
         let mut attempted_targets = 0;
+
         for (attempt_idx, target) in route.targets.iter().enumerate() {
             if attempted_targets >= max_attempts {
                 break;
@@ -2033,27 +2031,49 @@ impl LlmRouter {
                 continue;
             };
 
-            if provider_cfg.format == ProviderFormat::Gemini && catalog::is_gemini_decision_model(&target.model) {
-                last_status = StatusCode::BAD_REQUEST;
-                last_error = "Use /decisions for Gemini Decision 1".into();
-                continue;
-            }
+            let is_gem_decision = provider_cfg.format == ProviderFormat::GeminiDecision
+                || (provider_cfg.format == ProviderFormat::Gemini
+                    && catalog::is_gemini_decision_model(&target.model));
 
-            let (endpoint, payload) = if provider_cfg.format == ProviderFormat::Jev {
-                let mut p = req_body.clone();
-                if let Some(obj) = p.as_object_mut() {
-                    obj.insert("model".to_string(), json!(target.model));
+            let (endpoint, payload, adapter_kind) = if is_gem_decision {
+                let mut p = serde_json::Map::new();
+                p.insert(
+                    "model".to_string(),
+                    json!(target.model.strip_prefix("models/").unwrap_or(&target.model)),
+                );
+                p.insert(
+                    "input".to_string(),
+                    canonical.get("input").cloned().unwrap_or(Value::Null),
+                );
+                p.insert(
+                    "questions".to_string(),
+                    canonical.get("questions").cloned().unwrap_or(json!({})),
+                );
+                (UpstreamEndpoint::Decisions, Value::Object(p), 0u8)
+            } else if provider_cfg.format == ProviderFormat::Jev {
+                let mut p = serde_json::Map::new();
+                p.insert("model".to_string(), json!(target.model));
+                p.insert(
+                    "state".to_string(),
+                    canonical.get("input").cloned().unwrap_or(Value::Null),
+                );
+                p.insert(
+                    "questions".to_string(),
+                    canonical.get("questions").cloned().unwrap_or(json!({})),
+                );
+                if let Some(meta) = canonical.get("metadata") {
+                    p.insert("metadata".to_string(), meta.clone());
                 }
-                (UpstreamEndpoint::Jev, p)
+                (UpstreamEndpoint::Jev, Value::Object(p), 1u8)
             } else {
-                let chat_ir = jev_request_to_llm_chat(&req_body, &target.model);
+                let chat_ir = decision_request_to_llm_chat(&canonical, &target.model);
                 match translate_chat_request(
                     IngressFormat::OpenAi,
                     provider_cfg.format,
                     &chat_ir,
                     &target.model,
                 ) {
-                    Ok(p) => (UpstreamEndpoint::Chat, p),
+                    Ok(p) => (UpstreamEndpoint::Chat, p, 2u8),
                     Err(e) => {
                         last_error = e.to_string();
                         continue;
@@ -2070,7 +2090,7 @@ impl LlmRouter {
             let mut target_attempted = false;
 
             for key in &candidate_keys {
-                let req_builder = match self.build_upstream_request(
+                let mut req_builder = match self.build_upstream_request(
                     provider_cfg,
                     key,
                     endpoint,
@@ -2101,6 +2121,9 @@ impl LlmRouter {
                         continue;
                     }
                 };
+                if let Some(t) = timeout_override {
+                    req_builder = req_builder.timeout(t);
+                }
 
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
@@ -2132,34 +2155,42 @@ impl LlmRouter {
                             Ok(v) => v,
                             Err(e) => {
                                 attempt.finish("invalid_json");
-                                last_error = format!("Invalid Jev JSON response: {}", e);
+                                last_error = format!("Invalid decision JSON response: {}", e);
                                 provider_had_retryable_failure = true;
                                 continue;
                             }
                         };
 
-                        let (out, usage) = if provider_cfg.format == ProviderFormat::Jev {
-                            normalize_jev_response(&parsed, &requested_model)
-                        } else {
-                            let (oa_resp, u) = translate_chat_response(
-                                IngressFormat::OpenAi,
-                                provider_cfg.format,
-                                &parsed,
-                                &requested_model,
-                            );
-                            let txt = extract_assistant_text_from_openai_resp(&oa_resp);
-                            match llm_chat_text_to_jev_response(
-                                &txt,
-                                &req_body,
-                                &requested_model,
-                                u,
-                            ) {
-                                Ok(v) => (v, u),
-                                Err(e) => {
-                                    attempt.finish("invalid_json");
-                                    last_error = e.to_string();
-                                    provider_had_retryable_failure = true;
-                                    continue;
+                        let (answers, usage, emulated) = match adapter_kind {
+                            0 => (
+                                parsed.get("answers").cloned().unwrap_or_else(|| json!({})),
+                                translate::gemini_decision_usage(&parsed),
+                                false,
+                            ),
+                            1 => {
+                                let (norm, u) = normalize_jev_response(&parsed, &requested_model);
+                                (
+                                    norm.get("answers").cloned().unwrap_or_else(|| json!({})),
+                                    u,
+                                    false,
+                                )
+                            }
+                            _ => {
+                                let (oa_resp, u) = translate_chat_response(
+                                    IngressFormat::OpenAi,
+                                    provider_cfg.format,
+                                    &parsed,
+                                    &target.model,
+                                );
+                                let txt = extract_assistant_text_from_openai_resp(&oa_resp);
+                                match llm_chat_text_to_decision_answers(&txt, &canonical) {
+                                    Ok(ans) => (ans, u, true),
+                                    Err(e) => {
+                                        attempt.finish("invalid_json");
+                                        last_error = e.to_string();
+                                        provider_had_retryable_failure = true;
+                                        continue;
+                                    }
                                 }
                             }
                         };
@@ -2188,7 +2219,7 @@ impl LlmRouter {
                                 gateway: self.gateway_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                                ingress_format: "jev_systemone".to_string(),
+                                ingress_format: "decision".to_string(),
                                 requested_model: requested_model.clone(),
                                 resolved_provider: target.provider.clone(),
                                 resolved_model: target.model.clone(),
@@ -2207,16 +2238,29 @@ impl LlmRouter {
                             },
                         );
 
-                        let mut http_resp = (StatusCode::OK, Json(out)).into_response();
+                        let dec_id = format!(
+                            "dec_{}",
+                            request_id.strip_prefix("req_").unwrap_or(&request_id)
+                        );
+                        let out = build_canonical_decision_response(
+                            &dec_id,
+                            &requested_model,
+                            &target.provider,
+                            &target.model,
+                            answers,
+                            usage,
+                            emulated,
+                        );
+                        let mut hdrs = HeaderMap::new();
                         attach_gateway_headers(
-                            http_resp.headers_mut(),
+                            &mut hdrs,
                             &request_id,
                             &target.provider,
                             &target.model,
                             attempt_idx as u32,
                             key.key_index.map(|_| key.label.as_str()),
                         );
-                        return http_resp;
+                        return Ok(json!({ "body": out, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }));
                     }
                     Ok(resp) => {
                         let sc = resp.status().as_u16();
@@ -2224,7 +2268,11 @@ impl LlmRouter {
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
                         last_error = truncate_error(&resp.text().await.unwrap_or_default());
                         let retryable = is_retryable_status(sc);
-                        attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                        attempt.finish(if retryable {
+                            "retryable_http_error"
+                        } else {
+                            "http_error"
+                        });
                         if retryable {
                             self.key_balancer.record_key_failure(
                                 &target.provider,
@@ -2236,11 +2284,15 @@ impl LlmRouter {
                             provider_had_retryable_failure = true;
                             continue;
                         }
-                        return openai_error_response(last_status, "upstream_error", &last_error);
+                        return Err((last_status, "upstream_error", last_error, None));
                     }
                     Err(e) => {
                         let is_timeout = e.is_timeout();
-                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        attempt.finish(if is_timeout {
+                            "timeout"
+                        } else {
+                            "transport_error"
+                        });
                         last_status = if is_timeout {
                             StatusCode::GATEWAY_TIMEOUT
                         } else {
@@ -2270,7 +2322,42 @@ impl LlmRouter {
             }
         }
 
-        openai_error_response(last_status, "upstream_error", &last_error)
+        Err((last_status, "upstream_error", last_error, None))
+    }
+
+    pub async fn execute_jev(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+        req_body: Value,
+    ) -> Response {
+        let mut hdrs = headers.clone();
+        apply_gemini_client_key(&mut hdrs);
+        let client = match self.authenticate(&hdrs, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                return openai_error_response(status, err_type, &msg);
+            }
+        };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            return openai_error_response(status, err_type, &msg);
+        }
+        match self.execute_decision_internal(client, req_body, None, None).await {
+            Ok(res) => {
+                let mut http_resp = (StatusCode::OK, Json(res["body"].clone())).into_response();
+                let kl = res["key_label"].as_str();
+                attach_gateway_headers(
+                    http_resp.headers_mut(),
+                    res["request_id"].as_str().unwrap_or(""),
+                    res["headers_provider"].as_str().unwrap_or(""),
+                    res["headers_model"].as_str().unwrap_or(""),
+                    res["fallbacks"].as_u64().unwrap_or(0) as u32,
+                    kl,
+                );
+                http_resp
+            }
+            Err((status, err_type, msg, _)) => openai_error_response(status, err_type, &msg),
+        }
     }
 
     /// Return OpenAI-compatible `/v1/models` list
@@ -2898,29 +2985,10 @@ fn apply_gemini_client_key(headers: &mut HeaderMap) {
 pub(crate) async fn handle_decisions_with(
     llm: &LlmRouter,
     master: &MasterAccessTokenConfig,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let ingress = IngressFormat::GeminiDecision;
-    let Ok(payload) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
-        return format_error_response(
-            ingress, StatusCode::BAD_REQUEST, "invalid_request_error", "Expected a Gemini Decisions JSON object",
-        );
-    };
-    let valid_questions = payload.get("questions").and_then(Value::as_object)
-        .is_some_and(|questions| (1..=1000).contains(&questions.len()));
-    if !valid_questions || !payload.get("input").is_some_and(|input| input.is_string() || input.is_object() || input.is_array()) {
-        return format_error_response(
-            ingress, StatusCode::BAD_REQUEST, "invalid_request_error", "Expected input and a map of 1 to 1,000 questions",
-        );
-    }
-
-    apply_gemini_client_key(&mut headers);
-    let model = payload.get("model").and_then(Value::as_str);
-    llm.execute_chat(
-        ingress, &headers, master,
-        json!({"model": model, "native_payload": payload}),
-    ).await
+    handle_jev_decide_with(llm, master, headers, body).await
 }
 
 async fn gemini_decisions_handler(
