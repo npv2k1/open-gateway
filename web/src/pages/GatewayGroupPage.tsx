@@ -7,7 +7,9 @@ import {
   Check,
   Copy,
   Edit2,
-  Mic,
+  Eye,
+  EyeOff,
+  GripVertical,
   Play,
   Plus,
   RefreshCw,
@@ -22,17 +24,21 @@ import { Drawer } from '../components/Drawer';
 import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import { ProviderKeyDiagnostics } from '../components/ProviderKeyDiagnostics';
 import { formatCachedAgo, useProviderModels } from '../hooks/useProviderModels';
-import { api, getAuthHeaders } from '../lib/api';
+import { api } from '../lib/api';
 import {
   defaultVirtualGroup,
   ensureDefaultGatewayGroup,
   GATEWAY_KIND_META,
   gatewayIcon,
+  getPresetsForKind,
   isDefaultGatewayKindId,
+  reorderTargetsWithPriority,
+  unitCostLabelForKind,
 } from '../lib/gatewayMeta';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import { buildCaptureDetailHref, buildGatewayHref, buildHref, GATEWAY_TABS, isModifiedEvent, type GatewayTab } from '../lib/router';
 import { CapturesPage } from './CapturesPage';
+import { PlaygroundPage } from './PlaygroundPage';
 import type {
   ApiKeyStrategy,
   CatalogProvider,
@@ -48,6 +54,7 @@ import type {
   LlmRoutingStrategy,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
+  ProviderTestResult,
   TargetHealthSnapshot,
   UiStatus,
   UsageLogRow,
@@ -115,6 +122,7 @@ export function GatewayGroupPage({
   activeTab,
   draft,
   status,
+  dirty = false,
   query,
   healthSnapshots,
   onSelectGateway,
@@ -129,6 +137,7 @@ export function GatewayGroupPage({
   activeTab: GatewayTab;
   draft: GatewayConfig | null;
   status: UiStatus | null;
+  dirty?: boolean;
   query: Record<string, string>;
   healthSnapshots: TargetHealthSnapshot[];
   onSelectGateway: (id: string, tab?: GatewayTab) => void;
@@ -237,12 +246,14 @@ export function GatewayGroupPage({
                 key={t}
                 href={href}
                 aria-current={active ? 'page' : undefined}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={(e) => {
                   if (isModifiedEvent(e)) return;
                   e.preventDefault();
+                  e.currentTarget.blur();
                   onSelectTab(t);
                 }}
-                className={`px-3 py-1.5 rounded-lg font-medium capitalize transition-colors ${
+                className={`px-3 py-1.5 rounded-lg font-medium capitalize transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1155CB]/40 ${
                   active
                     ? 'bg-[#1155CB] text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -310,11 +321,12 @@ export function GatewayGroupPage({
       )}
 
       {activeTab === 'playground' && (
-        <GroupPlaygroundTab
-          gatewayId={resolvedGatewayId}
-          group={group}
-          basePath={basePath}
-          onSelectTab={(t) => onSelectGateway(resolvedGatewayId, t)}
+        <PlaygroundPage
+          draft={draft}
+          status={status}
+          dirty={dirty}
+          lockedGatewayId={resolvedGatewayId}
+          onNavigateToCombos={() => onSelectGateway(resolvedGatewayId, 'combos')}
           onToast={onToast}
         />
       )}
@@ -385,62 +397,191 @@ function ProviderModelCountBadge({
 
 function TargetModelInput({
   gatewayId,
+  kind,
   provider,
+  providerConfig,
+  catalog,
   datalistId,
   value,
   onChange,
   onApplyCost,
 }: {
   gatewayId: string;
+  kind: GatewayKind;
   provider: string;
+  providerConfig?: GatewayProviderConfig;
+  catalog: CatalogProvider[];
   datalistId: string;
   value: string;
   onChange: (model: string) => void;
   onApplyCost?: (inputPerM: number, outputPerM: number) => void;
 }) {
-  const { models, metadata, fetchedAt, stale, loading, error, refresh } = useProviderModels(
+  const { models: cachedModels, metadata, fetchedAt, stale } = useProviderModels(
     gatewayId,
     provider,
   );
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  const [fetchErr, setFetchErr] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+
+  const catalogMatch = useMemo(() => {
+    const normUrl = providerConfig?.base_url?.trim().replace(/\/+$/, '');
+    const exact = catalog.find(
+      (c) => c.id === provider || (normUrl && c.base_url.replace(/\/+$/, '') === normUrl),
+    );
+    if (exact) return [exact];
+    return getPresetsForKind(catalog, kind);
+  }, [catalog, provider, providerConfig?.base_url, kind]);
+
+  const catalogModelMap = useMemo(() => {
+    const map = new Map<string, { name: string; inCost: number; outCost: number; ctx: number }>();
+    for (const catProv of catalogMatch) {
+      for (const m of catProv.models) {
+        if (!map.has(m.id)) {
+          map.set(m.id, {
+            name: m.name,
+            inCost: m.input_cost_per_million,
+            outCost: m.output_cost_per_million,
+            ctx: m.context_window,
+          });
+        }
+      }
+    }
+    return map;
+  }, [catalogMatch]);
+
+  const combinedModels = useMemo(
+    () =>
+      Array.from(
+        new Set([...discoveredModels, ...cachedModels, ...Array.from(catalogModelMap.keys())]),
+      ),
+    [discoveredModels, cachedModels, catalogModelMap],
+  );
+
+  const pickModel = (nextId: string) => {
+    onChange(nextId);
+    const cachedMeta = metadata[nextId];
+    const catMeta = catalogModelMap.get(nextId);
+    if (onApplyCost) {
+      if (cachedMeta?.input_cost_per_million != null) {
+        onApplyCost(cachedMeta.input_cost_per_million, cachedMeta.output_cost_per_million || 0);
+      } else if (catMeta && (catMeta.inCost > 0 || catMeta.outCost > 0)) {
+        onApplyCost(catMeta.inCost, catMeta.outCost);
+      }
+    }
+  };
+
+  const runFetch = async () => {
+    if (!provider) return;
+    setFetching(true);
+    setFetchErr(null);
+    try {
+      const res = await api.discoverGatewayModels(gatewayId, provider, providerConfig);
+      if (res.models.length > 0) {
+        setDiscoveredModels(res.models);
+      }
+      if (res.error && res.source === 'catalog') {
+        setFetchErr(res.error);
+      }
+    } catch (e) {
+      setFetchErr((e as Error).message);
+    } finally {
+      setFetching(false);
+    }
+  };
+
   const meta = metadata[value];
+  const catMeta = catalogModelMap.get(value);
+  const effectiveInCost = meta?.input_cost_per_million ?? catMeta?.inCost;
+  const effectiveOutCost = meta?.output_cost_per_million ?? catMeta?.outCost;
+
   return (
-    <div className="space-y-1">
+    <div className="space-y-1 relative">
       <div className="flex gap-1">
         <input
           list={datalistId}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => pickModel(e.target.value)}
           placeholder="upstream model ID"
-          className="flex-1 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          className="flex-1 min-w-0 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
         />
         <datalist id={datalistId}>
-          {models.map((m) => (
+          {combinedModels.map((m) => (
             <option key={m} value={m} />
           ))}
         </datalist>
         <button
           type="button"
-          title={`cached ${formatCachedAgo(fetchedAt)} · Refresh`}
-          onClick={() => refresh()}
-          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 hover:border-[#1155CB] shrink-0"
+          onClick={() => setCatalogOpen((o) => !o)}
+          title="Pick model from catalog & cached list"
+          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-600 dark:text-slate-300 hover:border-[#1155CB] shrink-0"
         >
-          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-          <span>{formatCachedAgo(fetchedAt)}</span>
+          Catalog ({combinedModels.length})
+        </button>
+        <button
+          type="button"
+          title={`Refresh from upstream (${formatCachedAgo(fetchedAt)})`}
+          onClick={runFetch}
+          disabled={fetching || !provider}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 hover:border-[#1155CB] shrink-0 disabled:opacity-40"
+        >
+          <RefreshCw className={`w-3 h-3 ${fetching ? 'animate-spin' : ''}`} />
+          <span>Fetch</span>
         </button>
       </div>
+
+      {catalogOpen && (
+        <div className="z-20 max-h-48 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800">
+          {combinedModels.length === 0 ? (
+            <div className="p-2.5 text-[11px] text-slate-500">
+              Không có model trong catalog cho provider này. Nhấn <b>Fetch</b> hoặc nhập tay ID model.
+            </div>
+          ) : (
+            combinedModels.map((mId) => {
+              const info = catalogModelMap.get(mId);
+              const cm = metadata[mId];
+              const inC = cm?.input_cost_per_million ?? info?.inCost;
+              const outC = cm?.output_cost_per_million ?? info?.outCost;
+              return (
+                <button
+                  key={mId}
+                  type="button"
+                  onClick={() => {
+                    pickModel(mId);
+                    setCatalogOpen(false);
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-medium truncate">{mId}</div>
+                    {info?.name && <div className="text-[10px] text-slate-400 truncate">{info.name}</div>}
+                  </div>
+                  {(inC != null || outC != null) && (
+                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                      ${(inC || 0).toFixed(2)}/${(outC || 0).toFixed(2)}
+                    </span>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
         {stale && <span className="text-amber-600">stale</span>}
-        {error && <span className="text-red-500 truncate max-w-[200px]">{error}</span>}
-        {meta?.context_window && <span>ctx {(meta.context_window / 1000).toFixed(0)}k</span>}
-        {meta?.input_cost_per_million != null && onApplyCost && (
+        {fetchErr && <span className="text-red-500 truncate max-w-[240px]">{fetchErr}</span>}
+        {(meta?.context_window || catMeta?.ctx) && (
+          <span>ctx {(((meta?.context_window || catMeta?.ctx) || 0) / 1000).toFixed(0)}k</span>
+        )}
+        {effectiveInCost != null && onApplyCost && (
           <button
             type="button"
-            onClick={() =>
-              onApplyCost(meta.input_cost_per_million || 0, meta.output_cost_per_million || 0)
-            }
+            onClick={() => onApplyCost(effectiveInCost || 0, effectiveOutCost || 0)}
             className="text-[#1155CB] hover:underline"
           >
-            Fill ${meta.input_cost_per_million.toFixed(2)}/${(meta.output_cost_per_million || 0).toFixed(2)}/M
+            Fill ${effectiveInCost.toFixed(2)}/${(effectiveOutCost || 0).toFixed(2)}/M
           </button>
         )}
       </div>
@@ -757,9 +898,23 @@ function GroupProvidersTab({
   const [bulkText, setBulkText] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [diagProvider, setDiagProvider] = useState<string | null>(null);
+  const [showSingleKey, setShowSingleKey] = useState(false);
+  const [showMultiKeys, setShowMultiKeys] = useState<Record<number, boolean>>({});
+  const [testingConn, setTestingConn] = useState(false);
+  const [testConnResult, setTestConnResult] = useState<ProviderTestResult | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverResult, setDiscoverResult] = useState<{
+    source: string;
+    models: string[];
+    error?: string | null;
+  } | null>(null);
   const appliedRef = useRef<string | null>(null);
 
   const validFormats = GATEWAY_KIND_META[group.kind].validFormats;
+  const kindPresets = useMemo(
+    () => getPresetsForKind(catalog, group.kind),
+    [catalog, group.kind],
+  );
 
   useEffect(() => {
     api.getCatalog().then(setCatalog).catch(() => {});
@@ -776,6 +931,23 @@ function GroupProvidersTab({
     }
   }, [editId, group.providers]);
 
+  const applyPresetToForm = (preset: CatalogProvider) => {
+    const fmt = preset.format as GatewayProviderFormat;
+    if (!editingKey && !nameInput.trim()) {
+      setNameInput(preset.id);
+    }
+    setCredMode('single');
+    setForm((f) => ({
+      ...f,
+      base_url: preset.base_url,
+      format: validFormats.includes(fmt) ? fmt : validFormats[0],
+      description: f.description || preset.description,
+      api_key: f.api_key || (preset.env_var ? `\${${preset.env_var}}` : f.api_key || null),
+    }));
+    setTestConnResult(null);
+    setDiscoverResult(null);
+  };
+
   const openNew = (preset?: CatalogProvider) => {
     setEditingKey(null);
     const p = emptyProvider(group.kind);
@@ -785,6 +957,7 @@ function GroupProvidersTab({
       const fmt = preset.format as GatewayProviderFormat;
       p.format = validFormats.includes(fmt) ? fmt : validFormats[0];
       p.description = preset.description;
+      if (preset.env_var) p.api_key = `\${${preset.env_var}}`;
     } else {
       setNameInput('');
     }
@@ -792,6 +965,10 @@ function GroupProvidersTab({
     setForm(p);
     setBulkText('');
     setFormErr(null);
+    setShowSingleKey(false);
+    setShowMultiKeys({});
+    setTestConnResult(null);
+    setDiscoverResult(null);
     setDrawerOpen(true);
   };
 
@@ -805,7 +982,77 @@ function GroupProvidersTab({
     setForm(p);
     setBulkText('');
     setFormErr(null);
+    setShowSingleKey(false);
+    setShowMultiKeys({});
+    setTestConnResult(null);
+    setDiscoverResult(null);
     setDrawerOpen(true);
+  };
+
+  const buildDraftPayload = (): GatewayProviderConfig => ({
+    ...form,
+    base_url: form.base_url.trim(),
+    api_key: credMode === 'single' ? form.api_key || null : null,
+    api_keys: credMode === 'multi' ? (form.api_keys || []) : [],
+    api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
+  });
+
+  const runDraftTest = async () => {
+    if (!form.base_url.trim()) {
+      setFormErr('Enter a Base URL before testing.');
+      return;
+    }
+    setTestingConn(true);
+    setFormErr(null);
+    setTestConnResult(null);
+    try {
+      const res = await api.testGatewayProvider(
+        gatewayId,
+        nameInput.trim() || 'draft-provider',
+        buildDraftPayload(),
+      );
+      setTestConnResult(res);
+    } catch (e) {
+      setTestConnResult({
+        provider: nameInput.trim() || 'draft-provider',
+        ok: false,
+        status_code: null,
+        latency_ms: 0,
+        message: (e as Error).message,
+      });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const runDraftDiscover = async () => {
+    if (!form.base_url.trim()) {
+      setFormErr('Enter a Base URL before fetching models.');
+      return;
+    }
+    setDiscovering(true);
+    setFormErr(null);
+    setDiscoverResult(null);
+    try {
+      const res = await api.discoverGatewayModels(
+        gatewayId,
+        nameInput.trim() || 'draft-provider',
+        buildDraftPayload(),
+      );
+      setDiscoverResult({
+        source: res.source,
+        models: res.models,
+        error: res.error,
+      });
+    } catch (e) {
+      setDiscoverResult({
+        source: 'error',
+        models: [],
+        error: (e as Error).message,
+      });
+    } finally {
+      setDiscovering(false);
+    }
   };
 
   const saveProvider = () => {
@@ -815,13 +1062,7 @@ function GroupProvidersTab({
     if (!editingKey && group.providers[cleanName]) {
       return setFormErr(`Provider "${cleanName}" already exists in "${gatewayId}".`);
     }
-    const next: GatewayProviderConfig = {
-      ...form,
-      base_url: form.base_url.trim(),
-      api_key: credMode === 'single' ? form.api_key || null : null,
-      api_keys: credMode === 'multi' ? (form.api_keys || []) : [],
-      api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
-    };
+    const next = buildDraftPayload();
     onUpdateGroup((g) => {
       if (editingKey && editingKey !== cleanName) {
         delete g.providers[editingKey];
@@ -835,7 +1076,7 @@ function GroupProvidersTab({
     });
     setDrawerOpen(false);
     onEditIdChange(null);
-    onToast(`Saved provider "${cleanName}" in "${gatewayId}".`);
+    onToast('Added to draft. Review changes to apply.');
   };
 
   const providers = Object.entries(group.providers);
@@ -858,11 +1099,11 @@ function GroupProvidersTab({
       {providers.length === 0 ? (
         <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
           <div className="text-sm font-medium text-center text-slate-500">
-            No providers in "{gatewayId}" yet.
+            No providers in "{gatewayId}" ({group.kind}) yet.
           </div>
-          {catalog.length > 0 && (
+          {kindPresets.length > 0 && (
             <div className="flex flex-wrap justify-center gap-2">
-              {catalog.slice(0, 6).map((c) => (
+              {kindPresets.map((c) => (
                 <button
                   key={c.id}
                   onClick={() => openNew(c)}
@@ -908,23 +1149,33 @@ function GroupProvidersTab({
                     <button
                       onClick={async () => {
                         try {
-                          const res = await api.getGatewayProviderModels(gatewayId, name, true);
-                          onToast(`Refreshed ${res.models.length} model(s) from "${name}" (${res.source}).`);
+                          const res = await api.discoverGatewayModels(gatewayId, name, p);
+                          if (res.error && res.source === 'catalog') {
+                            onToast(
+                              `Fetched catalog (${res.models.length}) for "${name}" — upstream note: ${res.error}`,
+                            );
+                          } else {
+                            onToast(`Discovered ${res.models.length} model(s) from "${name}" (${res.source}).`);
+                          }
                         } catch (e) {
-                          onToast('Refresh failed: ' + (e as Error).message);
+                          onToast('Discover failed: ' + (e as Error).message);
                         }
                       }}
-                      title="Refresh model list cache"
-                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
+                      aria-label="Discover models"
+                      title="Discover models"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Discover</span>
                     </button>
                     <button
                       onClick={() => setDiagProvider(name)}
-                      title="Test provider keys"
-                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
+                      aria-label="Test connection"
+                      title="Test connection"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
                     >
                       <Wifi className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Test</span>
                     </button>
                     <button
                       onClick={() => onEditIdChange(name)}
@@ -992,6 +1243,28 @@ function GroupProvidersTab({
         }
       >
         <div className="space-y-3 text-xs">
+          {kindPresets.length > 0 && (
+            <label className="block">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Preset ({GATEWAY_KIND_META[group.kind].shortLabel})
+              </span>
+              <select
+                value=""
+                onChange={(e) => {
+                  const chosen = kindPresets.find((p) => p.id === e.target.value);
+                  if (chosen) applyPresetToForm(chosen);
+                }}
+                className="mt-1 w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="">-- Choose a {group.kind} preset to prefill --</option>
+                {kindPresets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name} ({preset.format})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Provider ID</span>
@@ -1052,12 +1325,24 @@ function GroupProvidersTab({
             </div>
 
             {credMode === 'single' && (
-              <input
-                value={form.api_key || ''}
-                onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value || null }))}
-                placeholder="${OPENAI_API_KEY} or literal key"
-                className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type={showSingleKey ? 'text' : 'password'}
+                  value={form.api_key || ''}
+                  onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value || null }))}
+                  placeholder="${OPENAI_API_KEY} or literal key"
+                  className="flex-1 px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSingleKey((v) => !v)}
+                  aria-label={showSingleKey ? 'Hide API key' : 'Show API key'}
+                  title={showSingleKey ? 'Hide API key' : 'Show API key'}
+                  className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  {showSingleKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
             )}
 
             {credMode === 'pool' && (
@@ -1092,6 +1377,7 @@ function GroupProvidersTab({
                       className="w-24 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     />
                     <input
+                      type={showMultiKeys[idx] ? 'text' : 'password'}
                       value={k.key}
                       onChange={(e) => {
                         const arr = [...(form.api_keys || [])];
@@ -1101,6 +1387,14 @@ function GroupProvidersTab({
                       placeholder="${KEY_VAR}"
                       className="flex-1 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowMultiKeys((m) => ({ ...m, [idx]: !m[idx] }))}
+                      aria-label={showMultiKeys[idx] ? 'Hide key' : 'Show key'}
+                      className="p-1 text-slate-500"
+                    >
+                      {showMultiKeys[idx] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
@@ -1207,6 +1501,64 @@ function GroupProvidersTab({
             <span>Provider enabled</span>
           </label>
 
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={runDraftTest}
+                disabled={testingConn}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] font-medium disabled:opacity-50"
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                {testingConn ? 'Testing…' : 'Test connection'}
+              </button>
+              <button
+                type="button"
+                onClick={runDraftDiscover}
+                disabled={discovering}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] font-medium disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {discovering ? 'Fetching…' : 'Fetch models'}
+              </button>
+            </div>
+            {testConnResult && (
+              <div
+                className={`p-2 rounded-lg border text-[11px] ${
+                  testConnResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-200'
+                    : 'bg-red-50 border-red-200 text-red-800 dark:bg-red-950/30 dark:border-red-800 dark:text-red-200'
+                }`}
+              >
+                <b>{testConnResult.ok ? 'Connected' : 'Failed'}</b>
+                {testConnResult.status_code ? ` (HTTP ${testConnResult.status_code})` : ''} ·{' '}
+                {testConnResult.latency_ms.toFixed(0)} ms — {testConnResult.message}
+              </div>
+            )}
+            {discoverResult && (
+              <div className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 text-[11px] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium">
+                    Models ({discoverResult.source}): {discoverResult.models.length}
+                  </span>
+                  {discoverResult.error && (
+                    <span className="text-red-500 truncate max-w-[240px]">
+                      {discoverResult.error}
+                    </span>
+                  )}
+                </div>
+                {discoverResult.models.length > 0 && (
+                  <div className="font-mono text-[10px] text-slate-600 dark:text-slate-300 max-h-20 overflow-y-auto">
+                    {discoverResult.models.slice(0, 25).join(', ')}
+                    {discoverResult.models.length > 25
+                      ? ` … (+${discoverResult.models.length - 25} more)`
+                      : ''}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
         </div>
       </Drawer>
@@ -1265,7 +1617,13 @@ function GroupCombosTab({
   const [form, setForm] = useState<GatewayComboConfig>(() => emptyCombo(''));
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
   const appliedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    api.getCatalog().then(setCatalog).catch(() => {});
+  }, []);
 
   const providerNames = useMemo(() => Object.keys(group.providers).sort(), [group.providers]);
   const isUnitCostKind = ['stt', 'tts', 'image', 'rerank'].includes(group.kind);
@@ -1355,6 +1713,25 @@ function GroupCombosTab({
       ...form,
       id: cleanId,
       aliases,
+      cooldown_seconds:
+        form.cooldown_seconds != null && Number.isFinite(form.cooldown_seconds)
+          ? form.cooldown_seconds
+          : null,
+      max_retries:
+        form.max_retries != null && Number.isFinite(form.max_retries) ? form.max_retries : null,
+      description: form.description?.trim() ? form.description.trim() : null,
+      vision_fallback_model: form.vision_fallback_model?.trim()
+        ? form.vision_fallback_model.trim()
+        : null,
+      audio_fallback_model: form.audio_fallback_model?.trim()
+        ? form.audio_fallback_model.trim()
+        : null,
+      vision_bridge_prompt: form.vision_bridge_prompt?.trim()
+        ? form.vision_bridge_prompt.trim()
+        : null,
+      audio_bridge_prompt: form.audio_bridge_prompt?.trim()
+        ? form.audio_bridge_prompt.trim()
+        : null,
       targets: form.strategy === 'auto' ? [] : form.targets,
       auto: form.strategy === 'auto' ? form.auto : null,
     };
@@ -1367,7 +1744,7 @@ function GroupCombosTab({
     });
     setDrawerOpen(false);
     onEditIdChange(null);
-    onToast(`Saved combo "${cleanId}" in "${gatewayId}".`);
+    onToast('Added to draft. Review changes to apply.');
   };
 
   const filtered = group.combos.filter((c) => {
@@ -1645,7 +2022,7 @@ function GroupCombosTab({
               <input
                 value={form.id}
                 onChange={(e) => setForm((f) => ({ ...f, id: e.target.value }))}
-                placeholder="smart-coding"
+                placeholder="my-combo"
                 className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
             </label>
@@ -1686,6 +2063,112 @@ function GroupCombosTab({
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Cooldown (sec)</span>
+              <input
+                type="number"
+                min={0}
+                value={form.cooldown_seconds ?? ''}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    cooldown_seconds: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                placeholder="60"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Max Retries</span>
+              <input
+                type="number"
+                min={0}
+                value={form.max_retries ?? ''}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    max_retries: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                placeholder="3"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Description</span>
+              <input
+                value={form.description || ''}
+                onChange={(e) => setForm((f) => ({ ...f, description: e.target.value || null }))}
+                placeholder="Optional note"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          </div>
+
+          {(group.kind === 'llm' ||
+            form.vision_fallback_model ||
+            form.audio_fallback_model ||
+            form.vision_bridge_prompt ||
+            form.audio_bridge_prompt) && (
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 space-y-2">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">
+                Multimodal Fallback Bridges
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Vision Fallback Model</span>
+                  <input
+                    value={form.vision_fallback_model || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, vision_fallback_model: e.target.value || null }))
+                    }
+                    placeholder="e.g. vision-helper or provider/model"
+                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Audio Fallback Model</span>
+                  <input
+                    value={form.audio_fallback_model || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, audio_fallback_model: e.target.value || null }))
+                    }
+                    placeholder="e.g. audio-helper or provider/model"
+                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Vision Bridge Prompt</span>
+                  <textarea
+                    rows={2}
+                    value={form.vision_bridge_prompt || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, vision_bridge_prompt: e.target.value || null }))
+                    }
+                    placeholder="Optional prompt for vision extraction"
+                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Audio Bridge Prompt</span>
+                  <textarea
+                    rows={2}
+                    value={form.audio_bridge_prompt || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, audio_bridge_prompt: e.target.value || null }))
+                    }
+                    placeholder="Optional prompt for audio extraction"
+                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
 
           {form.strategy === 'auto' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-3">
@@ -2038,63 +2521,91 @@ function GroupCombosTab({
             {form.targets.map((t, idx) => (
               <div
                 key={idx}
-                className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2"
+                draggable
+                onDragStart={() => setDragIdx(idx)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (dragIdx !== null && dragIdx !== idx) {
+                    setForm((f) => ({
+                      ...f,
+                      targets: reorderTargetsWithPriority(f.targets, dragIdx, idx),
+                    }));
+                  }
+                  setDragIdx(null);
+                }}
+                onDragEnd={() => setDragIdx(null)}
+                className={`p-2.5 rounded-lg border space-y-2 ${
+                  dragIdx === idx
+                    ? 'border-[#1155CB] bg-blue-50/40 dark:bg-blue-950/20'
+                    : 'border-slate-200 dark:border-slate-700'
+                }`}
               >
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={t.provider}
-                    onChange={(e) => {
-                      const nextProv = e.target.value;
-                      setForm((f) => {
-                        const arr = [...f.targets];
-                        arr[idx] = { ...t, provider: nextProv };
-                        return { ...f, targets: arr };
-                      });
-                    }}
-                    className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                <div className="flex items-start gap-2">
+                  <span
+                    title="Drag to reorder target"
+                    className="pt-1.5 text-slate-400 cursor-grab active:cursor-grabbing shrink-0"
                   >
-                    {!providerNames.includes(t.provider) && (
-                      <option value={t.provider}>{t.provider} (missing)</option>
-                    )}
-                    {providerNames.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
+                    <GripVertical className="w-3.5 h-3.5" />
+                  </span>
+                  <div className="flex-1 grid grid-cols-2 gap-2">
+                    <select
+                      value={t.provider}
+                      onChange={(e) => {
+                        const nextProv = e.target.value;
+                        setForm((f) => {
+                          const arr = [...f.targets];
+                          arr[idx] = { ...t, provider: nextProv };
+                          return { ...f, targets: arr };
+                        });
+                      }}
+                      className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    >
+                      {!providerNames.includes(t.provider) && (
+                        <option value={t.provider}>{t.provider} (missing)</option>
+                      )}
+                      {providerNames.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
 
-                  <TargetModelInput
-                    gatewayId={gatewayId}
-                    provider={t.provider}
-                    datalistId={`gw-models-${idx}`}
-                    value={t.model}
-                    onChange={(modelVal) =>
-                      setForm((f) => {
-                        const arr = [...f.targets];
-                        arr[idx] = { ...t, model: modelVal };
-                        return { ...f, targets: arr };
-                      })
-                    }
-                    onApplyCost={
-                      isUnitCostKind
-                        ? undefined
-                        : (inCost, outCost) =>
-                            setForm((f) => {
-                              const arr = [...f.targets];
-                              arr[idx] = {
-                                ...t,
-                                input_cost_per_million: inCost,
-                                output_cost_per_million: outCost,
-                              };
-                              return { ...f, targets: arr };
-                            })
-                    }
-                  />
+                    <TargetModelInput
+                      gatewayId={gatewayId}
+                      kind={group.kind}
+                      provider={t.provider}
+                      providerConfig={group.providers[t.provider]}
+                      catalog={catalog}
+                      datalistId={`gw-models-${idx}`}
+                      value={t.model}
+                      onChange={(modelVal) =>
+                        setForm((f) => {
+                          const arr = [...f.targets];
+                          arr[idx] = { ...t, model: modelVal };
+                          return { ...f, targets: arr };
+                        })
+                      }
+                      onApplyCost={
+                        isUnitCostKind
+                          ? undefined
+                          : (inCost, outCost) =>
+                              setForm((f) => {
+                                const arr = [...f.targets];
+                                arr[idx] = {
+                                  ...arr[idx],
+                                  input_cost_per_million: inCost,
+                                  output_cost_per_million: outCost,
+                                };
+                                return { ...f, targets: arr };
+                              })
+                      }
+                    />
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-3">
                   <label className="inline-flex items-center gap-1">
-                    <span className="text-slate-500">Pri</span>
+                    <span className="text-slate-500">Priority</span>
                     <input
                       type="number"
                       min={1}
@@ -2110,7 +2621,7 @@ function GroupCombosTab({
                     />
                   </label>
                   <label className="inline-flex items-center gap-1">
-                    <span className="text-slate-500">Wt</span>
+                    <span className="text-slate-500">Weight</span>
                     <input
                       type="number"
                       min={1}
@@ -2128,7 +2639,7 @@ function GroupCombosTab({
 
                   {isUnitCostKind ? (
                     <label className="inline-flex items-center gap-1">
-                      <span className="text-slate-500">$/unit</span>
+                      <span className="text-slate-500">{unitCostLabelForKind(group.kind)}</span>
                       <input
                         type="number"
                         step="0.0001"
@@ -2150,7 +2661,7 @@ function GroupCombosTab({
                   ) : (
                     <>
                       <label className="inline-flex items-center gap-1">
-                        <span className="text-slate-500">In$/M</span>
+                        <span className="text-slate-500">Input $/1M tokens</span>
                         <input
                           type="number"
                           step="0.01"
@@ -2169,7 +2680,7 @@ function GroupCombosTab({
                         />
                       </label>
                       <label className="inline-flex items-center gap-1">
-                        <span className="text-slate-500">Out$/M</span>
+                        <span className="text-slate-500">Output $/1M tokens</span>
                         <input
                           type="number"
                           step="0.01"
@@ -2190,18 +2701,63 @@ function GroupCombosTab({
                     </>
                   )}
 
+                  <div className="flex items-center gap-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={t.supports_vision ?? false}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = { ...t, supports_vision: e.target.checked };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                      />
+                      <span>Vision</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={t.supports_audio ?? false}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = { ...t, supports_audio: e.target.checked };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                      />
+                      <span>Audio</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={t.supports_tools ?? true}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = { ...t, supports_tools: e.target.checked };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                      />
+                      <span>Tools</span>
+                    </label>
+                  </div>
+
                   <div className="ml-auto flex items-center gap-1">
                     {idx > 0 && (
                       <button
                         type="button"
+                        aria-label="Move target up"
                         onClick={() =>
-                          setForm((f) => {
-                            const arr = [...f.targets];
-                            [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
-                            return { ...f, targets: arr };
-                          })
+                          setForm((f) => ({
+                            ...f,
+                            targets: reorderTargetsWithPriority(f.targets, idx, idx - 1),
+                          }))
                         }
-                        className="p-1 text-slate-500"
+                        className="p-1 text-slate-500 hover:text-slate-800"
                       >
                         <ArrowUp className="w-3 h-3" />
                       </button>
@@ -2209,20 +2765,21 @@ function GroupCombosTab({
                     {idx < form.targets.length - 1 && (
                       <button
                         type="button"
+                        aria-label="Move target down"
                         onClick={() =>
-                          setForm((f) => {
-                            const arr = [...f.targets];
-                            [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
-                            return { ...f, targets: arr };
-                          })
+                          setForm((f) => ({
+                            ...f,
+                            targets: reorderTargetsWithPriority(f.targets, idx, idx + 1),
+                          }))
                         }
-                        className="p-1 text-slate-500"
+                        className="p-1 text-slate-500 hover:text-slate-800"
                       >
                         <ArrowDown className="w-3 h-3" />
                       </button>
                     )}
                     <button
                       type="button"
+                      aria-label="Delete target"
                       onClick={() =>
                         setForm((f) => ({
                           ...f,
@@ -2251,473 +2808,6 @@ function GroupCombosTab({
           {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
         </div>
       </Drawer>
-    </div>
-  );
-}
-
-function GroupPlaygroundTab({
-  gatewayId,
-  group,
-  basePath,
-  onSelectTab,
-  onToast,
-}: {
-  gatewayId: string;
-  group: GatewayGroupConfig;
-  basePath: string;
-  onSelectTab: (t: GatewayTab) => void;
-  onToast: (msg: string) => void;
-}) {
-  const combos = group.combos.filter((c) => c.enabled);
-  const [model, setModel] = useState(combos[0]?.id || '');
-  const [inputText, setInputText] = useState('Hello from Open Gateway playground!');
-  const [secondaryText, setSecondaryText] = useState('Open Gateway is fast.\nRedis is an in-memory cache.');
-  const [decisionQuestions, setDecisionQuestions] = useState<
-    { key: string; type: 'choice' | 'score' | 'noul'; criteria: string }[]
-  >([
-    {
-      key: 'route',
-      type: 'choice',
-      criteria: '{"billing":"Payments & refunds","tech":"Technical bug"}',
-    },
-    { key: 'risk', type: 'score', criteria: 'Rate risk from 0 to 1' },
-    { key: 'urgent', type: 'noul', criteria: 'Needs immediate attention?' },
-  ]);
-  const [decisionAnswers, setDecisionAnswers] = useState<{
-    provider?: string;
-    provider_model?: string;
-    emulated?: boolean;
-    answers?: Record<string, Record<string, unknown>>;
-    usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
-  } | null>(null);
-  const [audioFile, setAudioFile] = useState<File | null>(null);
-  const [running, setRunning] = useState(false);
-  const [resultText, setResultText] = useState('');
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [imageUrls, setImageUrls] = useState<string[]>([]);
-  const [metaHeaders, setMetaHeaders] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    if (!model && combos.length > 0) setModel(combos[0].id);
-  }, [combos, model]);
-
-  useEffect(() => {
-    try {
-      const raw = sessionStorage.getItem('og_playground_handoff');
-      if (!raw) return;
-      const handoff = JSON.parse(raw) as {
-        gateway?: string;
-        combo?: string;
-        body?: unknown;
-      };
-      if (handoff.gateway && handoff.gateway !== gatewayId) return;
-      if (handoff.combo) setModel(handoff.combo);
-      const b = handoff.body as Record<string, unknown> | null;
-      if (b && typeof b === 'object') {
-        if (Array.isArray(b.messages)) {
-          const lastUser = [...b.messages]
-            .reverse()
-            .find((m) => (m as Record<string, unknown>)?.role === 'user') as
-            | Record<string, unknown>
-            | undefined;
-          if (lastUser && typeof lastUser.content === 'string') {
-            setInputText(lastUser.content);
-          }
-        } else if (typeof b.prompt === 'string') {
-          setInputText(b.prompt);
-        } else if (typeof b.text === 'string') {
-          setInputText(b.text);
-        } else if (typeof b.input === 'string') {
-          setInputText(b.input);
-        } else if (typeof b.query === 'string') {
-          setInputText(b.query);
-        }
-      }
-      sessionStorage.removeItem('og_playground_handoff');
-      onToast('Loaded captured payload into Playground.');
-    } catch {
-      // Ignore malformed handoff
-    }
-  }, [gatewayId, onToast]);
-
-  const authHdrs = getAuthHeaders();
-
-  const runTest = async () => {
-    setRunning(true);
-    setResultText('');
-    setImageUrls([]);
-    setDecisionAnswers(null);
-    if (audioUrl) {
-      URL.revokeObjectURL(audioUrl);
-      setAudioUrl(null);
-    }
-    setMetaHeaders({});
-    try {
-      const origin = window.location.origin;
-      let res: Response;
-      if (group.kind === 'stt') {
-        const fd = new FormData();
-        fd.append('model', model);
-        if (!audioFile) throw new Error('Select an audio file first.');
-        fd.append('file', audioFile);
-        res = await fetch(`${origin}${basePath}/audio/transcriptions`, {
-          method: 'POST',
-          headers: { ...authHdrs },
-          body: fd,
-        });
-      } else if (group.kind === 'tts') {
-        res = await fetch(`${origin}${basePath}/audio/speech`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({ model, input: inputText }),
-        });
-      } else if (group.kind === 'embedding') {
-        res = await fetch(`${origin}${basePath}/embeddings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({ model, input: inputText }),
-        });
-      } else if (group.kind === 'image') {
-        res = await fetch(`${origin}${basePath}/images/generations`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({ model, prompt: inputText, n: 1 }),
-        });
-      } else if (group.kind === 'rerank') {
-        const documents = secondaryText.split('\n').map((s) => s.trim()).filter(Boolean);
-        res = await fetch(`${origin}${basePath}/rerank`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({ model, query: inputText, documents }),
-        });
-      } else if (group.kind === 'decision') {
-        let parsedInput: unknown = inputText;
-        try {
-          parsedInput = JSON.parse(inputText);
-        } catch {
-          parsedInput = inputText;
-        }
-        const questionsObj: Record<string, unknown> = {};
-        for (const q of decisionQuestions) {
-          const k = q.key.trim();
-          if (!k) continue;
-          let criteriaVal: unknown = q.criteria;
-          try {
-            criteriaVal = JSON.parse(q.criteria);
-          } catch {
-            criteriaVal = q.criteria;
-          }
-          questionsObj[k] = { type: q.type, criteria: criteriaVal };
-        }
-        res = await fetch(`${origin}${basePath}/decisions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({
-            model,
-            input: parsedInput,
-            questions: questionsObj,
-          }),
-        });
-      } else {
-        res = await fetch(`${origin}${basePath}/chat/completions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHdrs },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: inputText }],
-          }),
-        });
-      }
-
-      const gwMeta: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        if (k.startsWith('x-open-gateway-')) gwMeta[k] = v;
-      });
-      setMetaHeaders(gwMeta);
-
-      if (!res.ok) {
-        const txt = await res.text();
-        setResultText(`HTTP ${res.status}\n${txt}`);
-        return;
-      }
-
-      if (group.kind === 'tts') {
-        const blob = await res.blob();
-        setAudioUrl(URL.createObjectURL(blob));
-        setResultText(`Synthesized ${(blob.size / 1024).toFixed(1)} KB (${blob.type || 'audio/mpeg'})`);
-      } else {
-        const data = await res.json();
-        if (group.kind === 'decision' && data?.answers) {
-          setDecisionAnswers(data);
-        }
-        if (group.kind === 'image' && Array.isArray(data?.data)) {
-          const urls = data.data
-            .map((d: { url?: string; b64_json?: string }) =>
-              d.url ? d.url : d.b64_json ? `data:image/png;base64,${d.b64_json}` : null,
-            )
-            .filter(Boolean) as string[];
-          setImageUrls(urls);
-        }
-        setResultText(JSON.stringify(data, null, 2));
-      }
-    } catch (e) {
-      onToast((e as Error).message);
-      setResultText((e as Error).message);
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-      <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="font-semibold text-sm">
-            Test {gatewayId} ({GATEWAY_KIND_META[group.kind].shortLabel})
-          </div>
-          <span className="font-mono text-[11px] text-slate-400">{basePath}</span>
-        </div>
-
-        <label className="block">
-          <span className="font-medium text-slate-600 dark:text-slate-300">Combo / Model</span>
-          {combos.length === 0 ? (
-            <div className="mt-1 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
-              <span>Chưa có combo, tạo combo trước</span>
-              <a
-                href={buildGatewayHref(gatewayId, 'combos')}
-                onClick={(e) => {
-                  if (isModifiedEvent(e)) return;
-                  e.preventDefault();
-                  onSelectTab('combos');
-                }}
-                className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline shrink-0"
-              >
-                Tạo combo →
-              </a>
-            </div>
-          ) : (
-            <select
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              {combos.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id}
-                </option>
-              ))}
-            </select>
-          )}
-        </label>
-
-        {group.kind === 'stt' ? (
-          <label className="block">
-            <span className="font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-              <Mic className="w-3.5 h-3.5" /> Audio File (.wav, .mp3, .webm)
-            </span>
-            <input
-              type="file"
-              accept="audio/*"
-              onChange={(e) => setAudioFile(e.target.files?.[0] || null)}
-              className="mt-1 w-full text-xs"
-            />
-          </label>
-        ) : (
-          <label className="block">
-            <span className="font-medium text-slate-600 dark:text-slate-300">
-              {group.kind === 'rerank' ? 'Query' : group.kind === 'image' ? 'Image Prompt' : 'Input / Prompt'}
-            </span>
-            <textarea
-              rows={4}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
-        )}
-
-        {group.kind === 'rerank' && (
-          <label className="block">
-            <span className="font-medium text-slate-600 dark:text-slate-300">
-              Documents (one per line)
-            </span>
-            <textarea
-              rows={4}
-              value={secondaryText}
-              onChange={(e) => setSecondaryText(e.target.value)}
-              className="mt-1 w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
-        )}
-
-        {group.kind === 'decision' && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-slate-600 dark:text-slate-300">
-                Questions ({decisionQuestions.length})
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setDecisionQuestions((qs) => [
-                    ...qs,
-                    { key: `q${qs.length + 1}`, type: 'choice', criteria: '{"a":"Option A","b":"Option B"}' },
-                  ])
-                }
-                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700"
-              >
-                + Add Question
-              </button>
-            </div>
-            {decisionQuestions.map((q, qi) => (
-              <div key={qi} className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 space-y-1.5">
-                <div className="grid grid-cols-[1fr_100px_28px] gap-1.5 items-center">
-                  <input
-                    value={q.key}
-                    placeholder="question key"
-                    onChange={(e) =>
-                      setDecisionQuestions((qs) =>
-                        qs.map((item, idx) => (idx === qi ? { ...item, key: e.target.value } : item)),
-                      )
-                    }
-                    className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                  <select
-                    value={q.type}
-                    onChange={(e) =>
-                      setDecisionQuestions((qs) =>
-                        qs.map((item, idx) =>
-                          idx === qi ? { ...item, type: e.target.value as 'choice' | 'score' | 'noul' } : item,
-                        ),
-                      )
-                    }
-                    className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="choice">choice</option>
-                    <option value="score">score</option>
-                    <option value="noul">noul</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setDecisionQuestions((qs) => qs.filter((_, idx) => idx !== qi))}
-                    className="p-1 text-red-500"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <input
-                  value={q.criteria}
-                  placeholder='Criteria (JSON {"a":"..."} or prompt string)'
-                  onChange={(e) =>
-                    setDecisionQuestions((qs) =>
-                      qs.map((item, idx) => (idx === qi ? { ...item, criteria: e.target.value } : item)),
-                    )
-                  }
-                  className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </div>
-            ))}
-          </div>
-        )}
-
-        <button
-          onClick={runTest}
-          disabled={running || !model}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white disabled:opacity-50"
-        >
-          <Play className="w-3.5 h-3.5" />
-          {running ? 'Running…' : 'Send Request'}
-        </button>
-      </div>
-
-      <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
-        <div className="font-semibold text-sm">Response</div>
-        {Object.keys(metaHeaders).length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {Object.entries(metaHeaders).map(([k, v]) => (
-              <Badge key={k} tone="cyan">
-                {k.replace('x-open-gateway-', '')}: {v}
-              </Badge>
-            ))}
-          </div>
-        )}
-        {audioUrl && <audio controls src={audioUrl} className="w-full" />}
-        {imageUrls.length > 0 && (
-          <div className="grid grid-cols-2 gap-2">
-            {imageUrls.map((u, i) => (
-              <img key={i} src={u} alt={`Generated ${i + 1}`} className="rounded-lg border border-slate-200 dark:border-slate-700" />
-            ))}
-          </div>
-        )}
-        {decisionAnswers?.answers && (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {decisionAnswers.provider && (
-                <Badge tone="emerald">
-                  answered by: {decisionAnswers.provider}
-                  {decisionAnswers.provider_model ? `/${decisionAnswers.provider_model}` : ''}
-                </Badge>
-              )}
-              {decisionAnswers.emulated && <Badge tone="amber">LLM emulated</Badge>}
-              {decisionAnswers.usage?.total_tokens != null && (
-                <Badge tone="neutral">{decisionAnswers.usage.total_tokens} tok</Badge>
-              )}
-            </div>
-            <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
-              <table className="w-full text-left">
-                <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500">
-                  <tr>
-                    <th className="px-2.5 py-1.5 font-medium">Question</th>
-                    <th className="px-2.5 py-1.5 font-medium">Type</th>
-                    <th className="px-2.5 py-1.5 font-medium">Answer / Probabilities</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {Object.entries(decisionAnswers.answers).map(([qKey, ans]) => {
-                    const probs = ans.probabilities as Record<string, number> | number[] | undefined;
-                    return (
-                      <tr key={qKey}>
-                        <td className="px-2.5 py-1.5 font-mono font-semibold">{qKey}</td>
-                        <td className="px-2.5 py-1.5 font-mono text-slate-500">{String(ans.type || '—')}</td>
-                        <td className="px-2.5 py-1.5 space-y-1">
-                          <div className="font-mono">
-                            {ans.choice != null && <Badge tone="blue">{String(ans.choice)}</Badge>}
-                            {ans.score != null && <Badge tone="purple">score: {String(ans.score)}</Badge>}
-                            {ans.noul != null && (
-                              <span>noul: {typeof ans.noul === 'number' ? (ans.noul * 100).toFixed(1) + '%' : String(ans.noul)}</span>
-                            )}
-                          </div>
-                          {probs && !Array.isArray(probs) && typeof probs === 'object' && (
-                            <div className="space-y-1 pt-0.5">
-                              {Object.entries(probs).map(([lbl, p]) => (
-                                <div key={lbl} className="flex items-center gap-2">
-                                  <span className="w-20 truncate font-mono text-[11px]">{lbl}</span>
-                                  <div className="flex-1 h-1.5 rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                                    <div
-                                      className="h-full bg-[#1155CB]"
-                                      style={{ width: `${Math.max(0, Math.min(100, Number(p) * 100))}%` }}
-                                    />
-                                  </div>
-                                  <span className="w-10 text-right font-mono text-[11px] tabular-nums">
-                                    {(Number(p) * 100).toFixed(0)}%
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-        <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] overflow-auto max-h-96 whitespace-pre-wrap">
-          {resultText || 'Run a test request to inspect the response.'}
-        </pre>
-      </div>
     </div>
   );
 }

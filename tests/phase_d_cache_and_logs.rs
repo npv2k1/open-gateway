@@ -615,3 +615,104 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
         other => panic!("expected RequestFinished for 403 task, got {:?}", other),
     }
 }
+
+#[tokio::test]
+async fn draft_provider_config_test_and_discover_work_for_unsaved_virtual_group() {
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream = spawn_mock(Router::new().route(
+        "/v1/models",
+        get({
+            let seen_auth = seen_auth.clone();
+            move |req: axum::extract::Request| {
+                let seen_auth = seen_auth.clone();
+                async move {
+                    if let Some(auth) = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        seen_auth.lock().unwrap().push(auth.to_string());
+                    }
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "mock-draft-whisper" },
+                            { "id": "mock-draft-whisper-2" }
+                        ]
+                    }))
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let toml = r#"
+[server]
+host = "127.0.0.1"
+port = 0
+
+[master_access_token]
+enabled = true
+header_name = "Authorization"
+tokens = ["master-tok"]
+
+[ui]
+enabled = true
+path = "/_gateway"
+"#;
+
+    let hub = Arc::new(LiveLogHub::new());
+    let (app, _) = build_app(toml, hub);
+
+    // Notice gateway group "stt" is NOT in active config yet (virtual unconfigured group in U1/U3)
+    let draft_payload = json!({
+        "provider": "groq-stt",
+        "provider_config": {
+            "format": "openai",
+            "base_url": format!("{}/v1", upstream),
+            "api_key": "sk-draft-secret",
+            "enabled": true
+        }
+    });
+
+    let test_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/_gateway/api/gateways/stt/providers/test")
+                .header("authorization", "master-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(draft_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_res.status(), StatusCode::OK);
+    let test_body = test_res.into_body().collect().await.unwrap().to_bytes();
+    let test_json: Value = serde_json::from_slice(&test_body).unwrap();
+    assert_eq!(test_json["ok"], true, "test_json={test_json}");
+
+    let disc_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/_gateway/api/gateways/stt/providers/discover")
+                .header("authorization", "master-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(draft_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc_res.status(), StatusCode::OK);
+    let disc_body = disc_res.into_body().collect().await.unwrap().to_bytes();
+    let disc_json: Value = serde_json::from_slice(&disc_body).unwrap();
+    assert_eq!(disc_json["source"], "live", "disc_json={disc_json}");
+    let models = disc_json["models"].as_array().unwrap();
+    assert!(models.iter().any(|m| m == "mock-draft-whisper"));
+
+    let auths = seen_auth.lock().unwrap();
+    assert_eq!(auths.len(), 2);
+    assert!(auths.iter().all(|h| h == "Bearer sk-draft-secret"));
+}

@@ -278,6 +278,7 @@ export function App() {
           activeTab={route.gatewayTab || 'overview'}
           draft={draft}
           status={status}
+          dirty={dirty}
           query={route.query}
           healthSnapshots={healthSnapshots}
           onSelectGateway={(id, gTab) => navigateGateway(id, gTab || 'overview', undefined, { replace: !route.gatewayId })}

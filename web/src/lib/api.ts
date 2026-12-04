@@ -14,6 +14,7 @@ import type {
   CreatedVirtualKey,
   DiscoverModelsResult,
   GatewayConfig,
+  GatewayProviderConfig,
   McpKeyHealthSnapshot,
   McpServerConfig,
   McpServerInspectResult,
@@ -23,6 +24,7 @@ import type {
   ProviderKeyHealthSnapshot,
   ProviderKeyProbeResult,
   ProviderProbeKey,
+  ProviderTestResult,
   RoutePreview,
   RouteSampleRequest,
   TargetHealthSnapshot,
@@ -333,13 +335,34 @@ export const api = {
         signal,
       },
     ),
-  discoverGatewayModels: (gw: string, provider: string) =>
+  testGatewayProvider: (
+    gw: string,
+    provider: string,
+    providerConfig?: GatewayProviderConfig,
+  ) =>
+    requestJson<ProviderTestResult>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+        ),
+      },
+    ),
+  discoverGatewayModels: (
+    gw: string,
+    provider: string,
+    providerConfig?: GatewayProviderConfig,
+  ) =>
     requestJson<DiscoverModelsResult>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/discover`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify(
+          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+        ),
       },
     ),
   getGatewayProviderModels: (gw: string, provider: string, refresh = false) =>

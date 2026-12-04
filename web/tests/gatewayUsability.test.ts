@@ -4,6 +4,11 @@ import {
   buildSidebarGatewayItems,
   computeOnboardingSteps,
   ensureDefaultGatewayGroup,
+  filterCatalogForKind,
+  getPresetsForKind,
+  reorderTargetsWithPriority,
+  resolvePlaygroundEndpoint,
+  unitCostLabelForKind,
 } from '../src/lib/gatewayMeta';
 import type { GatewayConfig } from '../src/types';
 
@@ -124,5 +129,57 @@ describe('U2 onboarding steps helper', () => {
     });
     expect(partial.map((s) => s.done)).toEqual([true, true, true]);
     expect(partial[0].gatewayId).toBe('llm-main');
+  });
+});
+
+describe('U3 presets, target reorder, and playground endpoints', () => {
+  const sampleCatalog = [
+    { id: 'openai', format: 'openai', models: [{ id: 'gpt-4o', modality: 'chat' }, { id: 'whisper-1', modality: 'audio' }, { id: 'text-embedding-3-small', modality: 'embedding' }, { id: 'gpt-image-1', modality: 'image' }] },
+    { id: 'anthropic', format: 'anthropic', models: [{ id: 'claude-sonnet-4', modality: 'chat' }] },
+    { id: 'gemini', format: 'gemini', models: [{ id: 'gemini-2.5-flash', modality: 'chat' }, { id: 'gemini-decision-1', modality: 'decision' }, { id: 'gemini-embedding-2-preview', modality: 'embedding' }] },
+    { id: 'gcloud-stt', format: 'gemini', models: [{ id: 'chirp_3', modality: 'audio' }] },
+    { id: 'groq-stt', format: 'openai', models: [{ id: 'whisper-large-v3-turbo', modality: 'audio' }] },
+    { id: 'typesafe', format: 'jev', models: [{ id: 'jev-latest', modality: 'jev' }] },
+    { id: 'cohere', format: 'openai', models: [{ id: 'command-a', modality: 'chat' }, { id: 'rerank-v3.5', modality: 'rerank' }] },
+  ];
+
+  test('filterCatalogForKind excludes Jev and Google Cloud STT from LLM presets', () => {
+    const llmIds = filterCatalogForKind(sampleCatalog, 'llm').map((p) => p.id);
+    expect(llmIds).toContain('openai');
+    expect(llmIds).toContain('anthropic');
+    expect(llmIds).toContain('gemini');
+    expect(llmIds).not.toContain('gcloud-stt');
+    expect(llmIds).not.toContain('typesafe');
+    expect(llmIds).not.toContain('groq-stt');
+  });
+
+  test('getPresetsForKind returns STT and Decision specific presets cleanly', () => {
+    const sttIds = getPresetsForKind(sampleCatalog, 'stt').map((p) => p.id);
+    expect(sttIds).toEqual(['groq-stt', 'openai', 'gcloud-stt', 'gemini', 'deepgram']);
+
+    const decIds = filterCatalogForKind(sampleCatalog, 'decision').map((p) => p.id);
+    expect(decIds[0]).toBe('typesafe');
+    expect(decIds[1]).toBe('gemini');
+  });
+
+  test('reorderTargetsWithPriority swaps items and renumbers priority sequentially', () => {
+    const targets = [
+      { model: 'a', priority: 5 },
+      { model: 'b', priority: 10 },
+      { model: 'c', priority: 20 },
+    ];
+    const moved = reorderTargetsWithPriority(targets, 2, 0);
+    expect(moved.map((t) => t.model)).toEqual(['c', 'a', 'b']);
+    expect(moved.map((t) => t.priority)).toEqual([1, 2, 3]);
+  });
+
+  test('resolvePlaygroundEndpoint builds group-scoped paths without hardcoded /v1/', () => {
+    expect(resolvePlaygroundEndpoint('llm', '/team-b/v1', 'openai')).toBe('/team-b/v1/chat/completions');
+    expect(resolvePlaygroundEndpoint('llm', '/llm/v1', 'anthropic')).toBe('/llm/v1/messages');
+    expect(resolvePlaygroundEndpoint('stt', '/stt/v1')).toBe('/stt/v1/audio/transcriptions');
+    expect(resolvePlaygroundEndpoint('decision', '/decision/v1')).toBe('/decision/v1/decisions');
+    expect(resolvePlaygroundEndpoint('rerank', '/rerank/v1')).toBe('/rerank/v1/rerank');
+    expect(unitCostLabelForKind('stt')).toBe('Cost $/minute');
+    expect(unitCostLabelForKind('image')).toBe('Cost $/image');
   });
 });

@@ -145,9 +145,24 @@ export function VirtualKeysPage({
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1800);
   };
 
-  const llmPrefix = draft?.llm.path_prefix.replace(/\/+$/, '') || '/v1';
+  const gatewayEntries = Object.entries(draft?.gateways || {});
+  const [quickGwId, setQuickGwId] = useState<string>(() => gatewayEntries[0]?.[0] || 'llm');
+  const resolvedQuickGwId =
+    draft?.gateways?.[quickGwId] ? quickGwId : gatewayEntries[0]?.[0] || 'llm';
+  const quickGroup = draft?.gateways?.[resolvedQuickGwId];
+  const quickBasePath = (
+    quickGroup?.path || `/${resolvedQuickGwId}/v1`
+  ).replace(/\/+$/, '');
+  const anthropicBasePath = quickBasePath.replace(/\/v1$/, '');
+  const quickCombos = quickGroup?.combos?.filter((c) => c.enabled) || [];
+  const [quickModelOverride, setQuickModelOverride] = useState('');
+  const sampleModel =
+    (quickModelOverride && quickCombos.some((c) => c.id === quickModelOverride)
+      ? quickModelOverride
+      : quickCombos[0]?.id) ||
+    draft?.llm.models[0]?.id ||
+    'my-combo';
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
-  const sampleModel = draft?.llm.models[0]?.id || 'smart-coding';
 
   return (
     <div className="space-y-4">
@@ -319,21 +334,58 @@ export function VirtualKeysPage({
 
       {/* Quick Connect Client Snippets */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Terminal className="w-4 h-4 text-[#1155CB]" />
-          Quick Connect (OpenAI SDK &amp; Claude Code / Coding Agents)
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Terminal className="w-4 h-4 text-[#1155CB]" />
+            Quick Connect (OpenAI SDK &amp; Claude Code / Coding Agents)
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={resolvedQuickGwId}
+              onChange={(e) => {
+                setQuickGwId(e.target.value);
+                setQuickModelOverride('');
+              }}
+              aria-label="Gateway Group for Quick Connect"
+              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+            >
+              {gatewayEntries.length === 0 ? (
+                <option value="llm">llm (/llm/v1)</option>
+              ) : (
+                gatewayEntries.map(([id, g]) => (
+                  <option key={id} value={id}>
+                    {id} ({g.kind} · {g.path || `/${id}/v1`})
+                  </option>
+                ))
+              )}
+            </select>
+            {quickCombos.length > 0 && (
+              <select
+                value={sampleModel}
+                onChange={(e) => setQuickModelOverride(e.target.value)}
+                aria-label="Combo for Quick Connect"
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+              >
+                {quickCombos.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
           <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-{`# OpenAI / LiteLLM / Cursor / Cline
-curl ${origin}${llmPrefix}/chat/completions \\
+{`# OpenAI / LiteLLM / Cursor / Cline (${quickBasePath})
+curl ${origin}${quickBasePath}/chat/completions \\
   -H "Authorization: Bearer sk-og-YOUR_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${sampleModel}","messages":[{"role":"user","content":"Hello"}]}'`}
           </pre>
           <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-{`# Claude Code / Anthropic SDK (/v1/messages)
-export ANTHROPIC_BASE_URL="${origin}"
+{`# Claude Code / Anthropic SDK (${quickBasePath}/messages)
+export ANTHROPIC_BASE_URL="${origin}${anthropicBasePath}"
 export ANTHROPIC_AUTH_TOKEN="sk-og-YOUR_KEY"
 export ANTHROPIC_MODEL="${sampleModel}"`}
           </pre>
@@ -467,7 +519,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
           <input
             value={allowedModels}
             onChange={(e) => setAllowedModels(e.target.value)}
-            placeholder="smart-coding, gpt-4o"
+            placeholder="my-combo, gpt-4o"
             className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
           />
         </label>

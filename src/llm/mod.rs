@@ -3170,13 +3170,25 @@ impl LlmRouter {
                 provider_name
             ));
         };
+        self.fetch_provider_models_live_config(provider_name, provider_cfg)
+            .await
+    }
 
-        let keys = self.key_balancer.candidate_keys(
-            provider_name,
-            provider_cfg,
-            &self.api_key_selectors,
-        );
-        let first_key = &keys[0];
+    /// Fetch available models + optional metadata live using an explicit (e.g. unsaved draft) provider config.
+    pub async fn fetch_provider_models_live_config(
+        &self,
+        provider_name: &str,
+        provider_cfg: &LlmProviderConfig,
+    ) -> Result<(Vec<String>, HashMap<String, ProviderModelMeta>), String> {
+        let keys = self
+            .resolve_candidate_keys(provider_name, provider_cfg)
+            .await?;
+        let Some(first_key) = keys.first() else {
+            return Err(format!(
+                "No usable credential configured for provider '{}'",
+                provider_name
+            ));
+        };
 
         let req = self
             .build_upstream_request(
@@ -3242,15 +3254,34 @@ impl LlmRouter {
 
     /// Discover available model IDs from a configured provider (live `/models` with catalog fallback)
     pub async fn discover_provider_models(&self, provider_name: &str) -> DiscoverModelsResult {
-        let base_url = self
-            .config
-            .providers
-            .get(provider_name)
-            .map(|p| p.base_url.as_str())
-            .unwrap_or("");
-        let catalog_models = catalog::catalog_models_for_provider(provider_name, base_url);
+        if let Some(cfg) = self.config.providers.get(provider_name) {
+            return self.discover_provider_models_config(provider_name, cfg).await;
+        }
+        let catalog_models = catalog::catalog_models_for_provider(provider_name, "");
+        DiscoverModelsResult {
+            provider: provider_name.to_string(),
+            source: "catalog".to_string(),
+            models: catalog_models,
+            error: Some(format!(
+                "Provider '{}' not found in active saved config",
+                provider_name
+            )),
+        }
+    }
 
-        match self.fetch_provider_models_live(provider_name).await {
+    /// Discover available model IDs using an explicit (e.g. unsaved draft) provider config.
+    pub async fn discover_provider_models_config(
+        &self,
+        provider_name: &str,
+        provider_cfg: &LlmProviderConfig,
+    ) -> DiscoverModelsResult {
+        let catalog_models =
+            catalog::catalog_models_for_provider(provider_name, &provider_cfg.base_url);
+
+        match self
+            .fetch_provider_models_live_config(provider_name, provider_cfg)
+            .await
+        {
             Ok((models, _)) => DiscoverModelsResult {
                 provider: provider_name.to_string(),
                 source: "live".to_string(),
@@ -3338,9 +3369,36 @@ impl LlmRouter {
                 message: "Provider is absent from the active configuration".into(),
             };
         };
-        let keys = self
-            .key_balancer
-            .candidate_keys(provider_name, config, &self.api_key_selectors);
+        self.test_provider_config(provider_name, config).await
+    }
+
+    /// Probe connectivity using an explicit (e.g. unsaved draft) provider configuration.
+    pub async fn test_provider_config(
+        &self,
+        provider_name: &str,
+        config: &LlmProviderConfig,
+    ) -> ProviderTestResult {
+        let keys = match self.resolve_candidate_keys(provider_name, config).await {
+            Ok(keys) if !keys.is_empty() => keys,
+            Ok(_) => {
+                return ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok: false,
+                    status_code: None,
+                    latency_ms: 0.0,
+                    message: "No credential configured for this provider".into(),
+                };
+            }
+            Err(err) => {
+                return ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok: false,
+                    status_code: None,
+                    latency_ms: 0.0,
+                    message: err,
+                };
+            }
+        };
         self.probe_provider_key(provider_name, config, &keys[0])
             .await
             .1

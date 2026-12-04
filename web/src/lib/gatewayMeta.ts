@@ -268,3 +268,208 @@ export function computeOnboardingSteps(params: {
     },
   ];
 }
+
+export function reorderTargetsWithPriority<T extends { priority: number }>(
+  targets: T[],
+  fromIdx: number,
+  toIdx: number,
+): T[] {
+  if (
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= targets.length ||
+    toIdx >= targets.length
+  ) {
+    return targets;
+  }
+  const next = [...targets];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next.map((item, idx) => ({ ...item, priority: idx + 1 }));
+}
+
+export interface CatalogModelSuggestion {
+  id: string;
+  name?: string;
+  source: 'cached' | 'catalog';
+  inputCost?: number;
+  outputCost?: number;
+  contextWindow?: number;
+}
+
+/** Strict catalog preset filter per GatewayKind so e.g. LLM excludes Jev & Google Cloud STT. */
+export function filterCatalogForKind<
+  T extends {
+    id: string;
+    format: string;
+    models: { id: string; modality?: string }[];
+  },
+>(catalog: T[], kind: GatewayKind): T[] {
+  const validFormats = GATEWAY_KIND_META[kind].validFormats as string[];
+  const byKind = catalog.filter((p) => {
+    const id = p.id.toLowerCase();
+    const fmt = p.format.toLowerCase();
+    const mods = new Set(p.models.map((m) => (m.modality || 'chat').toLowerCase()));
+    switch (kind) {
+      case 'llm':
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'typesafe') return false;
+        if (id === 'jina' || id === 'voyage') return false;
+        if (!validFormats.includes(fmt)) return false;
+        return mods.has('chat') || p.models.length === 0;
+      case 'embedding':
+        return validFormats.includes(fmt) && mods.has('embedding');
+      case 'decision':
+        if (id === 'typesafe' || id === 'gemini') return true;
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'jina' || id === 'voyage') return false;
+        return validFormats.includes(fmt) && mods.has('chat');
+      case 'stt':
+        if (id === 'groq-stt' || id === 'gcloud-stt' || id === 'deepgram') return true;
+        if (id === 'openai' || id === 'gemini') return true;
+        return fmt === 'deepgram_stt' || fmt === 'groq_stt' || fmt === 'openai_stt' || fmt === 'gcloud_stt';
+      case 'tts':
+        return id === 'openai' || id === 'gemini' || id.includes('tts') || id === 'elevenlabs';
+      case 'image':
+        return id === 'openai' || id === 'openrouter' || id === 'together' || id === 'xai' || id === 'gemini';
+      case 'rerank':
+        return id === 'cohere' || id === 'jina' || id === 'together' || mods.has('rerank');
+    }
+  });
+  if (kind === 'decision') {
+    return [...byKind].sort((a, b) => {
+      const score = (x: T) => (x.id === 'typesafe' ? 0 : x.id === 'gemini' ? 1 : 2);
+      return score(a) - score(b);
+    });
+  }
+  if (kind === 'stt') {
+    return [...byKind].sort((a, b) => {
+      const score = (x: T) => (x.id === 'groq-stt' ? 0 : x.id === 'openai' ? 1 : x.id === 'gcloud-stt' ? 2 : 3);
+      return score(a) - score(b);
+    });
+  }
+  return byKind;
+}
+
+const EXTRA_KIND_PRESETS: Record<GatewayKind, {
+  id: string;
+  name: string;
+  category: 'frontier' | 'coding_budget' | 'aggregator_fast' | 'local';
+  format: GatewayProviderFormat;
+  base_url: string;
+  description: string;
+  requires_api_key: boolean;
+  api_key_hint: string;
+  env_var: string | null;
+  docs_url: string;
+  default_headers: { name: string; value: string }[];
+  models: {
+    id: string;
+    name: string;
+    context_window: number;
+    input_cost_per_million: number;
+    output_cost_per_million: number;
+    modality: string;
+    supports_tools: boolean;
+    supports_vision: boolean;
+    supports_audio: boolean;
+  }[];
+}[]> = {
+  llm: [],
+  embedding: [],
+  decision: [],
+  stt: [
+    {
+      id: 'deepgram',
+      name: 'Deepgram Nova STT',
+      category: 'aggregator_fast',
+      format: 'deepgram_stt',
+      base_url: 'https://api.deepgram.com/v1',
+      description: 'Deepgram Nova-2 / Nova-3 low-latency Speech-to-Text',
+      requires_api_key: true,
+      api_key_hint: 'dg_...',
+      env_var: 'DEEPGRAM_API_KEY',
+      docs_url: 'https://developers.deepgram.com/docs',
+      default_headers: [],
+      models: [
+        {
+          id: 'nova-3',
+          name: 'Deepgram Nova 3',
+          context_window: 0,
+          input_cost_per_million: 0.0043,
+          output_cost_per_million: 0,
+          modality: 'audio',
+          supports_tools: false,
+          supports_vision: false,
+          supports_audio: true,
+        },
+        {
+          id: 'nova-2',
+          name: 'Deepgram Nova 2',
+          context_window: 0,
+          input_cost_per_million: 0.0043,
+          output_cost_per_million: 0,
+          modality: 'audio',
+          supports_tools: false,
+          supports_vision: false,
+          supports_audio: true,
+        },
+      ],
+    },
+  ],
+  tts: [],
+  image: [],
+  rerank: [],
+};
+
+export function getPresetsForKind<
+  T extends {
+    id: string;
+    format: string;
+    models: { id: string; modality?: string }[];
+  },
+>(catalog: T[], kind: GatewayKind): T[] {
+  const filtered = filterCatalogForKind(catalog, kind);
+  const existingIds = new Set(filtered.map((p) => p.id));
+  const extras = (EXTRA_KIND_PRESETS[kind] || []).filter((p) => !existingIds.has(p.id)) as unknown as T[];
+  return [...filtered, ...extras];
+}
+
+export function unitCostLabelForKind(kind: GatewayKind): string {
+  switch (kind) {
+    case 'stt':
+      return 'Cost $/minute';
+    case 'tts':
+      return 'Cost $/1M chars';
+    case 'image':
+      return 'Cost $/image';
+    case 'rerank':
+      return 'Cost $/1K searches';
+    default:
+      return 'Cost $/unit';
+  }
+}
+
+export function resolvePlaygroundEndpoint(
+  kind: GatewayKind,
+  basePath: string,
+  chatFormat: 'openai' | 'anthropic' = 'openai',
+): string {
+  const clean = (basePath || `/${kind}/v1`).replace(/\/+$/, '');
+  switch (kind) {
+    case 'stt':
+      return `${clean}/audio/transcriptions`;
+    case 'tts':
+      return `${clean}/audio/speech`;
+    case 'embedding':
+      return `${clean}/embeddings`;
+    case 'image':
+      return `${clean}/images/generations`;
+    case 'rerank':
+      return `${clean}/rerank`;
+    case 'decision':
+      return `${clean}/decisions`;
+    case 'llm':
+    default:
+      return `${clean}${chatFormat === 'anthropic' ? '/messages' : '/chat/completions'}`;
+  }
+}

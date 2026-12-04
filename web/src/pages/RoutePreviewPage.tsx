@@ -27,8 +27,9 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
     .filter(([, g]) => ['llm', 'embedding', 'decision'].includes(g.kind))
     .map(([id]) => id);
   const [gateway, setGateway] = useState<string>(gwIds[0] || '');
-  const gwModels = gateway && draft?.gateways?.[gateway]
-    ? draft.gateways[gateway].combos
+  const resolvedGateway = gateway && draft?.gateways?.[gateway] ? gateway : gwIds[0] || '';
+  const gwModels = resolvedGateway && draft?.gateways?.[resolvedGateway]
+    ? draft.gateways[resolvedGateway].combos
     : draft?.llm.models ?? [];
   const [sample, setSample] = useState<RouteSampleRequest>({
     model: gwModels.find((m) => m.enabled)?.id ?? '',

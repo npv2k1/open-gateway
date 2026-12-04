@@ -711,6 +711,8 @@ async fn llm_cooldown_reset_handler(
 #[derive(Deserialize)]
 struct ProviderTestPayload {
     provider: String,
+    #[serde(default)]
+    provider_config: Option<crate::config::gateways::GatewayProviderConfig>,
 }
 
 async fn llm_provider_test_handler(
@@ -849,6 +851,13 @@ async fn gw_provider_test_handler(
     Path(gw): Path<String>,
     Json(payload): Json<ProviderTestPayload>,
 ) -> Response {
+    if let Some(draft_cfg) = payload.provider_config {
+        let llm = state.gateways.llm_for(&gw).unwrap_or(&state.llm);
+        let res = llm
+            .test_provider_config(&payload.provider, &draft_cfg.to_llm_provider())
+            .await;
+        return Json(res).into_response();
+    }
     let llm = match gateway_llm_or_404(&state, &gw) {
         Ok(l) => l,
         Err(r) => return r,
@@ -907,6 +916,13 @@ async fn gw_provider_discover_handler(
     Path(gw): Path<String>,
     Json(payload): Json<ProviderTestPayload>,
 ) -> Response {
+    if let Some(draft_cfg) = payload.provider_config {
+        let llm = state.gateways.llm_for(&gw).unwrap_or(&state.llm);
+        let res = llm
+            .discover_provider_models_config(&payload.provider, &draft_cfg.to_llm_provider())
+            .await;
+        return Json(res).into_response();
+    }
     let llm = match gateway_llm_or_404(&state, &gw) {
         Ok(l) => l,
         Err(r) => return r,
