@@ -263,6 +263,9 @@ export function App() {
       {tab === 'overview' && (
         <OverviewPage
           status={status}
+          draft={draft}
+          authError={authError}
+          onOpenToken={() => setTokenOpen(true)}
           healthSnapshots={healthSnapshots}
           rpsSeries={rpsSeries}
           onNavigate={navigate}

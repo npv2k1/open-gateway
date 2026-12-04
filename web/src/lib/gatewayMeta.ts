@@ -1,6 +1,7 @@
 import { ArrowUpDown, Cpu, Image, Layers, Mic, Split, Volume2 } from 'lucide-react';
 import type { ComponentType } from 'react';
 import type { GatewayConfig, GatewayGroupConfig, GatewayKind, GatewayProviderFormat, UiStatus } from '../types';
+import type { GatewayTab } from './router';
 
 export interface GatewayKindMeta {
   kind: GatewayKind;
@@ -218,4 +219,52 @@ export function buildSidebarGatewayItems(
     }
   }
   return sortGatewayGroups(allItems);
+}
+
+export interface OnboardingStep {
+  id: 'provider' | 'combo' | 'test';
+  title: string;
+  description: string;
+  done: boolean;
+  gatewayId: string;
+  gatewayTab: GatewayTab;
+  cta: string;
+}
+
+export function computeOnboardingSteps(params: {
+  totalProviders: number;
+  totalCombos: number;
+  totalRequests: number;
+  defaultGatewayId?: string;
+}): OnboardingStep[] {
+  const gatewayId = params.defaultGatewayId || 'llm';
+  return [
+    {
+      id: 'provider',
+      title: '1. Thêm provider',
+      description: 'Kết nối ít nhất một provider hoặc chọn preset có sẵn.',
+      done: params.totalProviders > 0,
+      gatewayId,
+      gatewayTab: 'providers',
+      cta: 'Thêm provider',
+    },
+    {
+      id: 'combo',
+      title: '2. Tạo combo',
+      description: 'Định nghĩa combo/model routing đầu tiên trong gateway group.',
+      done: params.totalCombos > 0,
+      gatewayId,
+      gatewayTab: 'combos',
+      cta: 'Tạo combo',
+    },
+    {
+      id: 'test',
+      title: '3. Gửi request thử',
+      description: 'Thử nghiệm endpoint ngay trong Playground.',
+      done: params.totalRequests > 0,
+      gatewayId,
+      gatewayTab: 'playground',
+      cta: 'Mở Playground',
+    },
+  ];
 }

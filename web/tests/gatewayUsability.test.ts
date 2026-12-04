@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   ALL_GATEWAY_KINDS,
   buildSidebarGatewayItems,
+  computeOnboardingSteps,
   ensureDefaultGatewayGroup,
 } from '../src/lib/gatewayMeta';
 import type { GatewayConfig } from '../src/types';
@@ -97,5 +98,31 @@ describe('U1 gateway sidebar and lazy auto-create', () => {
     const stt2 = ensureDefaultGatewayGroup(cfg, 'stt-eu', 'stt');
     expect(stt2.default).toBe(false);
     expect(stt2.path).toBe('/stt-eu/v1');
+  });
+});
+
+describe('U2 onboarding steps helper', () => {
+  test('computeOnboardingSteps marks each step done based on counts and links to group tabs', () => {
+    const empty = computeOnboardingSteps({
+      totalProviders: 0,
+      totalCombos: 0,
+      totalRequests: 0,
+      defaultGatewayId: 'llm',
+    });
+    expect(empty.map((s) => s.done)).toEqual([false, false, false]);
+    expect(empty.map((s) => `${s.gatewayId}:${s.gatewayTab}`)).toEqual([
+      'llm:providers',
+      'llm:combos',
+      'llm:playground',
+    ]);
+
+    const partial = computeOnboardingSteps({
+      totalProviders: 2,
+      totalCombos: 1,
+      totalRequests: 5,
+      defaultGatewayId: 'llm-main',
+    });
+    expect(partial.map((s) => s.done)).toEqual([true, true, true]);
+    expect(partial[0].gatewayId).toBe('llm-main');
   });
 });

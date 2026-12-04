@@ -314,6 +314,7 @@ export function GatewayGroupPage({
           gatewayId={resolvedGatewayId}
           group={group}
           basePath={basePath}
+          onSelectTab={(t) => onSelectGateway(resolvedGatewayId, t)}
           onToast={onToast}
         />
       )}
@@ -1450,9 +1451,63 @@ function GroupCombosTab({
         </div>
       </div>
 
-      {filtered.length === 0 ? (
-        <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
-          No combos match the current filter.
+      {group.combos.length === 0 ? (
+        <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center space-y-3">
+          <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+            Chưa có combo
+          </div>
+          <p className="text-xs text-slate-500">
+            Tạo combo để ánh xạ tên model đầu vào tới một hoặc nhiều provider target trong group{' '}
+            <span className="font-mono">{gatewayId}</span>.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              onClick={openNew}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+            >
+              <Plus className="w-4 h-4" /> Create combo
+            </button>
+            {providerNames.length > 0 && (
+              <button
+                onClick={() => {
+                  const firstProvider = providerNames[0];
+                  const firstModel = group.kind === 'llm' ? 'gpt-4o-mini' : 'default';
+                  const candidateBase = `${group.kind}-default`;
+                  let newId = candidateBase;
+                  let idx = 2;
+                  while (group.combos.some((c) => c.id === newId)) {
+                    newId = `${candidateBase}-${idx++}`;
+                  }
+                  const newCombo: GatewayComboConfig = {
+                    ...emptyCombo(firstProvider),
+                    id: newId,
+                    targets: [{ ...emptyTarget(firstProvider, 1), model: firstModel }],
+                  };
+                  onUpdateGroup((g) => {
+                    g.combos.push(newCombo);
+                  });
+                  onToast('Added to draft. Review changes to apply.');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] text-slate-700 dark:text-slate-200"
+              >
+                Tạo nhanh combo một model từ provider {providerNames[0]}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center space-y-2 text-xs text-slate-500">
+          <div>No combos match the current filter.</div>
+          <button
+            onClick={() => {
+              setKindFilter('all');
+              setStrategyFilter('all');
+              setSearch('');
+            }}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] text-slate-700 dark:text-slate-200"
+          >
+            Clear filters
+          </button>
         </div>
       ) : (
         <div className="space-y-3">
@@ -2204,11 +2259,13 @@ function GroupPlaygroundTab({
   gatewayId,
   group,
   basePath,
+  onSelectTab,
   onToast,
 }: {
   gatewayId: string;
   group: GatewayGroupConfig;
   basePath: string;
+  onSelectTab: (t: GatewayTab) => void;
   onToast: (msg: string) => void;
 }) {
   const combos = group.combos.filter((c) => c.enabled);
@@ -2423,17 +2480,34 @@ function GroupPlaygroundTab({
 
         <label className="block">
           <span className="font-medium text-slate-600 dark:text-slate-300">Combo / Model</span>
-          <select
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-          >
-            {combos.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.id}
-              </option>
-            ))}
-          </select>
+          {combos.length === 0 ? (
+            <div className="mt-1 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+              <span>Chưa có combo, tạo combo trước</span>
+              <a
+                href={buildGatewayHref(gatewayId, 'combos')}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onSelectTab('combos');
+                }}
+                className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline shrink-0"
+              >
+                Tạo combo →
+              </a>
+            </div>
+          ) : (
+            <select
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              {combos.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.id}
+                </option>
+              ))}
+            </select>
+          )}
         </label>
 
         {group.kind === 'stt' ? (

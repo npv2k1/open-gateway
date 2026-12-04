@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Boxes,
   CheckCircle2,
+  Circle,
   Cpu,
   Flame,
   KeyRound,
@@ -14,18 +15,24 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import { gatewayIcon } from '../lib/gatewayMeta';
+import { computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
-import type { TargetHealthSnapshot, UiStatus } from '../types';
+import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
 
 export function OverviewPage({
   status,
+  draft,
+  authError,
+  onOpenToken,
   healthSnapshots,
   rpsSeries,
   onNavigate,
   onResetAllCooldowns,
 }: {
   status: UiStatus | null;
+  draft?: GatewayConfig | null;
+  authError?: boolean;
+  onOpenToken?: () => void;
   healthSnapshots: TargetHealthSnapshot[];
   rpsSeries: number[];
   onNavigate: (
@@ -36,6 +43,31 @@ export function OverviewPage({
   onResetAllCooldowns: () => void;
 }) {
   if (!status) {
+    if (authError) {
+      return (
+        <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-amber-200 dark:border-amber-900/60 text-center space-y-3 max-w-lg mx-auto my-8">
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
+            <KeyRound className="w-5 h-5" />
+          </div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            Cần access token
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Control plane yêu cầu Master Access Token để xem cấu hình và trạng thái hệ thống.
+          </p>
+          {onOpenToken && (
+            <div>
+              <button
+                onClick={onOpenToken}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+              >
+                <KeyRound className="w-3.5 h-3.5" /> Set token
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-500">
         Connecting to Open Gateway control plane…
@@ -48,8 +80,25 @@ export function OverviewPage({
   const activeRoutes = status.routes.filter((r) => r.active).length;
 
   const gatewaysList = status.gateways || [];
-  const totalCombos = gatewaysList.reduce((acc, g) => acc + g.combos_count, 0) || status.llm.models_count;
-  const totalProviders = gatewaysList.reduce((acc, g) => acc + g.providers_count, 0) || status.llm.providers_count;
+  const draftGateways = Object.values(draft?.gateways || {});
+  const draftProviders = draftGateways.reduce(
+    (acc, g) => acc + Object.keys(g.providers || {}).length,
+    0,
+  );
+  const draftCombos = draftGateways.reduce((acc, g) => acc + (g.combos?.length || 0), 0);
+  const liveCombos = gatewaysList.reduce((acc, g) => acc + g.combos_count, 0) || status.llm.models_count;
+  const liveProviders =
+    gatewaysList.reduce((acc, g) => acc + g.providers_count, 0) || status.llm.providers_count;
+  const totalCombos = Math.max(liveCombos, draftCombos);
+  const totalProviders = Math.max(liveProviders, draftProviders);
+  const totalRequests = Math.max(status.metrics.total_requests ?? 0, u?.total_requests ?? 0);
+  const defaultGatewayId = gatewaysList[0]?.id || Object.keys(draft?.gateways || {})[0] || 'llm';
+  const onboardingSteps = computeOnboardingSteps({
+    totalProviders,
+    totalCombos,
+    totalRequests,
+    defaultGatewayId,
+  });
 
   const entityCounters: {
     label: string;
@@ -171,6 +220,65 @@ export function OverviewPage({
           );
         })}
       </div>
+
+      {/* Onboarding Get Started checklist when no combos are configured yet */}
+      {liveCombos === 0 && (
+        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-900/60 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Get started</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Thiết lập gateway trong 3 bước để bắt đầu gửi request đầu tiên.
+              </p>
+            </div>
+            <span className="text-[11px] font-medium text-slate-500">
+              {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} hoàn thành
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {onboardingSteps.map((step) => (
+              <div
+                key={step.id}
+                className={`p-3.5 rounded-lg border flex flex-col justify-between gap-2.5 ${
+                  step.done
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40'
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  {step.done ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Circle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {step.title}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {step.description}
+                    </div>
+                  </div>
+                </div>
+                <a
+                  href={buildGatewayHref(step.gatewayId, step.gatewayTab)}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('gateway', undefined, {
+                      gatewayId: step.gatewayId,
+                      gatewayTab: step.gatewayTab,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#1155CB] dark:text-blue-400 hover:underline self-start"
+                >
+                  {step.cta} <ArrowRight className="w-3 h-3" />
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Gateway Groups Quick Grid */}
       {gatewaysList.length > 0 && (
