@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Edit2, Plus, RotateCcw, Terminal, Trash2 } from 'lucide-react';
+import { Camera, Check, Copy, Edit2, Plus, RotateCcw, Terminal, Trash2 } from 'lucide-react';
 import { Badge } from '../components/Badges';
 import { Drawer, Modal } from '../components/Drawer';
 import { api } from '../lib/api';
 import { parseBulkNames } from '../lib/parseBulkKeys';
-import type { GatewayConfig, VirtualKeyRecord } from '../types';
+import type { CapturePolicy, GatewayConfig, VirtualKeyRecord } from '../types';
 
 export function VirtualKeysPage({
   draft,
@@ -25,6 +25,7 @@ export function VirtualKeysPage({
   const [batchNames, setBatchNames] = useState('');
   const [allowedModels, setAllowedModels] = useState('');
   const [allowedGateways, setAllowedGateways] = useState<string[]>([]);
+  const [capturePolicy, setCapturePolicy] = useState<CapturePolicy>('allow');
   const [maxBudget, setMaxBudget] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
   const [tpmLimit, setTpmLimit] = useState('');
@@ -52,6 +53,7 @@ export function VirtualKeysPage({
     setBatchNames('');
     setAllowedModels('');
     setAllowedGateways([]);
+    setCapturePolicy('allow');
     setMaxBudget('');
     setRpmLimit('');
     setTpmLimit('');
@@ -66,6 +68,7 @@ export function VirtualKeysPage({
     setBatchNames('');
     setAllowedModels(k.allowed_models.join(', '));
     setAllowedGateways(k.allowed_gateways || []);
+    setCapturePolicy(k.capture || 'allow');
     setMaxBudget(k.max_budget_usd != null ? String(k.max_budget_usd) : '');
     setRpmLimit(k.rpm_limit != null ? String(k.rpm_limit) : '');
     setTpmLimit(k.tpm_limit != null ? String(k.tpm_limit) : '');
@@ -91,6 +94,7 @@ export function VirtualKeysPage({
           name: name.trim(),
           allowed_models: models,
           allowed_gateways: allowedGateways,
+          capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -105,6 +109,7 @@ export function VirtualKeysPage({
             name: n,
             allowed_models: models,
             allowed_gateways: allowedGateways,
+            capture: capturePolicy,
             max_budget_usd: budget,
             rpm_limit: rpm,
             tpm_limit: tpm,
@@ -119,6 +124,7 @@ export function VirtualKeysPage({
           name: name.trim(),
           allowed_models: models,
           allowed_gateways: allowedGateways,
+          capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -176,6 +182,7 @@ export function VirtualKeysPage({
                   <th className="text-left px-4 py-3 font-medium">Allowed Models</th>
                   <th className="text-left px-4 py-3 font-medium">Spend / Budget</th>
                   <th className="text-left px-4 py-3 font-medium">Limits</th>
+                  <th className="text-left px-4 py-3 font-medium">Capture</th>
                   <th className="text-left px-4 py-3 font-medium">Status</th>
                   <th className="text-right px-4 py-3 font-medium">Actions</th>
                 </tr>
@@ -246,6 +253,19 @@ export function VirtualKeysPage({
                       <td className="px-4 py-3 text-slate-500 font-mono">
                         {k.rpm_limit ? `${k.rpm_limit} rpm` : '∞ rpm'} ·{' '}
                         {k.tpm_limit ? `${k.tpm_limit.toLocaleString()} tpm` : '∞ tpm'}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge
+                          tone={
+                            k.capture === 'never'
+                              ? 'red'
+                              : k.capture === 'always'
+                                ? 'purple'
+                                : 'neutral'
+                          }
+                        >
+                          <Camera className="w-2.5 h-2.5" /> {k.capture || 'allow'}
+                        </Badge>
                       </td>
                       <td className="px-4 py-3">
                         {k.enabled ? (
@@ -494,6 +514,21 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
             />
           </label>
         </div>
+
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Capture Policy
+          </span>
+          <select
+            value={capturePolicy}
+            onChange={(e) => setCapturePolicy(e.target.value as CapturePolicy)}
+            className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          >
+            <option value="allow">allow (follow rules, sessions &amp; debug header)</option>
+            <option value="never">never (privacy opt-out: never capture this key)</option>
+            <option value="always">always (capture every request with this key)</option>
+          </select>
+        </label>
 
         <label className="inline-flex items-center gap-2 text-xs">
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />

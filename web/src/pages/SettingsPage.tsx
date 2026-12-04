@@ -1,4 +1,38 @@
-import type { GatewayConfig } from '../types';
+import { Plus, Trash2 } from 'lucide-react';
+import type { CaptureConfig, CaptureRuleConfig, GatewayConfig } from '../types';
+
+function ensureCaptureConfig(d: GatewayConfig): CaptureConfig {
+  if (!d.capture) {
+    d.capture = {
+      enabled: false,
+      retention_days: 7,
+      max_storage_mb: 1024,
+      max_body_kb: 256,
+      queue_size: 1000,
+      redact_headers: [],
+      redact_json_paths: [],
+      redact_patterns: ['email', 'phone', 'card'],
+      rules: [],
+    };
+  }
+  if (!Array.isArray(d.capture.rules)) d.capture.rules = [];
+  if (!Array.isArray(d.capture.redact_headers)) d.capture.redact_headers = [];
+  if (!Array.isArray(d.capture.redact_json_paths)) d.capture.redact_json_paths = [];
+  if (!Array.isArray(d.capture.redact_patterns)) d.capture.redact_patterns = [];
+  return d.capture;
+}
+
+const DEFAULT_CAPTURE: CaptureConfig = {
+  enabled: false,
+  retention_days: 7,
+  max_storage_mb: 1024,
+  max_body_kb: 256,
+  queue_size: 1000,
+  redact_headers: [],
+  redact_json_paths: [],
+  redact_patterns: ['email', 'phone', 'card'],
+  rules: [],
+};
 
 export function SettingsPage({
   draft,
@@ -257,6 +291,297 @@ export function SettingsPage({
           </div>
         ))}
       </div>
+
+      {/* Request & Attempt Capture Settings */}
+      {(() => {
+        const cap = draft.capture || DEFAULT_CAPTURE;
+        const rules: CaptureRuleConfig[] = cap.rules || [];
+        return (
+          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold">Request &amp; Attempt Capture ([capture])</h2>
+                <p className="text-xs text-slate-500">
+                  Opt-in payload trace rules, retention limits, and mandatory header/JSONPath/PII
+                  redaction.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium">
+                <input
+                  type="checkbox"
+                  checked={cap.enabled}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).enabled = e.target.checked;
+                    })
+                  }
+                />
+                Enable Rule-Based Capture
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <label className="block">
+                <span className="text-xs text-slate-500">Retention Days</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={cap.retention_days}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).retention_days = Math.max(
+                        1,
+                        Number(e.target.value) || 7,
+                      );
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-500">Max Storage (MB)</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={cap.max_storage_mb}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).max_storage_mb = Math.max(
+                        1,
+                        Number(e.target.value) || 1024,
+                      );
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-500">Max Body (KB)</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={cap.max_body_kb}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).max_body_kb = Math.max(
+                        1,
+                        Number(e.target.value) || 256,
+                      );
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-500">Queue Size</span>
+                <input
+                  type="number"
+                  min={10}
+                  value={cap.queue_size}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).queue_size = Math.max(
+                        10,
+                        Number(e.target.value) || 1000,
+                      );
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <label className="block">
+                <span className="text-xs text-slate-500">
+                  Extra Redact Headers (one per line)
+                </span>
+                <textarea
+                  rows={3}
+                  value={(cap.redact_headers || []).join('\n')}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).redact_headers = e.target.value
+                        .split('\n')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                    })
+                  }
+                  placeholder="x-custom-secret"
+                  className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-500">
+                  Redact JSONPaths (one per line)
+                </span>
+                <textarea
+                  rows={3}
+                  value={(cap.redact_json_paths || []).join('\n')}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).redact_json_paths = e.target.value
+                        .split('\n')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                    })
+                  }
+                  placeholder="$.metadata.secret"
+                  className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-500">
+                  Redact Patterns (email, phone, card, or regex)
+                </span>
+                <textarea
+                  rows={3}
+                  value={(cap.redact_patterns || []).join('\n')}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).redact_patterns = e.target.value
+                        .split('\n')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                    })
+                  }
+                  className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Capture Rules ({rules.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).rules.push({
+                        gateway: null,
+                        combo: null,
+                        virtual_key: null,
+                        sample_rate: 1.0,
+                        status: null,
+                        only_errors: false,
+                        include_stream_chunks: false,
+                        include_binary: false,
+                      });
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border border-slate-200 dark:border-slate-700 hover:border-[#1155CB]"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add rule
+                </button>
+              </div>
+              {rules.length === 0 ? (
+                <p className="text-[11px] text-slate-400">
+                  When rules list is empty and capture is enabled, 100% of allowed traffic is
+                  captured.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {rules.map((r, idx) => (
+                    <div
+                      key={idx}
+                      className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-6 gap-2 items-center text-xs"
+                    >
+                      <input
+                        value={r.gateway || ''}
+                        onChange={(e) =>
+                          onChangeDraft((d) => {
+                            ensureCaptureConfig(d).rules[idx].gateway = e.target.value || null;
+                          })
+                        }
+                        placeholder="gateway (*)"
+                        className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                      <input
+                        value={r.combo || ''}
+                        onChange={(e) =>
+                          onChangeDraft((d) => {
+                            ensureCaptureConfig(d).rules[idx].combo = e.target.value || null;
+                          })
+                        }
+                        placeholder="combo (*)"
+                        className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                      <input
+                        value={r.virtual_key || ''}
+                        onChange={(e) =>
+                          onChangeDraft((d) => {
+                            ensureCaptureConfig(d).rules[idx].virtual_key =
+                              e.target.value || null;
+                          })
+                        }
+                        placeholder="vk_id (*)"
+                        className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={0}
+                        max={1}
+                        value={r.sample_rate}
+                        onChange={(e) =>
+                          onChangeDraft((d) => {
+                            ensureCaptureConfig(d).rules[idx].sample_rate = Math.max(
+                              0,
+                              Math.min(1, Number(e.target.value) || 0),
+                            );
+                          })
+                        }
+                        title="Sample rate (0.0 - 1.0)"
+                        className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                      <label className="inline-flex items-center gap-1.5 text-[11px]">
+                        <input
+                          type="checkbox"
+                          checked={r.only_errors}
+                          onChange={(e) =>
+                            onChangeDraft((d) => {
+                              ensureCaptureConfig(d).rules[idx].only_errors = e.target.checked;
+                            })
+                          }
+                        />
+                        Errors only
+                      </label>
+                      <div className="flex items-center justify-end gap-2">
+                        <label className="inline-flex items-center gap-1 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={r.include_stream_chunks}
+                            onChange={(e) =>
+                              onChangeDraft((d) => {
+                                ensureCaptureConfig(d).rules[idx].include_stream_chunks =
+                                  e.target.checked;
+                              })
+                            }
+                          />
+                          SSE
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeDraft((d) => {
+                              ensureCaptureConfig(d).rules.splice(idx, 1);
+                            })
+                          }
+                          className="p-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

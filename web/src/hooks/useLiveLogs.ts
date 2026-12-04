@@ -38,6 +38,8 @@ export interface LiveRequestRow {
   cost_usd: number;
   latency_ms: number | null;
   error: string | null;
+  captured?: boolean;
+  capture_id?: string | null;
   attempts: LiveAttemptEntry[];
   autoDecision?: LiveAutoDecisionInfo;
 }
@@ -167,6 +169,8 @@ function mergeEvent(prev: LiveRequestRow[], ev: LiveLogEvent): LiveRequestRow[] 
       cost_usd: ev.cost_usd,
       latency_ms: ev.latency_ms,
       error: ev.error,
+      captured: ev.captured,
+      capture_id: ev.capture_id,
       state: nextState,
     };
     return list;
@@ -186,6 +190,8 @@ function mergeEvent(prev: LiveRequestRow[], ev: LiveLogEvent): LiveRequestRow[] 
     cost_usd: ev.cost_usd,
     latency_ms: ev.latency_ms,
     error: ev.error,
+    captured: ev.captured,
+    capture_id: ev.capture_id,
     attempts: [],
   };
   return [row, ...list].slice(0, MAX_ROWS);

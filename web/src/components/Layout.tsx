@@ -5,6 +5,7 @@ import {
   Bot,
   Boxes,
   Box,
+  Camera,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -83,6 +84,7 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
     label: 'OBSERVE',
     items: [
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'captures', label: 'Captures', icon: Camera, keywords: ['capture', 'debug', 'trace'] },
       { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
       { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
     ],
@@ -150,7 +152,7 @@ export function Layout({
   onNavigate: (
     tab: NavTab,
     query?: Record<string, string>,
-    opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab; captureId?: string },
   ) => void;
   onOpenAddGateway?: () => void;
   draft: GatewayConfig | null;
@@ -536,6 +538,26 @@ export function Layout({
                 Ctrl+K
               </kbd>
             </button>
+
+            {status?.capturing && (
+              <a
+                href={buildHref('captures')}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('captures');
+                }}
+                title={
+                  status.active_capture_sessions
+                    ? `Capturing (${status.active_capture_sessions} active session${status.active_capture_sessions > 1 ? 's' : ''})`
+                    : 'Request capture is active'
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800 hover:border-rose-400 transition-colors"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                <span>Capturing</span>
+              </a>
+            )}
 
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${healthColor}`}

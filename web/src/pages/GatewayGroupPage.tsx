@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Camera,
   Check,
   Copy,
   Edit2,
@@ -24,7 +25,8 @@ import { formatCachedAgo, useProviderModels } from '../hooks/useProviderModels';
 import { api, getAuthHeaders } from '../lib/api';
 import { GATEWAY_KIND_META, gatewayIcon } from '../lib/gatewayMeta';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
-import { buildGatewayHref, buildHref, GATEWAY_TABS, isModifiedEvent, type GatewayTab } from '../lib/router';
+import { buildCaptureDetailHref, buildGatewayHref, buildHref, GATEWAY_TABS, isModifiedEvent, type GatewayTab } from '../lib/router';
+import { CapturesPage } from './CapturesPage';
 import type {
   ApiKeyStrategy,
   CatalogProvider,
@@ -114,6 +116,7 @@ export function GatewayGroupPage({
   onEditIdChange,
   onChangeDraft,
   onOpenAutoLogs,
+  onOpenCapture,
   onToast,
 }: {
   gatewayId?: string;
@@ -127,6 +130,7 @@ export function GatewayGroupPage({
   onEditIdChange: (id: string | null) => void;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
   onOpenAutoLogs?: () => void;
+  onOpenCapture?: (id: string) => void;
   onToast: (msg: string) => void;
 }) {
   const gatewayIds = useMemo(() => Object.keys(draft?.gateways || {}), [draft?.gateways]);
@@ -291,6 +295,22 @@ export function GatewayGroupPage({
 
       {activeTab === 'logs' && (
         <GroupLogsTab gatewayId={gatewayId} onToast={onToast} />
+      )}
+
+      {activeTab === 'captures' && (
+        <CapturesPage
+          draft={draft}
+          gatewayFilter={gatewayId}
+          onOpenCapture={(id) => {
+            if (onOpenCapture) {
+              onOpenCapture(id);
+            } else {
+              window.history.pushState(null, '', buildCaptureDetailHref(id));
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            }
+          }}
+          onToast={onToast}
+        />
       )}
     </div>
   );
@@ -2112,6 +2132,45 @@ function GroupPlaygroundTab({
     if (!model && combos.length > 0) setModel(combos[0].id);
   }, [combos, model]);
 
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('og_playground_handoff');
+      if (!raw) return;
+      const handoff = JSON.parse(raw) as {
+        gateway?: string;
+        combo?: string;
+        body?: unknown;
+      };
+      if (handoff.gateway && handoff.gateway !== gatewayId) return;
+      if (handoff.combo) setModel(handoff.combo);
+      const b = handoff.body as Record<string, unknown> | null;
+      if (b && typeof b === 'object') {
+        if (Array.isArray(b.messages)) {
+          const lastUser = [...b.messages]
+            .reverse()
+            .find((m) => (m as Record<string, unknown>)?.role === 'user') as
+            | Record<string, unknown>
+            | undefined;
+          if (lastUser && typeof lastUser.content === 'string') {
+            setInputText(lastUser.content);
+          }
+        } else if (typeof b.prompt === 'string') {
+          setInputText(b.prompt);
+        } else if (typeof b.text === 'string') {
+          setInputText(b.text);
+        } else if (typeof b.input === 'string') {
+          setInputText(b.input);
+        } else if (typeof b.query === 'string') {
+          setInputText(b.query);
+        }
+      }
+      sessionStorage.removeItem('og_playground_handoff');
+      onToast('Loaded captured payload into Playground.');
+    } catch {
+      // Ignore malformed handoff
+    }
+  }, [gatewayId, onToast]);
+
   const authHdrs = getAuthHeaders();
 
   const runTest = async () => {
@@ -2613,7 +2672,25 @@ function GroupLogsTab({
                       {r.resolved_provider}/{r.resolved_model}
                     </td>
                     <td className="px-3 py-2">
-                      <StatusCodeBadge code={r.status_code} />
+                      <div className="inline-flex items-center gap-1.5">
+                        <StatusCodeBadge code={r.status_code} />
+                        {r.capture_id && (
+                          <a
+                            href={buildCaptureDetailHref(r.capture_id)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isModifiedEvent(e)) return;
+                              e.preventDefault();
+                              window.history.pushState(null, '', buildCaptureDetailHref(r.capture_id!));
+                              window.dispatchEvent(new PopStateEvent('popstate'));
+                            }}
+                            title="Inspect captured payload"
+                            className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60"
+                          >
+                            <Camera className="w-2.5 h-2.5" />
+                          </a>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2 text-right font-mono">${r.cost_usd.toFixed(4)}</td>
                     <td className="px-3 py-2 text-right tabular-nums">

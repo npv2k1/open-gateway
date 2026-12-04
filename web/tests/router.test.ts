@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  buildCaptureDetailHref,
   buildGatewayHref,
   buildHref,
   isModifiedEvent,
@@ -24,6 +25,13 @@ describe('buildHref', () => {
     expect(buildHref('virtual-keys', undefined, '/_gateway')).toBe('/_gateway/access/virtual-keys');
     expect(buildHref('key-pools', undefined, '/_gateway')).toBe('/_gateway/access/key-pools');
     expect(buildHref('usage', undefined, '/_gateway')).toBe('/_gateway/observe/usage');
+    expect(buildHref('captures', undefined, '/_gateway')).toBe('/_gateway/observe/captures');
+    expect(buildCaptureDetailHref('cap_123', undefined, '/_gateway')).toBe(
+      '/_gateway/observe/captures/cap_123',
+    );
+    expect(buildGatewayHref('llm', 'captures', undefined, '/_gateway')).toBe(
+      '/_gateway/gateways/llm/captures',
+    );
     expect(buildHref('combo-slo', undefined, '/_gateway')).toBe('/_gateway/observe/slo');
     expect(buildHref('flow-graph', undefined, '/_gateway')).toBe('/_gateway/observe/flow');
     expect(buildHref('mcp', undefined, '/_gateway')).toBe('/_gateway/mcp');
@@ -72,6 +80,30 @@ describe('parseRoute', () => {
       gatewayTab: 'combos',
       query: { edit: 'smart-combo' },
       canonical: true,
+    });
+    expect(parseRoute('/_gateway/gateways/llm/captures', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'captures',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/observe/captures', '', '/_gateway')).toEqual({
+      tab: 'captures',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/observe/captures/cap_123', '', '/_gateway')).toEqual({
+      tab: 'captures',
+      captureId: 'cap_123',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/observe/captures/cap_123/', '', '/_gateway')).toEqual({
+      tab: 'captures',
+      captureId: 'cap_123',
+      query: {},
+      canonical: false,
     });
     expect(parseRoute('/_gateway/gateways/stt', '', '/_gateway')).toEqual({
       tab: 'gateway',

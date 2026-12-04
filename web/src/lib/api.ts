@@ -1,10 +1,16 @@
 import type {
   CachedProviderModelsResponse,
+  CaptureDetail,
+  CaptureListPage,
+  CapturePolicy,
+  CaptureReplayResponse,
+  CaptureSession,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
   ComboSloThresholdInput,
   ConfigPreview,
+  CreateCaptureSessionRequest,
   CreatedVirtualKey,
   DiscoverModelsResult,
   GatewayConfig,
@@ -193,6 +199,7 @@ export const api = {
     name: string;
     allowed_models: string[];
     allowed_gateways?: string[];
+    capture?: CapturePolicy;
     max_budget_usd: number | null;
     rpm_limit: number | null;
     tpm_limit: number | null;
@@ -209,6 +216,7 @@ export const api = {
       name?: string;
       allowed_models?: string[];
       allowed_gateways?: string[];
+      capture?: CapturePolicy;
       max_budget_usd?: number | null;
       rpm_limit?: number | null;
       tpm_limit?: number | null;
@@ -365,4 +373,111 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ task_id: taskId || null }),
     }),
+  listCaptures: (
+    params: {
+      gateway?: string;
+      combo?: string;
+      vk?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      q?: string;
+      limit?: number;
+      cursor?: string;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    return requestJson<CaptureListPage>(
+      `${getBasePath()}/api/captures${query ? `?${query}` : ''}`,
+      { signal },
+    );
+  },
+  getCapture: (id: string, signal?: AbortSignal) =>
+    requestJson<CaptureDetail>(`${getBasePath()}/api/captures/${encodeURIComponent(id)}`, {
+      signal,
+    }),
+  deleteCapture: (id: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/captures/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  deleteCaptures: (params: {
+    gateway?: string;
+    combo?: string;
+    vk?: string;
+    status?: string;
+    from?: string;
+    to?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    return requestJson<{ ok: boolean; deleted: number }>(
+      `${getBasePath()}/api/captures${query ? `?${query}` : ''}`,
+      { method: 'DELETE' },
+    );
+  },
+  getCaptureExportUrl: (id: string, format: 'json' | 'curl' | 'har') =>
+    `${getBasePath()}/api/captures/${encodeURIComponent(id)}/export?format=${format}`,
+  exportCaptureText: async (id: string, format: 'json' | 'curl' | 'har') => {
+    const res = await request(
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}/export?format=${format}`,
+    );
+    return res.text();
+  },
+  exportCapturesJsonl: async (params: {
+    gateway?: string;
+    combo?: string;
+    vk?: string;
+    status?: string;
+    from?: string;
+    to?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    const res = await request(`${getBasePath()}/api/captures/export${query ? `?${query}` : ''}`);
+    return res.text();
+  },
+  replayCapture: (
+    id: string,
+    opts?: { target?: 'combo' | 'attempt'; n?: number; capture?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set('target', opts?.target || 'combo');
+    if (opts?.target === 'attempt' && opts.n !== undefined) qs.set('n', String(opts.n));
+    return requestJson<CaptureReplayResponse>(
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}/replay?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: opts?.capture ? { 'x-og-capture': '1' } : undefined,
+      },
+    );
+  },
+  listCaptureSessions: (signal?: AbortSignal) =>
+    requestJson<{ sessions: CaptureSession[] }>(`${getBasePath()}/api/captures/sessions`, {
+      signal,
+    }),
+  createCaptureSession: (payload: CreateCaptureSessionRequest) =>
+    requestJson<CaptureSession>(`${getBasePath()}/api/captures/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteCaptureSession: (id: string) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/captures/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 };

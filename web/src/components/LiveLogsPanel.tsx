@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Camera,
   CheckCircle2,
   Loader2,
   Pause,
@@ -14,6 +15,7 @@ import { Badge, StatusCodeBadge } from './Badges';
 import { Drawer } from './Drawer';
 import { useLiveLogs, type LiveRequestRow } from '../hooks/useLiveLogs';
 import { api } from '../lib/api';
+import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type { ProviderAttempt } from '../types';
 
 export function LiveLogsPanel({
@@ -218,6 +220,22 @@ export function LiveLogsPanel({
                           <StatusCodeBadge code={r.status} />
                         </span>
                       )}
+                      {r.capture_id && (
+                        <a
+                          href={buildCaptureDetailHref(r.capture_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isModifiedEvent(e)) return;
+                            e.preventDefault();
+                            window.history.pushState(null, '', buildCaptureDetailHref(r.capture_id!));
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          }}
+                          title="Inspect captured payload"
+                          className="ml-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60 hover:border-rose-400"
+                        >
+                          <Camera className="w-2.5 h-2.5" />
+                        </a>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">
                       {r.latency_ms != null ? `${r.latency_ms.toFixed(0)} ms` : '…'}
@@ -254,6 +272,23 @@ export function LiveLogsPanel({
               <div>
                 <span className="text-slate-500">Cost:</span> ${selected.cost_usd.toFixed(4)}
               </div>
+              {selected.capture_id && (
+                <div className="col-span-2">
+                  <a
+                    href={buildCaptureDetailHref(selected.capture_id)}
+                    onClick={(e) => {
+                      if (isModifiedEvent(e)) return;
+                      e.preventDefault();
+                      window.history.pushState(null, '', buildCaptureDetailHref(selected.capture_id!));
+                      window.dispatchEvent(new PopStateEvent('popstate'));
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:border-rose-400 font-medium"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Inspect Capture ({selected.capture_id})
+                  </a>
+                </div>
+              )}
             </div>
             {selected.autoDecision && (
               <div className="p-2.5 rounded-lg bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800 font-mono">

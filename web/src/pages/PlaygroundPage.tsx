@@ -185,6 +185,39 @@ export function PlaygroundPage({
   }, [query?.mode]);
 
   useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('og_playground_handoff');
+      if (!raw) return;
+      const handoff = JSON.parse(raw) as { combo?: string; body?: unknown };
+      if (handoff.combo) {
+        setTargetMode('combo');
+        setSelectedCombo(handoff.combo);
+      }
+      const b = handoff.body as Record<string, unknown> | null;
+      if (b && typeof b === 'object') {
+        if (Array.isArray(b.messages)) {
+          const lastUser = [...b.messages]
+            .reverse()
+            .find((m) => (m as Record<string, unknown>)?.role === 'user') as
+            | Record<string, unknown>
+            | undefined;
+          if (lastUser && typeof lastUser.content === 'string') {
+            setInput(lastUser.content);
+          }
+        } else if (typeof b.input === 'string') {
+          setEmbedLines(b.input);
+        } else if (Array.isArray(b.input)) {
+          setEmbedLines(b.input.map(String).join('\n'));
+        }
+      }
+      sessionStorage.removeItem('og_playground_handoff');
+      onToast('Loaded captured payload into Playground.');
+    } catch {
+      // Ignore malformed handoff
+    }
+  }, [onToast]);
+
+  useEffect(() => {
     api
       .getCatalog()
       .then(setCatalog)

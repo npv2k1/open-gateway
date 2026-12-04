@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Download, Flame, RefreshCw, Search } from 'lucide-react';
+import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
 import { LiveLogsPanel } from '../components/LiveLogsPanel';
@@ -10,6 +10,7 @@ import {
   type HorizontalBarItem,
 } from '../components/MiniCharts';
 import { api } from '../lib/api';
+import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   ProviderAttempt,
   TimeSeriesBucket,
@@ -1133,7 +1134,25 @@ export function UsageLogsPage({
                   </td>
                   <td className="px-4 py-2.5 text-slate-500">{r.virtual_key_name || 'master/anon'}</td>
                   <td className="px-4 py-2.5">
-                    <StatusCodeBadge code={r.status_code} />
+                    <div className="inline-flex items-center gap-1.5">
+                      <StatusCodeBadge code={r.status_code} />
+                      {r.capture_id && (
+                        <a
+                          href={buildCaptureDetailHref(r.capture_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isModifiedEvent(e)) return;
+                            e.preventDefault();
+                            window.history.pushState(null, '', buildCaptureDetailHref(r.capture_id!));
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          }}
+                          title="Inspect captured payload"
+                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60 hover:border-rose-400"
+                        >
+                          <Camera className="w-2.5 h-2.5" />
+                        </a>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-2.5 text-right tabular-nums">
                     {formatTokens(r.reported_total_tokens ?? r.total_tokens)}
@@ -1195,9 +1214,24 @@ export function UsageLogsPage({
             </div>
             <div>
               <dt className="text-slate-400">Status / Stream</dt>
-              <dd className="mt-0.5">
-                <StatusCodeBadge code={selected.status_code} />{' '}
+              <dd className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                <StatusCodeBadge code={selected.status_code} />
                 {selected.stream ? <Badge tone="blue">SSE</Badge> : null}
+                {selected.capture_id && (
+                  <a
+                    href={buildCaptureDetailHref(selected.capture_id)}
+                    onClick={(e) => {
+                      if (isModifiedEvent(e)) return;
+                      e.preventDefault();
+                      window.history.pushState(null, '', buildCaptureDetailHref(selected.capture_id!));
+                      window.dispatchEvent(new PopStateEvent('popstate'));
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:border-rose-400 font-medium"
+                  >
+                    <Camera className="w-3 h-3" />
+                    Inspect Capture
+                  </a>
+                )}
               </dd>
             </div>
             <div>

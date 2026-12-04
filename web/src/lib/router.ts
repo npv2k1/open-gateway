@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBasePath } from './api';
 
-export type GatewayTab = 'overview' | 'providers' | 'combos' | 'playground' | 'logs';
+export type GatewayTab = 'overview' | 'providers' | 'combos' | 'playground' | 'logs' | 'captures';
 
-export const GATEWAY_TABS: GatewayTab[] = ['overview', 'providers', 'combos', 'playground', 'logs'];
+export const GATEWAY_TABS: GatewayTab[] = ['overview', 'providers', 'combos', 'playground', 'logs', 'captures'];
 
 export type NavTab =
   | 'overview'
@@ -12,6 +12,7 @@ export type NavTab =
   | 'key-pools'
   | 'playground'
   | 'usage'
+  | 'captures'
   | 'combo-slo'
   | 'flow-graph'
   | 'mcp'
@@ -30,6 +31,7 @@ export const TAB_PATHS: Record<NavTab, string> = {
   'key-pools': '/access/key-pools',
   playground: '/playground',
   usage: '/observe/usage',
+  captures: '/observe/captures',
   'combo-slo': '/observe/slo',
   'flow-graph': '/observe/flow',
   mcp: '/mcp',
@@ -94,6 +96,7 @@ export interface ParsedRoute {
   tab: NavTab;
   gatewayId?: string;
   gatewayTab?: GatewayTab;
+  captureId?: string;
   query: Record<string, string>;
   canonical: boolean;
 }
@@ -123,13 +126,15 @@ export function buildHref(
   tab: NavTab,
   query?: Record<string, string | null | undefined>,
   base = getBasePath(),
-  gateway?: { id?: string; tab?: GatewayTab },
+  gateway?: { id?: string; tab?: GatewayTab; captureId?: string },
 ): string {
   const normBase = normalizeBase(base);
   let rel = TAB_PATHS[tab];
   if (tab === 'gateway' && gateway?.id) {
     const gTab = gateway.tab || 'overview';
     rel = `/gateways/${encodeURIComponent(gateway.id)}/${gTab}`;
+  } else if (tab === 'captures' && gateway?.captureId) {
+    rel = `/observe/captures/${encodeURIComponent(gateway.captureId)}`;
   }
   const path = rel === '/' ? `${normBase}/` : `${normBase}${rel}`;
   if (!query) return path;
@@ -142,6 +147,14 @@ export function buildHref(
   }
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
+}
+
+export function buildCaptureDetailHref(
+  captureId: string,
+  query?: Record<string, string | null | undefined>,
+  base = getBasePath(),
+): string {
+  return buildHref('captures', query, base, { captureId });
 }
 
 export function buildGatewayHref(
@@ -212,6 +225,24 @@ export function parseRoute(
         gatewayTab: validTab,
         query: parsedParams,
         canonical,
+      };
+    }
+  }
+
+  if (rel.startsWith('/observe/captures/')) {
+    const rest = rel.slice('/observe/captures/'.length);
+    if (rest && !rest.includes('/')) {
+      let captureId = rest;
+      try {
+        captureId = decodeURIComponent(rest);
+      } catch {
+        // Keep raw segment if invalid percent encoding
+      }
+      return {
+        tab: 'captures',
+        captureId,
+        query: parsedParams,
+        canonical: !hadTrailingSlashOnSubpath && !(normBase && pathname === normBase),
       };
     }
   }
@@ -307,6 +338,7 @@ export function useRouter() {
       const targetUrl = buildHref(current.tab, current.query, getBasePath(), {
         id: current.gatewayId,
         tab: current.gatewayTab,
+        captureId: current.captureId,
       });
       window.history.replaceState(window.history.state, '', targetUrl);
       const normalized: ParsedRoute = { ...current, canonical: true };
@@ -329,11 +361,12 @@ export function useRouter() {
     (
       tab: NavTab,
       query?: Record<string, string | null | undefined>,
-      opts?: { replace?: boolean; gatewayId?: string; gatewayTab?: GatewayTab },
+      opts?: { replace?: boolean; gatewayId?: string; gatewayTab?: GatewayTab; captureId?: string },
     ) => {
       const targetUrl = buildHref(tab, query, getBasePath(), {
         id: opts?.gatewayId,
         tab: opts?.gatewayTab,
+        captureId: opts?.captureId,
       });
       const currentUrl = window.location.pathname + window.location.search;
       if (targetUrl !== currentUrl) {
@@ -348,6 +381,7 @@ export function useRouter() {
         tab,
         gatewayId: opts?.gatewayId,
         gatewayTab: opts?.gatewayTab,
+        captureId: opts?.captureId,
         query: nextQuery,
         canonical: true,
       };
@@ -383,6 +417,7 @@ export function useRouter() {
       const targetUrl = buildHref(prev.tab, nextQuery, getBasePath(), {
         id: prev.gatewayId,
         tab: prev.gatewayTab,
+        captureId: prev.captureId,
       });
       const currentUrl = window.location.pathname + window.location.search;
       const nextState =
@@ -398,6 +433,7 @@ export function useRouter() {
         tab: prev.tab,
         gatewayId: prev.gatewayId,
         gatewayTab: prev.gatewayTab,
+        captureId: prev.captureId,
         query: nextQuery,
         canonical: true,
       };

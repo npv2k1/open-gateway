@@ -14,6 +14,8 @@ import { GatewayGroupPage } from './pages/GatewayGroupPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { CapturesPage } from './pages/CapturesPage';
+import { CaptureDetailPage } from './pages/CaptureDetailPage';
 import { RawConfigPage } from './pages/RawConfigPage';
 import { TestHubPage } from './pages/TestHubPage';
 import { PluginsPage } from './pages/PluginsPage';
@@ -278,6 +280,7 @@ export function App() {
           onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
           onOpenAutoLogs={() => navigate('usage', { tab: 'live', event: 'auto_decision' })}
+          onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
           onToast={showToast}
         />
       )}
@@ -301,6 +304,23 @@ export function App() {
       {tab === 'usage' && (
         <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
       )}
+      {tab === 'captures' &&
+        (route.captureId ? (
+          <CaptureDetailPage
+            captureId={route.captureId}
+            onBack={() => navigate('captures')}
+            onOpenPlayground={(gw) =>
+              draft?.gateways?.[gw] ? navigateGateway(gw, 'playground') : navigate('playground')
+            }
+            onToast={showToast}
+          />
+        ) : (
+          <CapturesPage
+            draft={draft}
+            onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
+            onToast={showToast}
+          />
+        ))}
       {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
       {tab === 'flow-graph' && (
         <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />

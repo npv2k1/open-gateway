@@ -396,6 +396,7 @@ export interface GatewayConfig {
   llm: LlmConfig;
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
+  capture?: CaptureConfig;
 }
 
 export interface PathStats {
@@ -580,6 +581,8 @@ export interface UiStatus {
     enabled_pipelines_count: number;
   };
   gateways?: GatewayGroupStatus[];
+  capturing?: boolean;
+  active_capture_sessions?: number;
 }
 
 export interface TargetHealthSnapshot {
@@ -631,6 +634,7 @@ export interface VirtualKeyRecord {
   key_prefix: string;
   allowed_models: string[];
   allowed_gateways: string[];
+  capture?: CapturePolicy;
   max_budget_usd: number | null;
   spend_usd: number;
   rpm_limit: number | null;
@@ -681,6 +685,7 @@ export interface UsageLogRow {
   latency_ms: number;
   ttft_ms: number | null;
   error_message: string | null;
+  capture_id?: string | null;
 }
 
 export interface ProviderAttempt {
@@ -807,7 +812,110 @@ export type LiveLogEvent =
       cost_usd: number;
       latency_ms: number;
       error: string | null;
+      captured?: boolean;
+      capture_id?: string | null;
     };
+
+export type CapturePolicy = 'never' | 'allow' | 'always';
+
+export interface CaptureRuleConfig {
+  gateway?: string | null;
+  combo?: string | null;
+  virtual_key?: string | null;
+  sample_rate: number;
+  status?: string | null;
+  only_errors: boolean;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CaptureConfig {
+  enabled: boolean;
+  retention_days: number;
+  max_storage_mb: number;
+  max_body_kb: number;
+  queue_size: number;
+  redact_headers: string[];
+  redact_json_paths: string[];
+  redact_patterns: string[];
+  rules: CaptureRuleConfig[];
+}
+
+export interface CaptureSummary {
+  id: string;
+  request_id: string;
+  created_at: string;
+  gateway: string;
+  combo: string;
+  virtual_key_id: string | null;
+  status: number;
+  latency_ms: number;
+  fallback_count: number;
+  size_bytes: number;
+  truncated: boolean;
+  session_id: string | null;
+  attempt_count: number;
+}
+
+export interface CapturePartDetail {
+  seq: number;
+  kind: 'ingress_request' | 'attempt_request' | 'attempt_response' | 'stream_chunks' | 'ingress_response' | string;
+  attempt_no: number;
+  provider: string | null;
+  model: string | null;
+  status: number | null;
+  headers: Record<string, string>;
+  body: string;
+  body_json: unknown | null;
+  body_mime: string;
+  truncated: boolean;
+}
+
+export interface CaptureDetail extends CaptureSummary {
+  parts: CapturePartDetail[];
+}
+
+export interface CaptureListPage {
+  items: CaptureSummary[];
+  next_cursor: string | null;
+}
+
+export interface CaptureSession {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  gateway?: string | null;
+  combo?: string | null;
+  vk?: string | null;
+  duration_minutes: number;
+  max_requests: number;
+  captured_requests: number;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CreateCaptureSessionRequest {
+  gateway?: string | null;
+  combo?: string | null;
+  vk?: string | null;
+  duration_minutes: number;
+  max_requests: number;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CaptureReplayResponse {
+  target: 'combo' | 'attempt';
+  attempt_no?: number;
+  status: number;
+  gateway?: string;
+  combo?: string;
+  provider?: string;
+  model?: string;
+  latency_ms: number;
+  body: string;
+  body_json?: unknown | null;
+}
 
 export interface DiscoverModelsResult {
   provider: string;
