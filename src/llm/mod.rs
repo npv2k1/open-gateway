@@ -489,6 +489,19 @@ impl LlmRouter {
         &self.selector
     }
 
+    fn resolve_targets_or_empty_gateway_msg(
+        &self,
+        requested_model: &str,
+    ) -> Result<crate::llm::selector::ResolvedRoute, String> {
+        self.selector.resolve_targets(requested_model).map_err(|e| {
+            if !self.config.models.iter().any(|m| m.enabled) {
+                format!("Gateway '{}' has no combos configured", self.gateway_id)
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
     pub fn config(&self) -> &LlmConfig {
         &self.config
     }
@@ -1128,10 +1141,9 @@ impl LlmRouter {
             );
         }
 
-        let mut route = match self.selector.resolve_targets(&requested_model) {
+        let mut route = match self.resolve_targets_or_empty_gateway_msg(&requested_model) {
             Ok(r) => r,
-            Err(e) => {
-                let msg = e.to_string();
+            Err(msg) => {
                 self.emit_early_rejection(
                     &request_id,
                     &requested_model,
@@ -2029,10 +2041,9 @@ impl LlmRouter {
             );
         }
 
-        let route = match self.selector.resolve_targets(&requested_model) {
+        let route = match self.resolve_targets_or_empty_gateway_msg(&requested_model) {
             Ok(r) => r,
-            Err(e) => {
-                let msg = e.to_string();
+            Err(msg) => {
                 self.emit_early_rejection(
                     &request_id,
                     &requested_model,
@@ -2564,9 +2575,10 @@ impl LlmRouter {
             .trim()
             .to_string();
 
-        let route = self.selector.resolve_targets(&requested_model).map_err(|e| {
-            let msg = e.to_string();
-            self.emit_early_rejection(
+        let route = self
+            .resolve_targets_or_empty_gateway_msg(&requested_model)
+            .map_err(|msg| {
+                self.emit_early_rejection(
                 &request_id,
                 &requested_model,
                 StatusCode::NOT_FOUND,

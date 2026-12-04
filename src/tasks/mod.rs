@@ -684,6 +684,14 @@ impl TaskGateway {
         self.llm.as_deref().unwrap_or(fallback)
     }
 
+    pub(crate) fn no_pipeline_message(&self, fallback: &str) -> String {
+        if !self.config.pipelines.iter().any(|p| p.enabled) {
+            format!("Gateway '{}' has no combos configured", self.gateway_id)
+        } else {
+            fallback.to_string()
+        }
+    }
+
     pub(crate) fn find_pipeline(&self, task_id: &str) -> Option<&TaskPipelineConfig> {
         let canonical = self
             .combo_aliases
@@ -1132,7 +1140,10 @@ impl TaskGateway {
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
             let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-            let msg = format!("Unknown or disabled task pipeline '{}'", task_id);
+            let msg = self.no_pipeline_message(&format!(
+                "Unknown or disabled task pipeline '{}'",
+                task_id
+            ));
             self.emit_early_rejection(&early_id, task_id, StatusCode::NOT_FOUND, &msg, 0.0);
             return openai_error_response(
                 StatusCode::NOT_FOUND,
@@ -1236,7 +1247,10 @@ impl TaskGateway {
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
-            let msg = format!("Unknown or disabled task pipeline '{}'", task_id);
+            let msg = self.no_pipeline_message(&format!(
+                "Unknown or disabled task pipeline '{}'",
+                task_id
+            ));
             self.emit_early_rejection(
                 &request_id,
                 task_id,
@@ -3221,7 +3235,7 @@ pub(crate) async fn execute_speech_shorthand_with_path(
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled text_to_audio task pipeline configured",
+            &tasks.no_pipeline_message("No enabled text_to_audio task pipeline configured"),
         );
     };
 
@@ -3317,7 +3331,7 @@ pub(crate) async fn execute_transcription_shorthand_with_path(
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled audio_to_text task pipeline configured",
+            &tasks.no_pipeline_message("No enabled audio_to_text task pipeline configured"),
         );
     };
 
@@ -3362,7 +3376,7 @@ pub(crate) async fn execute_images_shorthand_with_path(
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled text_to_image task pipeline configured",
+            &tasks.no_pipeline_message("No enabled text_to_image task pipeline configured"),
         );
     };
     tasks
@@ -3405,7 +3419,7 @@ pub(crate) async fn execute_rerank_shorthand_with_path(
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled rerank task pipeline configured",
+            &tasks.no_pipeline_message("No enabled rerank task pipeline configured"),
         );
     };
     tasks

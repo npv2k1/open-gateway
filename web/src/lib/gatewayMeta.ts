@@ -1,6 +1,6 @@
 import { ArrowUpDown, Cpu, Image, Layers, Mic, Split, Volume2 } from 'lucide-react';
 import type { ComponentType } from 'react';
-import type { GatewayKind, GatewayProviderFormat } from '../types';
+import type { GatewayConfig, GatewayGroupConfig, GatewayKind, GatewayProviderFormat, UiStatus } from '../types';
 
 export interface GatewayKindMeta {
   kind: GatewayKind;
@@ -117,4 +117,105 @@ export function sortGatewayGroups<T extends { id: string; kind: GatewayKind; def
 
 export function gatewayIcon(kind: GatewayKind): ComponentType<{ className?: string }> {
   return GATEWAY_KIND_META[kind]?.icon ?? Cpu;
+}
+
+export interface SidebarGatewayEntry {
+  id: string;
+  kind: GatewayKind;
+  configured: boolean;
+  enabled: boolean;
+  default?: boolean;
+  providersCount: number;
+  combosCount: number;
+  statusDot: 'ready' | 'empty' | 'unset';
+}
+
+export function isDefaultGatewayKindId(id: string): id is GatewayKind {
+  return (ALL_GATEWAY_KINDS as string[]).includes(id);
+}
+
+export function defaultVirtualGroup(kind: GatewayKind, hasExistingDefault = false): GatewayGroupConfig {
+  return {
+    kind,
+    path: `/${kind}/v1`,
+    ingress:
+      kind === 'llm'
+        ? ['openai', 'anthropic']
+        : kind === 'decision'
+          ? ['openai', 'gemini_decision']
+          : ['openai'],
+    enabled: true,
+    default: !hasExistingDefault,
+    providers: {},
+    combos: [],
+  };
+}
+
+export function ensureDefaultGatewayGroup(
+  draft: GatewayConfig,
+  id: string,
+  kind?: GatewayKind,
+): GatewayGroupConfig {
+  if (!draft.gateways) draft.gateways = {};
+  if (draft.gateways[id]) return draft.gateways[id];
+  const resolvedKind = kind || (isDefaultGatewayKindId(id) ? id : 'llm');
+  const hasDefault = Object.values(draft.gateways).some((g) => g.kind === resolvedKind && g.default);
+  const created = defaultVirtualGroup(resolvedKind, hasDefault);
+  created.path = `/${id}/v1`;
+  draft.gateways[id] = created;
+  return created;
+}
+
+export function buildSidebarGatewayItems(
+  draft: GatewayConfig | null,
+  status: UiStatus | null,
+): SidebarGatewayEntry[] {
+  const configuredMap = new Map<string, SidebarGatewayEntry>();
+  if (draft?.gateways && Object.keys(draft.gateways).length > 0) {
+    for (const [id, g] of Object.entries(draft.gateways)) {
+      const combosCount = g.combos?.length ?? 0;
+      configuredMap.set(id, {
+        id,
+        kind: g.kind,
+        configured: true,
+        enabled: g.enabled,
+        default: g.default,
+        providersCount: Object.keys(g.providers || {}).length,
+        combosCount,
+        statusDot: combosCount > 0 ? 'ready' : 'empty',
+      });
+    }
+  } else if (status?.gateways?.length) {
+    for (const g of status.gateways) {
+      configuredMap.set(g.id, {
+        id: g.id,
+        kind: g.kind,
+        configured: true,
+        enabled: g.enabled,
+        default: g.default,
+        providersCount: g.providers_count,
+        combosCount: g.combos_count,
+        statusDot: g.combos_count > 0 ? 'ready' : 'empty',
+      });
+    }
+  }
+
+  const configuredList = Array.from(configuredMap.values());
+  const allItems: SidebarGatewayEntry[] = [...configuredList];
+  for (const kind of ALL_GATEWAY_KINDS) {
+    const hasKindConfigured = configuredList.some((g) => g.kind === kind);
+    if (!hasKindConfigured && !configuredMap.has(kind)) {
+      allItems.push({
+        id: kind,
+        kind,
+        configured: false,
+        enabled: true,
+        default: true,
+        providersCount: 0,
+        combosCount: 0,
+        statusDot: 'unset',
+      });
+    }
+  }
+  return sortGatewayGroups(allItems);
 }

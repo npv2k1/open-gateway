@@ -270,7 +270,7 @@ default_timeout_seconds = 120
 default_cooldown_seconds = 60
 default_max_retries = 3
 
-# Gateway Groups (4 default groups: llm, embedding, decision, stt)
+# Gateway Groups (all 7 kinds initialized enabled & empty; add providers/combos via UI or config)
 [gateways.llm]
 kind = "llm"
 path = "/llm/v1"
@@ -278,28 +278,6 @@ ingress = ["openai", "anthropic"]
 default = true
 enabled = true
 description = "Chat & multimodal LLM gateway"
-
-[gateways.llm.providers.openai]
-format = "openai"
-base_url = "https://api.openai.com/v1"
-api_key = "$OPENAI_API_KEY"
-enabled = false
-
-[gateways.llm.providers.anthropic]
-format = "anthropic"
-base_url = "https://api.anthropic.com"
-api_key = "$ANTHROPIC_API_KEY"
-enabled = false
-
-[[gateways.llm.combos]]
-id = "smart-coding"
-aliases = ["claude-sonnet", "gpt-4o"]
-strategy = "priority"
-enabled = false
-targets = [
-  { provider = "anthropic", model = "claude-3-5-sonnet-latest", priority = 1, weight = 1, input_cost_per_million = 3.0, output_cost_per_million = 15.0, enabled = true },
-  { provider = "openai", model = "gpt-4o", priority = 2, weight = 1, input_cost_per_million = 2.5, output_cost_per_million = 10.0, enabled = true },
-]
 
 [gateways.embedding]
 kind = "embedding"
@@ -309,12 +287,6 @@ default = true
 enabled = true
 description = "Vector embeddings gateway"
 
-[gateways.embedding.providers.openai]
-format = "openai_embedding"
-base_url = "https://api.openai.com/v1"
-api_key = "$OPENAI_API_KEY"
-enabled = false
-
 [gateways.decision]
 kind = "decision"
 path = "/decision/v1"
@@ -322,12 +294,6 @@ ingress = ["openai", "gemini_decision"]
 default = true
 enabled = true
 description = "Structured decision & routing classifier gateway"
-
-[gateways.decision.providers.gemini]
-format = "gemini"
-base_url = "https://generativelanguage.googleapis.com"
-api_key = "$GEMINI_API_KEY"
-enabled = false
 
 [gateways.stt]
 kind = "stt"
@@ -337,11 +303,29 @@ default = true
 enabled = true
 description = "Speech-to-text transcription gateway"
 
-[gateways.stt.providers.groq-stt]
-format = "groq_stt"
-base_url = "https://api.groq.com/openai/v1"
-api_key = "$GROQ_API_KEY"
-enabled = false
+[gateways.tts]
+kind = "tts"
+path = "/tts/v1"
+ingress = ["openai"]
+default = true
+enabled = true
+description = "Text-to-speech synthesis gateway"
+
+[gateways.image]
+kind = "image"
+path = "/image/v1"
+ingress = ["openai"]
+default = true
+enabled = true
+description = "Image generation gateway"
+
+[gateways.rerank]
+kind = "rerank"
+path = "/rerank/v1"
+ingress = ["openai"]
+default = true
+enabled = true
+description = "Document relevance reranking gateway"
 "#;
 
     std::fs::write(output_path, sample_config)?;

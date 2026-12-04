@@ -23,7 +23,13 @@ import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import { ProviderKeyDiagnostics } from '../components/ProviderKeyDiagnostics';
 import { formatCachedAgo, useProviderModels } from '../hooks/useProviderModels';
 import { api, getAuthHeaders } from '../lib/api';
-import { GATEWAY_KIND_META, gatewayIcon } from '../lib/gatewayMeta';
+import {
+  defaultVirtualGroup,
+  ensureDefaultGatewayGroup,
+  GATEWAY_KIND_META,
+  gatewayIcon,
+  isDefaultGatewayKindId,
+} from '../lib/gatewayMeta';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import { buildCaptureDetailHref, buildGatewayHref, buildHref, GATEWAY_TABS, isModifiedEvent, type GatewayTab } from '../lib/router';
 import { CapturesPage } from './CapturesPage';
@@ -149,8 +155,17 @@ export function GatewayGroupPage({
     );
   }
 
-  const group = gatewayId ? draft.gateways?.[gatewayId] : undefined;
-  if (!gatewayId || !group) {
+  const activeGatewayId = gatewayId || gatewayIds[0] || 'llm';
+  const storedGroup = draft.gateways?.[activeGatewayId];
+  const virtualKind = isDefaultGatewayKindId(activeGatewayId) ? activeGatewayId : null;
+  const hasExistingDefaultForVirtual = virtualKind
+    ? Object.values(draft.gateways || {}).some((g) => g.kind === virtualKind && g.default)
+    : false;
+  const group: GatewayGroupConfig | undefined =
+    storedGroup || (virtualKind ? defaultVirtualGroup(virtualKind, hasExistingDefaultForVirtual) : undefined);
+  const isVirtualUnconfigured = !storedGroup && !!group;
+
+  if (!group) {
     return (
       <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center space-y-2">
         <div className="text-sm font-semibold">
@@ -173,16 +188,16 @@ export function GatewayGroupPage({
     );
   }
 
+  const resolvedGatewayId = activeGatewayId;
   const meta = GATEWAY_KIND_META[group.kind];
   const Icon = gatewayIcon(group.kind);
-  const gwStatus = status?.gateways?.find((g) => g.id === gatewayId);
-  const basePath = effectiveGroupPath(gatewayId, group);
+  const gwStatus = status?.gateways?.find((g) => g.id === resolvedGatewayId);
+  const basePath = effectiveGroupPath(resolvedGatewayId, group);
 
   const updateGroup = (fn: (g: GatewayGroupConfig) => void) => {
     onChangeDraft((d) => {
-      if (!d.gateways) d.gateways = {};
-      const g = d.gateways[gatewayId];
-      if (g) fn(g);
+      const g = ensureDefaultGatewayGroup(d, resolvedGatewayId, group.kind);
+      fn(g);
     });
   };
 
@@ -195,11 +210,15 @@ export function GatewayGroupPage({
           </div>
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-bold tracking-tight">{gatewayId}</h2>
+              <h2 className="text-lg font-bold tracking-tight">{resolvedGatewayId}</h2>
               <Badge tone="blue">{meta.shortLabel}</Badge>
-              <Badge tone={group.enabled ? 'emerald' : 'neutral'}>
-                {group.enabled ? 'enabled' : 'disabled'}
-              </Badge>
+              {isVirtualUnconfigured ? (
+                <Badge tone="neutral">not set up yet</Badge>
+              ) : (
+                <Badge tone={group.enabled ? 'emerald' : 'neutral'}>
+                  {group.enabled ? 'enabled' : 'disabled'}
+                </Badge>
+              )}
               {group.default && <Badge tone="purple">default /v1</Badge>}
             </div>
             <p className="text-xs text-slate-500 font-mono">
@@ -212,7 +231,7 @@ export function GatewayGroupPage({
         <div className="inline-flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1 gap-1 text-xs">
           {GATEWAY_TABS.map((t) => {
             const active = activeTab === t;
-            const href = buildGatewayHref(gatewayId, t);
+            const href = buildGatewayHref(resolvedGatewayId, t);
             return (
               <a
                 key={t}
@@ -238,27 +257,33 @@ export function GatewayGroupPage({
 
       {activeTab === 'overview' && (
         <GroupOverviewTab
-          gatewayId={gatewayId}
+          gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
           basePath={basePath}
+          isVirtualUnconfigured={isVirtualUnconfigured}
           requests24h={gwStatus?.requests_24h ?? 0}
           errors24h={gwStatus?.errors_24h ?? 0}
+          onSelectTab={onSelectTab}
           onUpdateGroup={updateGroup}
-          onDeleteGroup={() => {
-            onChangeDraft((d) => {
-              if (d.gateways) delete d.gateways[gatewayId];
-            });
-            const remaining = gatewayIds.filter((x) => x !== gatewayId);
-            if (remaining.length > 0) onSelectGateway(remaining[0], 'overview');
-            onToast(`Removed gateway group "${gatewayId}" from draft.`);
-          }}
+          onDeleteGroup={
+            isVirtualUnconfigured
+              ? undefined
+              : () => {
+                  onChangeDraft((d) => {
+                    if (d.gateways) delete d.gateways[resolvedGatewayId];
+                  });
+                  const remaining = gatewayIds.filter((x) => x !== resolvedGatewayId);
+                  if (remaining.length > 0) onSelectGateway(remaining[0], 'overview');
+                  onToast(`Removed gateway group "${resolvedGatewayId}" from draft.`);
+                }
+          }
         />
       )}
 
       {activeTab === 'providers' && (
         <GroupProvidersTab
-          gatewayId={gatewayId}
+          gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
           editId={query.edit || null}
@@ -270,7 +295,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'combos' && (
         <GroupCombosTab
-          gatewayId={gatewayId}
+          gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
           editId={query.edit || null}
@@ -278,7 +303,7 @@ export function GatewayGroupPage({
           healthSnapshots={healthSnapshots}
           onEditIdChange={onEditIdChange}
           onUpdateGroup={updateGroup}
-          onTestCombo={() => onSelectGateway(gatewayId, 'playground')}
+          onTestCombo={() => onSelectGateway(resolvedGatewayId, 'playground')}
           onOpenAutoLogs={onOpenAutoLogs}
           onToast={onToast}
         />
@@ -286,7 +311,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'playground' && (
         <GroupPlaygroundTab
-          gatewayId={gatewayId}
+          gatewayId={resolvedGatewayId}
           group={group}
           basePath={basePath}
           onToast={onToast}
@@ -294,13 +319,13 @@ export function GatewayGroupPage({
       )}
 
       {activeTab === 'logs' && (
-        <GroupLogsTab gatewayId={gatewayId} onToast={onToast} />
+        <GroupLogsTab gatewayId={resolvedGatewayId} onToast={onToast} />
       )}
 
       {activeTab === 'captures' && (
         <CapturesPage
           draft={draft}
-          gatewayFilter={gatewayId}
+          gatewayFilter={resolvedGatewayId}
           onOpenCapture={(id) => {
             if (onOpenCapture) {
               onOpenCapture(id);
@@ -427,8 +452,10 @@ function GroupOverviewTab({
   group,
   draft,
   basePath,
+  isVirtualUnconfigured = false,
   requests24h,
   errors24h,
+  onSelectTab,
   onUpdateGroup,
   onDeleteGroup,
 }: {
@@ -436,10 +463,12 @@ function GroupOverviewTab({
   group: GatewayGroupConfig;
   draft: GatewayConfig;
   basePath: string;
+  isVirtualUnconfigured?: boolean;
   requests24h: number;
   errors24h: number;
+  onSelectTab: (tab: GatewayTab) => void;
   onUpdateGroup: (fn: (g: GatewayGroupConfig) => void) => void;
-  onDeleteGroup: () => void;
+  onDeleteGroup?: () => void;
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -447,7 +476,10 @@ function GroupOverviewTab({
   const meta = GATEWAY_KIND_META[group.kind];
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
   const fullBase = `${origin}${basePath}`;
-  const sampleCombo = group.combos.find((c) => c.enabled)?.id || `${group.kind}-combo`;
+  const realCombo = group.combos.find((c) => c.enabled)?.id || group.combos[0]?.id || null;
+  const sampleCombo = realCombo || '';
+  const hasProvider = Object.keys(group.providers || {}).length > 0;
+  const hasCombo = group.combos.length > 0;
   const errRate = requests24h > 0 ? ((errors24h / requests24h) * 100).toFixed(1) : '0.0';
 
   const copy = async (id: string, text: string) => {
@@ -514,29 +546,92 @@ function GroupOverviewTab({
         </div>
       </div>
 
-      {/* Snippets */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-        <div className="text-sm font-semibold">Quick Start Snippets</div>
-        <div className={`grid grid-cols-1 ${group.kind === 'llm' ? 'lg:grid-cols-2' : ''} gap-3 text-xs`}>
+      {/* Setup Checklist or Quick Start Snippets */}
+      {isVirtualUnconfigured || !realCombo ? (
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
           <div>
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-slate-500 font-medium">cURL</span>
+            <div className="text-sm font-semibold">
+              {isVirtualUnconfigured
+                ? `Thiết lập ${gatewayId} (${meta.shortLabel})`
+                : `Hoàn tất cấu hình ${gatewayId}`}
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isVirtualUnconfigured
+                ? `Group này chưa có trong config — thêm provider đầu tiên sẽ tự động tạo [${gatewayId}] vào draft.`
+                : 'Tạo ít nhất một combo để dùng endpoint và snippet cho group này.'}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div>
+                <div className="font-medium">
+                  {hasProvider ? '✓ ' : '1. '}Thêm provider
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {hasProvider ? `${Object.keys(group.providers).length} provider(s)` : 'Kết nối API upstream'}
+                </div>
+              </div>
               <button
-                onClick={() => copy('curl', curlSnippet)}
-                className="text-[#1155CB] hover:underline"
+                type="button"
+                onClick={() => onSelectTab('providers')}
+                className="px-2.5 py-1 rounded bg-[#1155CB] text-white font-medium shrink-0"
               >
-                {copiedKey === 'curl' ? 'Copied' : 'Copy'}
+                {hasProvider ? 'Providers' : 'Thêm'}
               </button>
             </div>
-            <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-              {curlSnippet}
-            </pre>
-          </div>
-          {group.kind === 'llm' && (
-            <div className="space-y-3">
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <div>
-                <div className="text-slate-500 font-medium mb-1">OpenAI SDK</div>
-                <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
+                <div className="font-medium">
+                  {hasCombo ? '✓ ' : '2. '}Tạo combo
+                </div>
+                <div className="text-[11px] text-slate-500">Gán model & thứ tự fallback</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSelectTab('combos')}
+                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] font-medium shrink-0"
+              >
+                Combos
+              </button>
+            </div>
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div>
+                <div className="font-medium">3. Gửi request thử</div>
+                <div className="text-[11px] text-slate-500">Kiểm tra trong Playground</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSelectTab('playground')}
+                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] font-medium shrink-0"
+              >
+                Playground
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <div className="text-sm font-semibold">Quick Start Snippets</div>
+          <div className={`grid grid-cols-1 ${group.kind === 'llm' ? 'lg:grid-cols-2' : ''} gap-3 text-xs`}>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-slate-500 font-medium">cURL</span>
+                <button
+                  onClick={() => copy('curl', curlSnippet)}
+                  className="text-[#1155CB] hover:underline"
+                >
+                  {copiedKey === 'curl' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
+                {curlSnippet}
+              </pre>
+            </div>
+            {group.kind === 'llm' && (
+              <div className="space-y-3">
+                <div>
+                  <div className="text-slate-500 font-medium mb-1">OpenAI SDK</div>
+                  <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
 {`import OpenAI from "openai";
 const client = new OpenAI({
   baseURL: "${fullBase}",
@@ -546,26 +641,27 @@ await client.chat.completions.create({
   model: "${sampleCombo}",
   messages: [{ role: "user", content: "Hello" }],
 });`}
-                </pre>
-              </div>
-              <div>
-                <div className="text-slate-500 font-medium mb-1">Anthropic SDK</div>
-                <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
+                  </pre>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-medium mb-1">Anthropic SDK</div>
+                  <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
 {`export ANTHROPIC_BASE_URL="${fullBase.replace(/\/v1$/, '')}"
 export ANTHROPIC_AUTH_TOKEN="sk-og-YOUR_KEY"
 export ANTHROPIC_MODEL="${sampleCombo}"`}
-                </pre>
+                  </pre>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Group Settings */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
         <div className="flex items-center justify-between">
           <div className="text-sm font-semibold">Group Configuration</div>
-          {Object.keys(draft.gateways || {}).length > 1 && (
+          {onDeleteGroup && Object.keys(draft.gateways || {}).length > 1 && (
             confirmDelete ? (
               <div className="flex items-center gap-2">
                 <button

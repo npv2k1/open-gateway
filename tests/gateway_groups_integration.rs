@@ -765,3 +765,52 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
     assert_eq!(combos[0]["combo"], "fast-only");
     assert_eq!(combos[0]["samples"], 1);
 }
+
+#[tokio::test]
+async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("init.toml");
+    open_gateway::cli::generate_sample_config(cfg_path.to_str().unwrap()).unwrap();
+    let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    let mut doc: toml::Value = toml::from_str(&raw_toml).unwrap();
+    let tbl = doc.as_table_mut().unwrap();
+    tbl.insert(
+        "master_access_token".to_string(),
+        toml::Value::try_from(open_gateway::MasterAccessTokenConfig {
+            enabled: true,
+            header_name: "Authorization".into(),
+            tokens: vec!["Bearer empty-test".into()],
+        })
+        .unwrap(),
+    );
+    let toml_str = toml::to_string(&doc).unwrap();
+    let (app, _) = build_app_from_toml(&toml_str);
+    let checks = [
+        ("llm", "/llm/v1/chat/completions", json!({"model": "any", "messages": [{"role": "user", "content": "hi"}]})),
+        ("embedding", "/embedding/v1/embeddings", json!({"model": "any", "input": "hi"})),
+        ("decision", "/decision/v1/decisions", json!({"model": "any", "input": "hi", "questions": {"q": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}})),
+        ("stt", "/stt/v1/audio/transcriptions", json!({"model": "any", "audio_base64": "QQ==", "format": "wav"})),
+        ("tts", "/tts/v1/audio/speech", json!({"model": "any", "text": "hello"})),
+        ("image", "/image/v1/images/generations", json!({"model": "any", "prompt": "cat"})),
+        ("rerank", "/rerank/v1/rerank", json!({"model": "any", "query": "q", "documents": ["d1"]})),
+    ];
+    for (gw_id, uri, payload) in checks {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer empty-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "gateway {gw_id} should return 404, not 500");
+        let body_txt = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        let expected = format!("Gateway '{}' has no combos configured", gw_id);
+        assert!(body_txt.contains(&expected), "for {gw_id}, expected '{expected}', got: {body_txt}");
+    }
+}

@@ -39,8 +39,11 @@ import {
   type GatewayTab,
   type NavTab,
 } from '../lib/router';
-import { gatewayIcon, sortGatewayGroups } from '../lib/gatewayMeta';
-import type { GatewayConfig, GatewayKind, UiStatus } from '../types';
+import {
+  buildSidebarGatewayItems,
+  gatewayIcon,
+} from '../lib/gatewayMeta';
+import type { GatewayConfig, UiStatus } from '../types';
 import { QuickJumpModal, type QuickJumpItem } from './QuickJumpModal';
 
 export type { NavTab };
@@ -186,29 +189,7 @@ export function Layout({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const gatewayList: { id: string; kind: GatewayKind; enabled: boolean; default?: boolean }[] = useMemo(() => {
-    if (draft?.gateways && Object.keys(draft.gateways).length > 0) {
-      return sortGatewayGroups(
-        Object.entries(draft.gateways).map(([id, g]) => ({
-          id,
-          kind: g.kind,
-          enabled: g.enabled,
-          default: g.default,
-        })),
-      );
-    }
-    if (status?.gateways?.length) {
-      return sortGatewayGroups(
-        status.gateways.map((g) => ({
-          id: g.id,
-          kind: g.kind,
-          enabled: g.enabled,
-          default: g.default,
-        })),
-      );
-    }
-    return [];
-  }, [draft?.gateways, status?.gateways]);
+  const gatewayList = useMemo(() => buildSidebarGatewayItems(draft, status), [draft, status]);
 
   const quickJumpItems: QuickJumpItem[] = useMemo(
     () => [
@@ -225,7 +206,8 @@ export function Layout({
       ),
       ...gatewayList.flatMap((gw) => {
         const Icon = gatewayIcon(gw.kind);
-        return GATEWAY_TABS.map((gtab) => ({
+        const tabs = gw.configured ? GATEWAY_TABS : (['providers', 'combos', 'overview'] as GatewayTab[]);
+        return tabs.map((gtab) => ({
           id: `gw:${gw.id}:${gtab}`,
           label: `${gw.id} · ${gtab}`,
           group: `GATEWAY (${gw.kind})`,
@@ -378,7 +360,7 @@ export function Layout({
                   <button
                     type="button"
                     onClick={onOpenAddGateway}
-                    title="Add gateway group"
+                    title="Add another gateway group"
                     className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-blue-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-white/10"
                   >
                     <Plus className="w-3 h-3" />
@@ -391,7 +373,20 @@ export function Layout({
               {gatewayList.map((gw) => {
                 const Icon = gatewayIcon(gw.kind);
                 const active = activeTab === 'gateway' && activeGatewayId === gw.id;
-                const href = buildGatewayHref(gw.id, 'overview');
+                const targetTab: GatewayTab = gw.configured ? 'overview' : 'providers';
+                const href = buildGatewayHref(gw.id, targetTab);
+                const dotColor =
+                  gw.statusDot === 'ready'
+                    ? 'bg-emerald-400'
+                    : gw.statusDot === 'empty'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-500';
+                const dotTitle =
+                  gw.statusDot === 'ready'
+                    ? `${gw.combosCount} combo(s) ready`
+                    : gw.statusDot === 'empty'
+                      ? 'Configured, no combos yet'
+                      : 'Not set up yet';
                 return (
                   <a
                     key={gw.id}
@@ -400,23 +395,43 @@ export function Layout({
                     onClick={(e) => {
                       if (isModifiedEvent(e)) return;
                       e.preventDefault();
-                      onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: 'overview' });
+                      onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: targetTab });
                       setMobileOpen(false);
                     }}
-                    title={compact ? `${gw.id} (${gw.kind})` : undefined}
+                    title={compact ? `${gw.id} (${gw.kind}) — ${dotTitle}` : dotTitle}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
                       active
                         ? 'bg-[#1155CB] text-white shadow-sm'
                         : 'text-slate-300 hover:bg-[#142544] hover:text-white'
-                    } ${!gw.enabled ? 'opacity-55' : ''}`}
+                    } ${!gw.enabled || !gw.configured ? 'opacity-65' : ''}`}
                   >
-                    <span className="flex items-center gap-2.5 min-w-0">
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
                       <Icon className="w-4 h-4 shrink-0" />
                       {!compact && <span className="truncate">{gw.id}</span>}
                     </span>
                     {!compact && (
-                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/10 text-slate-300 shrink-0">
-                        {gw.kind}
+                      <span className="flex items-center gap-1 shrink-0">
+                        {gw.configured ? (
+                          <>
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                active ? 'bg-white/20 text-white' : 'bg-white/10 text-slate-300'
+                              }`}
+                            >
+                              {gw.combosCount}
+                            </span>
+                            {gw.id !== gw.kind && (
+                              <span className="text-[9px] font-mono uppercase text-slate-400">
+                                {gw.kind}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400">
+                            Not set up
+                          </span>
+                        )}
                       </span>
                     )}
                   </a>
@@ -426,7 +441,7 @@ export function Layout({
                 <button
                   type="button"
                   onClick={onOpenAddGateway}
-                  title="Add gateway"
+                  title="Add another gateway"
                   className="w-full flex items-center justify-center px-2.5 py-2 rounded-lg text-slate-300 hover:bg-[#142544] hover:text-white"
                 >
                   <Plus className="w-4 h-4" />
@@ -439,7 +454,7 @@ export function Layout({
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-[#142544] transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span>Add gateway</span>
+                  <span>Add another gateway</span>
                 </button>
               )}
             </div>

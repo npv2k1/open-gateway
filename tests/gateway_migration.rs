@@ -124,13 +124,18 @@ fn init_generates_four_default_gateway_groups() {
     let out_path = dir.path().join("init.toml");
     generate_sample_config(out_path.to_str().unwrap()).unwrap();
     let cfg = GatewayConfig::from_file(&out_path).expect("init config should validate");
-    for id in ["llm", "embedding", "decision", "stt"] {
+    for id in ["llm", "embedding", "decision", "stt", "tts", "image", "rerank"] {
         assert!(cfg.gateways.contains_key(id), "missing group {id}");
+        assert!(cfg.gateways[id].enabled, "group {id} should be enabled");
+        assert!(cfg.gateways[id].default, "group {id} should be default");
     }
     assert_eq!(cfg.gateways["llm"].kind, GatewayKind::Llm);
     assert_eq!(cfg.gateways["embedding"].kind, GatewayKind::Embedding);
     assert_eq!(cfg.gateways["decision"].kind, GatewayKind::Decision);
     assert_eq!(cfg.gateways["stt"].kind, GatewayKind::Stt);
+    assert_eq!(cfg.gateways["tts"].kind, GatewayKind::Tts);
+    assert_eq!(cfg.gateways["image"].kind, GatewayKind::Image);
+    assert_eq!(cfg.gateways["rerank"].kind, GatewayKind::Rerank);
 }
 
 #[test]
