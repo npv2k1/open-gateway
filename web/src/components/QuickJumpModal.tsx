@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CornerDownLeft, Search, X } from 'lucide-react';
-import { isModifiedEvent, type NavTab } from '../lib/router';
+import { isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
 
 export interface QuickJumpItem {
   id: string;
@@ -8,6 +8,8 @@ export interface QuickJumpItem {
   group: string;
   href: string;
   tab: NavTab;
+  gatewayId?: string;
+  gatewayTab?: GatewayTab;
   query?: Record<string, string>;
   icon: React.ComponentType<{ className?: string }>;
   keywords?: string[];
@@ -22,7 +24,11 @@ export function QuickJumpModal({
   open: boolean;
   items: QuickJumpItem[];
   onClose: () => void;
-  onSelect: (tab: NavTab, query?: Record<string, string>) => void;
+  onSelect: (
+    tab: NavTab,
+    query?: Record<string, string>,
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
+  ) => void;
 }) {
   const [search, setSearch] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -68,7 +74,10 @@ export function QuickJumpModal({
       } else if (e.key === 'Enter' && filtered[cursor]) {
         e.preventDefault();
         const chosen = filtered[cursor];
-        onSelect(chosen.tab, chosen.query);
+        onSelect(chosen.tab, chosen.query, {
+          gatewayId: chosen.gatewayId,
+          gatewayTab: chosen.gatewayTab,
+        });
         onClose();
       }
     };
@@ -122,7 +131,10 @@ export function QuickJumpModal({
                   onClick={(e) => {
                     if (isModifiedEvent(e)) return;
                     e.preventDefault();
-                    onSelect(item.tab, item.query);
+                    onSelect(item.tab, item.query, {
+                      gatewayId: item.gatewayId,
+                      gatewayTab: item.gatewayTab,
+                    });
                     onClose();
                   }}
                   className={`flex items-center justify-between gap-3 px-4 py-2 text-xs transition-colors ${

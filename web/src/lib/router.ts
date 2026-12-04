@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBasePath } from './api';
 
+export type GatewayTab = 'overview' | 'providers' | 'combos' | 'playground' | 'logs';
+
+export const GATEWAY_TABS: GatewayTab[] = ['overview', 'providers', 'combos', 'playground', 'logs'];
+
 export type NavTab =
   | 'overview'
-  | 'providers'
-  | 'models'
-  | 'auto-routing'
-  | 'tasks'
+  | 'gateway'
   | 'virtual-keys'
   | 'key-pools'
   | 'playground'
@@ -24,10 +25,7 @@ export type NavTab =
 
 export const TAB_PATHS: Record<NavTab, string> = {
   overview: '/',
-  providers: '/llm/providers',
-  models: '/llm/models',
-  'auto-routing': '/llm/auto-routing',
-  tasks: '/llm/tasks',
+  gateway: '/gateways',
   'virtual-keys': '/access/virtual-keys',
   'key-pools': '/access/key-pools',
   playground: '/playground',
@@ -45,14 +43,37 @@ export const TAB_PATHS: Record<NavTab, string> = {
 };
 
 const PATH_TO_TAB: Record<string, NavTab> = Object.fromEntries(
-  (Object.entries(TAB_PATHS) as [NavTab, string][]).map(([tab, path]) => [path, tab]),
+  (Object.entries(TAB_PATHS) as [NavTab, string][])
+    .filter(([tab]) => tab !== 'gateway')
+    .map(([tab, path]) => [path, tab]),
 ) as Record<string, NavTab>;
 
-const LEGACY_PATH_ALIASES: Record<string, { tab: NavTab; query?: Record<string, string> }> = {
-  '/providers': { tab: 'providers' },
-  '/models': { tab: 'models' },
-  '/auto-routing': { tab: 'auto-routing' },
-  '/tasks': { tab: 'tasks' },
+interface LegacyAliasTarget {
+  tab: NavTab;
+  gatewayId?: string;
+  gatewayTab?: GatewayTab;
+  query?: Record<string, string>;
+}
+
+const LEGACY_PATH_ALIASES: Record<string, LegacyAliasTarget> = {
+  '/llm/providers': { tab: 'gateway', gatewayId: 'llm', gatewayTab: 'providers' },
+  '/llm/models': { tab: 'gateway', gatewayId: 'llm', gatewayTab: 'combos' },
+  '/llm/tasks': { tab: 'gateway' },
+  '/llm/auto-routing': {
+    tab: 'gateway',
+    gatewayId: 'llm',
+    gatewayTab: 'combos',
+    query: { strategy: 'auto' },
+  },
+  '/providers': { tab: 'gateway', gatewayId: 'llm', gatewayTab: 'providers' },
+  '/models': { tab: 'gateway', gatewayId: 'llm', gatewayTab: 'combos' },
+  '/tasks': { tab: 'gateway' },
+  '/auto-routing': {
+    tab: 'gateway',
+    gatewayId: 'llm',
+    gatewayTab: 'combos',
+    query: { strategy: 'auto' },
+  },
   '/virtual-keys': { tab: 'virtual-keys' },
   '/key-pools': { tab: 'key-pools' },
   '/simulator': { tab: 'playground', query: { tab: 'simulate' } },
@@ -71,6 +92,8 @@ const LEGACY_PATH_ALIASES: Record<string, { tab: NavTab; query?: Record<string, 
 
 export interface ParsedRoute {
   tab: NavTab;
+  gatewayId?: string;
+  gatewayTab?: GatewayTab;
   query: Record<string, string>;
   canonical: boolean;
 }
@@ -100,9 +123,14 @@ export function buildHref(
   tab: NavTab,
   query?: Record<string, string | null | undefined>,
   base = getBasePath(),
+  gateway?: { id?: string; tab?: GatewayTab },
 ): string {
   const normBase = normalizeBase(base);
-  const rel = TAB_PATHS[tab];
+  let rel = TAB_PATHS[tab];
+  if (tab === 'gateway' && gateway?.id) {
+    const gTab = gateway.tab || 'overview';
+    rel = `/gateways/${encodeURIComponent(gateway.id)}/${gTab}`;
+  }
   const path = rel === '/' ? `${normBase}/` : `${normBase}${rel}`;
   if (!query) return path;
 
@@ -114,6 +142,15 @@ export function buildHref(
   }
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
+}
+
+export function buildGatewayHref(
+  gatewayId: string,
+  gatewayTab: GatewayTab = 'overview',
+  query?: Record<string, string | null | undefined>,
+  base = getBasePath(),
+): string {
+  return buildHref('gateway', query, base, { id: gatewayId, tab: gatewayTab });
 }
 
 export function parseRoute(
@@ -134,6 +171,51 @@ export function parseRoute(
 
   const hadTrailingSlashOnSubpath = rawRel.length > 1 && rawRel.endsWith('/');
   const rel = stripBasePath(pathname, base);
+
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const parsedParams: Record<string, string> = {};
+  params.forEach((value, key) => {
+    if (value !== '') {
+      parsedParams[key] = value;
+    }
+  });
+
+  if (rel === '/gateways') {
+    return {
+      tab: 'gateway',
+      gatewayTab: 'overview',
+      query: parsedParams,
+      canonical: !hadTrailingSlashOnSubpath && !(normBase && pathname === normBase),
+    };
+  }
+
+  if (rel.startsWith('/gateways/')) {
+    const parts = rel.slice('/gateways/'.length).split('/').filter(Boolean);
+    if (parts.length >= 1) {
+      let gatewayId = parts[0];
+      try {
+        gatewayId = decodeURIComponent(parts[0]);
+      } catch {
+        // Keep raw segment if invalid percent encoding
+      }
+      const rawTab = parts[1] as GatewayTab | undefined;
+      const validTab = rawTab && GATEWAY_TABS.includes(rawTab) ? rawTab : 'overview';
+      const canonical =
+        parts.length === 2 &&
+        rawTab !== undefined &&
+        GATEWAY_TABS.includes(rawTab) &&
+        !hadTrailingSlashOnSubpath &&
+        !(normBase && pathname === normBase);
+      return {
+        tab: 'gateway',
+        gatewayId,
+        gatewayTab: validTab,
+        query: parsedParams,
+        canonical,
+      };
+    }
+  }
+
   const matchedTab = PATH_TO_TAB[rel];
   const legacyMatch = !matchedTab ? LEGACY_PATH_ALIASES[rel] : undefined;
 
@@ -141,16 +223,16 @@ export function parseRoute(
     return { tab: 'overview', query: {}, canonical: false };
   }
 
-  const query: Record<string, string> = { ...(legacyMatch?.query || {}) };
-  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
-  params.forEach((value, key) => {
-    if (value !== '') {
-      query[key] = value;
-    }
-  });
+  const query: Record<string, string> = { ...(legacyMatch?.query || {}), ...parsedParams };
 
   if (legacyMatch) {
-    return { tab: legacyMatch.tab, query, canonical: false };
+    return {
+      tab: legacyMatch.tab,
+      gatewayId: legacyMatch.gatewayId,
+      gatewayTab: legacyMatch.gatewayTab,
+      query,
+      canonical: false,
+    };
   }
 
   return {
@@ -222,7 +304,10 @@ export function useRouter() {
   useEffect(() => {
     const current = parseRoute(window.location.pathname, window.location.search);
     if (!current.canonical) {
-      const targetUrl = buildHref(current.tab, current.query);
+      const targetUrl = buildHref(current.tab, current.query, getBasePath(), {
+        id: current.gatewayId,
+        tab: current.gatewayTab,
+      });
       window.history.replaceState(window.history.state, '', targetUrl);
       const normalized: ParsedRoute = { ...current, canonical: true };
       routeRef.current = normalized;
@@ -244,9 +329,12 @@ export function useRouter() {
     (
       tab: NavTab,
       query?: Record<string, string | null | undefined>,
-      opts?: { replace?: boolean },
+      opts?: { replace?: boolean; gatewayId?: string; gatewayTab?: GatewayTab },
     ) => {
-      const targetUrl = buildHref(tab, query);
+      const targetUrl = buildHref(tab, query, getBasePath(), {
+        id: opts?.gatewayId,
+        tab: opts?.gatewayTab,
+      });
       const currentUrl = window.location.pathname + window.location.search;
       if (targetUrl !== currentUrl) {
         if (opts?.replace) {
@@ -256,11 +344,33 @@ export function useRouter() {
         }
       }
       const nextQuery = mergeQuery({}, query || {});
-      const nextRoute: ParsedRoute = { tab, query: nextQuery, canonical: true };
+      const nextRoute: ParsedRoute = {
+        tab,
+        gatewayId: opts?.gatewayId,
+        gatewayTab: opts?.gatewayTab,
+        query: nextQuery,
+        canonical: true,
+      };
       routeRef.current = nextRoute;
       setRoute(nextRoute);
     },
     [],
+  );
+
+  const navigateGateway = useCallback(
+    (
+      gatewayId: string,
+      gatewayTab: GatewayTab = 'overview',
+      query?: Record<string, string | null | undefined>,
+      opts?: { replace?: boolean },
+    ) => {
+      navigate('gateway', query, {
+        replace: opts?.replace,
+        gatewayId,
+        gatewayTab,
+      });
+    },
+    [navigate],
   );
 
   const updateQuery = useCallback(
@@ -270,7 +380,10 @@ export function useRouter() {
     ) => {
       const prev = routeRef.current;
       const nextQuery = mergeQuery(prev.query, patch);
-      const targetUrl = buildHref(prev.tab, nextQuery);
+      const targetUrl = buildHref(prev.tab, nextQuery, getBasePath(), {
+        id: prev.gatewayId,
+        tab: prev.gatewayTab,
+      });
       const currentUrl = window.location.pathname + window.location.search;
       const nextState =
         opts?.state !== undefined ? opts.state : nextQuery.edit ? window.history.state : null;
@@ -281,7 +394,13 @@ export function useRouter() {
           window.history.pushState(nextState, '', targetUrl);
         }
       }
-      const nextRoute: ParsedRoute = { tab: prev.tab, query: nextQuery, canonical: true };
+      const nextRoute: ParsedRoute = {
+        tab: prev.tab,
+        gatewayId: prev.gatewayId,
+        gatewayTab: prev.gatewayTab,
+        query: nextQuery,
+        canonical: true,
+      };
       routeRef.current = nextRoute;
       setRoute(nextRoute);
     },
@@ -293,7 +412,10 @@ export function useRouter() {
       if (routeRef.current.query.edit) {
         updateQuery({ edit: id }, { replace: true });
       } else {
-        updateQuery({ edit: id }, { replace: false, state: { editPushed: true } satisfies EditHistoryState });
+        updateQuery(
+          { edit: id },
+          { replace: false, state: { editPushed: true } satisfies EditHistoryState },
+        );
       }
     },
     [updateQuery],
@@ -308,5 +430,5 @@ export function useRouter() {
     }
   }, [updateQuery]);
 
-  return { route, navigate, updateQuery, openEdit, closeEdit };
+  return { route, navigate, navigateGateway, updateQuery, openEdit, closeEdit };
 }

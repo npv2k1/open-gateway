@@ -8,17 +8,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
-  Cpu,
   Gauge,
   GitFork,
   KeyRound,
-  Layers,
   Lock,
   Menu,
   Moon,
   Network,
   Play,
   Plug,
+  Plus,
   Puzzle,
   Route,
   RotateCcw,
@@ -26,15 +25,21 @@ import {
   Search,
   Server,
   Settings,
-  Split,
   ShieldAlert,
   Sun,
   Terminal,
-  Workflow,
   X,
 } from 'lucide-react';
-import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
-import type { UiStatus } from '../types';
+import {
+  buildGatewayHref,
+  buildHref,
+  GATEWAY_TABS,
+  isModifiedEvent,
+  type GatewayTab,
+  type NavTab,
+} from '../lib/router';
+import { gatewayIcon } from '../lib/gatewayMeta';
+import type { GatewayConfig, GatewayKind, UiStatus } from '../types';
 import { QuickJumpModal, type QuickJumpItem } from './QuickJumpModal';
 
 export type { NavTab };
@@ -51,22 +56,16 @@ interface NavGroup {
   items: NavItem[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
+const NAV_GROUPS_TOP: NavGroup[] = [
   {
     label: 'OVERVIEW',
     items: [
       { id: 'overview', label: 'Dashboard', icon: Activity, keywords: ['home', 'overview'] },
     ],
   },
-  {
-    label: 'LLM',
-    items: [
-      { id: 'providers', label: 'Providers', icon: Cpu, keywords: ['llm', 'api keys'] },
-      { id: 'models', label: 'Models & Combos', icon: Layers, keywords: ['fallback', 'virtual'] },
-      { id: 'auto-routing', label: 'Auto Routing', icon: Split, keywords: ['decision', 'classifier'] },
-      { id: 'tasks', label: 'Task Pipelines', icon: Workflow, keywords: ['tts', 'stt', 'embedding'] },
-    ],
-  },
+];
+
+const NAV_GROUPS_BOTTOM: NavGroup[] = [
   {
     label: 'ACCESS',
     items: [
@@ -116,6 +115,8 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+const ALL_STATIC_GROUPS = [...NAV_GROUPS_TOP, ...NAV_GROUPS_BOTTOM];
+
 function fmtUptime(s: number) {
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
@@ -125,7 +126,11 @@ function fmtUptime(s: number) {
 
 export function Layout({
   activeTab,
+  activeGatewayId,
+  activeGatewayTab,
   onNavigate,
+  onOpenAddGateway,
+  draft,
   status,
   authError,
   dirty,
@@ -140,7 +145,15 @@ export function Layout({
   children,
 }: {
   activeTab: NavTab;
-  onNavigate: (tab: NavTab, query?: Record<string, string>) => void;
+  activeGatewayId?: string;
+  activeGatewayTab?: GatewayTab;
+  onNavigate: (
+    tab: NavTab,
+    query?: Record<string, string>,
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
+  ) => void;
+  onOpenAddGateway?: () => void;
+  draft: GatewayConfig | null;
   status: UiStatus | null;
   authError: boolean;
   dirty: boolean;
@@ -171,9 +184,27 @@ export function Layout({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const gatewayList: { id: string; kind: GatewayKind; enabled: boolean }[] = useMemo(() => {
+    if (draft?.gateways && Object.keys(draft.gateways).length > 0) {
+      return Object.entries(draft.gateways).map(([id, g]) => ({
+        id,
+        kind: g.kind,
+        enabled: g.enabled,
+      }));
+    }
+    if (status?.gateways?.length) {
+      return status.gateways.map((g) => ({
+        id: g.id,
+        kind: g.kind,
+        enabled: g.enabled,
+      }));
+    }
+    return [];
+  }, [draft?.gateways, status?.gateways]);
+
   const quickJumpItems: QuickJumpItem[] = useMemo(
     () => [
-      ...NAV_GROUPS.flatMap((g) =>
+      ...ALL_STATIC_GROUPS.flatMap((g) =>
         g.items.map((item) => ({
           id: item.id,
           label: item.label,
@@ -184,6 +215,20 @@ export function Layout({
           keywords: item.keywords,
         })),
       ),
+      ...gatewayList.flatMap((gw) => {
+        const Icon = gatewayIcon(gw.kind);
+        return GATEWAY_TABS.map((gtab) => ({
+          id: `gw:${gw.id}:${gtab}`,
+          label: `${gw.id} · ${gtab}`,
+          group: `GATEWAY (${gw.kind})`,
+          href: buildGatewayHref(gw.id, gtab),
+          tab: 'gateway' as NavTab,
+          gatewayId: gw.id,
+          gatewayTab: gtab,
+          icon: Icon,
+          keywords: [gw.id, gw.kind, gtab, 'gateway', 'provider', 'combo'],
+        }));
+      }),
       {
         id: 'playground-simulate',
         label: 'Request Simulator',
@@ -205,11 +250,14 @@ export function Layout({
         keywords: ['route', 'preview', 'dry run'],
       },
     ],
-    [],
+    [gatewayList],
   );
 
   const currentLabel =
-    NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Dashboard';
+    activeTab === 'gateway' && activeGatewayId
+      ? `${activeGatewayId} / ${activeGatewayTab || 'overview'}`
+      : ALL_STATIC_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label ||
+        'Dashboard';
 
   const healthText = authError ? 'unauthorized' : status ? status.health : 'connecting';
   const healthColor =
@@ -276,7 +324,120 @@ export function Layout({
         </div>
 
         <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5">
-          {NAV_GROUPS.map((group) => (
+          {NAV_GROUPS_TOP.map((group) => (
+            <div key={group.label}>
+              {!compact && (
+                <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
+                  {group.label}
+                </div>
+              )}
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <a
+                      key={item.id}
+                      href={buildHref(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={(e) => {
+                        if (isModifiedEvent(e)) return;
+                        e.preventDefault();
+                        onNavigate(item.id);
+                        setMobileOpen(false);
+                      }}
+                      title={compact ? item.label : undefined}
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                        active
+                          ? 'bg-[#1155CB] text-white shadow-sm'
+                          : 'text-slate-300 hover:bg-[#142544] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!compact && <span className="truncate">{item.label}</span>}
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+
+          <div>
+            {!compact && (
+              <div className="px-2.5 mb-1.5 flex items-center justify-between text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
+                <span>GATEWAYS</span>
+                {onOpenAddGateway && (
+                  <button
+                    type="button"
+                    onClick={onOpenAddGateway}
+                    title="Add gateway group"
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-blue-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-white/10"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {gatewayList.map((gw) => {
+                const Icon = gatewayIcon(gw.kind);
+                const active = activeTab === 'gateway' && activeGatewayId === gw.id;
+                const href = buildGatewayHref(gw.id, 'overview');
+                return (
+                  <a
+                    key={gw.id}
+                    href={href}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={(e) => {
+                      if (isModifiedEvent(e)) return;
+                      e.preventDefault();
+                      onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: 'overview' });
+                      setMobileOpen(false);
+                    }}
+                    title={compact ? `${gw.id} (${gw.kind})` : undefined}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[#1155CB] text-white shadow-sm'
+                        : 'text-slate-300 hover:bg-[#142544] hover:text-white'
+                    } ${!gw.enabled ? 'opacity-55' : ''}`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!compact && <span className="truncate">{gw.id}</span>}
+                    </span>
+                    {!compact && (
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/10 text-slate-300 shrink-0">
+                        {gw.kind}
+                      </span>
+                    )}
+                  </a>
+                );
+              })}
+              {compact && onOpenAddGateway && (
+                <button
+                  type="button"
+                  onClick={onOpenAddGateway}
+                  title="Add gateway"
+                  className="w-full flex items-center justify-center px-2.5 py-2 rounded-lg text-slate-300 hover:bg-[#142544] hover:text-white"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              )}
+              {!compact && onOpenAddGateway && (
+                <button
+                  type="button"
+                  onClick={onOpenAddGateway}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-[#142544] transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add gateway</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {NAV_GROUPS_BOTTOM.map((group) => (
             <div key={group.label}>
               {!compact && (
                 <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
@@ -490,8 +651,8 @@ export function Layout({
         open={quickJumpOpen}
         items={quickJumpItems}
         onClose={() => setQuickJumpOpen(false)}
-        onSelect={(tab, query) => {
-          onNavigate(tab, query);
+        onSelect={(tab, query, opts) => {
+          onNavigate(tab, query, opts);
           setMobileOpen(false);
         }}
       />

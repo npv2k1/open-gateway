@@ -153,7 +153,7 @@ export const api = {
   getUsageSummary: (hours = 24) =>
     requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`),
   getUsageTimeSeries: (
-    params: { hours?: number; account_id?: string; provider?: string; key_label?: string },
+    params: { hours?: number; gateway?: string; account_id?: string; provider?: string; key_label?: string },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams();
@@ -191,6 +191,7 @@ export const api = {
   createVirtualKey: (payload: {
     name: string;
     allowed_models: string[];
+    allowed_gateways?: string[];
     max_budget_usd: number | null;
     rpm_limit: number | null;
     tpm_limit: number | null;
@@ -206,6 +207,7 @@ export const api = {
     payload: {
       name?: string;
       allowed_models?: string[];
+      allowed_gateways?: string[];
       max_budget_usd?: number | null;
       rpm_limit?: number | null;
       tpm_limit?: number | null;
@@ -223,7 +225,7 @@ export const api = {
       { method: 'POST' },
     ),
   getComboSlo: (
-    params: { hours?: number; from?: string; to?: string; combo?: string },
+    params: { hours?: number; from?: string; to?: string; combo?: string; gateway?: string },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams();
@@ -276,6 +278,61 @@ export const api = {
         config: opts?.config || null,
       }),
     }),
+  getGatewayHealth: (gw: string) =>
+    requestJson<TargetHealthSnapshot[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/health`,
+    ),
+  getGatewayProviderKeysHealth: (gw: string) =>
+    requestJson<ProviderKeyHealthSnapshot[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`,
+    ),
+  resetGatewayUpstreamQuota: (gw: string, quotaId: string, counter: UpstreamCounter) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/quota/reset`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quota_id: quotaId, counter }),
+      },
+    ),
+  resetGatewayCooldown: (gw: string, provider?: string, model?: string) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/cooldown/reset`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: provider || null, model: model || null }),
+      },
+    ),
+  listGatewayProviderProbeKeys: (gw: string, provider: string, signal?: AbortSignal) =>
+    requestJson<ProviderProbeKey[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/keys?${new URLSearchParams({ provider })}`,
+      { signal },
+    ),
+  testGatewayProviderKeys: (
+    gw: string,
+    provider: string,
+    keyIndex?: number,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<ProviderKeyProbeResult[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test-keys`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, key_index: keyIndex }),
+        signal,
+      },
+    ),
+  discoverGatewayModels: (gw: string, provider: string) =>
+    requestJson<DiscoverModelsResult>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/discover`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider }),
+      },
+    ),
   getTaskPresets: () =>
     requestJson<TaskPreset[]>(`${getBasePath()}/api/tasks/presets`),
   getTaskHealth: () =>

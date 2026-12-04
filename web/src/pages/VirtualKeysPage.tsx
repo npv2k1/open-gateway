@@ -24,6 +24,7 @@ export function VirtualKeysPage({
   const [name, setName] = useState('');
   const [batchNames, setBatchNames] = useState('');
   const [allowedModels, setAllowedModels] = useState('');
+  const [allowedGateways, setAllowedGateways] = useState<string[]>([]);
   const [maxBudget, setMaxBudget] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
   const [tpmLimit, setTpmLimit] = useState('');
@@ -50,6 +51,7 @@ export function VirtualKeysPage({
     setName('');
     setBatchNames('');
     setAllowedModels('');
+    setAllowedGateways([]);
     setMaxBudget('');
     setRpmLimit('');
     setTpmLimit('');
@@ -63,6 +65,7 @@ export function VirtualKeysPage({
     setName(k.name);
     setBatchNames('');
     setAllowedModels(k.allowed_models.join(', '));
+    setAllowedGateways(k.allowed_gateways || []);
     setMaxBudget(k.max_budget_usd != null ? String(k.max_budget_usd) : '');
     setRpmLimit(k.rpm_limit != null ? String(k.rpm_limit) : '');
     setTpmLimit(k.tpm_limit != null ? String(k.tpm_limit) : '');
@@ -87,6 +90,7 @@ export function VirtualKeysPage({
         await api.updateVirtualKey(editing.id, {
           name: name.trim(),
           allowed_models: models,
+          allowed_gateways: allowedGateways,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -100,6 +104,7 @@ export function VirtualKeysPage({
           const res = await api.createVirtualKey({
             name: n,
             allowed_models: models,
+            allowed_gateways: allowedGateways,
             max_budget_usd: budget,
             rpm_limit: rpm,
             tpm_limit: tpm,
@@ -113,6 +118,7 @@ export function VirtualKeysPage({
         const res = await api.createVirtualKey({
           name: name.trim(),
           allowed_models: models,
+          allowed_gateways: allowedGateways,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -166,6 +172,7 @@ export function VirtualKeysPage({
                 <tr>
                   <th className="text-left px-4 py-3 font-medium">Consumer / Name</th>
                   <th className="text-left px-4 py-3 font-medium">Key Prefix</th>
+                  <th className="text-left px-4 py-3 font-medium">Allowed Gateways</th>
                   <th className="text-left px-4 py-3 font-medium">Allowed Models</th>
                   <th className="text-left px-4 py-3 font-medium">Spend / Budget</th>
                   <th className="text-left px-4 py-3 font-medium">Limits</th>
@@ -191,6 +198,19 @@ export function VirtualKeysPage({
                       </td>
                       <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">
                         {k.key_prefix}
+                      </td>
+                      <td className="px-4 py-3">
+                        {k.allowed_gateways?.length ? (
+                          <div className="flex flex-wrap gap-1">
+                            {k.allowed_gateways.map((g) => (
+                              <Badge key={g} tone="purple">
+                                {g}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">All gateways (*)</span>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {k.allowed_models.length ? (
@@ -387,6 +407,38 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
             />
           </label>
         )}
+
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Allowed Gateways (none checked = all gateways)
+          </span>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {Object.keys(draft?.gateways || {}).map((gwId) => {
+              const checked = allowedGateways.includes(gwId);
+              return (
+                <button
+                  key={gwId}
+                  type="button"
+                  onClick={() =>
+                    setAllowedGateways((prev) =>
+                      prev.includes(gwId) ? prev.filter((x) => x !== gwId) : [...prev, gwId],
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
+                    checked
+                      ? 'bg-[#1155CB] text-white border-[#1155CB]'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {gwId}
+                </button>
+              );
+            })}
+            {!Object.keys(draft?.gateways || {}).length && (
+              <span className="text-[11px] text-slate-400">All gateways allowed (*)</span>
+            )}
+          </div>
+        </label>
 
         <label className="block">
           <span className="text-xs font-medium text-slate-600 dark:text-slate-300">

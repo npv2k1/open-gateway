@@ -2,30 +2,27 @@ import { SandboxProvidersPage } from './pages/SandboxProvidersPage';
 import { SandboxPlayground } from './components/SandboxPlayground';
 import { SandboxesPage } from './pages/SandboxesPage';
 import { useEffect, useRef, useState } from 'react';
+import { AddGatewayModal } from './components/AddGatewayModal';
 import { Modal } from './components/Drawer';
 import { Layout } from './components/Layout';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
 import { useRouter } from './lib/router';
-import { AutoRoutingPage } from './pages/AutoRoutingPage';
 import { ComboSloPage } from './pages/ComboSloPage';
 import { FlowGraphPage } from './pages/FlowGraphPage';
+import { GatewayGroupPage } from './pages/GatewayGroupPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
-import { ModelsPage } from './pages/ModelsPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { ProvidersPage } from './pages/ProvidersPage';
 import { RawConfigPage } from './pages/RawConfigPage';
 import { TestHubPage } from './pages/TestHubPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { RoutesPage } from './pages/RoutesPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { TasksPage } from './pages/TasksPage';
 import { UsageLogsPage } from './pages/UsageLogsPage';
 import { VirtualKeysPage } from './pages/VirtualKeysPage';
 import type {
   ConfigPreview,
   GatewayConfig,
-  PlaygroundTarget,
   TargetHealthSnapshot,
   UiStatus,
 } from './types';
@@ -35,8 +32,9 @@ function clone<T>(v: T): T {
 }
 
 export function App() {
-  const { route, navigate, updateQuery, openEdit, closeEdit } = useRouter();
+  const { route, navigate, navigateGateway, updateQuery, openEdit, closeEdit } = useRouter();
   const tab = route.tab;
+  const [addGatewayOpen, setAddGatewayOpen] = useState(false);
   const [status, setStatus] = useState<UiStatus | null>(null);
   const [config, setConfig] = useState<GatewayConfig | null>(null);
   const [revision, setRevision] = useState<string | null>(null);
@@ -127,21 +125,6 @@ export function App() {
       updater(next);
       return next;
     });
-  };
-
-  const openInPlayground = (target: PlaygroundTarget) => {
-    if (target.mode === 'combo') {
-      navigate('playground', {
-        combo: target.comboId || null,
-        verify: target.autoVerify ? '1' : null,
-      });
-    } else {
-      navigate('playground', {
-        provider: target.providerId || null,
-        model: target.providerModel || null,
-        verify: target.autoVerify ? '1' : null,
-      });
-    }
   };
 
   const handleEditIdChange = (id: string | null) => {
@@ -236,7 +219,11 @@ export function App() {
   return (
     <Layout
       activeTab={tab}
+      activeGatewayId={route.gatewayId}
+      activeGatewayTab={route.gatewayTab}
       onNavigate={navigate}
+      onOpenAddGateway={() => setAddGatewayOpen(true)}
+      draft={draft}
       status={status}
       authError={authError}
       dirty={dirty}
@@ -258,34 +245,19 @@ export function App() {
           onResetAllCooldowns={() => handleResetCooldown()}
         />
       )}
-      {tab === 'providers' && (
-        <ProvidersPage
+      {tab === 'gateway' && (
+        <GatewayGroupPage
+          gatewayId={route.gatewayId}
+          activeTab={route.gatewayTab || 'overview'}
           draft={draft}
-          editId={route.query.edit || null}
+          status={status}
+          query={route.query}
+          healthSnapshots={healthSnapshots}
+          onSelectGateway={(id, gTab) => navigateGateway(id, gTab || 'overview', undefined, { replace: !route.gatewayId })}
+          onSelectTab={(gTab) => route.gatewayId && navigateGateway(route.gatewayId, gTab)}
           onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
           onToast={showToast}
-          onTestInPlayground={openInPlayground}
-        />
-      )}
-      {tab === 'models' && (
-        <ModelsPage
-          draft={draft}
-          healthSnapshots={healthSnapshots}
-          editId={route.query.edit || null}
-          onEditIdChange={handleEditIdChange}
-          onChangeDraft={updateDraft}
-          onResetCooldown={handleResetCooldown}
-          onTestInPlayground={openInPlayground}
-        />
-      )}
-      {tab === 'auto-routing' && (
-        <AutoRoutingPage
-          draft={draft}
-          activeConfig={config}
-          onChangeDraft={updateDraft}
-          onOpenModels={() => navigate('models')}
-          onTest={() => openInPlayground({ mode: 'combo', comboId: 'auto' })}
         />
       )}
       {tab === 'virtual-keys' && <VirtualKeysPage draft={draft} onToast={showToast} />}
@@ -304,9 +276,6 @@ export function App() {
       )}
       {tab === 'mcp' && (
         <McpGatewayPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
-      )}
-      {tab === 'tasks' && (
-        <TasksPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
       {tab === 'usage' && <UsageLogsPage onToast={showToast} />}
       {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
@@ -373,6 +342,25 @@ export function App() {
           )}
         </div>
       </Modal>
+
+      <AddGatewayModal
+        open={addGatewayOpen}
+        draft={draft}
+        onClose={() => setAddGatewayOpen(false)}
+        onCreate={(id, group) => {
+          updateDraft((d) => {
+            if (!d.gateways) d.gateways = {};
+            if (group.default) {
+              for (const g of Object.values(d.gateways)) {
+                if (g.kind === group.kind) g.default = false;
+              }
+            }
+            d.gateways[id] = group;
+          });
+          navigateGateway(id, 'overview');
+          showToast(`Created gateway group "${id}" (${group.kind}) in draft.`);
+        }}
+      />
 
       <Modal
         open={tokenOpen}

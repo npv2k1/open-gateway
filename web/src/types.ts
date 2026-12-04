@@ -1,7 +1,133 @@
 export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'jev';
-export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random';
+export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
+
+export type GatewayKind =
+  | 'llm'
+  | 'embedding'
+  | 'decision'
+  | 'stt'
+  | 'tts'
+  | 'image'
+  | 'rerank';
+
+export type GatewayProviderFormat =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'jev'
+  | 'openai_tts'
+  | 'elevenlabs_tts'
+  | 'gemini_tts'
+  | 'openai_stt'
+  | 'groq_stt'
+  | 'deepgram_stt'
+  | 'gemini_stt'
+  | 'gcloud_stt'
+  | 'gemini_live_stt'
+  | 'deepgram_live_stt'
+  | 'openai_image'
+  | 'gemini_image'
+  | 'openai_embedding'
+  | 'gemini_embedding'
+  | 'cohere_rerank'
+  | 'jina_rerank'
+  | 'jev_systemone'
+  | 'template';
+
+export interface GatewayProviderConfig {
+  format: GatewayProviderFormat;
+  base_url: string;
+  api_key?: string | null;
+  api_key_limits?: UpstreamKeyLimits;
+  api_keys?: ProviderApiKeyConfig[];
+  key_strategy?: ApiKeyStrategy;
+  api_key_pool?: string | null;
+  auth_header?: string | null;
+  auth_prefix?: string | null;
+  headers?: Record<string, string>;
+  timeout_seconds?: number | null;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export type ComboAutoMode = 'difficulty' | 'rules';
+
+export interface ComboAutoConfig {
+  decision_combo: string;
+  decision_gateway: string;
+  mode: ComboAutoMode;
+  fast_combo?: string | null;
+  strong_combo?: string | null;
+  fast_threshold: number;
+  timeout_ms: number;
+  shadow: boolean;
+  rules?: { condition: string; combo: string }[];
+}
+
+export interface GatewayTargetConfig {
+  provider: string;
+  model: string;
+  priority: number;
+  weight: number;
+  input_cost_per_million?: number;
+  output_cost_per_million?: number;
+  unit_cost?: number | null;
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  supports_tools?: boolean;
+  adapter?: TaskAdapter | null;
+  method?: string | null;
+  endpoint_path?: string | null;
+  headers?: Record<string, string>;
+  static_params?: Record<string, unknown>;
+  param_value_map?: Record<string, Record<string, string>>;
+  request_template?: unknown;
+  response_map?: Record<string, string>;
+  output_mode?: TaskOutputMode;
+  timeout_seconds?: number | null;
+  enabled: boolean;
+}
+
+export interface GatewayComboConfig {
+  id: string;
+  aliases?: string[];
+  strategy: LlmRoutingStrategy;
+  targets: GatewayTargetConfig[];
+  auto?: ComboAutoConfig | null;
+  vision_fallback_model?: string | null;
+  audio_fallback_model?: string | null;
+  vision_bridge_prompt?: string | null;
+  audio_bridge_prompt?: string | null;
+  cooldown_seconds?: number | null;
+  max_retries?: number | null;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export interface GatewayGroupConfig {
+  kind: GatewayKind;
+  path?: string | null;
+  ingress?: string[];
+  enabled: boolean;
+  default?: boolean;
+  description?: string | null;
+  providers: Record<string, GatewayProviderConfig>;
+  combos: GatewayComboConfig[];
+}
+
+export interface GatewayGroupStatus {
+  id: string;
+  kind: GatewayKind;
+  path: string;
+  enabled: boolean;
+  default: boolean;
+  providers_count: number;
+  combos_count: number;
+  requests_24h: number;
+  errors_24h: number;
+}
 
 export type TaskType =
   | 'text_to_audio'
@@ -263,6 +389,9 @@ export interface GatewayConfig {
   static_files: StaticFilesConfig[];
   routes: RouteConfig[];
   api_key_pools: Record<string, ApiKeyPool>;
+  gateways?: Record<string, GatewayGroupConfig>;
+  model_list_ttl_hours?: number;
+  migration_warnings?: string[];
   llm: LlmConfig;
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
@@ -449,6 +578,7 @@ export interface UiStatus {
     pipelines_count: number;
     enabled_pipelines_count: number;
   };
+  gateways?: GatewayGroupStatus[];
 }
 
 export interface TargetHealthSnapshot {
@@ -499,6 +629,7 @@ export interface VirtualKeyRecord {
   name: string;
   key_prefix: string;
   allowed_models: string[];
+  allowed_gateways: string[];
   max_budget_usd: number | null;
   spend_usd: number;
   rpm_limit: number | null;
@@ -527,6 +658,7 @@ export interface PromptCacheUsage {
 export interface UsageLogRow {
   id: number;
   request_id: string;
+  gateway?: string;
   timestamp: string;
   virtual_key_id: string | null;
   virtual_key_name: string | null;

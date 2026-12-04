@@ -163,6 +163,7 @@ export function FlowGraphPage({
   healthSnapshots: TargetHealthSnapshot[];
 }) {
   const [mode, setMode] = useState<Mode>('topology');
+  const [gatewayFilter, setGatewayFilter] = useState<string>('all');
   const [selection, setSelection] = useState<Selection>(null);
   const [darkMode, setDarkMode] = useState(() => document.documentElement.classList.contains('dark'));
 
@@ -220,10 +221,10 @@ export function FlowGraphPage({
 
   // Topology is derived from the draft so unsaved edits are visualised before applying.
   const topology = useMemo(
-    () => (draft ? buildTopologyGraph(draft, status, healthSnapshots) : null),
+    () => (draft ? buildTopologyGraph(draft, status, healthSnapshots, gatewayFilter) : null),
     // Status polls every 3s; only rebuild when the parts we read change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [draft, healthSnapshots, status?.llm.usage_24h, status?.metrics.total_requests],
+    [draft, healthSnapshots, gatewayFilter, status?.llm.usage_24h, status?.metrics.total_requests],
   );
 
   const visibleRows = useMemo(
@@ -255,7 +256,22 @@ export function FlowGraphPage({
             Visualise gateway endpoints, routing targets and live request flow. Click a node or edge for details.
           </p>
         </div>
-        <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-2">
+          {mode === 'topology' && draft?.gateways && Object.keys(draft.gateways).length > 0 && (
+            <select
+              value={gatewayFilter}
+              onChange={(e) => setGatewayFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+            >
+              <option value="all">All gateways</option>
+              {Object.keys(draft.gateways).map((id) => (
+                <option key={id} value={id}>
+                  {id} ({draft.gateways![id].kind})
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
           <button className={btn(mode === 'topology')} onClick={() => switchMode('topology')}>
             Endpoints
           </button>
@@ -266,6 +282,7 @@ export function FlowGraphPage({
             title={focused ? undefined : 'Pick a request from the Requests view'}>
             Request trace
           </button>
+        </div>
         </div>
       </div>
 

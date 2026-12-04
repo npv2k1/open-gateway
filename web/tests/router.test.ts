@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  buildGatewayHref,
   buildHref,
   isModifiedEvent,
   mergeQuery,
@@ -11,12 +12,15 @@ import {
 } from '../src/lib/router';
 
 describe('buildHref', () => {
-  test('builds overview and Phase 2 IA paths with default /_gateway base', () => {
+  test('builds overview, gateway, and Phase 2 IA paths with default /_gateway base', () => {
     expect(buildHref('overview', undefined, '/_gateway')).toBe('/_gateway/');
-    expect(buildHref('providers', undefined, '/_gateway')).toBe('/_gateway/llm/providers');
-    expect(buildHref('models', undefined, '/_gateway')).toBe('/_gateway/llm/models');
-    expect(buildHref('auto-routing', undefined, '/_gateway')).toBe('/_gateway/llm/auto-routing');
-    expect(buildHref('tasks', undefined, '/_gateway')).toBe('/_gateway/llm/tasks');
+    expect(buildHref('gateway', undefined, '/_gateway')).toBe('/_gateway/gateways');
+    expect(buildGatewayHref('llm', 'combos', undefined, '/_gateway')).toBe(
+      '/_gateway/gateways/llm/combos',
+    );
+    expect(buildGatewayHref('stt-team', 'providers', { edit: 'groq' }, '/_gateway')).toBe(
+      '/_gateway/gateways/stt-team/providers?edit=groq',
+    );
     expect(buildHref('virtual-keys', undefined, '/_gateway')).toBe('/_gateway/access/virtual-keys');
     expect(buildHref('key-pools', undefined, '/_gateway')).toBe('/_gateway/access/key-pools');
     expect(buildHref('usage', undefined, '/_gateway')).toBe('/_gateway/observe/usage');
@@ -40,9 +44,13 @@ describe('buildHref', () => {
 
   test('supports custom base with trailing slash and root base', () => {
     expect(buildHref('overview', undefined, '/console/')).toBe('/console/');
-    expect(buildHref('providers', undefined, '/console/')).toBe('/console/llm/providers');
+    expect(buildGatewayHref('llm', 'providers', undefined, '/console/')).toBe(
+      '/console/gateways/llm/providers',
+    );
     expect(buildHref('overview', undefined, '')).toBe('/');
-    expect(buildHref('models', { edit: 'gpt-4o' }, '')).toBe('/llm/models?edit=gpt-4o');
+    expect(buildGatewayHref('llm', 'combos', { edit: 'gpt-4o' }, '')).toBe(
+      '/gateways/llm/combos?edit=gpt-4o',
+    );
   });
 
   test('all TAB_PATHS values are unique', () => {
@@ -58,10 +66,19 @@ describe('parseRoute', () => {
       query: {},
       canonical: true,
     });
-    expect(parseRoute('/_gateway/llm/models', '?edit=smart-combo', '/_gateway')).toEqual({
-      tab: 'models',
+    expect(parseRoute('/_gateway/gateways/llm/combos', '?edit=smart-combo', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'combos',
       query: { edit: 'smart-combo' },
       canonical: true,
+    });
+    expect(parseRoute('/_gateway/gateways/stt', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'stt',
+      gatewayTab: 'overview',
+      query: {},
+      canonical: false,
     });
     expect(parseRoute('/_gateway/playground', '?combo=fast&verify=1', '/_gateway')).toEqual({
       tab: 'playground',
@@ -80,9 +97,39 @@ describe('parseRoute', () => {
     });
   });
 
-  test('redirects legacy Phase 1 paths with canonical=false', () => {
+  test('redirects legacy Phase 1 and Phase 2 LLM paths with canonical=false', () => {
+    expect(parseRoute('/_gateway/llm/providers', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'providers',
+      query: {},
+      canonical: false,
+    });
+    expect(parseRoute('/_gateway/llm/models', '?edit=gpt-4', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'combos',
+      query: { edit: 'gpt-4' },
+      canonical: false,
+    });
+    expect(parseRoute('/_gateway/llm/tasks', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: undefined,
+      gatewayTab: undefined,
+      query: {},
+      canonical: false,
+    });
+    expect(parseRoute('/_gateway/llm/auto-routing', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'combos',
+      query: { strategy: 'auto' },
+      canonical: false,
+    });
     expect(parseRoute('/_gateway/models', '?edit=gpt-4', '/_gateway')).toEqual({
-      tab: 'models',
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'combos',
       query: { edit: 'gpt-4' },
       canonical: false,
     });
@@ -104,8 +151,10 @@ describe('parseRoute', () => {
   });
 
   test('normalizes trailing slash on subpaths and bare base path', () => {
-    expect(parseRoute('/_gateway/llm/models/', '', '/_gateway')).toEqual({
-      tab: 'models',
+    expect(parseRoute('/_gateway/gateways/llm/combos/', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'combos',
       query: {},
       canonical: false,
     });
@@ -130,8 +179,10 @@ describe('parseRoute', () => {
       query: {},
       canonical: true,
     });
-    expect(parseRoute('/llm/providers', '?edit=openai', '')).toEqual({
-      tab: 'providers',
+    expect(parseRoute('/gateways/llm/providers', '?edit=openai', '')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'providers',
       query: { edit: 'openai' },
       canonical: true,
     });

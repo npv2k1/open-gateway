@@ -11,11 +11,11 @@ import {
   Network,
   Plug,
   RefreshCw,
-  Workflow,
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
+import { gatewayIcon } from '../lib/gatewayMeta';
+import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
 import type { TargetHealthSnapshot, UiStatus } from '../types';
 
 export function OverviewPage({
@@ -28,7 +28,11 @@ export function OverviewPage({
   status: UiStatus | null;
   healthSnapshots: TargetHealthSnapshot[];
   rpsSeries: number[];
-  onNavigate: (tab: NavTab) => void;
+  onNavigate: (
+    tab: NavTab,
+    query?: Record<string, string>,
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
+  ) => void;
   onResetAllCooldowns: () => void;
 }) {
   if (!status) {
@@ -43,28 +47,26 @@ export function OverviewPage({
   const latestRps = rpsSeries.length ? rpsSeries[rpsSeries.length - 1] : null;
   const activeRoutes = status.routes.filter((r) => r.active).length;
 
+  const gatewaysList = status.gateways || [];
+  const totalCombos = gatewaysList.reduce((acc, g) => acc + g.combos_count, 0) || status.llm.models_count;
+  const totalProviders = gatewaysList.reduce((acc, g) => acc + g.providers_count, 0) || status.llm.providers_count;
+
   const entityCounters: {
     label: string;
     value: string | number;
     sub: string;
     tab: NavTab;
+    gatewayId?: string;
+    gatewayTab?: GatewayTab;
     icon: typeof Cpu;
   }[] = [
     {
-      label: 'LLM Providers',
-      value: status.llm.providers_count,
-      sub: status.llm.enabled ? `Mounted at ${status.llm.path_prefix}` : 'LLM Router disabled',
-      tab: 'providers',
-      icon: Cpu,
-    },
-    {
-      label: 'Models & Combos',
-      value: status.llm.models_count,
-      sub:
-        status.llm.active_cooldowns > 0
-          ? `${status.llm.active_cooldowns} target(s) in cooldown`
-          : 'All targets healthy',
-      tab: 'models',
+      label: 'Gateway Groups',
+      value: gatewaysList.filter((g) => g.enabled).length || (status.llm.enabled ? 1 : 0),
+      sub: `${totalProviders} providers · ${totalCombos} combos`,
+      tab: 'gateway',
+      gatewayId: gatewaysList[0]?.id || 'llm',
+      gatewayTab: 'overview',
       icon: Layers,
     },
     {
@@ -80,13 +82,6 @@ export function OverviewPage({
       sub: status.mcp?.enabled ? `Unified at ${status.mcp.path}` : 'MCP Gateway disabled',
       tab: 'mcp',
       icon: Plug,
-    },
-    {
-      label: 'Task Pipelines',
-      value: `${status.tasks?.enabled_pipelines_count ?? 0}/${status.tasks?.pipelines_count ?? 0}`,
-      sub: status.tasks?.enabled ? `Mounted at ${status.tasks.path_prefix}` : 'Tasks disabled',
-      tab: 'tasks',
-      icon: Workflow,
     },
     {
       label: 'Gateway Routes',
@@ -141,14 +136,21 @@ export function OverviewPage({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {entityCounters.map((c) => {
           const Icon = c.icon;
+          const href =
+            c.tab === 'gateway' && c.gatewayId
+              ? buildGatewayHref(c.gatewayId, c.gatewayTab || 'overview')
+              : buildHref(c.tab);
           return (
             <a
               key={c.label}
-              href={buildHref(c.tab)}
+              href={href}
               onClick={(e) => {
                 if (isModifiedEvent(e)) return;
                 e.preventDefault();
-                onNavigate(c.tab);
+                onNavigate(c.tab, undefined, {
+                  gatewayId: c.gatewayId,
+                  gatewayTab: c.gatewayTab,
+                });
               }}
               className="group block text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
             >
@@ -169,6 +171,45 @@ export function OverviewPage({
           );
         })}
       </div>
+
+      {/* Gateway Groups Quick Grid */}
+      {gatewaysList.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {gatewaysList.map((gw) => {
+            const Icon = gatewayIcon(gw.kind);
+            const href = buildGatewayHref(gw.id, 'overview');
+            return (
+              <a
+                key={gw.id}
+                href={href}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: 'overview' });
+                }}
+                className="flex items-center justify-between p-3.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-colors"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Icon className="w-4 h-4 text-[#1155CB] shrink-0" />
+                    <span className="font-mono font-semibold text-xs truncate">{gw.id}</span>
+                    <Badge tone={gw.enabled ? 'emerald' : 'neutral'}>{gw.kind}</Badge>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono text-slate-500 truncate">
+                    {gw.path} · {gw.providers_count}p / {gw.combos_count}c
+                  </div>
+                </div>
+                <div className="text-right shrink-0 ml-2 text-[11px] tabular-nums">
+                  <div className="font-semibold">{gw.requests_24h} req</div>
+                  <div className={gw.errors_24h > 0 ? 'text-red-500' : 'text-slate-400'}>
+                    {gw.errors_24h} err
+                  </div>
+                </div>
+              </a>
+            );
+          })}
+        </div>
+      )}
 
       {/* 24h AI Gateway KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
@@ -359,15 +400,18 @@ export function OverviewPage({
               <div className="p-6 text-center text-xs text-slate-400">
                 No LLM model targets configured yet.{' '}
                 <a
-                  href={buildHref('models')}
+                  href={buildGatewayHref(gatewaysList[0]?.id || 'llm', 'combos')}
                   onClick={(e) => {
                     if (isModifiedEvent(e)) return;
                     e.preventDefault();
-                    onNavigate('models');
+                    onNavigate('gateway', undefined, {
+                      gatewayId: gatewaysList[0]?.id || 'llm',
+                      gatewayTab: 'combos',
+                    });
                   }}
                   className="text-[#1155CB] hover:underline"
                 >
-                  Configure models
+                  Configure combos
                 </a>
               </div>
             )}

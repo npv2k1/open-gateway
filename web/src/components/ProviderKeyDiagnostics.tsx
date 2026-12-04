@@ -17,9 +17,11 @@ const outcomeLabels: Record<ProviderProbeOutcome, [string, ComponentProps<typeof
 
 export function ProviderKeyDiagnostics({
   provider,
+  gateway,
   onClose,
 }: {
   provider: string;
+  gateway?: string;
   onClose: () => void;
 }) {
   const [keys, setKeys] = useState<ProviderProbeKey[] | null>(null);
@@ -30,14 +32,17 @@ export function ProviderKeyDiagnostics({
 
   useEffect(() => {
     const controller = new AbortController();
-    api.listProviderProbeKeys(provider, controller.signal).then(setKeys).catch((error: Error) => {
+    const loader = gateway
+      ? api.listGatewayProviderProbeKeys(gateway, provider, controller.signal)
+      : api.listProviderProbeKeys(provider, controller.signal);
+    loader.then(setKeys).catch((error: Error) => {
       if (!controller.signal.aborted) setError(error.message);
     });
     return () => {
       controller.abort();
       activeTest.current?.abort();
     };
-  }, [provider]);
+  }, [provider, gateway]);
 
   async function runTest(keyIndex?: number) {
     if (activeTest.current) return;
@@ -47,7 +52,9 @@ export function ProviderKeyDiagnostics({
     setError(null);
 
     try {
-      const tested = await api.testProviderKeys(provider, keyIndex, controller.signal);
+      const tested = gateway
+        ? await api.testGatewayProviderKeys(gateway, provider, keyIndex, controller.signal)
+        : await api.testProviderKeys(provider, keyIndex, controller.signal);
       if (controller.signal.aborted) return;
       setResults((previous) => {
         const next = keyIndex === undefined ? {} : { ...previous };
