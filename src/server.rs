@@ -206,28 +206,36 @@ impl LiveGateway {
             .map(|(name, pool)| (name.clone(), create_selector(pool)))
             .collect();
 
-        let llm = Arc::new(LlmRouter::new(
-            config.llm.clone(),
-            api_key_selectors.clone(),
-            storage.clone(),
-            self.metrics.clone(),
-        ));
+        let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let llm = Arc::new(
+            LlmRouter::new(
+                config.llm.clone(),
+                api_key_selectors.clone(),
+                storage.clone(),
+                self.metrics.clone(),
+            )
+            .with_live_logs(live_logs.clone()),
+        );
         let mcp = Arc::new(McpGateway::new(
             config.mcp.clone(),
             api_key_selectors.clone(),
         ));
-        let tasks = Arc::new(TaskGateway::new(
-            config.tasks.clone(),
-            config.llm.clone(),
-            api_key_selectors.clone(),
-            storage.clone(),
-            self.metrics.clone(),
-        ));
-        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config(
+        let tasks = Arc::new(
+            TaskGateway::new(
+                config.tasks.clone(),
+                config.llm.clone(),
+                api_key_selectors.clone(),
+                storage.clone(),
+                self.metrics.clone(),
+            )
+            .with_live_logs(live_logs.clone()),
+        );
+        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_with_logs(
             &config,
             &api_key_selectors,
             storage.clone(),
             self.metrics.clone(),
+            live_logs.clone(),
         ));
 
         let server = config.get_server();
@@ -281,6 +289,7 @@ impl LiveGateway {
             mcp,
             tasks,
             gateways,
+            live_logs,
             live: Some(self.clone()),
         };
 

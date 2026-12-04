@@ -18,7 +18,9 @@ import {
 } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge, StrategyBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import { ProviderKeyDiagnostics } from '../components/ProviderKeyDiagnostics';
+import { formatCachedAgo, useProviderModels } from '../hooks/useProviderModels';
 import { api, getAuthHeaders } from '../lib/api';
 import { GATEWAY_KIND_META, gatewayIcon } from '../lib/gatewayMeta';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
@@ -288,6 +290,96 @@ export function GatewayGroupPage({
   );
 }
 
+function ProviderModelCountBadge({
+  gatewayId,
+  provider,
+}: {
+  gatewayId: string;
+  provider: string;
+}) {
+  const { models, fetchedAt, stale, loading, refresh } = useProviderModels(gatewayId, provider);
+  return (
+    <span className="inline-flex items-center gap-1">
+      <Badge tone={stale ? 'amber' : 'cyan'}>
+        {models.length} models · {formatCachedAgo(fetchedAt)}
+      </Badge>
+      <button
+        type="button"
+        onClick={() => refresh()}
+        title="Refresh cached model list"
+        className="p-0.5 text-slate-400 hover:text-[#1155CB]"
+      >
+        <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+      </button>
+    </span>
+  );
+}
+
+function TargetModelInput({
+  gatewayId,
+  provider,
+  datalistId,
+  value,
+  onChange,
+  onApplyCost,
+}: {
+  gatewayId: string;
+  provider: string;
+  datalistId: string;
+  value: string;
+  onChange: (model: string) => void;
+  onApplyCost?: (inputPerM: number, outputPerM: number) => void;
+}) {
+  const { models, metadata, fetchedAt, stale, loading, error, refresh } = useProviderModels(
+    gatewayId,
+    provider,
+  );
+  const meta = metadata[value];
+  return (
+    <div className="space-y-1">
+      <div className="flex gap-1">
+        <input
+          list={datalistId}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="upstream model ID"
+          className="flex-1 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+        />
+        <datalist id={datalistId}>
+          {models.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        <button
+          type="button"
+          title={`cached ${formatCachedAgo(fetchedAt)} · Refresh`}
+          onClick={() => refresh()}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 hover:border-[#1155CB] shrink-0"
+        >
+          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+          <span>{formatCachedAgo(fetchedAt)}</span>
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+        {stale && <span className="text-amber-600">stale</span>}
+        {error && <span className="text-red-500 truncate max-w-[200px]">{error}</span>}
+        {meta?.context_window && <span>ctx {(meta.context_window / 1000).toFixed(0)}k</span>}
+        {meta?.input_cost_per_million != null && onApplyCost && (
+          <button
+            type="button"
+            onClick={() =>
+              onApplyCost(meta.input_cost_per_million || 0, meta.output_cost_per_million || 0)
+            }
+            className="text-[#1155CB] hover:underline"
+          >
+            Fill ${meta.input_cost_per_million.toFixed(2)}/${(meta.output_cost_per_million || 0).toFixed(2)}/M
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function GroupOverviewTab({
   gatewayId,
   group,
@@ -526,7 +618,6 @@ function GroupProvidersTab({
   const [bulkText, setBulkText] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [diagProvider, setDiagProvider] = useState<string | null>(null);
-  const [discoveredCount, setDiscoveredCount] = useState<Record<string, number>>({});
   const appliedRef = useRef<string | null>(null);
 
   const validFormats = GATEWAY_KIND_META[group.kind].validFormats;
@@ -670,9 +761,7 @@ function GroupProvidersTab({
                         {p.enabled ? 'enabled' : 'disabled'}
                       </Badge>
                       {cooling > 0 && <Badge tone="amber">{cooling} cooling</Badge>}
-                      {discoveredCount[name] !== undefined && (
-                        <Badge tone="cyan">{discoveredCount[name]} models</Badge>
-                      )}
+                      <ProviderModelCountBadge gatewayId={gatewayId} provider={name} />
                     </div>
                     <div className="mt-1 text-xs font-mono text-slate-500 break-all">{p.base_url}</div>
                   </div>
@@ -680,14 +769,13 @@ function GroupProvidersTab({
                     <button
                       onClick={async () => {
                         try {
-                          const res = await api.discoverGatewayModels(gatewayId, name);
-                          setDiscoveredCount((m) => ({ ...m, [name]: res.models.length }));
-                          onToast(`Discovered ${res.models.length} model(s) from "${name}" (${res.source}).`);
+                          const res = await api.getGatewayProviderModels(gatewayId, name, true);
+                          onToast(`Refreshed ${res.models.length} model(s) from "${name}" (${res.source}).`);
                         } catch (e) {
-                          onToast('Discover failed: ' + (e as Error).message);
+                          onToast('Refresh failed: ' + (e as Error).message);
                         }
                       }}
-                      title="Discover models"
+                      title="Refresh model list cache"
                       className="p-1.5 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
@@ -1016,7 +1104,6 @@ function GroupCombosTab({
   const [form, setForm] = useState<GatewayComboConfig>(() => emptyCombo(''));
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
-  const [discovered, setDiscovered] = useState<Record<string, string[]>>({});
   const appliedRef = useRef<string | null>(null);
 
   const providerNames = useMemo(() => Object.keys(group.providers).sort(), [group.providers]);
@@ -1376,42 +1463,33 @@ function GroupCombosTab({
                     ))}
                   </select>
 
-                  <div className="flex gap-1">
-                    <input
-                      list={`gw-models-${idx}`}
-                      value={t.model}
-                      onChange={(e) =>
-                        setForm((f) => {
-                          const arr = [...f.targets];
-                          arr[idx] = { ...t, model: e.target.value };
-                          return { ...f, targets: arr };
-                        })
-                      }
-                      placeholder="upstream model ID"
-                      className="flex-1 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                    <datalist id={`gw-models-${idx}`}>
-                      {(discovered[t.provider] || []).map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
-                    <button
-                      type="button"
-                      title="Discover models"
-                      onClick={async () => {
-                        try {
-                          const res = await api.discoverGatewayModels(gatewayId, t.provider);
-                          setDiscovered((prev) => ({ ...prev, [t.provider]: res.models }));
-                          onToast(`Loaded ${res.models.length} models for ${t.provider}`);
-                        } catch (e) {
-                          onToast((e as Error).message);
-                        }
-                      }}
-                      className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                    </button>
-                  </div>
+                  <TargetModelInput
+                    gatewayId={gatewayId}
+                    provider={t.provider}
+                    datalistId={`gw-models-${idx}`}
+                    value={t.model}
+                    onChange={(modelVal) =>
+                      setForm((f) => {
+                        const arr = [...f.targets];
+                        arr[idx] = { ...t, model: modelVal };
+                        return { ...f, targets: arr };
+                      })
+                    }
+                    onApplyCost={
+                      isUnitCostKind
+                        ? undefined
+                        : (inCost, outCost) =>
+                            setForm((f) => {
+                              const arr = [...f.targets];
+                              arr[idx] = {
+                                ...t,
+                                input_cost_per_million: inCost,
+                                output_cost_per_million: outCost,
+                              };
+                              return { ...f, targets: arr };
+                            })
+                    }
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1834,6 +1912,7 @@ function GroupLogsTab({
   gatewayId: string;
   onToast: (msg: string) => void;
 }) {
+  const [mode, setMode] = useState<'live' | 'history'>('live');
   const [rows, setRows] = useState<UsageLogRow[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -1860,8 +1939,8 @@ function GroupLogsTab({
   };
 
   useEffect(() => {
-    load();
-  }, [gatewayId, statusClass]);
+    if (mode === 'history') load();
+  }, [gatewayId, statusClass, mode]);
 
   useEffect(() => {
     if (!selected) {
@@ -1880,29 +1959,52 @@ function GroupLogsTab({
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-0.5">
+            {(['live', 'history'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setMode(m)}
+                className={`px-3 py-1 rounded-md font-medium capitalize ${
+                  mode === m
+                    ? 'bg-[#1155CB] text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
           <Activity className="w-4 h-4 text-[#1155CB]" />
-          <span className="font-semibold">Usage Logs for {gatewayId}</span>
-          <span className="text-slate-400">({total} total)</span>
+          <span className="font-semibold">Logs for {gatewayId}</span>
+          {mode === 'history' && <span className="text-slate-400">({total} total)</span>}
         </div>
-        <div className="flex items-center gap-2">
-          <select
-            value={statusClass}
-            onChange={(e) => setStatusClass(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
-          >
-            <option value="all">All statuses</option>
-            <option value="2xx">2xx success</option>
-            <option value="4xx">4xx client error</option>
-            <option value="5xx">5xx upstream error</option>
-          </select>
-          <button
-            onClick={load}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> Refresh
-          </button>
-        </div>
+        {mode === 'history' && (
+          <div className="flex items-center gap-2">
+            <select
+              value={statusClass}
+              onChange={(e) => setStatusClass(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
+            >
+              <option value="all">All statuses</option>
+              <option value="2xx">2xx success</option>
+              <option value="4xx">4xx client error</option>
+              <option value="5xx">5xx upstream error</option>
+            </select>
+            <button
+              onClick={load}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Refresh
+            </button>
+          </div>
+        )}
       </div>
+
+      {mode === 'live' ? (
+        <LiveLogsPanel fixedGateway={gatewayId} onToast={onToast} />
+      ) : (
+        <>
 
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
         {loading ? (
@@ -2002,6 +2104,8 @@ function GroupLogsTab({
           </div>
         )}
       </Drawer>
+        </>
+      )}
     </div>
   );
 }

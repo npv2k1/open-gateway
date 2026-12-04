@@ -89,6 +89,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         mcp,
         tasks,
         gateways,
+        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
         live: None,
     };
 
@@ -1280,6 +1281,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         mcp,
         tasks,
         gateways,
+        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
         live: None,
     };
 

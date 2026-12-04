@@ -116,6 +116,7 @@ async fn build_app() -> (Router, Arc<Storage>) {
         mcp: Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new())),
         tasks: Arc::new(TaskGateway::new(cfg.tasks.clone(), cfg.llm.clone(), HashMap::new(), storage.clone(), metrics)),
         gateways,
+        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
         live: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)

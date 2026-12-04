@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import {
   BarSeries,
   HorizontalBarChart,
@@ -93,7 +94,19 @@ function ProviderAttempts({ requestId }: { requestId: string }) {
   );
 }
 
-export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
+export function UsageLogsPage({
+  query,
+  onUpdateQuery,
+  onToast,
+}: {
+  query?: Record<string, string>;
+  onUpdateQuery?: (
+    patch: Record<string, string | null | undefined>,
+    opts?: { replace?: boolean },
+  ) => void;
+  onToast: (msg: string) => void;
+}) {
+  const activeTab: 'analytics' | 'live' = query?.tab === 'live' ? 'live' : 'analytics';
   const [hours, setHours] = useState(24);
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [logs, setLogs] = useState<UsageLogPage | null>(null);
@@ -346,12 +359,39 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold">SQLite Usage Analytics &amp; Audit Logs</h2>
-          <p className="text-xs text-slate-500">
-            Per-key &amp; per-account charts, embedding input token accounting, and failing key diagnostics.
-          </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <h2 className="text-base font-semibold">SQLite Usage Analytics &amp; Audit Logs</h2>
+            <p className="text-xs text-slate-500">
+              Per-key &amp; per-account charts, embedding input token accounting, and live request stream.
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => onUpdateQuery?.({ tab: null, event: null }, { replace: false })}
+              className={`px-3 py-1 rounded-md font-medium ${
+                activeTab === 'analytics'
+                  ? 'bg-[#1155CB] text-white'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Analytics &amp; History
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateQuery?.({ tab: 'live' }, { replace: false })}
+              className={`px-3 py-1 rounded-md font-medium ${
+                activeTab === 'live'
+                  ? 'bg-[#1155CB] text-white'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Live
+            </button>
+          </div>
         </div>
+        {activeTab === 'analytics' && (
         <div className="flex items-center gap-2">
           {[
             { label: '1h', val: 1 },
@@ -379,7 +419,13 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
             <RefreshCw className="w-4 h-4" />
           </button>
         </div>
+        )}
       </div>
+
+      {activeTab === 'live' ? (
+        <LiveLogsPanel initialEvent={query?.event} onToast={onToast} />
+      ) : (
+      <>
 
       {/* 5-KPI Strip */}
       {summary && (
@@ -1203,6 +1249,8 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
         )}
         {selected && <ProviderAttempts key={selected.request_id} requestId={selected.request_id} />}
       </Drawer>
+      </>
+      )}
     </div>
   );
 }

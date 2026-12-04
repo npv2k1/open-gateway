@@ -733,6 +733,81 @@ export interface CatalogProvider {
   models: CatalogModel[];
 }
 
+export interface ProviderModelMeta {
+  context_window?: number;
+  max_output_tokens?: number;
+  input_cost_per_million?: number;
+  output_cost_per_million?: number;
+  capabilities?: string[];
+}
+
+export interface CachedProviderModelsResponse {
+  gateway: string;
+  provider: string;
+  models: string[];
+  metadata: Record<string, ProviderModelMeta>;
+  source: 'live' | 'catalog';
+  fetched_at: number;
+  stale: boolean;
+  error: string | null;
+}
+
+export type LiveLogEvent =
+  | {
+      event: 'request_started';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      client: string;
+      ingress: string;
+    }
+  | {
+      event: 'attempt';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      ordinal: number;
+      provider: string;
+      model: string;
+      key_label: string | null;
+      status: number | null;
+      latency_ms: number;
+      outcome: string;
+      reason: string | null;
+    }
+  | {
+      event: 'auto_decision';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      decision_gateway: string;
+      decision_combo: string;
+      mode: string;
+      chosen_combo: string;
+      confidence: number | null;
+      shadow: boolean;
+      latency_ms: number;
+    }
+  | {
+      event: 'request_finished';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      provider: string;
+      model: string;
+      status: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      total_tokens: number;
+      cost_usd: number;
+      latency_ms: number;
+      error: string | null;
+    };
+
 export interface DiscoverModelsResult {
   provider: string;
   source: 'live' | 'catalog';

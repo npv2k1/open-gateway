@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AddGatewayModal } from './components/AddGatewayModal';
 import { Modal } from './components/Drawer';
 import { Layout } from './components/Layout';
+import { useLiveLogs } from './hooks/useLiveLogs';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
 import { useRouter } from './lib/router';
 import { ComboSloPage } from './pages/ComboSloPage';
@@ -59,11 +60,28 @@ export function App() {
 
   const samplesRef = useRef<{ t: number; total: number }[]>([]);
   const [rpsSeries, setRpsSeries] = useState<number[]>([]);
+  const liveOverviewStream = useLiveLogs(
+    { event: 'request_finished' },
+    !!status && !authError && tab === 'overview',
+  );
+  const liveConnectedRef = useRef(false);
+  liveConnectedRef.current = liveOverviewStream.connected;
+  const getLiveRpsRef = useRef(liveOverviewStream.getCurrentRps);
+  getLiveRpsRef.current = liveOverviewStream.getCurrentRps;
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000);
   };
+
+  useEffect(() => {
+    if (tab !== 'overview' || !liveOverviewStream.connected) return;
+    const t = window.setInterval(() => {
+      const rps = getLiveRpsRef.current();
+      setRpsSeries((prev) => [...prev, rps].slice(-40));
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [tab, liveOverviewStream.connected]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -80,12 +98,14 @@ export function App() {
       const samples = samplesRef.current;
       samples.push({ t: Date.now(), total: st.metrics.total_requests });
       if (samples.length > 40) samples.shift();
-      const rates: number[] = [];
-      for (let i = 1; i < samples.length; i++) {
-        const dt = (samples[i].t - samples[i - 1].t) / 1000;
-        rates.push(dt > 0 ? Math.max(0, (samples[i].total - samples[i - 1].total) / dt) : 0);
+      if (!liveConnectedRef.current) {
+        const rates: number[] = [];
+        for (let i = 1; i < samples.length; i++) {
+          const dt = (samples[i].t - samples[i - 1].t) / 1000;
+          rates.push(dt > 0 ? Math.max(0, (samples[i].total - samples[i - 1].total) / dt) : 0);
+        }
+        setRpsSeries(rates);
       }
-      setRpsSeries(rates);
 
       if (loadCfg && st.endpoints.admin.enabled) {
         const { config: cfg, revision } = await api.getConfig(st.endpoints.admin.path);
@@ -277,7 +297,9 @@ export function App() {
       {tab === 'mcp' && (
         <McpGatewayPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
-      {tab === 'usage' && <UsageLogsPage onToast={showToast} />}
+      {tab === 'usage' && (
+        <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
+      )}
       {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
       {tab === 'flow-graph' && (
         <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />

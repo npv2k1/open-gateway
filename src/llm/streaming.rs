@@ -1,6 +1,7 @@
 //! SSE streaming transformers and post-stream telemetry recording
 
 use crate::config::{PromptCachePricing, ProviderFormat};
+use crate::live_logs::{now_iso, LiveLogEvent, LiveLogHub};
 use crate::llm::translate::{anthropic_usage, gemini_usage, openai_usage};
 use crate::llm::types::{estimate_cost_usd, IngressFormat, RateLimiterMap, UsageInfo};
 use crate::metrics::GatewayMetrics;
@@ -18,6 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct StreamLogContext {
     pub request_id: String,
     pub gateway: String,
+    pub combo: String,
     pub virtual_key_id: Option<String>,
     pub virtual_key_name: Option<String>,
     pub ingress_format: IngressFormat,
@@ -34,6 +36,7 @@ pub struct StreamLogContext {
     pub started_at: Instant,
     pub storage: Arc<Storage>,
     pub metrics: Arc<GatewayMetrics>,
+    pub live_logs: Arc<LiveLogHub>,
     pub rate_limiter: RateLimiterMap,
 }
 
@@ -149,6 +152,25 @@ pub(super) fn spawn_sse_stream(
             .or_else(|| (tx.drain_for_usage && tx.sender.is_closed()).then(|| "Client disconnected".into()))
             .or_else(|| state.provider_reported_error.then(|| "Provider stream error".into()));
         let failed = stream_err.is_some();
+        ctx.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: ctx.request_id.clone(),
+            timestamp: now_iso(),
+            gateway: ctx.gateway.clone(),
+            combo: ctx.combo.clone(),
+            provider: ctx.resolved_provider.clone(),
+            model: ctx.resolved_model.clone(),
+            status: if failed && ctx.status_code < 400 {
+                502
+            } else {
+                ctx.status_code
+            },
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            cost_usd,
+            latency_ms,
+            error: stream_err.clone(),
+        });
         let _ = ctx.storage.insert_usage_log(&NewUsageLog {
             request_id: ctx.request_id,
             gateway: ctx.gateway,

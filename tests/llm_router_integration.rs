@@ -105,6 +105,7 @@ fn build_test_router_with_config(
         mcp,
         tasks,
         gateways,
+        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
         live: None,
     };
 

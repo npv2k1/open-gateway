@@ -15,6 +15,7 @@ pub mod config;
 pub mod gateways;
 pub mod handlers;
 pub mod health;
+pub mod live_logs;
 pub mod llm;
 pub mod mcp;
 pub mod metrics;
@@ -49,6 +50,7 @@ pub struct AppState {
     pub mcp: Arc<mcp::McpGateway>,
     pub tasks: Arc<tasks::TaskGateway>,
     pub gateways: Arc<gateways::GatewayRegistry>,
+    pub live_logs: Arc<live_logs::LiveLogHub>,
     pub live: Option<Arc<server::LiveGateway>>,
 }
 

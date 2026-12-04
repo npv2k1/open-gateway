@@ -24,8 +24,9 @@ use crate::config::{
     ApiKeyPool, GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig, PromptCachePricing, ProviderFormat,
 };
 mod shop;
+use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::metrics::GatewayMetrics;
-use crate::storage::{NewProviderAttempt, NewUsageLog, Storage, UpstreamCounter, UpstreamQuotaTicket, VirtualKeyRecord};
+use crate::storage::{NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter, UpstreamQuotaTicket, VirtualKeyRecord};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::{FromRequest, Path, Request, State};
@@ -63,6 +64,8 @@ pub(crate) struct ProviderAttempt {
     storage: Arc<Storage>,
     record: NewProviderAttempt,
     started_at: Instant,
+    live: Option<(Arc<LiveLogHub>, String, String)>,
+    reason: Option<String>,
 }
 
 impl ProviderAttempt {
@@ -76,6 +79,8 @@ impl ProviderAttempt {
         Self {
             storage,
             started_at: Instant::now(),
+            live: None,
+            reason: None,
             record: NewProviderAttempt {
                 request_id: request_id.to_owned(),
                 ordinal,
@@ -89,6 +94,11 @@ impl ProviderAttempt {
         }
     }
 
+    fn with_live(mut self, hub: &Arc<LiveLogHub>, gateway: &str, combo: &str) -> Self {
+        self.live = Some((hub.clone(), gateway.to_owned(), combo.to_owned()));
+        self
+    }
+
     fn finish(mut self, outcome: &str) {
         self.record.outcome = outcome.to_owned();
     }
@@ -97,6 +107,22 @@ impl ProviderAttempt {
 impl Drop for ProviderAttempt {
     fn drop(&mut self) {
         self.record.latency_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        if let Some((ref hub, ref gateway, ref combo)) = self.live {
+            hub.emit(LiveLogEvent::Attempt {
+                request_id: self.record.request_id.clone(),
+                timestamp: now_iso(),
+                gateway: gateway.clone(),
+                combo: combo.clone(),
+                ordinal: self.record.ordinal,
+                provider: self.record.provider.clone(),
+                model: self.record.model.clone(),
+                key_label: mask_key_label(self.record.key_label.as_deref()),
+                status: self.record.status_code,
+                latency_ms: self.record.latency_ms,
+                outcome: self.record.outcome.clone(),
+                reason: self.reason.clone(),
+            });
+        }
         if self.storage.insert_provider_attempt(&self.record).is_err() {
             warn!(request_id = %self.record.request_id, ordinal = self.record.ordinal,
                 "Failed to store provider attempt");
@@ -174,6 +200,7 @@ pub struct LlmRouter {
     key_balancer: Arc<ProviderKeyBalancer>,
     storage: Arc<Storage>,
     metrics: Arc<GatewayMetrics>,
+    live_logs: Arc<LiveLogHub>,
     client: reqwest::Client,
     probe_client: Option<reqwest::Client>,
     rate_limiter: RateLimiterMap,
@@ -224,10 +251,20 @@ impl LlmRouter {
             key_balancer,
             storage,
             metrics,
+            live_logs: Arc::new(LiveLogHub::new()),
             client,
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_live_logs(mut self, hub: Arc<LiveLogHub>) -> Self {
+        self.live_logs = hub;
+        self
+    }
+
+    pub fn live_logs(&self) -> &Arc<LiveLogHub> {
+        &self.live_logs
     }
 
     pub fn gateway_id(&self) -> &str {
@@ -840,6 +877,15 @@ impl LlmRouter {
             return format_error_response(ingress, status, err_type, &msg);
         }
 
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: route.virtual_model_id.clone(),
+            client: client_display_name(&client),
+            ingress: ingress.as_str().to_string(),
+        });
+
         let auto_outcome = if let Some(config) = self.config.auto_routing.as_ref()
             .filter(|_| route.virtual_model_id == "auto")
         {
@@ -1094,7 +1140,15 @@ impl LlmRouter {
                     Err(e) => {
                         last_status = StatusCode::BAD_GATEWAY;
                         ordinal += 1;
-                        ProviderAttempt::new(self.storage.clone(), &request_id, ordinal, target, Some(key.label.as_str())).finish("build_error");
+                        ProviderAttempt::new(
+                            self.storage.clone(),
+                            &request_id,
+                            ordinal,
+                            target,
+                            Some(key.label.as_str()),
+                        )
+                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
+                        .finish("build_error");
                         last_error = e.to_string();
                         self.key_balancer.record_key_failure(
                             &target.provider,
@@ -1130,7 +1184,8 @@ impl LlmRouter {
                     ordinal,
                     target,
                     Some(key.label.as_str()),
-                );
+                )
+                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
                 let upstream_resp = match req_builder.send().await {
                     Ok(resp) => resp,
@@ -1193,6 +1248,7 @@ impl LlmRouter {
                             StreamLogContext {
                                 request_id: request_id.clone(),
                                 gateway: self.gateway_id.clone(),
+                                combo: route.virtual_model_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
                                 ingress_format: ingress,
@@ -1209,6 +1265,7 @@ impl LlmRouter {
                                 started_at,
                                 storage: self.storage.clone(),
                                 metrics: self.metrics.clone(),
+                                live_logs: self.live_logs.clone(),
                                 rate_limiter: self.rate_limiter.clone(),
                             },
                         );
@@ -1499,12 +1556,30 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
 
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: route.virtual_model_id.clone(),
+            client: client_display_name(&client),
+            ingress: "jev_systemone".to_string(),
+        });
+
         if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
             return openai_error_response(
                 StatusCode::BAD_REQUEST, "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
             );
         }
+
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: route.virtual_model_id.clone(),
+            client: client_display_name(&client),
+            ingress: "openai_embeddings".to_string(),
+        });
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0u32;
@@ -1603,6 +1678,7 @@ impl LlmRouter {
                             target,
                             Some(key.label.as_str()),
                         )
+                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
                         .finish("build_error");
                         last_error = e.to_string();
                         self.key_balancer.record_key_failure(
@@ -1639,7 +1715,8 @@ impl LlmRouter {
                     ordinal,
                     target,
                     Some(key.label.as_str()),
-                );
+                )
+                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
                 match req_builder.send().await {
                     Ok(resp) if resp.status().is_success() => {
@@ -1906,12 +1983,30 @@ impl LlmRouter {
             return openai_error_response(status, err_type, &msg);
         }
 
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: route.virtual_model_id.clone(),
+            client: client_display_name(&client),
+            ingress: "jev_systemone".to_string(),
+        });
+
         if self.config.auto_routing.is_some() && route.virtual_model_id == "auto" {
             return openai_error_response(
                 StatusCode::BAD_REQUEST, "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
             );
         }
+
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: route.virtual_model_id.clone(),
+            client: client_display_name(&client),
+            ingress: "openai_embeddings".to_string(),
+        });
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0u32;
@@ -1981,6 +2076,7 @@ impl LlmRouter {
                             target,
                             Some(key.label.as_str()),
                         )
+                        .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id)
                         .finish("build_error");
                         last_error = e.to_string();
                         self.key_balancer.record_key_failure(
@@ -2014,7 +2110,8 @@ impl LlmRouter {
                     ordinal,
                     target,
                     Some(key.label.as_str()),
-                );
+                )
+                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
 
                 match req_builder.send().await {
                     Ok(resp) if resp.status().is_success() => {
@@ -2213,23 +2310,17 @@ impl LlmRouter {
         .into_response()
     }
 
-    /// Discover available model IDs from a configured provider (live `/models` with catalog fallback)
-    pub async fn discover_provider_models(&self, provider_name: &str) -> DiscoverModelsResult {
+    /// Fetch available models + optional metadata live from the upstream provider.
+    pub async fn fetch_provider_models_live(
+        &self,
+        provider_name: &str,
+    ) -> Result<(Vec<String>, HashMap<String, ProviderModelMeta>), String> {
         let Some(provider_cfg) = self.config.providers.get(provider_name) else {
-            let fallback = catalog::catalog_models_for_provider(provider_name, "");
-            return DiscoverModelsResult {
-                provider: provider_name.to_string(),
-                source: "catalog".to_string(),
-                models: fallback,
-                error: Some(format!(
-                    "Provider '{}' not found in active saved config",
-                    provider_name
-                )),
-            };
+            return Err(format!(
+                "Provider '{}' not found in active saved config",
+                provider_name
+            ));
         };
-
-        let catalog_models =
-            catalog::catalog_models_for_provider(provider_name, &provider_cfg.base_url);
 
         let keys = self.key_balancer.candidate_keys(
             provider_name,
@@ -2238,75 +2329,90 @@ impl LlmRouter {
         );
         let first_key = &keys[0];
 
-        let req = match self.build_upstream_request(
-            provider_cfg,
-            first_key,
-            UpstreamEndpoint::Models,
-            "list",
-            false,
-        ) {
-            Ok(r) => r.timeout(Duration::from_secs(10)),
-            Err(e) => {
-                return DiscoverModelsResult {
-                    provider: provider_name.to_string(),
-                    source: "catalog".to_string(),
-                    models: catalog_models,
-                    error: Some(e.to_string()),
-                };
-            }
-        };
+        let req = self
+            .build_upstream_request(
+                provider_cfg,
+                first_key,
+                UpstreamEndpoint::Models,
+                "list",
+                false,
+            )
+            .map_err(|e| e.to_string())?
+            .timeout(Duration::from_secs(10));
 
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 let parsed: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                 let mut models: Vec<String> = Vec::new();
+                let mut metadata: HashMap<String, ProviderModelMeta> = HashMap::new();
                 if let Some(arr) = parsed.get("data").and_then(Value::as_array) {
                     for item in arr {
                         if let Some(id) = item.get("id").and_then(Value::as_str) {
                             models.push(id.to_string());
+                            let meta = extract_openai_model_meta(item);
+                            if meta.context_window.is_some()
+                                || meta.input_cost_per_million.is_some()
+                                || !meta.capabilities.is_empty()
+                            {
+                                metadata.insert(id.to_string(), meta);
+                            }
                         }
                     }
                 } else if let Some(arr) = parsed.get("models").and_then(Value::as_array) {
                     for item in arr {
                         if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            models.push(name.strip_prefix("models/").unwrap_or(name).to_string());
+                            let bare = name.strip_prefix("models/").unwrap_or(name).to_string();
+                            models.push(bare.clone());
+                            let meta = extract_gemini_model_meta(item);
+                            if meta.context_window.is_some()
+                                || meta.max_output_tokens.is_some()
+                                || !meta.capabilities.is_empty()
+                            {
+                                metadata.insert(bare, meta);
+                            }
                         }
                     }
                 }
 
                 if models.is_empty() {
-                    DiscoverModelsResult {
-                        provider: provider_name.to_string(),
-                        source: "catalog".to_string(),
-                        models: catalog_models,
-                        error: Some("Upstream returned empty model list".to_string()),
-                    }
+                    Err("Upstream returned empty model list".to_string())
                 } else {
                     models.sort();
                     models.dedup();
-                    DiscoverModelsResult {
-                        provider: provider_name.to_string(),
-                        source: "live".to_string(),
-                        models,
-                        error: None,
-                    }
+                    Ok((models, metadata))
                 }
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let body = truncate_error(&resp.text().await.unwrap_or_default());
-                DiscoverModelsResult {
-                    provider: provider_name.to_string(),
-                    source: "catalog".to_string(),
-                    models: catalog_models,
-                    error: Some(format!("HTTP {}: {}", code, body)),
-                }
+                Err(format!("HTTP {}: {}", code, body))
             }
-            Err(e) => DiscoverModelsResult {
+            Err(e) => Err(format!("Connection failed: {}", e)),
+        }
+    }
+
+    /// Discover available model IDs from a configured provider (live `/models` with catalog fallback)
+    pub async fn discover_provider_models(&self, provider_name: &str) -> DiscoverModelsResult {
+        let base_url = self
+            .config
+            .providers
+            .get(provider_name)
+            .map(|p| p.base_url.as_str())
+            .unwrap_or("");
+        let catalog_models = catalog::catalog_models_for_provider(provider_name, base_url);
+
+        match self.fetch_provider_models_live(provider_name).await {
+            Ok((models, _)) => DiscoverModelsResult {
+                provider: provider_name.to_string(),
+                source: "live".to_string(),
+                models,
+                error: None,
+            },
+            Err(err) => DiscoverModelsResult {
                 provider: provider_name.to_string(),
                 source: "catalog".to_string(),
                 models: catalog_models,
-                error: Some(format!("Connection failed: {}", e)),
+                error: Some(err),
             },
         }
     }
@@ -2479,6 +2585,21 @@ impl LlmRouter {
         }
 
         let _ = self.storage.insert_usage_log(&entry);
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: entry.request_id,
+            timestamp: now_iso(),
+            gateway: entry.gateway,
+            combo: entry.requested_model,
+            provider: entry.resolved_provider,
+            model: entry.resolved_model,
+            status: entry.status_code,
+            prompt_tokens: entry.prompt_tokens,
+            completion_tokens: entry.completion_tokens,
+            total_tokens: entry.total_tokens,
+            cost_usd: entry.cost_usd,
+            latency_ms: entry.latency_ms,
+            error: entry.error_message,
+        });
     }
 
     /// Expose ordered targets for testing/diagnostics
@@ -2550,6 +2671,91 @@ fn truncate_error(s: &str) -> String {
         trimmed.to_string()
     } else {
         format!("{}…", &trimmed[..500])
+    }
+}
+
+fn client_display_name(client: &AuthenticatedClient) -> String {
+    match client {
+        AuthenticatedClient::VirtualKey(vk) => vk.name.clone(),
+        AuthenticatedClient::Master => "master".to_string(),
+        AuthenticatedClient::Retail => "retail".to_string(),
+        AuthenticatedClient::Anonymous => "anonymous".to_string(),
+    }
+}
+
+fn parse_per_token_price(v: Option<&Value>) -> Option<f64> {
+    let raw = v?;
+    let per_tok = if let Some(n) = raw.as_f64() {
+        n
+    } else if let Some(s) = raw.as_str() {
+        s.parse::<f64>().ok()?
+    } else {
+        return None;
+    };
+    if per_tok >= 0.0 {
+        Some(per_tok * 1_000_000.0)
+    } else {
+        None
+    }
+}
+
+fn extract_openai_model_meta(item: &Value) -> ProviderModelMeta {
+    let context_window = item
+        .get("context_length")
+        .or_else(|| item.get("context_window"))
+        .or_else(|| item.get("max_input_tokens"))
+        .and_then(Value::as_u64);
+    let max_output_tokens = item
+        .get("top_provider")
+        .and_then(|tp| tp.get("max_completion_tokens"))
+        .or_else(|| item.get("max_output_tokens"))
+        .and_then(Value::as_u64);
+    let input_cost_per_million = item
+        .get("pricing")
+        .and_then(|p| parse_per_token_price(p.get("prompt").or_else(|| p.get("input"))));
+    let output_cost_per_million = item
+        .get("pricing")
+        .and_then(|p| parse_per_token_price(p.get("completion").or_else(|| p.get("output"))));
+    let mut capabilities = Vec::new();
+    if let Some(mods) = item
+        .get("architecture")
+        .and_then(|a| a.get("input_modalities"))
+        .and_then(Value::as_array)
+    {
+        for m in mods {
+            if let Some(s) = m.as_str() {
+                capabilities.push(s.to_string());
+            }
+        }
+    }
+    ProviderModelMeta {
+        context_window,
+        max_output_tokens,
+        input_cost_per_million,
+        output_cost_per_million,
+        capabilities,
+    }
+}
+
+fn extract_gemini_model_meta(item: &Value) -> ProviderModelMeta {
+    let context_window = item.get("inputTokenLimit").and_then(Value::as_u64);
+    let max_output_tokens = item.get("outputTokenLimit").and_then(Value::as_u64);
+    let capabilities = item
+        .get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    ProviderModelMeta {
+        context_window,
+        max_output_tokens,
+        input_cost_per_million: None,
+        output_cost_per_million: None,
+        capabilities,
     }
 }
 

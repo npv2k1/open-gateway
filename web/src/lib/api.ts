@@ -1,4 +1,5 @@
 import type {
+  CachedProviderModelsResponse,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
@@ -333,6 +334,27 @@ export const api = {
         body: JSON.stringify({ provider }),
       },
     ),
+  getGatewayProviderModels: (gw: string, provider: string, refresh = false) =>
+    requestJson<CachedProviderModelsResponse>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=1' : ''}`,
+    ),
+  buildLogsStreamUrl: (params: {
+    gateway?: string;
+    combo?: string;
+    provider?: string;
+    status?: string;
+    errors_only?: boolean;
+    event?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '' && v !== false) {
+        qs.set(k, String(v));
+      }
+    }
+    const query = qs.toString();
+    return `${getBasePath()}/api/logs/stream${query ? `?${query}` : ''}`;
+  },
   getTaskPresets: () =>
     requestJson<TaskPreset[]>(`${getBasePath()}/api/tasks/presets`),
   getTaskHealth: () =>

@@ -217,7 +217,8 @@ impl LlmRouter {
                 1,
                 &target,
                 Some(&key.label),
-            );
+            )
+            .with_live(&self.live_logs, &self.gateway_id, "auto/decision");
             let response = match request.timeout(timeout).json(&payload).send().await {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => {

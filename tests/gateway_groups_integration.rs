@@ -83,6 +83,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         mcp,
         tasks,
         gateways,
+        live_logs: Arc::new(open_gateway::live_logs::LiveLogHub::new()),
         live: None,
     };
     let app = build_inner_router(state, &cfg);

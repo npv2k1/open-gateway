@@ -2,6 +2,7 @@
 
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LlmConfig, TaskGatewayConfig};
+use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
 use crate::llm::{
     gemini_model_and_action, handle_chat_completions_with, handle_decisions_with,
@@ -57,16 +58,35 @@ impl GatewayRegistry {
         storage: Arc<Storage>,
         metrics: Arc<GatewayMetrics>,
     ) -> Self {
+        Self::from_config_with_logs(
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+            Arc::new(LiveLogHub::new()),
+        )
+    }
+
+    pub fn from_config_with_logs(
+        config: &GatewayConfig,
+        api_key_selectors: &HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+        live_logs: Arc<LiveLogHub>,
+    ) -> Self {
         let mut groups = IndexMap::new();
         for (id, group) in &config.gateways {
             let llm_cfg = LlmConfig::from_gateway_group(id, group, &config.llm);
-            let llm = Arc::new(LlmRouter::new_for_gateway(
-                id.clone(),
-                llm_cfg,
-                api_key_selectors.clone(),
-                storage.clone(),
-                metrics.clone(),
-            ));
+            let llm = Arc::new(
+                LlmRouter::new_for_gateway(
+                    id.clone(),
+                    llm_cfg,
+                    api_key_selectors.clone(),
+                    storage.clone(),
+                    metrics.clone(),
+                )
+                .with_live_logs(live_logs.clone()),
+            );
             let tasks = match group.kind {
                 GatewayKind::Stt | GatewayKind::Tts | GatewayKind::Image | GatewayKind::Rerank => {
                     let task_cfg =

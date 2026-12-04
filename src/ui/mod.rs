@@ -6,21 +6,32 @@
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Redirect, Response,
+    },
     routing::{get, post, put},
     Json, Router,
 };
+use futures::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 
 use crate::config::{ApiKeyStrategy, GatewayConfig, ProtocolType};
+use crate::live_logs::LiveLogFilter;
 use crate::metrics::DetailedMetrics;
 use crate::storage::{
-    compute_combo_slo, resolve_slo_window, usage_logs_to_csv, ComboDef, ComboSloQuery,
-    ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, CreateVirtualKeyRequest,
-    DEFAULT_THRESHOLD_KEY, SLO_METHOD, UpdateVirtualKeyRequest, UsageLogFilter,
-    UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
+    compute_combo_slo, resolve_slo_window, usage_logs_to_csv, CachedProviderModels, ComboDef,
+    ComboSloQuery, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput,
+    CreateVirtualKeyRequest, DEFAULT_THRESHOLD_KEY, ProviderModelMeta, SLO_METHOD,
+    UpdateVirtualKeyRequest, UsageLogFilter, UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
 };
 use crate::AppState;
 
@@ -168,6 +179,11 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/gateways/:gw/providers/discover", base),
         post(gw_provider_discover_handler),
     )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/:provider/models", base),
+        get(gw_provider_models_handler),
+    )
+    .route(&format!("{}/api/logs/stream", base), get(logs_stream_handler))
     .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),
@@ -822,6 +838,264 @@ async fn gw_provider_discover_handler(
     };
     let res = llm.discover_provider_models(&payload.provider).await;
     Json(res).into_response()
+}
+
+fn parse_bool_query<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")))
+}
+
+#[derive(Deserialize)]
+struct ProviderModelsQuery {
+    #[serde(default, deserialize_with = "parse_bool_query")]
+    refresh: Option<bool>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn catalog_meta_for_provider(provider: &str, base_url: &str) -> HashMap<String, ProviderModelMeta> {
+    let mut map = HashMap::new();
+    for entry in crate::llm::catalog::builtin_provider_catalog() {
+        let base_match = !entry.base_url.is_empty()
+            && !base_url.is_empty()
+            && base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(entry.base_url.trim_end_matches('/'));
+        if entry.id == provider || base_match {
+            for m in entry.models {
+                let mut caps = Vec::new();
+                if m.supports_tools {
+                    caps.push("tools".to_string());
+                }
+                if m.supports_vision {
+                    caps.push("vision".to_string());
+                }
+                if m.supports_audio {
+                    caps.push("audio".to_string());
+                }
+                map.insert(
+                    m.id.to_string(),
+                    ProviderModelMeta {
+                        context_window: Some(u64::from(m.context_window)),
+                        max_output_tokens: None,
+                        input_cost_per_million: Some(m.input_cost_per_million),
+                        output_cost_per_million: Some(m.output_cost_per_million),
+                        capabilities: caps,
+                    },
+                );
+            }
+            break;
+        }
+    }
+    map
+}
+
+/// `GET {ui.path}/api/gateways/:gw/providers/:provider/models` — SQLite-cached model list with TTL background refresh.
+async fn gw_provider_models_handler(
+    State(state): State<AppState>,
+    Path((gw, provider)): Path<(String, String)>,
+    Query(q): Query<ProviderModelsQuery>,
+) -> Response {
+    let Some(llm_arc) = state.gateways.llm_for(&gw).cloned() else {
+        return (StatusCode::NOT_FOUND, format!("Unknown gateway '{}'", gw)).into_response();
+    };
+    let Some(prov_cfg) = llm_arc.config().providers.get(&provider) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Provider '{}' not found in gateway '{}'", provider, gw),
+        )
+            .into_response();
+    };
+
+    let base_url = prov_cfg.base_url.clone();
+    let base_url_hash = sha256_hex(base_url.trim());
+    let ttl_secs = (state.config.model_list_ttl_hours.max(1) as i64) * 3600;
+    let now = chrono::Utc::now().timestamp();
+    let force_refresh = q.refresh.unwrap_or(false);
+
+    let cached = state
+        .storage
+        .get_provider_models_cache(&gw, &provider)
+        .ok()
+        .flatten()
+        .filter(|c| c.base_url_hash == base_url_hash);
+
+    if let Some(ref entry) = cached {
+        let stale = now.saturating_sub(entry.fetched_at) >= ttl_secs;
+        if !force_refresh {
+            if stale {
+                let bg_llm = llm_arc.clone();
+                let bg_storage = state.storage.clone();
+                let bg_gw = gw.clone();
+                let bg_prov = provider.clone();
+                let bg_hash = base_url_hash.clone();
+                tokio::spawn(async move {
+                    let ts = chrono::Utc::now().timestamp();
+                    match bg_llm.fetch_provider_models_live(&bg_prov).await {
+                        Ok((models, metadata)) => {
+                            let _ = bg_storage.upsert_provider_models_cache(&CachedProviderModels {
+                                gateway: bg_gw,
+                                provider: bg_prov,
+                                base_url_hash: bg_hash,
+                                models,
+                                metadata,
+                                source: "live".to_string(),
+                                fetched_at: ts,
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            let _ =
+                                bg_storage.set_provider_models_error(&bg_gw, &bg_prov, Some(&err));
+                        }
+                    }
+                });
+            }
+            return Json(serde_json::json!({
+                "gateway": entry.gateway,
+                "provider": entry.provider,
+                "models": entry.models,
+                "metadata": entry.metadata,
+                "source": entry.source,
+                "fetched_at": entry.fetched_at,
+                "stale": stale,
+                "error": entry.error,
+            }))
+            .into_response();
+        }
+    }
+
+    match llm_arc.fetch_provider_models_live(&provider).await {
+        Ok((models, metadata)) => {
+            let entry = CachedProviderModels {
+                gateway: gw.clone(),
+                provider: provider.clone(),
+                base_url_hash,
+                models,
+                metadata,
+                source: "live".to_string(),
+                fetched_at: now,
+                error: None,
+            };
+            let _ = state.storage.upsert_provider_models_cache(&entry);
+            Json(serde_json::json!({
+                "gateway": entry.gateway,
+                "provider": entry.provider,
+                "models": entry.models,
+                "metadata": entry.metadata,
+                "source": entry.source,
+                "fetched_at": entry.fetched_at,
+                "stale": false,
+                "error": entry.error,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            if let Some(old) = cached {
+                let _ = state
+                    .storage
+                    .set_provider_models_error(&gw, &provider, Some(&err));
+                Json(serde_json::json!({
+                    "gateway": old.gateway,
+                    "provider": old.provider,
+                    "models": old.models,
+                    "metadata": old.metadata,
+                    "source": old.source,
+                    "fetched_at": old.fetched_at,
+                    "stale": true,
+                    "error": err,
+                }))
+                .into_response()
+            } else {
+                let models =
+                    crate::llm::catalog::catalog_models_for_provider(&provider, &base_url);
+                let metadata = catalog_meta_for_provider(&provider, &base_url);
+                Json(serde_json::json!({
+                    "gateway": gw,
+                    "provider": provider,
+                    "models": models,
+                    "metadata": metadata,
+                    "source": "catalog",
+                    "fetched_at": 0,
+                    "stale": true,
+                    "error": err,
+                }))
+                .into_response()
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LiveLogsStreamQuery {
+    gateway: Option<String>,
+    combo: Option<String>,
+    provider: Option<String>,
+    status: Option<String>,
+    #[serde(default, deserialize_with = "parse_bool_query")]
+    errors_only: Option<bool>,
+    event: Option<String>,
+}
+
+/// `GET {ui.path}/api/logs/stream` — SSE stream of realtime redacted request lifecycle events.
+async fn logs_stream_handler(
+    State(state): State<AppState>,
+    Query(q): Query<LiveLogsStreamQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let filter = LiveLogFilter {
+        gateway: q.gateway.filter(|s| !s.trim().is_empty()),
+        combo: q.combo.filter(|s| !s.trim().is_empty()),
+        provider: q.provider.filter(|s| !s.trim().is_empty()),
+        status: q.status.filter(|s| !s.trim().is_empty()),
+        errors_only: q.errors_only.unwrap_or(false),
+        event: q.event.filter(|s| !s.trim().is_empty()),
+    };
+    let mut rx = state.live_logs.subscribe();
+    let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if !filter.matches(&ev) {
+                        continue;
+                    }
+                    let ev_name = ev.event_name();
+                    if let Ok(data) = serde_json::to_string(&ev) {
+                        let sse_ev = Event::default().event(ev_name).data(data);
+                        if tx.send(Ok(sse_ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    let payload = serde_json::json!({ "dropped": dropped }).to_string();
+                    let sse_ev = Event::default().event("lagged").data(payload);
+                    if tx.send(Ok(sse_ev)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(stream_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    )
 }
 
 #[derive(Deserialize)]

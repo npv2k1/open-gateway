@@ -9,6 +9,7 @@ pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
+use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::config::{
     ApiKeyStrategy, GatewayConfig, GatewayGroupConfig, LlmConfig, LlmRoutingStrategy,
     ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
@@ -534,6 +535,7 @@ pub struct TaskGateway {
     config: TaskGatewayConfig,
     llm_config: LlmConfig,
     llm: Option<std::sync::Arc<LlmRouter>>,
+    live_logs: std::sync::Arc<LiveLogHub>,
     unit_costs: HashMap<(String, usize), f64>,
     combo_aliases: HashMap<String, String>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
@@ -588,7 +590,8 @@ impl TaskGateway {
             }
         }
         let llm_config = llm.config().clone();
-        Self::new_internal(
+        let live_logs = llm.live_logs().clone();
+        let mut gw = Self::new_internal(
             gateway_id,
             config,
             llm_config,
@@ -598,7 +601,14 @@ impl TaskGateway {
             api_key_selectors,
             storage,
             metrics,
-        )
+        );
+        gw.live_logs = live_logs;
+        gw
+    }
+
+    pub fn with_live_logs(mut self, hub: std::sync::Arc<LiveLogHub>) -> Self {
+        self.live_logs = hub;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -627,6 +637,7 @@ impl TaskGateway {
             config,
             llm_config,
             llm,
+            live_logs: std::sync::Arc::new(LiveLogHub::new()),
             unit_costs,
             combo_aliases,
             api_key_selectors,
@@ -1146,8 +1157,21 @@ impl TaskGateway {
             .unwrap_or(self.config.default_max_retries) as usize;
         let max_attempts = (1 + max_retries).min(ordered.len());
 
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: pipeline.id.clone(),
+            client: client
+                .virtual_key()
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| "master".to_string()),
+            ingress: format!("{:?}", pipeline.task_type),
+        });
+
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No task targets succeeded");
+        let mut ordinal: u32 = 0;
 
         for (attempt_idx, (target_idx, target)) in
             ordered.into_iter().take(max_attempts).enumerate()
@@ -1171,6 +1195,8 @@ impl TaskGateway {
             let mut target_had_failure = false;
 
             for key in &keys {
+                ordinal += 1;
+                let attempt_started = Instant::now();
                 let quota_ticket = if let Some(quota) = &key.quota {
                     match self.storage.admit_upstream_key(
                         &quota.id,
@@ -1205,6 +1231,20 @@ impl TaskGateway {
                     .await
                 {
                     Ok((status_code, adapter_res)) => {
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: mask_key_label(Some(&key.label)),
+                            status: Some(status_code),
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: "success".to_string(),
+                            reason: None,
+                        });
                         self.record_target_success(&pipeline.id, target_idx, status_code);
                         let active_llm = self.effective_llm(&state.llm);
                         if let Some(ref prov) = target.provider {
@@ -1270,6 +1310,25 @@ impl TaskGateway {
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: mask_key_label(Some(&key.label)),
+                            status: status_opt,
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: match failure_kind {
+                                AdapterFailureKind::RetryKeyAndTarget => "retry_error",
+                                AdapterFailureKind::FallbackNextTarget => "fallback_error",
+                                AdapterFailureKind::ClientInvalid => "client_invalid",
+                            }
+                            .to_string(),
+                            reason: Some(err_msg.clone()),
+                        });
 
                         match failure_kind {
                             AdapterFailureKind::RetryKeyAndTarget => {
@@ -1483,6 +1542,21 @@ impl TaskGateway {
             completion_tokens,
             fallback_count > 0,
         );
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: request_id.to_string(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: model_label.clone(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            status: status_code,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            latency_ms,
+            error: error_message.clone(),
+        });
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),
             gateway: self.gateway_id.clone(),
