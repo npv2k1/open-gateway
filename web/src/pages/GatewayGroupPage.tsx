@@ -324,6 +324,22 @@ function ProviderModelCountBadge({
   provider: string;
 }) {
   const { models, fetchedAt, stale, loading, refresh } = useProviderModels(gatewayId, provider);
+  if (!loading && fetchedAt === 0 && models.length === 0) {
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <Badge tone="neutral">Not fetched</Badge>
+        <button
+          type="button"
+          onClick={() => refresh()}
+          title="Fetch models from provider"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-[#1155CB] hover:text-[#1155CB]"
+        >
+          <RefreshCw className="w-2.5 h-2.5" />
+          Fetch
+        </button>
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1">
       <Badge tone={stale ? 'amber' : 'cyan'}>

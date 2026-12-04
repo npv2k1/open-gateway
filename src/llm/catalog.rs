@@ -626,22 +626,90 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
     ]
 }
 
+fn find_catalog_provider<'a>(
+    catalog: &'a [CatalogProvider],
+    provider_id: &str,
+    base_url: &str,
+) -> Option<&'a CatalogProvider> {
+    let normalized_url = base_url.trim().trim_end_matches('/');
+    catalog.iter().find(|p| p.id == provider_id).or_else(|| {
+        (!normalized_url.is_empty()).then(|| {
+            catalog
+                .iter()
+                .find(|p| p.base_url.trim_end_matches('/') == normalized_url)
+        })?
+    })
+}
+
 /// Find catalog model IDs matching a provider ID or base URL
 pub fn catalog_models_for_provider(provider_id: &str, base_url: &str) -> Vec<String> {
     let catalog = builtin_provider_catalog();
-    let normalized_url = base_url.trim().trim_end_matches('/');
-    catalog
-        .iter()
-        .find(|p| p.id == provider_id)
-        .or_else(|| {
-            (!normalized_url.is_empty()).then(|| {
-                catalog
-                    .iter()
-                    .find(|p| p.base_url.trim_end_matches('/') == normalized_url)
-            })?
-        })
+    find_catalog_provider(&catalog, provider_id, base_url)
         .map(|p| p.models.iter().map(|m| m.id.to_string()).collect())
         .unwrap_or_default()
+}
+
+/// Lookup catalog entry for an exact provider ID or base URL
+pub(crate) fn find_catalog_provider_entry(
+    provider_id: &str,
+    base_url: &str,
+) -> Option<CatalogProvider> {
+    let catalog = builtin_provider_catalog();
+    find_catalog_provider(&catalog, provider_id, base_url).cloned()
+}
+
+/// Lookup `(input_cost_per_million, output_cost_per_million)` for a model ID in the built-in catalog.
+pub(crate) fn lookup_model_pricing(
+    provider_id: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<(f64, f64)> {
+    let bare = model_id.trim().strip_prefix("models/").unwrap_or(model_id.trim());
+    if bare.is_empty() {
+        return None;
+    }
+    let catalog = builtin_provider_catalog();
+    if let Some(p) = find_catalog_provider(&catalog, provider_id, base_url) {
+        if let Some(m) = p.models.iter().find(|m| m.id == bare) {
+            return Some((m.input_cost_per_million, m.output_cost_per_million));
+        }
+    }
+    catalog
+        .iter()
+        .flat_map(|p| p.models.iter())
+        .find(|m| m.id == bare)
+        .map(|m| (m.input_cost_per_million, m.output_cost_per_million))
+}
+
+/// Lookup the canonical decision model + pricing for a provider (by catalog ID, URL, or `Jev` format).
+pub(crate) fn lookup_decision_model_for_provider(
+    provider_id: &str,
+    format: ProviderFormat,
+    base_url: &str,
+) -> Option<(String, f64, f64)> {
+    let catalog = builtin_provider_catalog();
+    let matches_type = |m: &CatalogModel| m.model_type == "decision" || m.model_type == "jev";
+    if let Some(p) = find_catalog_provider(&catalog, provider_id, base_url) {
+        if let Some(m) = p.models.iter().find(|m| matches_type(m)) {
+            return Some((
+                m.id.to_string(),
+                m.input_cost_per_million,
+                m.output_cost_per_million,
+            ));
+        }
+    }
+    if format == ProviderFormat::Jev {
+        if let Some(p) = catalog.iter().find(|p| p.format == ProviderFormat::Jev) {
+            if let Some(m) = p.models.iter().find(|m| matches_type(m)) {
+                return Some((
+                    m.id.to_string(),
+                    m.input_cost_per_million,
+                    m.output_cost_per_million,
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

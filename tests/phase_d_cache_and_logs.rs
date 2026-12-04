@@ -428,3 +428,183 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
     }
     assert!(lag_buf.contains("event: lagged"), "expected lagged event, got: {}", lag_buf);
 }
+
+#[tokio::test]
+async fn early_rejections_emit_live_log_events() {
+    let hub = Arc::new(LiveLogHub::new());
+    let mut rx = hub.subscribe();
+    let master = "Bearer early-rej-master";
+    let toml = format!(
+        r#"
+[master_access_token]
+enabled = true
+header_name = "Authorization"
+tokens = ["{master}"]
+
+[gateways.llm]
+kind = "llm"
+path = "/llm/v1"
+enabled = true
+
+[gateways.llm.providers.up]
+format = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key = "fake-k"
+
+[[gateways.llm.combos]]
+id = "c1"
+targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
+
+[gateways.stt]
+kind = "stt"
+path = "/stt/v1"
+enabled = true
+
+[gateways.stt.providers.up_stt]
+format = "openai_stt"
+base_url = "http://127.0.0.1:9/v1"
+api_key = "fake-k"
+
+[[gateways.stt.combos]]
+id = "asr-1"
+targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }}]
+"#
+    );
+
+    let (app, storage) = build_app(&toml, hub);
+    let vk = storage
+        .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
+            name: "vk-restricted".into(),
+            allowed_models: vec!["other-model".into()],
+            allowed_gateways: vec!["stt".into()],
+            capture: None,
+            max_budget_usd: None,
+            rpm_limit: None,
+            tpm_limit: None,
+            enabled: true,
+            expires_at: None,
+            metadata: None,
+        })
+        .unwrap();
+
+    // 1. 401 bad token on LLM router
+    let r401 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/llm/v1/chat/completions")
+                .header("authorization", "Bearer wrong-token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r401.status(), StatusCode::UNAUTHORIZED);
+    let ev1 = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev1 {
+        LiveLogEvent::RequestFinished { status, combo, provider, error, .. } => {
+            assert_eq!(status, 401);
+            assert_eq!(combo, "c1");
+            assert_eq!(provider, "");
+            assert!(error.is_some());
+        }
+        other => panic!("expected RequestFinished for 401, got {:?}", other),
+    }
+
+    // 2. 404 unknown model on LLM router
+    let r404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/llm/v1/chat/completions")
+                .header("authorization", master)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "model": "missing-model", "messages": [{"role":"user","content":"hi"}] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+    let ev2 = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev2 {
+        LiveLogEvent::RequestFinished { status, combo, provider, error, .. } => {
+            assert_eq!(status, 404);
+            assert_eq!(combo, "missing-model");
+            assert_eq!(provider, "");
+            assert!(error.is_some());
+        }
+        other => panic!("expected RequestFinished for 404, got {:?}", other),
+    }
+
+    // 3. 403 VK blocked by allowed_gateways
+    let r403_gw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/llm/v1/chat/completions")
+                .header("authorization", format!("Bearer {}", vk.raw_key))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r403_gw.status(), StatusCode::FORBIDDEN);
+    let ev3 = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev3 {
+        LiveLogEvent::RequestFinished { status, provider, error, .. } => {
+            assert_eq!(status, 403);
+            assert_eq!(provider, "");
+            assert!(error.unwrap_or_default().contains("not permitted"));
+        }
+        other => panic!("expected RequestFinished for 403 gw, got {:?}", other),
+    }
+
+    // 4. 403 VK blocked by allowed_models on task gateway
+    let r403_task = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tasks/asr-1")
+                .header("authorization", format!("Bearer {}", vk.raw_key))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "audio_base64": "AQID" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r403_task.status(), StatusCode::FORBIDDEN);
+    let ev4 = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev4 {
+        LiveLogEvent::RequestFinished { status, gateway, combo, provider, .. } => {
+            assert_eq!(status, 403);
+            assert_eq!(gateway, "stt");
+            assert_eq!(combo, "asr-1");
+            assert_eq!(provider, "");
+        }
+        other => panic!("expected RequestFinished for 403 task, got {:?}", other),
+    }
+}

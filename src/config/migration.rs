@@ -115,6 +115,162 @@ fn ensure_group<'a>(
     })
 }
 
+fn normalize_target_priorities(targets: &mut [GatewayTargetConfig]) {
+    if targets.is_empty() {
+        return;
+    }
+    targets.sort_by_key(|t| t.priority);
+    let mut prev_orig: Option<u32> = None;
+    let mut next_rank = 0u32;
+    for t in targets.iter_mut() {
+        if prev_orig != Some(t.priority) {
+            next_rank += 1;
+            prev_orig = Some(t.priority);
+        }
+        t.priority = next_rank;
+    }
+}
+
+fn kind_sort_rank(kind: GatewayKind) -> u8 {
+    match kind {
+        GatewayKind::Llm => 0,
+        GatewayKind::Embedding => 1,
+        GatewayKind::Decision => 2,
+        GatewayKind::Stt => 3,
+        GatewayKind::Tts => 4,
+        GatewayKind::Image => 5,
+        GatewayKind::Rerank => 6,
+    }
+}
+
+fn classify_unreferenced_provider(
+    name: &str,
+    p: &LlmProviderConfig,
+) -> Option<(GatewayKind, &'static str, Option<GatewayProviderFormat>)> {
+    let lower = name.to_ascii_lowercase();
+    let url_lower = p.base_url.to_ascii_lowercase();
+
+    if p.format == ProviderFormat::Jev {
+        return Some((GatewayKind::Decision, "decision", Some(GatewayProviderFormat::Jev)));
+    }
+    if p.format == ProviderFormat::GeminiDecision {
+        return Some((
+            GatewayKind::Decision,
+            "decision",
+            Some(GatewayProviderFormat::GeminiDecision),
+        ));
+    }
+
+    if let Some(entry) = catalog::find_catalog_provider_entry(name, &p.base_url) {
+        if entry.id == name && !entry.models.is_empty() {
+            let all_audio = entry.models.iter().all(|m| m.model_type == "audio");
+            if all_audio {
+                if lower.contains("tts") || lower.contains("speech") || lower.contains("eleven") {
+                    return Some((
+                        GatewayKind::Tts,
+                        "tts",
+                        Some(if p.format == ProviderFormat::Gemini {
+                            GatewayProviderFormat::GeminiTts
+                        } else {
+                            GatewayProviderFormat::OpenaiTts
+                        }),
+                    ));
+                }
+                let fmt = if lower.contains("gcloud") || url_lower.contains("speech.googleapis.com") {
+                    GatewayProviderFormat::GcloudStt
+                } else if lower.contains("groq") {
+                    GatewayProviderFormat::GroqStt
+                } else if lower.contains("deepgram") {
+                    GatewayProviderFormat::DeepgramStt
+                } else if p.format == ProviderFormat::Gemini {
+                    GatewayProviderFormat::GeminiStt
+                } else {
+                    GatewayProviderFormat::OpenaiStt
+                };
+                return Some((GatewayKind::Stt, "stt", Some(fmt)));
+            }
+            if entry.models.iter().all(|m| m.model_type == "embedding") {
+                return Some((GatewayKind::Embedding, "embedding", None));
+            }
+            if entry.models.iter().all(|m| m.model_type == "image") {
+                return Some((GatewayKind::Image, "image", None));
+            }
+            if entry.models.iter().all(|m| m.model_type == "rerank") {
+                return Some((
+                    GatewayKind::Rerank,
+                    "rerank",
+                    Some(if lower.contains("jina") {
+                        GatewayProviderFormat::JinaRerank
+                    } else {
+                        GatewayProviderFormat::CohereRerank
+                    }),
+                ));
+            }
+            if entry
+                .models
+                .iter()
+                .all(|m| m.model_type == "decision" || m.model_type == "jev")
+            {
+                return Some((GatewayKind::Decision, "decision", None));
+            }
+            if entry.models.iter().all(|m| m.model_type == "chat") {
+                return None;
+            }
+        }
+    }
+
+    if lower.contains("stt")
+        || lower.contains("whisper")
+        || lower.contains("asr")
+        || lower.contains("transcrib")
+        || url_lower.contains("speech.googleapis.com")
+    {
+        let fmt = if lower.contains("gcloud") || url_lower.contains("speech.googleapis.com") {
+            GatewayProviderFormat::GcloudStt
+        } else if lower.contains("groq") {
+            GatewayProviderFormat::GroqStt
+        } else if lower.contains("deepgram") {
+            GatewayProviderFormat::DeepgramStt
+        } else if p.format == ProviderFormat::Gemini {
+            GatewayProviderFormat::GeminiStt
+        } else {
+            GatewayProviderFormat::OpenaiStt
+        };
+        return Some((GatewayKind::Stt, "stt", Some(fmt)));
+    }
+    if lower.contains("tts") || lower.contains("elevenlabs") || lower.contains("speech") {
+        let fmt = if lower.contains("eleven") {
+            GatewayProviderFormat::ElevenlabsTts
+        } else if p.format == ProviderFormat::Gemini {
+            GatewayProviderFormat::GeminiTts
+        } else {
+            GatewayProviderFormat::OpenaiTts
+        };
+        return Some((GatewayKind::Tts, "tts", Some(fmt)));
+    }
+    if lower.contains("embed") {
+        return Some((GatewayKind::Embedding, "embedding", None));
+    }
+    if lower.contains("rerank") {
+        return Some((
+            GatewayKind::Rerank,
+            "rerank",
+            Some(if lower.contains("jina") {
+                GatewayProviderFormat::JinaRerank
+            } else {
+                GatewayProviderFormat::CohereRerank
+            }),
+        ));
+    }
+    if lower.contains("image") || lower.contains("dall") || lower.contains("imagen") {
+        return Some((GatewayKind::Image, "image", None));
+    }
+    if lower.contains("decision") || lower.contains("jev") || lower.contains("systemone") {
+        return Some((GatewayKind::Decision, "decision", None));
+    }
+    None
+}
+
 fn copy_needed_providers(
     src: &HashMap<String, LlmProviderConfig>,
     combos: &[GatewayComboConfig],
@@ -276,6 +432,8 @@ fn migrate_pipeline_to_group(
         });
     }
 
+    normalize_target_priorities(&mut targets);
+
     group.combos.push(GatewayComboConfig {
         id: pipeline.id.clone(),
         aliases: Vec::new(),
@@ -324,7 +482,9 @@ impl GatewayConfig {
                 }
                 let (all_emb, mixed_emb) = is_embedding_only_model(model, &self.llm.providers);
                 if all_emb {
-                    embedding_combos.push(GatewayComboConfig::from(model));
+                    let mut combo = GatewayComboConfig::from(model);
+                    normalize_target_priorities(&mut combo.targets);
+                    embedding_combos.push(combo);
                     continue;
                 }
                 if mixed_emb {
@@ -336,7 +496,9 @@ impl GatewayConfig {
 
                 let (all_dec, mixed_dec) = is_decision_only_model(model, &self.llm.providers);
                 if all_dec {
-                    decision_combos.push(GatewayComboConfig::from(model));
+                    let mut combo = GatewayComboConfig::from(model);
+                    normalize_target_priorities(&mut combo.targets);
+                    decision_combos.push(combo);
                     continue;
                 }
                 if mixed_dec {
@@ -346,17 +508,9 @@ impl GatewayConfig {
                     ));
                 }
 
-                llm_combos.push(GatewayComboConfig::from(model));
-            }
-
-            let mut llm_providers = IndexMap::new();
-            let mut prov_keys: Vec<&String> = self.llm.providers.keys().collect();
-            prov_keys.sort();
-            for k in prov_keys {
-                let p = &self.llm.providers[k];
-                if p.format != ProviderFormat::Jev {
-                    llm_providers.insert(k.clone(), GatewayProviderConfig::from(p));
-                }
+                let mut combo = GatewayComboConfig::from(model);
+                normalize_target_priorities(&mut combo.targets);
+                llm_combos.push(combo);
             }
 
             if let Some(ref auto) = self.llm.auto_routing {
@@ -367,7 +521,8 @@ impl GatewayConfig {
                     self.llm.enabled,
                     true,
                 );
-                if let Some(dec_prov) = self.llm.providers.get(&auto.decision_provider) {
+                let dec_prov_cfg = self.llm.providers.get(&auto.decision_provider);
+                if let Some(dec_prov) = dec_prov_cfg {
                     dec_group
                         .providers
                         .entry(auto.decision_provider.clone())
@@ -375,17 +530,74 @@ impl GatewayConfig {
                 }
                 let classifier_id = "auto-classifier".to_string();
                 if !dec_group.combos.iter().any(|c| c.id == classifier_id) {
+                    let (clf_model, clf_in_cost, clf_out_cost) = if let Some(target) =
+                        decision_combos
+                            .iter()
+                            .flat_map(|c| c.targets.iter())
+                            .find(|t| t.provider == auto.decision_provider)
+                    {
+                        let (in_c, out_c) = if target.input_cost_per_million == 0.0
+                            && target.output_cost_per_million == 0.0
+                        {
+                            dec_prov_cfg
+                                .and_then(|dp| {
+                                    catalog::lookup_model_pricing(
+                                        &auto.decision_provider,
+                                        &dp.base_url,
+                                        &target.model,
+                                    )
+                                })
+                                .unwrap_or((0.0, 0.0))
+                        } else {
+                            (target.input_cost_per_million, target.output_cost_per_million)
+                        };
+                        (target.model.clone(), in_c, out_c)
+                    } else if let Some((m, in_c, out_c)) = dec_prov_cfg.and_then(|dp| {
+                        catalog::lookup_decision_model_for_provider(
+                            &auto.decision_provider,
+                            dp.format,
+                            &dp.base_url,
+                        )
+                    }) {
+                        (m, in_c, out_c)
+                    } else if let Some(target) =
+                        decision_combos.iter().flat_map(|c| c.targets.iter()).next()
+                    {
+                        let (in_c, out_c) = dec_prov_cfg
+                            .and_then(|dp| {
+                                catalog::lookup_model_pricing(
+                                    &auto.decision_provider,
+                                    &dp.base_url,
+                                    &target.model,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                warnings.push(format!(
+                                    "Could not determine catalog pricing for auto-classifier model '{}' on provider '{}'; defaulted to 0.0",
+                                    target.model, auto.decision_provider
+                                ));
+                                (0.0, 0.0)
+                            });
+                        (target.model.clone(), in_c, out_c)
+                    } else {
+                        warnings.push(format!(
+                            "Auto-routing decision provider '{}' has no configured decision model or catalog pricing; defaulted auto-classifier model to empty and cost to 0.0",
+                            auto.decision_provider
+                        ));
+                        (String::new(), 0.0, 0.0)
+                    };
+
                     dec_group.combos.push(GatewayComboConfig {
                         id: classifier_id.clone(),
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
                         targets: vec![GatewayTargetConfig {
                             provider: auto.decision_provider.clone(),
-                            model: "gemini-decision-1".to_string(),
+                            model: clf_model,
                             priority: 1,
                             weight: 1,
-                            input_cost_per_million: 0.10,
-                            output_cost_per_million: 0.0,
+                            input_cost_per_million: clf_in_cost,
+                            output_cost_per_million: clf_out_cost,
                             unit_cost: None,
                             supports_vision: false,
                             supports_audio: false,
@@ -418,12 +630,13 @@ impl GatewayConfig {
                 let mut fast_combo = auto.fast_combo.clone();
                 if let Some(am) = auto_model_cfg {
                     if strong_combo.is_none() {
-                        let inline_strong: Vec<GatewayTargetConfig> = am
+                        let mut inline_strong: Vec<GatewayTargetConfig> = am
                             .targets
                             .iter()
                             .filter(|t| t.priority == 1)
                             .map(GatewayTargetConfig::from)
                             .collect();
+                        normalize_target_priorities(&mut inline_strong);
                         if !inline_strong.is_empty() {
                             let id = "auto-strong".to_string();
                             llm_combos.push(GatewayComboConfig {
@@ -445,12 +658,13 @@ impl GatewayConfig {
                         }
                     }
                     if fast_combo.is_none() {
-                        let inline_fast: Vec<GatewayTargetConfig> = am
+                        let mut inline_fast: Vec<GatewayTargetConfig> = am
                             .targets
                             .iter()
                             .filter(|t| t.priority == 2)
                             .map(GatewayTargetConfig::from)
                             .collect();
+                        normalize_target_priorities(&mut inline_fast);
                         if !inline_fast.is_empty() {
                             let id = "auto-fast".to_string();
                             llm_combos.push(GatewayComboConfig {
@@ -509,7 +723,7 @@ impl GatewayConfig {
                 self.llm.enabled,
                 true,
             );
-            llm_group.providers = llm_providers;
+            copy_needed_providers(&self.llm.providers, &llm_combos, llm_group);
             llm_group.combos = llm_combos;
 
             if !embedding_combos.is_empty() {
@@ -570,6 +784,75 @@ impl GatewayConfig {
                 }
             }
         }
+
+        if has_legacy_llm {
+            let mut referenced_anywhere: HashSet<String> = HashSet::new();
+            for g in gateways.values() {
+                for pname in g.providers.keys() {
+                    referenced_anywhere.insert(pname.clone());
+                }
+                for c in &g.combos {
+                    for t in &c.targets {
+                        referenced_anywhere.insert(t.provider.clone());
+                    }
+                }
+            }
+            if let Some(ref auto) = self.llm.auto_routing {
+                referenced_anywhere.insert(auto.decision_provider.clone());
+            }
+
+            let mut unused_keys: Vec<&String> = self
+                .llm
+                .providers
+                .keys()
+                .filter(|k| !referenced_anywhere.contains(*k))
+                .collect();
+            unused_keys.sort();
+
+            for pname in unused_keys {
+                let p = &self.llm.providers[pname];
+                if let Some((kind, default_id, override_fmt)) =
+                    classify_unreferenced_provider(pname, p)
+                {
+                    let enabled = match kind {
+                        GatewayKind::Stt
+                        | GatewayKind::Tts
+                        | GatewayKind::Image
+                        | GatewayKind::Rerank => self.tasks.enabled || self.llm.enabled,
+                        _ => self.llm.enabled,
+                    };
+                    let grp = ensure_group(&mut gateways, default_id, kind, enabled, true);
+                    let mut gp = GatewayProviderConfig::from(p);
+                    if let Some(fmt) = override_fmt {
+                        gp.format = fmt;
+                    }
+                    grp.providers.entry(pname.clone()).or_insert(gp);
+                } else {
+                    let llm_grp = ensure_group(
+                        &mut gateways,
+                        "llm",
+                        GatewayKind::Llm,
+                        self.llm.enabled,
+                        true,
+                    );
+                    llm_grp
+                        .providers
+                        .entry(pname.clone())
+                        .or_insert_with(|| GatewayProviderConfig::from(p));
+                    warnings.push(format!(
+                        "Provider '{}' is not referenced by any combo; placed in group 'llm'",
+                        pname
+                    ));
+                }
+            }
+        }
+
+        gateways.sort_by(|id_a, g_a, id_b, g_b| {
+            kind_sort_rank(g_a.kind)
+                .cmp(&kind_sort_rank(g_b.kind))
+                .then_with(|| g_b.default.cmp(&g_a.default))
+                .then_with(|| id_a.cmp(id_b))
+        });
 
         self.gateways = gateways;
         self.migration_warnings = warnings;

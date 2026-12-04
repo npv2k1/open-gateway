@@ -1,48 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, getAuthHeaders } from '../lib/api';
-import type { LiveLogEvent } from '../types';
+import {
+  createSseFrameParser,
+  mergeLiveLogEvent,
+  shouldConnectLiveLogs,
+  type LiveAttemptEntry,
+  type LiveAutoDecisionInfo,
+  type LiveRequestRow,
+} from '../lib/liveLogsParser';
 
-export interface LiveAttemptEntry {
-  ordinal: number;
-  provider: string;
-  model: string;
-  key_label: string | null;
-  status: number | null;
-  latency_ms: number;
-  outcome: string;
-  reason: string | null;
-}
-
-export interface LiveAutoDecisionInfo {
-  decision_gateway: string;
-  decision_combo: string;
-  mode: string;
-  chosen_combo: string;
-  confidence: number | null;
-  shadow: boolean;
-  latency_ms: number;
-}
-
-export interface LiveRequestRow {
-  request_id: string;
-  timestamp: string;
-  gateway: string;
-  combo: string;
-  client: string;
-  ingress: string;
-  state: 'running' | 'success' | 'error';
-  provider: string | null;
-  model: string | null;
-  status: number | null;
-  total_tokens: number;
-  cost_usd: number;
-  latency_ms: number | null;
-  error: string | null;
-  captured?: boolean;
-  capture_id?: string | null;
-  attempts: LiveAttemptEntry[];
-  autoDecision?: LiveAutoDecisionInfo;
-}
+export type { LiveAttemptEntry, LiveAutoDecisionInfo, LiveRequestRow };
 
 export interface LiveLogFilters {
   gateway?: string;
@@ -51,150 +18,6 @@ export interface LiveLogFilters {
   status?: string;
   errors_only?: boolean;
   event?: string;
-}
-
-const MAX_ROWS = 500;
-
-function mergeEvent(prev: LiveRequestRow[], ev: LiveLogEvent): LiveRequestRow[] {
-  const list = [...prev];
-  const idx = list.findIndex((r) => r.request_id === ev.request_id);
-
-  if (ev.event === 'request_started') {
-    if (idx >= 0) return prev;
-    const row: LiveRequestRow = {
-      request_id: ev.request_id,
-      timestamp: ev.timestamp,
-      gateway: ev.gateway,
-      combo: ev.combo,
-      client: ev.client,
-      ingress: ev.ingress,
-      state: 'running',
-      provider: null,
-      model: null,
-      status: null,
-      total_tokens: 0,
-      cost_usd: 0,
-      latency_ms: null,
-      error: null,
-      attempts: [],
-    };
-    return [row, ...list].slice(0, MAX_ROWS);
-  }
-
-  if (ev.event === 'attempt') {
-    const attempt: LiveAttemptEntry = {
-      ordinal: ev.ordinal,
-      provider: ev.provider,
-      model: ev.model,
-      key_label: ev.key_label,
-      status: ev.status,
-      latency_ms: ev.latency_ms,
-      outcome: ev.outcome,
-      reason: ev.reason,
-    };
-    if (idx >= 0) {
-      const target = {
-        ...list[idx],
-        provider: ev.provider,
-        model: ev.model,
-        attempts: [...list[idx].attempts, attempt],
-      };
-      list[idx] = target;
-      return list;
-    }
-    const row: LiveRequestRow = {
-      request_id: ev.request_id,
-      timestamp: ev.timestamp,
-      gateway: ev.gateway,
-      combo: ev.combo,
-      client: '—',
-      ingress: '—',
-      state: 'running',
-      provider: ev.provider,
-      model: ev.model,
-      status: ev.status,
-      total_tokens: 0,
-      cost_usd: 0,
-      latency_ms: null,
-      error: null,
-      attempts: [attempt],
-    };
-    return [row, ...list].slice(0, MAX_ROWS);
-  }
-
-  if (ev.event === 'auto_decision') {
-    const autoDecision: LiveAutoDecisionInfo = {
-      decision_gateway: ev.decision_gateway,
-      decision_combo: ev.decision_combo,
-      mode: ev.mode,
-      chosen_combo: ev.chosen_combo,
-      confidence: ev.confidence,
-      shadow: ev.shadow,
-      latency_ms: ev.latency_ms,
-    };
-    if (idx >= 0) {
-      list[idx] = { ...list[idx], autoDecision };
-      return list;
-    }
-    const row: LiveRequestRow = {
-      request_id: ev.request_id,
-      timestamp: ev.timestamp,
-      gateway: ev.gateway,
-      combo: ev.combo,
-      client: '—',
-      ingress: 'openai',
-      state: 'running',
-      provider: null,
-      model: null,
-      status: null,
-      total_tokens: 0,
-      cost_usd: 0,
-      latency_ms: null,
-      error: null,
-      attempts: [],
-      autoDecision,
-    };
-    return [row, ...list].slice(0, MAX_ROWS);
-  }
-
-  // request_finished
-  const nextState: 'success' | 'error' = ev.status >= 400 || ev.error ? 'error' : 'success';
-  if (idx >= 0) {
-    list[idx] = {
-      ...list[idx],
-      provider: ev.provider,
-      model: ev.model,
-      status: ev.status,
-      total_tokens: ev.total_tokens,
-      cost_usd: ev.cost_usd,
-      latency_ms: ev.latency_ms,
-      error: ev.error,
-      captured: ev.captured,
-      capture_id: ev.capture_id,
-      state: nextState,
-    };
-    return list;
-  }
-  const row: LiveRequestRow = {
-    request_id: ev.request_id,
-    timestamp: ev.timestamp,
-    gateway: ev.gateway,
-    combo: ev.combo,
-    client: '—',
-    ingress: '—',
-    state: nextState,
-    provider: ev.provider,
-    model: ev.model,
-    status: ev.status,
-    total_tokens: ev.total_tokens,
-    cost_usd: ev.cost_usd,
-    latency_ms: ev.latency_ms,
-    error: ev.error,
-    captured: ev.captured,
-    capture_id: ev.capture_id,
-    attempts: [],
-  };
-  return [row, ...list].slice(0, MAX_ROWS);
 }
 
 export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
@@ -218,7 +41,7 @@ export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
   }, []);
 
   useEffect(() => {
-    if (!enabled || paused) {
+    if (!shouldConnectLiveLogs(enabled, paused)) {
       setConnected(false);
       return;
     }
@@ -246,59 +69,28 @@ export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
 
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
-          let buffer = '';
-          let curEvent = '';
-          let curData: string[] = [];
-
-          const flushFrame = () => {
-            if (!curData.length) {
-              curEvent = '';
+          const parser = createSseFrameParser((msg) => {
+            if (msg.kind === 'lagged') {
+              setLaggedDropped((d) => d + msg.dropped);
               return;
             }
-            const raw = curData.join('\n');
-            const evType = curEvent || 'message';
-            curEvent = '';
-            curData = [];
-            if (evType === 'lagged') {
-              try {
-                const parsed = JSON.parse(raw) as { dropped?: number };
-                setLaggedDropped((d) => d + (parsed.dropped || 1));
-              } catch {
-                setLaggedDropped((d) => d + 1);
+            const parsed = msg.event;
+            if (parsed.event === 'request_finished') {
+              finishedTimestampsRef.current.push(Date.now());
+              if (finishedTimestampsRef.current.length > 1000) {
+                finishedTimestampsRef.current.splice(0, 500);
               }
-              return;
             }
-            try {
-              const parsed = JSON.parse(raw) as LiveLogEvent;
-              if (parsed.event === 'request_finished') {
-                finishedTimestampsRef.current.push(Date.now());
-                if (finishedTimestampsRef.current.length > 1000) {
-                  finishedTimestampsRef.current.splice(0, 500);
-                }
-              }
-              setRows((prev) => mergeEvent(prev, parsed));
-            } catch {
-              // Ignore heartbeat/malformed comments
-            }
-          };
+            setRows((prev) => mergeLiveLogEvent(prev, parsed));
+          });
 
           while (!cancelled) {
             const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let nl = buffer.indexOf('\n');
-            while (nl >= 0) {
-              const line = buffer.slice(0, nl).replace(/\r$/, '');
-              buffer = buffer.slice(nl + 1);
-              if (line === '') {
-                flushFrame();
-              } else if (line.startsWith('event:')) {
-                curEvent = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                curData.push(line.slice(5).trimStart());
-              }
-              nl = buffer.indexOf('\n');
+            if (done) {
+              parser.finish();
+              break;
             }
+            parser.push(decoder.decode(value, { stream: true }));
           }
         } catch (err) {
           if (cancelled) break;

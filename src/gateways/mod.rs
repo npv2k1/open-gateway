@@ -3,6 +3,7 @@
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LlmConfig, TaskGatewayConfig};
 use crate::live_logs::LiveLogHub;
+use crate::llm::types::openai_error_response;
 use crate::llm::{
     gemini_model_and_action, handle_chat_completions_with, handle_decisions_with,
     handle_embeddings_with, handle_gemini_with, handle_messages_with, handle_models_with,
@@ -10,7 +11,9 @@ use crate::llm::{
 };
 use crate::metrics::GatewayMetrics;
 use crate::storage::Storage;
-use crate::tasks::realtime::{execute_audio_stream_shorthand_with, RealtimeStreamQuery};
+use crate::tasks::realtime::{
+    execute_audio_stream_shorthand_with, upgrade_realtime_stream, RealtimeStreamQuery,
+};
 use crate::tasks::{
     execute_images_shorthand_with, execute_rerank_shorthand_with, execute_speech_shorthand_with,
     execute_transcription_shorthand_with, TaskGateway,
@@ -18,11 +21,13 @@ use crate::tasks::{
 use crate::AppState;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header::HeaderValue, HeaderMap};
-use axum::response::Response;
+use axum::http::{header::HeaderValue, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use axum::Router;
+use axum::{Json, Router};
 use indexmap::IndexMap;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -403,6 +408,231 @@ async fn dispatch_rerank(
     execute_rerank_shorthand_with(&tasks, &state, &headers, body).await
 }
 
+#[derive(Deserialize)]
+struct LegacyTaskQuery {
+    raw: Option<bool>,
+}
+
+fn attach_task_deprecation_headers(headers: &mut HeaderMap, successor: Option<&str>) {
+    headers.insert("Deprecation", HeaderValue::from_static("true"));
+    if let Some(target) = successor {
+        if let Ok(link_val) = HeaderValue::from_str(&format!("<{}>; rel=\"successor-version\"", target))
+        {
+            headers.insert("Link", link_val);
+        }
+    }
+}
+
+fn canonical_successor_for_group(id: &str, group: &GatewayGroupConfig) -> String {
+    let prefix = group.effective_path(id);
+    match group.kind {
+        GatewayKind::Llm => join_prefix(&prefix, "/chat/completions"),
+        GatewayKind::Embedding => join_prefix(&prefix, "/embeddings"),
+        GatewayKind::Decision => join_prefix(&prefix, "/decisions"),
+        GatewayKind::Stt => join_prefix(&prefix, "/audio/transcriptions"),
+        GatewayKind::Tts => join_prefix(&prefix, "/audio/speech"),
+        GatewayKind::Image => join_prefix(&prefix, "/images/generations"),
+        GatewayKind::Rerank => join_prefix(&prefix, "/rerank"),
+    }
+}
+
+async fn dispatch_legacy_tasks_list(state: AppState, headers: HeaderMap) -> Response {
+    let auth_llm = resolve_llm(&state, None, GatewayKind::Llm);
+    if let Err((status, err_type, msg)) =
+        auth_llm.authenticate(&headers, &state.master_access_token)
+    {
+        let mut resp = openai_error_response(status, err_type, &msg);
+        attach_task_deprecation_headers(resp.headers_mut(), None);
+        return resp;
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (gid, rt) in state.gateways.iter() {
+        if !rt.config.enabled || rt.config.kind == GatewayKind::Llm {
+            continue;
+        }
+        if let Some(ref tasks) = rt.tasks {
+            for p in &tasks.config().pipelines {
+                if p.enabled && seen.insert(p.id.clone()) {
+                    items.push(json!({
+                        "id": p.id,
+                        "task_type": p.task_type,
+                        "description": p.description,
+                        "strategy": p.strategy,
+                        "input_schema": p.input_schema,
+                        "output_schema": p.output_schema,
+                        "targets_count": p.targets.iter().filter(|t| t.enabled).count(),
+                        "gateway": gid,
+                    }));
+                }
+            }
+        } else {
+            for c in &rt.config.combos {
+                if c.enabled && seen.insert(c.id.clone()) {
+                    items.push(json!({
+                        "id": c.id,
+                        "task_type": rt.config.kind.as_str(),
+                        "description": c.description,
+                        "strategy": c.strategy,
+                        "targets_count": c.targets.iter().filter(|t| t.enabled).count(),
+                        "gateway": gid,
+                    }));
+                }
+            }
+        }
+    }
+
+    for p in &state.config.tasks.pipelines {
+        if p.enabled && seen.insert(p.id.clone()) {
+            items.push(json!({
+                "id": p.id,
+                "task_type": p.task_type,
+                "description": p.description,
+                "strategy": p.strategy,
+                "input_schema": p.input_schema,
+                "output_schema": p.output_schema,
+                "targets_count": p.targets.iter().filter(|t| t.enabled).count(),
+            }));
+        }
+    }
+
+    let mut resp = Json(json!({ "tasks": items })).into_response();
+    attach_task_deprecation_headers(resp.headers_mut(), None);
+    resp
+}
+
+fn find_non_llm_group_for_task<'a>(
+    state: &'a AppState,
+    task_id: &str,
+) -> Option<&'a Arc<GatewayRuntime>> {
+    for (_, rt) in state.gateways.iter() {
+        if !rt.config.enabled || rt.config.kind == GatewayKind::Llm {
+            continue;
+        }
+        if let Some(ref tasks) = rt.tasks {
+            if tasks.find_pipeline(task_id).is_some() {
+                return Some(rt);
+            }
+        }
+        if rt
+            .config
+            .combos
+            .iter()
+            .any(|c| c.enabled && (c.id == task_id || c.aliases.iter().any(|a| a == task_id)))
+        {
+            return Some(rt);
+        }
+    }
+    None
+}
+
+async fn dispatch_legacy_task_run(
+    state: AppState,
+    task_id: String,
+    q: LegacyTaskQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut resp = openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON task body: {}", e),
+            );
+            attach_task_deprecation_headers(resp.headers_mut(), None);
+            return resp;
+        }
+    };
+    let accept_raw = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("audio/") || a.contains("image/") || a.contains("octet-stream"))
+        .unwrap_or(false);
+    let want_raw = q.raw.unwrap_or(false) || accept_raw;
+
+    if let Some(rt) = find_non_llm_group_for_task(&state, &task_id) {
+        let successor = canonical_successor_for_group(&rt.id, &rt.config);
+        let mut resp = if let Some(ref tasks) = rt.tasks {
+            tasks
+                .execute_task(&task_id, &headers, &state, parsed, want_raw)
+                .await
+        } else {
+            let mut body_val = parsed;
+            if let Some(obj) = body_val.as_object_mut() {
+                let needs_model = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if needs_model {
+                    obj.insert("model".to_string(), json!(task_id));
+                }
+            }
+            let payload_bytes =
+                axum::body::Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
+            match rt.config.kind {
+                GatewayKind::Decision => {
+                    handle_decisions_with(&rt.llm, &state.master_access_token, headers, payload_bytes)
+                        .await
+                }
+                GatewayKind::Embedding => {
+                    handle_embeddings_with(
+                        &rt.llm,
+                        &state.master_access_token,
+                        headers,
+                        payload_bytes,
+                    )
+                    .await
+                }
+                _ => {
+                    openai_error_response(
+                        StatusCode::NOT_FOUND,
+                        "invalid_request_error",
+                        &format!("Unknown or disabled task pipeline '{}'", task_id),
+                    )
+                }
+            }
+        };
+        attach_task_deprecation_headers(resp.headers_mut(), Some(&successor));
+        return resp;
+    }
+
+    let mut resp = state
+        .tasks
+        .execute_task(&task_id, &headers, &state, parsed, want_raw)
+        .await;
+    attach_task_deprecation_headers(resp.headers_mut(), None);
+    resp
+}
+
+async fn dispatch_legacy_task_stream(
+    state: AppState,
+    task_id: String,
+    query: RealtimeStreamQuery,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let tasks = state
+        .gateways
+        .iter()
+        .find_map(|(_, rt)| {
+            if rt.config.enabled && rt.config.kind != GatewayKind::Llm {
+                if let Some(ref tg) = rt.tasks {
+                    if tg.find_pipeline(&task_id).is_some() {
+                        return Some(tg.clone());
+                    }
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| state.tasks.clone());
+    upgrade_realtime_stream(state, tasks, task_id, query, headers, ws)
+}
+
 /// Mount all enabled Gateway Group endpoints + legacy `/v1/...` kind aliases.
 pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
     if config.gateways.is_empty() {
@@ -736,6 +966,54 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         );
     }
 
+    // Legacy `/v1/tasks` aliases kept after canonical `[gateways.*]` migration
+    let tasks_base = config.tasks.base_path();
+    let tasks_item = format!("{}/:task_id", tasks_base);
+    let tasks_stream = format!("{}/:task_id/stream", tasks_base);
+    let mut mounted_legacy_tasks = false;
+    if registered.insert(tasks_base.clone()) {
+        mounted_legacy_tasks = true;
+        app = app.route(
+            &tasks_base,
+            get(|State(state): State<AppState>, headers: HeaderMap| {
+                dispatch_legacy_tasks_list(state, headers)
+            }),
+        );
+    }
+    if registered.insert(tasks_item.clone()) {
+        mounted_legacy_tasks = true;
+        app = app.route(
+            &tasks_item,
+            post(
+                |State(state): State<AppState>,
+                 Path(task_id): Path<String>,
+                 Query(q): Query<LegacyTaskQuery>,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
+                    dispatch_legacy_task_run(state, task_id, q, headers, body)
+                },
+            ),
+        );
+    }
+    if registered.insert(tasks_stream.clone()) {
+        mounted_legacy_tasks = true;
+        app = app.route(
+            &tasks_stream,
+            get(
+                |State(state): State<AppState>,
+                 Path(task_id): Path<String>,
+                 Query(query): Query<RealtimeStreamQuery>,
+                 headers: HeaderMap,
+                 ws: WebSocketUpgrade| async move {
+                    dispatch_legacy_task_stream(state, task_id, query, headers, ws).await
+                },
+            ),
+        );
+    }
+    if mounted_legacy_tasks {
+        info!("  Legacy Task Gateway aliases at {}/*", tasks_base);
+    }
+
     app
 }
 
@@ -783,6 +1061,11 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         if matched {
             return true;
         }
+    }
+
+    let tasks_base = config.tasks.base_path();
+    if path == tasks_base || path.starts_with(&format!("{}/", tasks_base)) {
+        return true;
     }
 
     let v1 = config.llm.base_path();

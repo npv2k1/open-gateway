@@ -129,6 +129,32 @@ describe('parseRoute', () => {
     });
   });
 
+  test('parses all /gateways/:id/:tab routes, invalid tabs, and encoded gateway IDs', () => {
+    for (const gwTab of ['overview', 'providers', 'combos', 'playground', 'logs', 'captures'] as const) {
+      expect(parseRoute(`/_gateway/gateways/llm/${gwTab}`, '', '/_gateway')).toEqual({
+        tab: 'gateway',
+        gatewayId: 'llm',
+        gatewayTab: gwTab,
+        query: {},
+        canonical: true,
+      });
+    }
+    expect(parseRoute('/_gateway/gateways/team%2Fstt/providers', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'team/stt',
+      gatewayTab: 'providers',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/gateways/llm/unknown-tab', '', '/_gateway')).toEqual({
+      tab: 'gateway',
+      gatewayId: 'llm',
+      gatewayTab: 'overview',
+      query: {},
+      canonical: false,
+    });
+  });
+
   test('redirects legacy Phase 1 and Phase 2 LLM paths with canonical=false', () => {
     expect(parseRoute('/_gateway/llm/providers', '', '/_gateway')).toEqual({
       tab: 'gateway',

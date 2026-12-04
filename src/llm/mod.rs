@@ -825,13 +825,22 @@ impl LlmRouter {
         master: &MasterAccessTokenConfig,
         req_body: Value,
     ) -> Response {
+        let req_model = req_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let client = match self.authenticate(headers, master) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
                 return format_error_response(ingress, status, err_type, &msg);
             }
         };
         if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
             return format_error_response(ingress, status, err_type, &msg);
         }
         let path = match ingress {
@@ -969,22 +978,38 @@ impl LlmRouter {
             .to_string();
 
         if requested_model.is_empty() {
+            let msg = "Missing required field 'model'";
+            self.emit_early_rejection(
+                &request_id,
+                "",
+                StatusCode::BAD_REQUEST,
+                msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return format_error_response(
                 ingress,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "Missing required field 'model'",
+                msg,
             );
         }
 
         let mut route = match self.selector.resolve_targets(&requested_model) {
             Ok(r) => r,
             Err(e) => {
+                let msg = e.to_string();
+                self.emit_early_rejection(
+                    &request_id,
+                    &requested_model,
+                    StatusCode::NOT_FOUND,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
                 return format_error_response(
                     ingress,
                     StatusCode::NOT_FOUND,
                     "invalid_request_error",
-                    &e.to_string(),
+                    &msg,
                 );
             }
         };
@@ -992,6 +1017,13 @@ impl LlmRouter {
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
+            self.emit_early_rejection(
+                &request_id,
+                &route.virtual_model_id,
+                status,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return format_error_response(ingress, status, err_type, &msg);
         }
 
@@ -1811,38 +1843,68 @@ impl LlmRouter {
     ) -> Response {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-
-        let client = match self.authenticate(headers, master) {
-            Ok(c) => c,
-            Err((status, err_type, msg)) => {
-                return openai_error_response(status, err_type, &msg);
-            }
-        };
-        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
-            return openai_error_response(status, err_type, &msg);
-        }
-
         let requested_model = req_body
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_string();
+
+        let client = match self.authenticate(headers, master) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                self.emit_early_rejection(
+                    &request_id,
+                    &requested_model,
+                    status,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
+                return openai_error_response(status, err_type, &msg);
+            }
+        };
+        if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            self.emit_early_rejection(
+                &request_id,
+                &requested_model,
+                status,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
+            return openai_error_response(status, err_type, &msg);
+        }
+
         if requested_model.is_empty() {
+            let msg = "Missing required field 'model'";
+            self.emit_early_rejection(
+                &request_id,
+                "",
+                StatusCode::BAD_REQUEST,
+                msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "Missing required field 'model'",
+                msg,
             );
         }
 
         let route = match self.selector.resolve_targets(&requested_model) {
             Ok(r) => r,
             Err(e) => {
+                let msg = e.to_string();
+                self.emit_early_rejection(
+                    &request_id,
+                    &requested_model,
+                    StatusCode::NOT_FOUND,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
                 return openai_error_response(
                     StatusCode::NOT_FOUND,
                     "invalid_request_error",
-                    &e.to_string(),
+                    &msg,
                 );
             }
         };
@@ -1850,6 +1912,13 @@ impl LlmRouter {
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
+            self.emit_early_rejection(
+                &request_id,
+                &route.virtual_model_id,
+                status,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return openai_error_response(status, err_type, &msg);
         }
 
@@ -2310,10 +2379,23 @@ impl LlmRouter {
             .unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
 
         let canonical = validate_decision_request(&req_body).map_err(|e| {
+            let msg = e.to_string();
+            let raw_model = req_body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            self.emit_early_rejection(
+                &request_id,
+                raw_model,
+                StatusCode::BAD_REQUEST,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                e.to_string(),
+                msg,
                 None,
             )
         })?;
@@ -2326,10 +2408,18 @@ impl LlmRouter {
             .to_string();
 
         let route = self.selector.resolve_targets(&requested_model).map_err(|e| {
+            let msg = e.to_string();
+            self.emit_early_rejection(
+                &request_id,
+                &requested_model,
+                StatusCode::NOT_FOUND,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             (
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                e.to_string(),
+                msg,
                 None,
             )
         })?;
@@ -2337,6 +2427,13 @@ impl LlmRouter {
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
+            self.emit_early_rejection(
+                &request_id,
+                &route.virtual_model_id,
+                status,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return Err((status, err_type, msg, None));
         }
 
@@ -2794,13 +2891,22 @@ impl LlmRouter {
     ) -> Response {
         let mut hdrs = headers.clone();
         apply_gemini_client_key(&mut hdrs);
+        let req_model = req_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let client = match self.authenticate(&hdrs, master) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
                 return openai_error_response(status, err_type, &msg);
             }
         };
         if let Err((status, err_type, msg)) = self.check_gateway_acl(&client) {
+            self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
             return openai_error_response(status, err_type, &msg);
         }
         match self
@@ -3132,6 +3238,33 @@ impl LlmRouter {
         entry: NewUsageLog,
     ) {
         self.record_completed_usage_with_capture(client, reservation, entry, None);
+    }
+
+    fn emit_early_rejection(
+        &self,
+        request_id: &str,
+        combo: &str,
+        status: StatusCode,
+        reason: &str,
+        latency_ms: f64,
+    ) {
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: request_id.to_string(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: combo.to_string(),
+            provider: String::new(),
+            model: String::new(),
+            status: status.as_u16(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms,
+            error: Some(reason.to_string()),
+            captured: false,
+            capture_id: None,
+        });
     }
 
     fn record_completed_usage_with_capture(

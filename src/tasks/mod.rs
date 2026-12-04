@@ -1049,15 +1049,20 @@ impl TaskGateway {
         {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+                self.emit_early_rejection(&early_id, task_id, status, &msg, 0.0);
                 return openai_error_response(status, err_type, &msg);
             }
         };
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
+            let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+            let msg = format!("Unknown or disabled task pipeline '{}'", task_id);
+            self.emit_early_rejection(&early_id, task_id, StatusCode::NOT_FOUND, &msg, 0.0);
             return openai_error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                &format!("Unknown or disabled task pipeline '{}'", task_id),
+                &msg,
             );
         };
 
@@ -1128,10 +1133,18 @@ impl TaskGateway {
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
+            let msg = format!("Unknown or disabled task pipeline '{}'", task_id);
+            self.emit_early_rejection(
+                &request_id,
+                task_id,
+                StatusCode::NOT_FOUND,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return Err((
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                format!("Unknown or disabled task pipeline '{}'", task_id),
+                msg,
             ));
         };
 
@@ -1142,13 +1155,21 @@ impl TaskGateway {
                     .iter()
                     .any(|g| g == "*" || g == &self.gateway_id)
             {
+                let msg = format!(
+                    "Virtual key '{}' is not permitted to access gateway '{}'",
+                    vk.name, self.gateway_id
+                );
+                self.emit_early_rejection(
+                    &request_id,
+                    &pipeline.id,
+                    StatusCode::FORBIDDEN,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
                 return Err((
                     StatusCode::FORBIDDEN,
                     "permission_error",
-                    format!(
-                        "Virtual key '{}' is not permitted to access gateway '{}'",
-                        vk.name, self.gateway_id
-                    ),
+                    msg,
                 ));
             }
             if !vk.allowed_models.is_empty()
@@ -1157,10 +1178,18 @@ impl TaskGateway {
                     .iter()
                     .any(|m| m == "*" || m == task_id || m == &pipeline.id)
             {
+                let msg = format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id);
+                self.emit_early_rejection(
+                    &request_id,
+                    &pipeline.id,
+                    StatusCode::FORBIDDEN,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
                 return Err((
                     StatusCode::FORBIDDEN,
                     "permission_error",
-                    format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id),
+                    msg,
                 ));
             }
         }
@@ -1692,6 +1721,33 @@ impl TaskGateway {
             }
         }
         resp
+    }
+
+    fn emit_early_rejection(
+        &self,
+        request_id: &str,
+        combo: &str,
+        status: StatusCode,
+        reason: &str,
+        latency_ms: f64,
+    ) {
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: request_id.to_string(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: combo.to_string(),
+            provider: String::new(),
+            model: String::new(),
+            status: status.as_u16(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms,
+            error: Some(reason.to_string()),
+            captured: false,
+            capture_id: None,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

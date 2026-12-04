@@ -99,6 +99,22 @@ export const ALL_GATEWAY_KINDS: GatewayKind[] = [
   'rerank',
 ];
 
+export function sortGatewayGroups<T extends { id: string; kind: GatewayKind; default?: boolean }>(
+  items: T[],
+): T[] {
+  return [...items].sort((a, b) => {
+    const rankA = ALL_GATEWAY_KINDS.indexOf(a.kind);
+    const rankB = ALL_GATEWAY_KINDS.indexOf(b.kind);
+    const normA = rankA === -1 ? ALL_GATEWAY_KINDS.length : rankA;
+    const normB = rankB === -1 ? ALL_GATEWAY_KINDS.length : rankB;
+    if (normA !== normB) return normA - normB;
+    const defA = a.default ? 1 : 0;
+    const defB = b.default ? 1 : 0;
+    if (defA !== defB) return defB - defA;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export function gatewayIcon(kind: GatewayKind): ComponentType<{ className?: string }> {
   return GATEWAY_KIND_META[kind]?.icon ?? Cpu;
 }

@@ -138,7 +138,7 @@ fn build_effective_headers(headers: &HeaderMap, query: &RealtimeStreamQuery) -> 
     eff
 }
 
-fn upgrade_realtime_stream(
+pub(crate) fn upgrade_realtime_stream(
     state: AppState,
     tasks: Arc<TaskGateway>,
     task_id: String,

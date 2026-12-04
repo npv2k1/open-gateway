@@ -326,9 +326,9 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     app = crate::gateways::add_gateway_routes(app, config);
     if config.gateways.is_empty() {
         app = add_llm_routes(app, config);
+        app = add_task_routes(app, config);
     }
     app = add_mcp_routes(app, config);
-    app = add_task_routes(app, config);
     app = crate::sandbox::add_routes(app, &state);
     app = add_ui_routes(app, config);
     app = add_static_file_routes(app, &config.static_files);

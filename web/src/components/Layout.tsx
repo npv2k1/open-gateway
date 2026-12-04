@@ -39,7 +39,7 @@ import {
   type GatewayTab,
   type NavTab,
 } from '../lib/router';
-import { gatewayIcon } from '../lib/gatewayMeta';
+import { gatewayIcon, sortGatewayGroups } from '../lib/gatewayMeta';
 import type { GatewayConfig, GatewayKind, UiStatus } from '../types';
 import { QuickJumpModal, type QuickJumpItem } from './QuickJumpModal';
 
@@ -186,20 +186,26 @@ export function Layout({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const gatewayList: { id: string; kind: GatewayKind; enabled: boolean }[] = useMemo(() => {
+  const gatewayList: { id: string; kind: GatewayKind; enabled: boolean; default?: boolean }[] = useMemo(() => {
     if (draft?.gateways && Object.keys(draft.gateways).length > 0) {
-      return Object.entries(draft.gateways).map(([id, g]) => ({
-        id,
-        kind: g.kind,
-        enabled: g.enabled,
-      }));
+      return sortGatewayGroups(
+        Object.entries(draft.gateways).map(([id, g]) => ({
+          id,
+          kind: g.kind,
+          enabled: g.enabled,
+          default: g.default,
+        })),
+      );
     }
     if (status?.gateways?.length) {
-      return status.gateways.map((g) => ({
-        id: g.id,
-        kind: g.kind,
-        enabled: g.enabled,
-      }));
+      return sortGatewayGroups(
+        status.gateways.map((g) => ({
+          id: g.id,
+          kind: g.kind,
+          enabled: g.enabled,
+          default: g.default,
+        })),
+      );
     }
     return [];
   }, [draft?.gateways, status?.gateways]);
