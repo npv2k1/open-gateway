@@ -24,6 +24,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  Server,
   Settings,
   Split,
   ShieldAlert,
@@ -54,32 +55,49 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: 'OVERVIEW',
     items: [
-      { id: 'overview', label: 'Workspace Dashboard', icon: Activity, keywords: ['home', 'dashboard'] },
+      { id: 'overview', label: 'Dashboard', icon: Activity, keywords: ['home', 'overview'] },
     ],
   },
   {
-    label: 'AI GATEWAY',
+    label: 'LLM',
     items: [
-      { id: 'providers', label: 'LLM Providers', icon: Cpu },
-      { id: 'models', label: 'Models & Combos', icon: Layers },
-      { id: 'auto-routing', label: 'Auto Routing', icon: Split },
-      { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
-      { id: 'playground', label: 'Playground', icon: Play },
-      { id: 'simulator', label: 'Request Simulator', icon: Activity },
-      { id: 'route-preview', label: 'Routing Preview', icon: Route },
-      { id: 'mcp', label: 'MCP Gateway', icon: Plug },
-      { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
-      { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
-      { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
-      { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
+      { id: 'providers', label: 'Providers', icon: Cpu, keywords: ['llm', 'api keys'] },
+      { id: 'models', label: 'Models & Combos', icon: Layers, keywords: ['fallback', 'virtual'] },
+      { id: 'auto-routing', label: 'Auto Routing', icon: Split, keywords: ['decision', 'classifier'] },
+      { id: 'tasks', label: 'Task Pipelines', icon: Workflow, keywords: ['tts', 'stt', 'embedding'] },
     ],
+  },
+  {
+    label: 'ACCESS',
+    items: [
+      { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
+      { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
+    ],
+  },
+  {
+    label: 'TEST',
+    items: [
+      { id: 'playground', label: 'Playground', icon: Play, keywords: ['chat', 'simulator', 'route preview'] },
+    ],
+  },
+  {
+    label: 'OBSERVE',
+    items: [
+      { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
+      { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
+    ],
+  },
+  {
+    label: 'MCP',
+    items: [{ id: 'mcp', label: 'MCP Gateway', icon: Plug }],
   },
   {
     label: 'SANDBOX',
     items: [
-      { id: 'sandbox-providers', label: 'Providers', icon: KeyRound },
-      { id: 'sandboxes', label: 'Sandboxes', icon: Box },
-      { id: 'sandbox-playground', label: 'Sandbox Playground', icon: Terminal },
+      { id: 'sandbox-providers', label: 'Providers', icon: Server, keywords: ['sandbox'] },
+      { id: 'sandboxes', label: 'Instances', icon: Box, keywords: ['sandbox'] },
+      { id: 'sandbox-playground', label: 'Playground', icon: Terminal, keywords: ['sandbox'] },
     ],
   },
   {
@@ -87,11 +105,10 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'routes', label: 'Gateway Routes', icon: Network },
       { id: 'plugins', label: 'Plugins', icon: Puzzle },
-      { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
     ],
   },
   {
-    label: 'CONFIGURATION',
+    label: 'CONFIG',
     items: [
       { id: 'settings', label: 'Gateway Settings', icon: Settings },
       { id: 'raw', label: 'Declarative Config', icon: Code2 },
@@ -155,8 +172,8 @@ export function Layout({
   }, []);
 
   const quickJumpItems: QuickJumpItem[] = useMemo(
-    () =>
-      NAV_GROUPS.flatMap((g) =>
+    () => [
+      ...NAV_GROUPS.flatMap((g) =>
         g.items.map((item) => ({
           id: item.id,
           label: item.label,
@@ -167,6 +184,27 @@ export function Layout({
           keywords: item.keywords,
         })),
       ),
+      {
+        id: 'playground-simulate',
+        label: 'Request Simulator',
+        group: 'TEST',
+        href: buildHref('playground', { tab: 'simulate' }),
+        tab: 'playground' as NavTab,
+        query: { tab: 'simulate' },
+        icon: Activity,
+        keywords: ['simulate', 'trace', 'invoice'],
+      },
+      {
+        id: 'playground-route-preview',
+        label: 'Routing Preview',
+        group: 'TEST',
+        href: buildHref('playground', { tab: 'route-preview' }),
+        tab: 'playground' as NavTab,
+        query: { tab: 'route-preview' },
+        icon: Route,
+        keywords: ['route', 'preview', 'dry run'],
+      },
+    ],
     [],
   );
 

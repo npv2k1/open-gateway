@@ -13,11 +13,9 @@ import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
 import { ModelsPage } from './pages/ModelsPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { PlaygroundPage } from './pages/PlaygroundPage';
 import { ProvidersPage } from './pages/ProvidersPage';
 import { RawConfigPage } from './pages/RawConfigPage';
-import { RequestSimulatorPage } from './pages/RequestSimulatorPage';
-import { RoutePreviewPage } from './pages/RoutePreviewPage';
+import { TestHubPage } from './pages/TestHubPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { RoutesPage } from './pages/RoutesPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -291,19 +289,11 @@ export function App() {
         />
       )}
       {tab === 'virtual-keys' && <VirtualKeysPage draft={draft} onToast={showToast} />}
-      {tab === 'simulator' && <RequestSimulatorPage />}
-      {tab === 'route-preview' && (
-        <RoutePreviewPage
-          adminPath={status?.endpoints.admin.enabled ? status.endpoints.admin.path : null}
-          draft={draft}
-          dirty={dirty}
-        />
-      )}
       {tab === 'sandbox-providers' && <SandboxProvidersPage />}
       {tab === 'sandboxes' && <SandboxesPage />}
       {tab === 'sandbox-playground' && <SandboxPlayground />}
       {tab === 'playground' && (
-        <PlaygroundPage
+        <TestHubPage
           draft={draft}
           status={status}
           dirty={dirty}

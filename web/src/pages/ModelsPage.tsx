@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   Wrench,
@@ -53,6 +54,8 @@ export function ModelsPage({
 
   const [editIdx, setEditIdx] = useState<number | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [kindFilter, setKindFilter] = useState<'all' | 'combo' | 'single'>('all');
+  const [search, setSearch] = useState('');
   const prevEditIdRef = useRef<string | null>(null);
   const [form, setForm] = useState<LlmModelConfig>({
     id: '',
@@ -339,14 +342,236 @@ export function ModelsPage({
     closeDrawer();
   };
 
+  const indexedModels = draft.llm.models.map((m, idx) => ({ m, idx }));
+  const comboTotal = indexedModels.filter(({ m }) => m.targets.length > 1).length;
+  const singleTotal = indexedModels.filter(({ m }) => m.targets.length <= 1).length;
+  const searchTerm = search.trim().toLowerCase();
+  const matchesSearch = ({ m }: { m: LlmModelConfig }) => {
+    if (!searchTerm) return true;
+    const hay = [
+      m.id,
+      m.description || '',
+      ...m.aliases,
+      ...m.targets.flatMap((t) => [t.provider, t.model]),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(searchTerm);
+  };
+  const filteredModels = indexedModels.filter(matchesSearch);
+  const comboItems = filteredModels.filter(({ m }) => m.targets.length > 1);
+  const singleItems = filteredModels.filter(({ m }) => m.targets.length <= 1);
+
+  const renderModelCard = (m: LlmModelConfig, idx: number) => (
+    <div
+      key={`${m.id}-${idx}`}
+      className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+              {m.id}
+            </span>
+            <Badge tone={m.targets.length > 1 ? 'blue' : 'neutral'}>
+              {m.targets.length > 1 ? `Combo · ${m.targets.length} targets` : 'Single model'}
+            </Badge>
+            <StrategyBadge strategy={m.strategy} />
+            {m.enabled ? (
+              <Badge tone="emerald">enabled</Badge>
+            ) : (
+              <Badge tone="neutral">disabled</Badge>
+            )}
+            {m.aliases.map((a) => (
+              <Badge key={a} tone="neutral">
+                alias: {a}
+              </Badge>
+            ))}
+          </div>
+          {m.description && <p className="text-xs text-slate-500">{m.description}</p>}
+          {(m.vision_fallback_model || m.audio_fallback_model) && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+              {m.vision_fallback_model && (
+                <Badge tone="purple">
+                  <Eye className="w-3 h-3" /> vision bridge: {m.vision_fallback_model}
+                </Badge>
+              )}
+              {m.audio_fallback_model && (
+                <Badge tone="cyan">
+                  <Mic className="w-3 h-3" /> audio bridge: {m.audio_fallback_model}
+                </Badge>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {onTestInPlayground && (
+            <button
+              onClick={() =>
+                onTestInPlayground({
+                  mode: 'combo',
+                  comboId: m.id,
+                })
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-[#1155CB]/40 text-[#1155CB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+              title="Test combo in Playground"
+            >
+              <Play className="w-3 h-3" /> Test
+            </button>
+          )}
+          <button
+            onClick={() => openEdit(idx)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-slate-200 dark:border-slate-700 hover:border-[#1155CB]"
+          >
+            <Edit2 className="w-3 h-3" /> Edit
+          </button>
+          <button
+            onClick={() =>
+              onChangeDraft((d) => {
+                d.llm.models.splice(idx, 1);
+              })
+            }
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-slate-200 dark:border-slate-700 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* Visual Multi-Tier Fallback Chain */}
+      <div className="space-y-1 pt-1">
+        {m.targets.length > 1 && (
+          <div className="text-[11px] text-slate-400">
+            Drag &amp; drop targets to reorder fallback priority:
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {[...m.targets]
+            .sort((a, b) => a.priority - b.priority)
+            .map((t, ti) => {
+              const h = healthMap.get(`${m.id}|${t.provider}|${t.model}`);
+              const inCooldown = h && !h.healthy;
+              const providerEnabled = draft.llm.providers[t.provider]?.enabled ?? false;
+              const isDragging =
+                dragCardTarget?.modelIdx === idx && dragCardTarget?.targetIdx === ti;
+              const isDropTarget =
+                overCardTarget?.modelIdx === idx &&
+                overCardTarget?.targetIdx === ti &&
+                dragCardTarget?.targetIdx !== ti;
+              return (
+                <div key={`${t.provider}-${t.model}-${ti}`} className="flex items-center gap-2">
+                  <div
+                    draggable={m.targets.length > 1}
+                    onDragStart={(e) => {
+                      setDragCardTarget({ modelIdx: idx, targetIdx: ti });
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(ti));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragCardTarget?.modelIdx === idx) {
+                        e.preventDefault();
+                        setOverCardTarget({ modelIdx: idx, targetIdx: ti });
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (overCardTarget?.modelIdx === idx && overCardTarget?.targetIdx === ti) {
+                        setOverCardTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (dragCardTarget?.modelIdx === idx) {
+                        reorderCardTargets(idx, dragCardTarget.targetIdx, ti);
+                      }
+                      setDragCardTarget(null);
+                      setOverCardTarget(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragCardTarget(null);
+                      setOverCardTarget(null);
+                    }}
+                    className={`px-3 py-2 rounded-lg border text-xs transition-all ${
+                      m.targets.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+                    } ${isDragging ? 'opacity-50' : ''} ${
+                      isDropTarget ? 'ring-2 ring-[#1155CB] border-[#1155CB]' : ''
+                    } ${
+                      !t.enabled || !providerEnabled
+                        ? 'opacity-70 border-red-200 dark:border-red-900/70 bg-red-50/40 dark:bg-red-950/20'
+                        : inCooldown
+                          ? 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      {m.targets.length > 1 && (
+                        <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                        Tier {t.priority}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {t.provider}/{t.model}
+                      </span>
+                      {!providerEnabled ? (
+                        <Badge tone="red">provider disabled</Badge>
+                      ) : !t.enabled ? (
+                        <Badge tone="neutral">target disabled</Badge>
+                      ) : inCooldown ? (
+                        <button
+                          onClick={() => onResetCooldown(t.provider, t.model)}
+                          title="Click to reset cooldown"
+                          className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 hover:underline"
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          {h.cooldown_remaining_secs}s
+                          <RefreshCw className="w-2.5 h-2.5" />
+                        </button>
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2.5 flex-wrap">
+                      <span>w={t.weight}</span>
+                      <span>
+                        ${t.input_cost_per_million}/1M in · ${t.output_cost_per_million}/1M out
+                      </span>
+                      {(t.supports_vision ?? true) && (
+                        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
+                          <Eye className="w-3 h-3" /> vision
+                        </span>
+                      )}
+                      {t.supports_audio && (
+                        <span className="inline-flex items-center gap-0.5 text-cyan-600 dark:text-cyan-400">
+                          <Mic className="w-3 h-3" /> audio
+                        </span>
+                      )}
+                      {t.supports_tools === false && (
+                        <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
+                          <Wrench className="w-3 h-3" /> no tools
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {ti < m.targets.length - 1 && (
+                    <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                </div>
+              );
+            })}
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Virtual Models &amp; Fallback Combos</h2>
           <p className="text-xs text-slate-500">
-            Define 9Router-style multi-tier fallback chains, aliases, load balancing strategies, and
-            per-million token pricing.
+            Define multi-tier fallback chains, aliases, load balancing strategies, and per-million
+            token pricing.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -356,7 +581,7 @@ export function ModelsPage({
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[#1155CB]/40 text-[#1155CB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              Create 9Router Combo
+              Create Fallback Combo
             </button>
           )}
           <button
@@ -369,211 +594,107 @@ export function ModelsPage({
         </div>
       </div>
 
-      <div className="space-y-3">
-        {draft.llm.models.length ? (
-          draft.llm.models.map((m, idx) => (
-            <div
-              key={`${m.id}-${idx}`}
-              className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
-                      {m.id}
-                    </span>
-                    <StrategyBadge strategy={m.strategy} />
-                    {m.enabled ? (
-                      <Badge tone="emerald">enabled</Badge>
-                    ) : (
-                      <Badge tone="neutral">disabled</Badge>
-                    )}
-                    {m.aliases.map((a) => (
-                      <Badge key={a} tone="neutral">
-                        alias: {a}
-                      </Badge>
-                    ))}
-                  </div>
-                  {m.description && <p className="text-xs text-slate-500">{m.description}</p>}
-                  {(m.vision_fallback_model || m.audio_fallback_model) && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                      {m.vision_fallback_model && (
-                        <Badge tone="purple">
-                          <Eye className="w-3 h-3" /> vision bridge: {m.vision_fallback_model}
-                        </Badge>
-                      )}
-                      {m.audio_fallback_model && (
-                        <Badge tone="cyan">
-                          <Mic className="w-3 h-3" /> audio bridge: {m.audio_fallback_model}
-                        </Badge>
-                      )}
-                    </div>
-                  )}
-                </div>
+      {draft.llm.models.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-0.5 text-xs">
+            {(
+              [
+                ['all', `All (${indexedModels.length})`],
+                ['combo', `Combos (${comboTotal})`],
+                ['single', `Single Models (${singleTotal})`],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setKindFilter(id)}
+                className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                  kindFilter === id
+                    ? 'bg-[#1155CB] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-                <div className="flex items-center gap-1.5">
-                  {onTestInPlayground && (
-                    <button
-                      onClick={() =>
-                        onTestInPlayground({
-                          mode: 'combo',
-                          comboId: m.id,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-[#1155CB]/40 text-[#1155CB] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
-                      title="Test combo in Playground"
-                    >
-                      <Play className="w-3 h-3" /> Test
-                    </button>
-                  )}
-                  <button
-                    onClick={() => openEdit(idx)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-slate-200 dark:border-slate-700 hover:border-[#1155CB]"
-                  >
-                    <Edit2 className="w-3 h-3" /> Edit
-                  </button>
-                  <button
-                    onClick={() =>
-                      onChangeDraft((d) => {
-                        d.llm.models.splice(idx, 1);
-                      })
-                    }
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-slate-200 dark:border-slate-700 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter models, aliases, providers…"
+              className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] w-64"
+            />
+          </div>
+        </div>
+      )}
 
-              {/* Visual Multi-Tier Fallback Chain */}
-              <div className="space-y-1 pt-1">
-                {m.targets.length > 1 && (
-                  <div className="text-[11px] text-slate-400">
-                    Kéo thả (drag &amp; drop) để đổi thứ tự fallback priority:
-                  </div>
-                )}
-                <div className="flex flex-wrap items-center gap-2">
-                  {[...m.targets]
-                    .sort((a, b) => a.priority - b.priority)
-                    .map((t, ti) => {
-                      const h = healthMap.get(`${m.id}|${t.provider}|${t.model}`);
-                      const inCooldown = h && !h.healthy;
-                      const providerEnabled = draft.llm.providers[t.provider]?.enabled ?? false;
-                      const isDragging =
-                        dragCardTarget?.modelIdx === idx && dragCardTarget?.targetIdx === ti;
-                      const isDropTarget =
-                        overCardTarget?.modelIdx === idx &&
-                        overCardTarget?.targetIdx === ti &&
-                        dragCardTarget?.targetIdx !== ti;
-                      return (
-                        <div key={`${t.provider}-${t.model}-${ti}`} className="flex items-center gap-2">
-                          <div
-                            draggable={m.targets.length > 1}
-                            onDragStart={(e) => {
-                              setDragCardTarget({ modelIdx: idx, targetIdx: ti });
-                              e.dataTransfer.effectAllowed = 'move';
-                              e.dataTransfer.setData('text/plain', String(ti));
-                            }}
-                            onDragOver={(e) => {
-                              if (dragCardTarget?.modelIdx === idx) {
-                                e.preventDefault();
-                                setOverCardTarget({ modelIdx: idx, targetIdx: ti });
-                              }
-                            }}
-                            onDragLeave={() => {
-                              if (overCardTarget?.modelIdx === idx && overCardTarget?.targetIdx === ti) {
-                                setOverCardTarget(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              if (dragCardTarget?.modelIdx === idx) {
-                                reorderCardTargets(idx, dragCardTarget.targetIdx, ti);
-                              }
-                              setDragCardTarget(null);
-                              setOverCardTarget(null);
-                            }}
-                            onDragEnd={() => {
-                              setDragCardTarget(null);
-                              setOverCardTarget(null);
-                            }}
-                            className={`px-3 py-2 rounded-lg border text-xs transition-all ${
-                              m.targets.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
-                            } ${isDragging ? 'opacity-50' : ''} ${
-                              isDropTarget ? 'ring-2 ring-[#1155CB] border-[#1155CB]' : ''
-                            } ${
-                              !t.enabled || !providerEnabled
-                                ? 'opacity-70 border-red-200 dark:border-red-900/70 bg-red-50/40 dark:bg-red-950/20'
-                                : inCooldown
-                                  ? 'border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30'
-                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2">
-                              {m.targets.length > 1 && (
-                                <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                              )}
-                              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                                Tier {t.priority}
-                              </span>
-                              <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                                {t.provider}/{t.model}
-                              </span>
-                              {!providerEnabled ? (
-                                <Badge tone="red">provider disabled</Badge>
-                              ) : !t.enabled ? (
-                                <Badge tone="neutral">target disabled</Badge>
-                              ) : inCooldown ? (
-                                <button
-                                  onClick={() => onResetCooldown(t.provider, t.model)}
-                                  title="Click to reset cooldown"
-                                  className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 hover:underline"
-                                >
-                                  <AlertTriangle className="w-3 h-3" />
-                                  {h.cooldown_remaining_secs}s
-                                  <RefreshCw className="w-2.5 h-2.5" />
-                                </button>
-                              ) : (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                              )}
-                            </div>
-                            <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2.5 flex-wrap">
-                              <span>w={t.weight}</span>
-                              <span>
-                                ${t.input_cost_per_million}/1M in · ${t.output_cost_per_million}/1M
-                                out
-                              </span>
-                              {(t.supports_vision ?? true) && (
-                                <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
-                                  <Eye className="w-3 h-3" /> vision
-                                </span>
-                              )}
-                              {t.supports_audio && (
-                                <span className="inline-flex items-center gap-0.5 text-cyan-600 dark:text-cyan-400">
-                                  <Mic className="w-3 h-3" /> audio
-                                </span>
-                              )}
-                              {t.supports_tools === false && (
-                                <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
-                                  <Wrench className="w-3 h-3" /> no tools
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          {ti < m.targets.length - 1 && (
-                            <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-                          )}
-                        </div>
-                      );
-                    })}
-                </div>
-              </div>
-            </div>
-          ))
-        ) : (
+      <div className="space-y-5">
+        {!draft.llm.models.length ? (
           <div className="p-10 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
             No virtual models configured. Create a model or multi-tier fallback combo!
           </div>
+        ) : kindFilter === 'combo' ? (
+          comboItems.length ? (
+            <div className="space-y-3">{comboItems.map(({ m, idx }) => renderModelCard(m, idx))}</div>
+          ) : (
+            <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
+              No multi-target combos match the current filter.
+            </div>
+          )
+        ) : kindFilter === 'single' ? (
+          singleItems.length ? (
+            <div className="space-y-3">{singleItems.map(({ m, idx }) => renderModelCard(m, idx))}</div>
+          ) : (
+            <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
+              No single-target models match the current filter.
+            </div>
+          )
+        ) : comboItems.length === 0 && singleItems.length === 0 ? (
+          <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400 space-y-2">
+            <div>No models match your filter.</div>
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setKindFilter('all');
+              }}
+              className="text-[#1155CB] hover:underline font-medium"
+            >
+              Clear filter
+            </button>
+          </div>
+        ) : (
+          <>
+            {comboItems.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Fallback Combos ({comboItems.length})
+                  </h3>
+                  <span className="text-[11px] text-slate-400">Multi-target routing chains</span>
+                </div>
+                <div className="space-y-3">
+                  {comboItems.map(({ m, idx }) => renderModelCard(m, idx))}
+                </div>
+              </section>
+            )}
+            {singleItems.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Single Models ({singleItems.length})
+                  </h3>
+                  <span className="text-[11px] text-slate-400">Direct single-target aliases</span>
+                </div>
+                <div className="space-y-3">
+                  {singleItems.map(({ m, idx }) => renderModelCard(m, idx))}
+                </div>
+              </section>
+            )}
+          </>
         )}
       </div>
 

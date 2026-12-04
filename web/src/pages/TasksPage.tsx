@@ -581,7 +581,7 @@ export function TasksPage({
               <div className="space-y-1">
                 {p.targets.length > 1 && (
                   <div className="text-[11px] text-slate-400">
-                    Kéo thả (drag &amp; drop) để đổi thứ tự fallback priority:
+                    Drag &amp; drop targets to reorder fallback priority:
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-2">

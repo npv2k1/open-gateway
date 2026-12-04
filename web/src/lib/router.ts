@@ -6,51 +6,68 @@ export type NavTab =
   | 'providers'
   | 'models'
   | 'auto-routing'
+  | 'tasks'
   | 'virtual-keys'
-  | 'simulator'
-  | 'route-preview'
+  | 'key-pools'
   | 'playground'
+  | 'usage'
+  | 'combo-slo'
+  | 'flow-graph'
+  | 'mcp'
+  | 'sandbox-providers'
   | 'sandboxes'
   | 'sandbox-playground'
-  | 'sandbox-providers'
-  | 'mcp'
-  | 'tasks'
-  | 'usage'
-  | 'flow-graph'
-  | 'combo-slo'
-  | 'plugins'
   | 'routes'
-  | 'key-pools'
+  | 'plugins'
   | 'settings'
   | 'raw';
 
 export const TAB_PATHS: Record<NavTab, string> = {
   overview: '/',
-  providers: '/providers',
-  models: '/models',
-  'auto-routing': '/auto-routing',
-  'virtual-keys': '/virtual-keys',
+  providers: '/llm/providers',
+  models: '/llm/models',
+  'auto-routing': '/llm/auto-routing',
+  tasks: '/llm/tasks',
+  'virtual-keys': '/access/virtual-keys',
+  'key-pools': '/access/key-pools',
   playground: '/playground',
-  simulator: '/simulator',
-  'route-preview': '/route-preview',
+  usage: '/observe/usage',
+  'combo-slo': '/observe/slo',
+  'flow-graph': '/observe/flow',
   mcp: '/mcp',
-  tasks: '/tasks',
-  usage: '/usage',
-  'flow-graph': '/flow-graph',
-  'combo-slo': '/combo-slo',
-  'sandbox-providers': '/sandbox-providers',
-  sandboxes: '/sandboxes',
-  'sandbox-playground': '/sandbox-playground',
-  routes: '/routes',
-  plugins: '/plugins',
-  'key-pools': '/key-pools',
-  settings: '/settings',
-  raw: '/raw',
+  'sandbox-providers': '/sandbox/providers',
+  sandboxes: '/sandbox/instances',
+  'sandbox-playground': '/sandbox/playground',
+  routes: '/api/routes',
+  plugins: '/api/plugins',
+  settings: '/config/settings',
+  raw: '/config/raw',
 };
 
 const PATH_TO_TAB: Record<string, NavTab> = Object.fromEntries(
   (Object.entries(TAB_PATHS) as [NavTab, string][]).map(([tab, path]) => [path, tab]),
 ) as Record<string, NavTab>;
+
+const LEGACY_PATH_ALIASES: Record<string, { tab: NavTab; query?: Record<string, string> }> = {
+  '/providers': { tab: 'providers' },
+  '/models': { tab: 'models' },
+  '/auto-routing': { tab: 'auto-routing' },
+  '/tasks': { tab: 'tasks' },
+  '/virtual-keys': { tab: 'virtual-keys' },
+  '/key-pools': { tab: 'key-pools' },
+  '/simulator': { tab: 'playground', query: { tab: 'simulate' } },
+  '/route-preview': { tab: 'playground', query: { tab: 'route-preview' } },
+  '/usage': { tab: 'usage' },
+  '/combo-slo': { tab: 'combo-slo' },
+  '/flow-graph': { tab: 'flow-graph' },
+  '/sandbox-providers': { tab: 'sandbox-providers' },
+  '/sandboxes': { tab: 'sandboxes' },
+  '/sandbox-playground': { tab: 'sandbox-playground' },
+  '/routes': { tab: 'routes' },
+  '/plugins': { tab: 'plugins' },
+  '/settings': { tab: 'settings' },
+  '/raw': { tab: 'raw' },
+};
 
 export interface ParsedRoute {
   tab: NavTab;
@@ -118,18 +135,23 @@ export function parseRoute(
   const hadTrailingSlashOnSubpath = rawRel.length > 1 && rawRel.endsWith('/');
   const rel = stripBasePath(pathname, base);
   const matchedTab = PATH_TO_TAB[rel];
+  const legacyMatch = !matchedTab ? LEGACY_PATH_ALIASES[rel] : undefined;
 
-  if (!matchedTab) {
+  if (!matchedTab && !legacyMatch) {
     return { tab: 'overview', query: {}, canonical: false };
   }
 
-  const query: Record<string, string> = {};
+  const query: Record<string, string> = { ...(legacyMatch?.query || {}) };
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
   params.forEach((value, key) => {
     if (value !== '') {
       query[key] = value;
     }
   });
+
+  if (legacyMatch) {
+    return { tab: legacyMatch.tab, query, canonical: false };
+  }
 
   return {
     tab: matchedTab,
