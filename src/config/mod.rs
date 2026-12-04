@@ -2,8 +2,12 @@
 //!
 //! This module handles loading and parsing configuration from TOML files.
 
+pub mod gateways;
+pub mod migration;
 pub(crate) mod preview;
 
+pub use gateways::*;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -386,6 +390,8 @@ pub enum LlmRoutingStrategy {
     Weighted,
     /// Uniform random across healthy targets
     Random,
+    /// Classifier-driven automatic routing across combos (LLM kind only)
+    Auto,
 }
 
 /// Inline API key entry for an LLM provider
@@ -1018,8 +1024,12 @@ impl TaskGatewayConfig {
     }
 }
 
+fn default_model_list_ttl_hours() -> u64 {
+    24
+}
+
 /// Main gateway configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
     /// Server configuration
     #[serde(default)]
@@ -1048,31 +1058,73 @@ pub struct GatewayConfig {
     /// API key pools
     #[serde(default)]
     pub api_key_pools: HashMap<String, ApiKeyPool>,
-    /// LLM Model Router configuration
+    /// Gateway Groups keyed by group ID (`[gateways.<id>]`)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub gateways: IndexMap<String, GatewayGroupConfig>,
+    /// Model list cache TTL in hours (default: 24)
+    #[serde(default = "default_model_list_ttl_hours")]
+    pub model_list_ttl_hours: u64,
+    /// Non-fatal warnings recorded during legacy config migration
+    #[serde(skip)]
+    pub migration_warnings: Vec<String>,
+    /// LLM Model Router configuration (global settings + legacy fallback)
     #[serde(default)]
     pub llm: LlmConfig,
     /// MCP Gateway module configuration
     #[serde(default)]
     pub mcp: McpGatewayConfig,
-    /// Task-based Gateway module configuration
+    /// Task-based Gateway module configuration (legacy fallback)
     #[serde(default)]
     pub tasks: TaskGatewayConfig,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            metrics: MetricsConfig::default(),
+            health: HealthConfig::default(),
+            admin: AdminConfig::default(),
+            master_access_token: MasterAccessTokenConfig::default(),
+            ui: UiConfig::default(),
+            static_files: Vec::new(),
+            routes: Vec::new(),
+            api_key_pools: HashMap::new(),
+            gateways: IndexMap::new(),
+            model_list_ttl_hours: default_model_list_ttl_hours(),
+            migration_warnings: Vec::new(),
+            llm: LlmConfig::default(),
+            mcp: McpGatewayConfig::default(),
+            tasks: TaskGatewayConfig::default(),
+        }
+    }
 }
 
 impl GatewayConfig {
     /// Load configuration from a TOML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let contents = fs::read_to_string(path)?;
-        let config: GatewayConfig = toml::from_str(&contents)?;
-        config.validate()?;
-        Ok(config)
+        Self::parse(&contents)
     }
 
     /// Load configuration from a TOML string
     pub fn parse(s: &str) -> anyhow::Result<Self> {
-        let config: GatewayConfig = toml::from_str(s)?;
+        let mut config: GatewayConfig = toml::from_str(s)?;
+        config.normalize_gateways();
+        for w in &config.migration_warnings {
+            tracing::warn!("Config migration: {}", w);
+        }
         config.validate()?;
         Ok(config)
+    }
+
+    /// Find the default enabled gateway group for a given kind.
+    pub fn default_gateway_for_kind(&self, kind: GatewayKind) -> Option<(&str, &GatewayGroupConfig)> {
+        self.gateways
+            .iter()
+            .find(|(_, g)| g.enabled && g.kind == kind && g.default)
+            .or_else(|| self.gateways.iter().find(|(_, g)| g.enabled && g.kind == kind))
+            .map(|(id, g)| (id.as_str(), g))
     }
 
     /// Validate the configuration
@@ -1417,6 +1469,244 @@ impl GatewayConfig {
             }
         }
 
+        self.validate_gateways()?;
+
+        Ok(())
+    }
+
+    fn validate_gateways(&self) -> anyhow::Result<()> {
+        let mut used_paths: HashMap<String, String> = HashMap::new();
+        if self.health.enabled {
+            used_paths.insert(self.health.path.trim_end_matches('/').to_string(), "health".into());
+        }
+        if self.metrics.enabled {
+            used_paths.insert(self.metrics.path.trim_end_matches('/').to_string(), "metrics".into());
+        }
+        if self.admin.enabled {
+            used_paths.insert(self.admin.path.trim_end_matches('/').to_string(), "admin".into());
+        }
+        if self.ui.enabled {
+            used_paths.insert(self.ui.base_path(), "ui".into());
+        }
+        if self.mcp.enabled {
+            used_paths.insert(self.mcp.base_path(), "mcp".into());
+        }
+        for r in &self.routes {
+            if r.enabled {
+                let p = r.path.trim_end_matches('/').trim_end_matches("/*").to_string();
+                if !p.is_empty() {
+                    used_paths.insert(p, format!("route:{}", r.path));
+                }
+            }
+        }
+
+        for (group_id, group) in &self.gateways {
+            let trimmed_id = group_id.trim();
+            if trimmed_id.is_empty()
+                || !trimmed_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                anyhow::bail!(
+                    "Gateway group id '{}' must be non-empty and contain only ASCII letters, digits, '-' or '_'",
+                    group_id
+                );
+            }
+
+            let eff_path = group.effective_path(group_id);
+            if !eff_path.starts_with('/') || eff_path == "/" {
+                anyhow::bail!(
+                    "Gateway '{}' path must start with '/' and cannot be root, got '{}'",
+                    group_id,
+                    eff_path
+                );
+            }
+            if group.enabled {
+                if let Some(conflict) = used_paths.insert(eff_path.clone(), format!("gateway:{}", group_id)) {
+                    anyhow::bail!(
+                        "Gateway '{}' path '{}' conflicts with '{}'",
+                        group_id,
+                        eff_path,
+                        conflict
+                    );
+                }
+            }
+
+            if group.kind != GatewayKind::Llm
+                && group.ingress.iter().any(|i| i == "anthropic")
+            {
+                anyhow::bail!(
+                    "Gateway '{}' (kind '{}') cannot enable 'anthropic' ingress (allowed for 'llm' only)",
+                    group_id,
+                    group.kind.as_str()
+                );
+            }
+
+            for (prov_name, prov) in &group.providers {
+                if !prov.format.is_valid_for_kind(group.kind) {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' uses format '{}' which is not valid for kind '{}'",
+                        group_id,
+                        prov_name,
+                        prov.format.as_str(),
+                        group.kind.as_str()
+                    );
+                }
+                if !prov.api_key_limits.validate()
+                    || !prov.api_keys.iter().all(|k| k.limits.validate())
+                {
+                    anyhow::bail!(
+                        "Invalid upstream key quota for gateway '{}' provider '{}'",
+                        group_id,
+                        prov_name
+                    );
+                }
+                let url = prov.base_url.trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' base_url must start with http:// or https://, got '{}'",
+                        group_id,
+                        prov_name,
+                        prov.base_url
+                    );
+                }
+                if let Some(pool_name) = &prov.api_key_pool {
+                    if !self.api_key_pools.contains_key(pool_name) {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' references unknown API key pool '{}'",
+                            group_id,
+                            prov_name,
+                            pool_name
+                        );
+                    }
+                }
+                for (k_idx, k) in prov.api_keys.iter().enumerate() {
+                    if k.key.trim().is_empty() {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' api_keys[{}] key cannot be empty",
+                            group_id,
+                            prov_name,
+                            k_idx
+                        );
+                    }
+                }
+                if prov.enabled && !prov.api_keys.is_empty() && !prov.api_keys.iter().any(|k| k.enabled) {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' has api_keys configured but none are enabled",
+                        group_id,
+                        prov_name
+                    );
+                }
+            }
+
+            let mut seen_names = std::collections::HashSet::new();
+            for combo in &group.combos {
+                let cid = combo.id.trim();
+                if cid.is_empty() {
+                    anyhow::bail!("Gateway '{}' combo id cannot be empty", group_id);
+                }
+                if !seen_names.insert(cid.to_string()) {
+                    anyhow::bail!("Gateway '{}' has duplicate combo id/alias '{}'", group_id, cid);
+                }
+                for alias in &combo.aliases {
+                    let a = alias.trim();
+                    if a.is_empty() {
+                        anyhow::bail!("Gateway '{}' combo '{}' has empty alias", group_id, cid);
+                    }
+                    if !seen_names.insert(a.to_string()) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' alias '{}' conflicts with another combo id or alias",
+                            group_id,
+                            cid,
+                            a
+                        );
+                    }
+                }
+                for target in &combo.targets {
+                    if !group.providers.contains_key(&target.provider) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' target references unknown provider '{}' (must belong to the same group)",
+                            group_id,
+                            combo.id,
+                            target.provider
+                        );
+                    }
+                }
+
+                if combo.strategy == LlmRoutingStrategy::Auto {
+                    if group.kind != GatewayKind::Llm {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' uses strategy 'auto', which is only allowed in 'llm' gateways",
+                            group_id,
+                            combo.id
+                        );
+                    }
+                    let auto = combo.auto.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Gateway '{}' combo '{}' has strategy 'auto' without an [auto] config block",
+                            group_id,
+                            combo.id
+                        )
+                    })?;
+                    if !(0.5..=1.0).contains(&auto.fast_threshold)
+                        || !(1..=10_000).contains(&auto.timeout_ms)
+                    {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto requires fast_threshold in [0.5, 1.0] and timeout_ms in [1, 10000]",
+                            group_id,
+                            combo.id
+                        );
+                    }
+                    let dec_gw = self.gateways.get(&auto.decision_gateway).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Gateway '{}' combo '{}' auto.decision_gateway '{}' does not exist",
+                            group_id,
+                            combo.id,
+                            auto.decision_gateway
+                        )
+                    })?;
+                    if dec_gw.kind != GatewayKind::Decision {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto.decision_gateway '{}' must have kind 'decision'",
+                            group_id,
+                            combo.id,
+                            auto.decision_gateway
+                        );
+                    }
+                    if !dec_gw.combos.iter().any(|c| c.id == auto.decision_combo) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto.decision_combo '{}' not found in decision gateway '{}'",
+                            group_id,
+                            combo.id,
+                            auto.decision_combo,
+                            auto.decision_gateway
+                        );
+                    }
+                    for ref_combo in [auto.fast_combo.as_deref(), auto.strong_combo.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .chain(auto.rules.iter().map(|r| r.combo.as_str()))
+                    {
+                        let target_combo = group.combos.iter().find(|c| c.id == ref_combo).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Gateway '{}' combo '{}' auto references unknown combo '{}' in the same group",
+                                group_id,
+                                combo.id,
+                                ref_combo
+                            )
+                        })?;
+                        if target_combo.strategy == LlmRoutingStrategy::Auto {
+                            anyhow::bail!(
+                                "Gateway '{}' combo '{}' auto cannot target another 'auto' combo '{}' (cycle prevention)",
+                                group_id,
+                                combo.id,
+                                ref_combo
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

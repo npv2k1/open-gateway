@@ -1,0 +1,1053 @@
+static_files = []
+
+[server]
+name = "workspace-prod"
+host = "0.0.0.0"
+port = 8080
+timeout = 30
+routes = []
+
+[metrics]
+enabled = true
+path = "/metrics"
+
+[health]
+enabled = true
+path = "/health"
+
+[admin]
+enabled = true
+path = "/admin/config"
+
+[master_access_token]
+enabled = true
+header_name = "Authorization"
+tokens = [ "Bearer fake-master-token" ]
+
+[ui]
+enabled = true
+path = "/_gateway"
+
+[[routes]]
+name = "demo"
+path = "/api/*"
+target = "http://127.0.0.1:3001"
+methods = []
+strip_prefix = true
+api_key_pool = "default"
+description = "Demo backend (python http.server)"
+enabled = true
+protocol = "http"
+
+[routes.headers]
+
+[api_key_pools.default]
+strategy = "round_robin"
+header_name = "X-API-Key"
+
+[[api_key_pools.default.keys]]
+key = "fake-key-5"
+weight = 1
+enabled = true
+
+[[api_key_pools.default.keys]]
+key = "fake-key-6"
+weight = 1
+enabled = true
+
+[api_key_pools.gemini-free]
+strategy = "round_robin"
+header_name = "x-goog-api-key"
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-7"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-8"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-9"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-10"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-11"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-12"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-13"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-14"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-15"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-16"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-17"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-18"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-19"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-20"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-21"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-22"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-23"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-24"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-25"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-26"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-27"
+weight = 1
+enabled = true
+
+[[api_key_pools.gemini-free.keys]]
+key = "fake-key-28"
+weight = 1
+enabled = true
+
+[api_key_pools.gemini]
+strategy = "round_robin"
+header_name = "x-goog-api-key"
+
+[[api_key_pools.gemini.keys]]
+key = "fake-key-29"
+weight = 1
+enabled = true
+
+[api_key_pools.gemini.keys.limits]
+rpd = 5000
+
+[llm]
+enabled = true
+path_prefix = "/v1"
+db_path = "/app/data/open-gateway.db"
+default_timeout_seconds = 120
+default_cooldown_seconds = 60
+default_max_retries = 3
+
+[llm.providers.ollama]
+format = "openai"
+base_url = "http://host.docker.internal:11434/v1"
+api_keys = []
+key_strategy = "round_robin"
+description = "Local Ollama OpenAI-compatible server"
+enabled = true
+
+[llm.providers.ollama.headers]
+
+[llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+api_key = "fake-api-key-1"
+api_keys = []
+key_strategy = "round_robin"
+description = "OpenAI API (GPT-4.1, GPT-4o, o3-mini)"
+enabled = false
+
+[llm.providers.openai.headers]
+
+[llm.providers.openrouter]
+format = "openai"
+base_url = "https://openrouter.ai/api/v1"
+key_strategy = "round_robin"
+description = "OpenRouter unified aggregator"
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-1"
+key = "fake-key-30"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-2"
+key = "fake-key-31"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-3"
+key = "fake-key-32"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-4"
+key = "fake-key-33"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-5"
+key = "fake-key-34"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-6"
+key = "fake-key-35"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-7"
+key = "fake-key-36"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-8"
+key = "fake-key-37"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-9"
+key = "fake-key-38"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-10"
+key = "fake-key-39"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-11"
+key = "fake-key-40"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-12"
+key = "fake-key-41"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-13"
+key = "fake-key-42"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-14"
+key = "fake-key-43"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-15"
+key = "fake-key-44"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-16"
+key = "fake-key-45"
+weight = 1
+enabled = true
+
+[[llm.providers.openrouter.api_keys]]
+label = "key-17"
+key = "fake-key-46"
+weight = 1
+enabled = true
+
+[llm.providers.openrouter.headers]
+HTTP-Referer = "https://open-gateway.local"
+X-Title = "Open Gateway"
+
+[llm.providers.groq-stt]
+format = "openai"
+base_url = "https://api.groq.com/openai/v1"
+key_strategy = "round_robin"
+description = "Dedicated Groq Whisper Speech-to-Text (Free Tier: 20 RPM, 2000 RPD, 7200 audio sec/hr, 28800 audio sec/day)"
+enabled = true
+
+[llm.providers.groq-stt.api_key_limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-1"
+key = "fake-key-47"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-2"
+key = "fake-key-48"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-3"
+key = "fake-key-49"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-4"
+key = "fake-key-50"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-5"
+key = "fake-key-51"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-6"
+key = "fake-key-52"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-7"
+key = "fake-key-53"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-8"
+key = "fake-key-54"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-9"
+key = "fake-key-55"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-10"
+key = "fake-key-56"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-11"
+key = "fake-key-57"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-12"
+key = "fake-key-58"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-13"
+key = "fake-key-59"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[[llm.providers.groq-stt.api_keys]]
+label = "key-14"
+key = "fake-key-60"
+weight = 1
+enabled = true
+
+[llm.providers.groq-stt.api_keys.limits]
+rpm = 20
+rpd = 2000
+ash = 7200
+asd = 28800
+
+[llm.providers.groq-stt.headers]
+
+[llm.providers.gemini-free]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_keys = []
+key_strategy = "round_robin"
+api_key_pool = "gemini-free"
+description = "Gemini Free"
+enabled = true
+
+[llm.providers.gemini-free.headers]
+
+[llm.providers.gcloud-stt]
+format = "gemini"
+base_url = "https://speech.googleapis.com"
+api_key = "fake-api-key-2"
+api_keys = []
+key_strategy = "round_robin"
+description = "Google Cloud Speech-to-Text (v1 API key or v2 Chirp 2/3 OAuth2 Bearer)"
+enabled = false
+
+[llm.providers.gcloud-stt.headers]
+
+[llm.providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "fake-api-key-3"
+api_keys = []
+key_strategy = "round_robin"
+description = "Anthropic Claude Messages API"
+enabled = false
+
+[llm.providers.anthropic.headers]
+
+[llm.providers.deepseek]
+format = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key = "fake-api-key-4"
+api_keys = []
+key_strategy = "round_robin"
+description = "DeepSeek-V3 & R1 Reasoner"
+enabled = false
+
+[llm.providers.deepseek.headers]
+
+[llm.providers.groq]
+format = "openai"
+base_url = "https://api.groq.com/openai/v1"
+key_strategy = "round_robin"
+description = "Groq ultra-fast LPU LLM inference (Free Tier defaults: 30 RPM, 1000 RPD, 12000 TPM, 100000 TPD)"
+enabled = true
+
+[llm.providers.groq.api_key_limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-1"
+key = "fake-key-61"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-2"
+key = "fake-key-62"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-3"
+key = "fake-key-63"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-4"
+key = "fake-key-64"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-5"
+key = "fake-key-65"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-6"
+key = "fake-key-66"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-7"
+key = "fake-key-67"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-8"
+key = "fake-key-68"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-9"
+key = "fake-key-69"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-10"
+key = "fake-key-70"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-11"
+key = "fake-key-71"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-12"
+key = "fake-key-72"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-13"
+key = "fake-key-73"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[[llm.providers.groq.api_keys]]
+label = "key-14"
+key = "fake-key-74"
+weight = 1
+enabled = true
+
+[llm.providers.groq.api_keys.limits]
+rpm = 30
+rpd = 1000
+tpm = 12000
+tpd = 100000
+
+[llm.providers.groq.headers]
+
+[llm.providers.colab]
+format = "openai"
+base_url = "https://permit-launch-angle-donations.trycloudflare.com/v1"
+api_keys = []
+key_strategy = "round_robin"
+enabled = false
+
+[llm.providers.colab.headers]
+
+[llm.providers.gemini]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_keys = []
+key_strategy = "round_robin"
+api_key_pool = "gemini"
+description = "Google AI Studio Gemini API"
+enabled = true
+
+[llm.providers.gemini.headers]
+
+[llm.auto_routing]
+decision_provider = "gemini"
+strategy = "difficulty"
+fast_threshold = 0.85
+timeout_ms = 750
+shadow = false
+
+[[llm.models]]
+id = "smart-coding"
+aliases = [
+    "gpt-4o",
+    "claude-3-5-sonnet",
+    "claude-sonnet-4-20250514",
+]
+strategy = "priority"
+description = "Multi-tier coding chain: Anthropic -> DeepSeek -> Gemini -> Local Ollama"
+enabled = true
+
+[[llm.models.targets]]
+provider = "anthropic"
+model = "claude-sonnet-4-20250514"
+priority = 1
+weight = 1
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models.targets]]
+provider = "deepseek"
+model = "deepseek-chat"
+priority = 2
+weight = 1
+input_cost_per_million = 0.27
+output_cost_per_million = 1.1
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-2.5-flash"
+priority = 3
+weight = 1
+input_cost_per_million = 0.15
+output_cost_per_million = 0.6
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models.targets]]
+provider = "ollama"
+model = "qwen2.5-coder:7b"
+priority = 4
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models]]
+id = "local-coder"
+aliases = []
+strategy = "priority"
+description = "Local coding model (Ollama)"
+enabled = true
+
+[[llm.models.targets]]
+provider = "ollama"
+model = "qwen2.5-coder:7b"
+priority = 1
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models]]
+id = "claude-code"
+aliases = []
+strategy = "priority"
+enabled = true
+
+[[llm.models.targets]]
+provider = "colab"
+model = "qwen2.5-7b-instruct"
+priority = 1
+weight = 1
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+supports_vision = true
+supports_audio = false
+enabled = false
+
+[[llm.models.targets]]
+provider = "openrouter"
+model = "~recursive/flint-latest:free"
+priority = 2
+weight = 1
+input_cost_per_million = 2.5
+output_cost_per_million = 10.0
+supports_vision = true
+supports_audio = false
+enabled = false
+
+[[llm.models.targets]]
+provider = "openrouter"
+model = "baidu/ernie-5.5-flash-preview:free"
+priority = 3
+weight = 1
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[[llm.models]]
+id = "gemini-embedding-2"
+aliases = []
+strategy = "priority"
+description = "Gemini AI Studio text embeddings"
+enabled = true
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-embedding-2"
+priority = 1
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+supports_vision = false
+supports_audio = false
+enabled = true
+
+[[llm.models]]
+id = "auto"
+aliases = []
+strategy = "priority"
+enabled = true
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-3.8-flash"
+priority = 1
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+supports_vision = true
+supports_audio = true
+enabled = true
+
+[[llm.models.targets]]
+provider = "gemini"
+model = "gemini-3.5-flash-lite"
+priority = 2
+weight = 1
+input_cost_per_million = 0.0
+output_cost_per_million = 0.0
+supports_vision = true
+supports_audio = true
+enabled = true
+
+[[llm.models]]
+id = "gemini-decision"
+aliases = []
+strategy = "priority"
+enabled = true
+
+[[llm.models.targets]]
+provider = "gemini-free"
+model = "gemini-decision-1"
+priority = 1
+weight = 1
+input_cost_per_million = 0.1
+output_cost_per_million = 0.0
+supports_vision = true
+supports_audio = false
+enabled = true
+
+[mcp]
+enabled = true
+path = "/mcp"
+server_name = "open-gateway-mcp"
+server_version = "0.1.0"
+default_timeout_seconds = 60
+default_cooldown_seconds = 60
+
+[mcp.servers.memory]
+url = "https://memory.vdaily.app/api/mcp"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+api_keys = []
+key_strategy = "round_robin"
+allowed_tools = []
+denied_tools = []
+enabled = false
+
+[mcp.servers.memory.headers]
+
+[tasks]
+enabled = true
+path_prefix = "/v1/tasks"
+default_timeout_seconds = 120
+default_cooldown_seconds = 60
+default_max_retries = 3
+
+[[tasks.pipelines]]
+id = "asr-fallback"
+task_type = "audio_to_text"
+description = "Priority ASR fallback combo: Groq Whisper Free Tier -> Gemini Audio STT"
+strategy = "priority"
+enabled = true
+
+[[tasks.pipelines.targets]]
+provider = "groq-stt"
+api_keys = []
+key_strategy = "round_robin"
+adapter = "groq_stt"
+model = "whisper-large-v3-turbo"
+priority = 1
+weight = 1
+output_mode = "auto"
+enabled = false
+
+[tasks.pipelines.targets.headers]
+
+[tasks.pipelines.targets.static_params]
+
+[tasks.pipelines.targets.param_value_map]
+
+[tasks.pipelines.targets.response_map]
+
+[[tasks.pipelines.targets]]
+provider = "gemini"
+api_keys = []
+key_strategy = "round_robin"
+adapter = "gemini_stt"
+model = "gemini-3.5-flash-lite"
+priority = 3
+weight = 1
+output_mode = "auto"
+enabled = true
+
+[tasks.pipelines.targets.headers]
+
+[tasks.pipelines.targets.static_params]
+
+[tasks.pipelines.targets.param_value_map]
+
+[tasks.pipelines.targets.response_map]
+
+[[tasks.pipelines.targets]]
+provider = "gemini-free"
+api_keys = []
+key_strategy = "round_robin"
+adapter = "gemini_stt"
+model = "gemini-3.5-flash-lite"
+priority = 2
+weight = 1
+output_mode = "auto"
+enabled = false
+
+[tasks.pipelines.targets.headers]
+
+[tasks.pipelines.targets.static_params]
+
+[tasks.pipelines.targets.param_value_map]
+
+[tasks.pipelines.targets.response_map]
+
+[[tasks.pipelines]]
+id = "groq-stt"
+task_type = "audio_to_text"
+description = "Dedicated Groq Whisper Speech-to-Text pipeline (separated from Groq LLM limits)"
+strategy = "priority"
+enabled = true
+
+[[tasks.pipelines.targets]]
+provider = "groq-stt"
+api_keys = []
+key_strategy = "round_robin"
+adapter = "groq_stt"
+model = "whisper-large-v3-turbo"
+priority = 1
+weight = 1
+output_mode = "auto"
+enabled = true
+
+[tasks.pipelines.targets.headers]
+
+[tasks.pipelines.targets.static_params]
+
+[tasks.pipelines.targets.param_value_map]
+
+[tasks.pipelines.targets.response_map]

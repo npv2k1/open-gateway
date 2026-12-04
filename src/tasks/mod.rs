@@ -688,7 +688,7 @@ impl TaskGateway {
         }
 
         match pipeline.strategy {
-            LlmRoutingStrategy::Priority => healthy.sort_by_key(|(_, t)| t.priority),
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|(_, t)| t.priority),
             LlmRoutingStrategy::RoundRobin => {
                 if !healthy.is_empty() {
                     let offset = self

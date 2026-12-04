@@ -49,8 +49,31 @@ fn resources(config: &GatewayConfig) -> Resources {
         ("api_key_pools", &root["api_key_pools"]),
         ("providers", &root["llm"]["providers"]),
     ] {
-        for (name, value) in values.as_object().unwrap() {
-            items.insert((section, name.clone()), value.clone());
+        if let Some(obj) = values.as_object() {
+            for (name, value) in obj {
+                items.insert((section, name.clone()), value.clone());
+            }
+        }
+    }
+    for (gw_id, gw) in &config.gateways {
+        let gw_val = &root["gateways"][gw_id];
+        let mut settings = gw_val.clone();
+        if let Some(obj) = settings.as_object_mut() {
+            obj.remove("providers");
+            obj.remove("combos");
+        }
+        items.insert(("gateway", gw_id.clone()), settings);
+        for (prov_name, _) in &gw.providers {
+            items.insert(
+                ("gateway_providers", format!("{}/{}", gw_id, prov_name)),
+                gw_val["providers"][prov_name].clone(),
+            );
+        }
+        for (idx, combo) in gw.combos.iter().enumerate() {
+            items.insert(
+                ("gateway_combos", format!("{}/{}", gw_id, combo.id)),
+                gw_val["combos"][idx].clone(),
+            );
         }
     }
     // Keep duplicate route paths together and retain their relative precedence.
@@ -110,9 +133,17 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
             "models" | "llm_auto_routing" => {
                 models.insert(name.clone());
             }
-            "providers" => {
+            "gateway_combos" => {
+                if let Some((_, combo_id)) = name.split_once('/') {
+                    models.insert(combo_id.to_string());
+                } else {
+                    models.insert(name.clone());
+                }
+            }
+            "providers" | "gateway_providers" => {
                 providers.insert(name.clone());
             }
+            "gateway" => all_models = true,
             "api_key_pools" => {
                 pools.insert(name.clone());
             }
@@ -167,6 +198,18 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                 providers.insert(name.clone());
             }
         }
+        for (gw_id, gw) in &config.gateways {
+            for (prov_name, provider) in &gw.providers {
+                if provider
+                    .api_key_pool
+                    .as_ref()
+                    .is_some_and(|p| pools.contains(p))
+                {
+                    providers.insert(format!("{}/{}", gw_id, prov_name));
+                    providers.insert(prov_name.clone());
+                }
+            }
+        }
         for route in &config.routes {
             if all_routes
                 || route
@@ -186,6 +229,18 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
                 .any(|t| providers.contains(&t.provider))
         {
             models.insert(model.id.clone());
+        }
+    }
+    for (gw_id, gw) in old.gateways.iter().chain(new.gateways.iter()) {
+        for combo in &gw.combos {
+            if all_models
+                || combo.targets.iter().any(|t| {
+                    providers.contains(&format!("{}/{}", gw_id, t.provider))
+                        || providers.contains(&t.provider)
+                })
+            {
+                models.insert(combo.id.clone());
+            }
         }
     }
     for config in [old, new] {

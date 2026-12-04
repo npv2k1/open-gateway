@@ -158,6 +158,22 @@ pub fn validate_config(config_path: &str) -> anyhow::Result<()> {
                     model.targets.len()
                 );
             }
+            if !config.gateways.is_empty() {
+                println!();
+                println!("Gateway Groups: {}", config.gateways.len());
+                for (id, gw) in &config.gateways {
+                    let status = if gw.enabled { "✓" } else { "✗" };
+                    println!(
+                        "  {} [{}] kind={:?}, path={}, {} provider(s), {} combo(s)",
+                        status,
+                        id,
+                        gw.kind,
+                        gw.effective_path(id),
+                        gw.providers.len(),
+                        gw.combos.len()
+                    );
+                }
+            }
             Ok(())
         }
         Err(e) => {
@@ -246,33 +262,86 @@ keys = [
     { key = "api-key-3", weight = 1, enabled = true },
 ]
 
-# LLM Model Router (9Router / LiteLLM style)
+# Shared LLM storage & timeout defaults
 [llm]
-enabled = false
-path_prefix = "/v1"
+enabled = true
 db_path = "./open-gateway.db"
 default_timeout_seconds = 120
 default_cooldown_seconds = 60
 default_max_retries = 3
 
-# [llm.providers.openai]
-# format = "openai"
-# base_url = "https://api.openai.com/v1"
-# api_key = "sk-..."
+# Gateway Groups (4 default groups: llm, embedding, decision, stt)
+[gateways.llm]
+kind = "llm"
+path = "/llm/v1"
+ingress = ["openai", "anthropic"]
+default = true
+enabled = true
+description = "Chat & multimodal LLM gateway"
 
-# [llm.providers.anthropic]
-# format = "anthropic"
-# base_url = "https://api.anthropic.com"
-# api_key = "sk-ant-..."
+[gateways.llm.providers.openai]
+format = "openai"
+base_url = "https://api.openai.com/v1"
+api_key = "$OPENAI_API_KEY"
+enabled = false
 
-# [[llm.models]]
-# id = "smart-coding"
-# aliases = ["claude-sonnet", "gpt-4o"]
-# strategy = "priority"
-# targets = [
-#   { provider = "anthropic", model = "claude-3-5-sonnet-latest", priority = 1, weight = 1, input_cost_per_million = 3.0, output_cost_per_million = 15.0, enabled = true },
-#   { provider = "openai", model = "gpt-4o", priority = 2, weight = 1, input_cost_per_million = 2.5, output_cost_per_million = 10.0, enabled = true },
-# ]
+[gateways.llm.providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "$ANTHROPIC_API_KEY"
+enabled = false
+
+[[gateways.llm.combos]]
+id = "smart-coding"
+aliases = ["claude-sonnet", "gpt-4o"]
+strategy = "priority"
+enabled = false
+targets = [
+  { provider = "anthropic", model = "claude-3-5-sonnet-latest", priority = 1, weight = 1, input_cost_per_million = 3.0, output_cost_per_million = 15.0, enabled = true },
+  { provider = "openai", model = "gpt-4o", priority = 2, weight = 1, input_cost_per_million = 2.5, output_cost_per_million = 10.0, enabled = true },
+]
+
+[gateways.embedding]
+kind = "embedding"
+path = "/embedding/v1"
+ingress = ["openai"]
+default = true
+enabled = true
+description = "Vector embeddings gateway"
+
+[gateways.embedding.providers.openai]
+format = "openai_embedding"
+base_url = "https://api.openai.com/v1"
+api_key = "$OPENAI_API_KEY"
+enabled = false
+
+[gateways.decision]
+kind = "decision"
+path = "/decision/v1"
+ingress = ["openai", "gemini_decision"]
+default = true
+enabled = true
+description = "Structured decision & routing classifier gateway"
+
+[gateways.decision.providers.gemini]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key = "$GEMINI_API_KEY"
+enabled = false
+
+[gateways.stt]
+kind = "stt"
+path = "/stt/v1"
+ingress = ["openai"]
+default = true
+enabled = true
+description = "Speech-to-text transcription gateway"
+
+[gateways.stt.providers.groq-stt]
+format = "groq_stt"
+base_url = "https://api.groq.com/openai/v1"
+api_key = "$GROQ_API_KEY"
+enabled = false
 "#;
 
     std::fs::write(output_path, sample_config)?;

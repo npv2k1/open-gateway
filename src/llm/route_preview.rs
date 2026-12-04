@@ -347,7 +347,7 @@ pub fn preview(
     let (mut healthy, cooled): (Vec<usize>, Vec<usize>) =
         eligible.into_iter().partition(|&i| !out.targets[i].cooling_down);
     match out.strategy.unwrap_or_default() {
-        LlmRoutingStrategy::Priority => healthy.sort_by_key(|&i| targets[i].priority),
+        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|&i| targets[i].priority),
         strategy if healthy.len() > 1 => {
             out.deterministic = false;
             let (kind, message) = match strategy {

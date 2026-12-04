@@ -68,9 +68,10 @@ pub async fn preview_config_handler(
     headers: HeaderMap,
     candidate: Result<Json<GatewayConfig>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Ok(Json(candidate)) = candidate else {
+    let Ok(Json(mut candidate)) = candidate else {
         return (StatusCode::BAD_REQUEST, "Invalid configuration JSON or field type").into_response();
     };
+    candidate.normalize_gateways();
     if let Err(e) = candidate.validate() {
         // Validation messages for upstream URLs can contain embedded credentials.
         let message = e.to_string();
@@ -140,6 +141,27 @@ pub async fn route_preview_handler(
     }
 }
 
+/// Backup existing config file into `<parent>/backups/<name>.<UTC_TS>.bak` before overwriting.
+fn backup_config_if_exists(path: &str) -> std::io::Result<()> {
+    let src = std::path::Path::new(path);
+    if !src.exists() {
+        return Ok(());
+    }
+    let backup_dir = match src.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join("backups"),
+        _ => std::path::PathBuf::from("backups"),
+    };
+    std::fs::create_dir_all(&backup_dir)?;
+    let fname = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let dest = backup_dir.join(format!("{}.{}.bak", fname, ts));
+    std::fs::copy(src, dest)?;
+    Ok(())
+}
+
 /// Atomically write config file via temp file + rename in the same directory
 fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
     let target = std::path::Path::new(path);
@@ -167,8 +189,9 @@ fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
 pub async fn update_config_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(new_config): Json<GatewayConfig>,
+    Json(mut new_config): Json<GatewayConfig>,
 ) -> impl IntoResponse {
+    new_config.normalize_gateways();
     // Validate new config
     if let Err(e) = new_config.validate() {
         return (
@@ -178,8 +201,9 @@ pub async fn update_config_handler(
             .into_response();
     }
 
-    // Serialize to TOML
-    let toml_string = match toml::to_string_pretty(&new_config) {
+    let disk_config = new_config.to_canonical_for_save();
+    // Serialize canonical Gateway Groups schema to TOML
+    let toml_string = match toml::to_string_pretty(&disk_config) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -202,6 +226,7 @@ pub async fn update_config_handler(
     }
     if let Some(ref live) = state.live {
         match live.apply_config_locked(new_config, Some(&toml_string), || {
+            backup_config_if_exists(&state.config_path)?;
             atomic_write_file(&state.config_path, &toml_string)
         }) {
             Ok(ReloadOutcome::HotSwapped) => {
@@ -238,7 +263,9 @@ pub async fn update_config_handler(
         }
     }
 
-    if let Err(e) = atomic_write_file(&state.config_path, &toml_string) {
+    if let Err(e) = backup_config_if_exists(&state.config_path)
+        .and_then(|()| atomic_write_file(&state.config_path, &toml_string))
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to write configuration file: {}", e),

@@ -255,7 +255,7 @@ impl LlmSelector {
         }
 
         match model_cfg.strategy {
-            LlmRoutingStrategy::Priority => {
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
                 healthy.sort_by_key(|t| t.priority);
             }
             LlmRoutingStrategy::RoundRobin => {
