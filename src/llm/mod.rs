@@ -54,8 +54,8 @@ use streaming::{spawn_sse_stream, StreamLogContext};
 use tracing::{info, warn};
 use translate::{
     gemini_embedding_to_openai, maybe_encode_openai_embeddings_base64,
-    openai_embedding_to_gemini_payload, translate_chat_request, translate_chat_response,
-    translate_chat_response_with_storage,
+    openai_embedding_to_gemini_payload, translate_chat_request, translate_chat_request_with_storage,
+    translate_chat_response, translate_chat_response_with_storage,
 };
 use types::{
     estimate_cost_usd, format_error_response, openai_error_response, AuthenticatedClient,
@@ -1416,11 +1416,12 @@ impl LlmRouter {
 
             let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
 
-            let upstream_payload = match translate_chat_request(
+            let upstream_payload = match translate_chat_request_with_storage(
                 ingress,
                 provider_cfg.format,
                 &effective_req_body,
                 &target.model,
+                Some(&self.storage),
             ) {
                 Ok(p) => p,
                 Err(e) => {

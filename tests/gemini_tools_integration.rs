@@ -1,4 +1,9 @@
-//! Mock Gemini integration tests: streaming tool calls on OpenAI and Anthropic ingress.
+//! Mock Gemini integration tests covering:
+//! 1. Multi-turn OpenAI -> Gemini 3.x tool calls, thoughtSignature caching & echo, schema normalization, tool_choice, and coalesced parallel tool results.
+//! 2. Missing thoughtSignature fallback (`skip_thought_signature_validator`) for Gemini 3.x.
+//! 3. Streaming OpenAI -> Gemini multi-chunk & parallel tool calls + turn-2 signature echo.
+//! 4. Anthropic `/v1/messages` -> Gemini streaming + multi-turn tool_use/tool_result.
+//! 5. Gemini 400 error body preservation with secret redaction (`AIza...`, `ya29.`, `key=...`) in response, SQLite usage log, and capture store.
 
 use axum::{
     body::Body,
@@ -130,6 +135,219 @@ async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Vec<u8
 }
 
 #[tokio::test]
+async fn test_mock_gemini_non_streaming_multiturn_tools_coalesce_and_schema() {
+    let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = recorded.clone();
+
+    let mock_app = Router::new().route(
+        "/v1beta/models/:action",
+        post(move |Path(action): Path<String>, Json(body): Json<Value>| {
+            let recorded = recorded_clone.clone();
+            async move {
+                assert!(action.ends_with(":generateContent"));
+                let mut guard = recorded.lock().unwrap();
+                let turn = guard.len();
+                guard.push(body);
+                drop(guard);
+
+                if turn == 0 {
+                    Json(json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": { "name": "read_file", "args": {"path": "Cargo.toml"} },
+                                        "thoughtSignature": "sig_turn1_real"
+                                    },
+                                    {
+                                        "functionCall": { "name": "stat_file", "args": {"path": "README.md"} }
+                                    }
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": { "promptTokenCount": 15, "candidatesTokenCount": 9, "totalTokenCount": 24 }
+                    }))
+                } else {
+                    Json(json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Both files inspected successfully." }]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": { "promptTokenCount": 30, "candidatesTokenCount": 6, "totalTokenCount": 36 }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let mock_url = spawn_mock_server(mock_app).await;
+    let (app, _storage) = build_gemini_test_app(mock_url, "gemini-3-flash-preview", false);
+
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "read_file_schema",
+                    "$defs": { "PathStr": { "type": "string" } },
+                    "type": "object",
+                    "properties": {
+                        "path": { "$ref": "#/$defs/PathStr" },
+                        "mode": { "const": "utf8" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "stat_file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        }
+    ]);
+
+    // Turn 1
+    let (status1, bytes1) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gem-tools",
+            "messages": [{"role": "user", "content": "Inspect files"}],
+            "tools": tools,
+            "tool_choice": "required"
+        }),
+    )
+    .await;
+    assert_eq!(status1, StatusCode::OK);
+    let oa1: Value = serde_json::from_slice(&bytes1).unwrap();
+    assert_eq!(oa1["choices"][0]["finish_reason"], "tool_calls");
+    let tcs = oa1["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(tcs.len(), 2);
+    let id0 = tcs[0]["id"].as_str().unwrap().to_string();
+    let id1 = tcs[1]["id"].as_str().unwrap().to_string();
+    assert!(id0.starts_with("call_"));
+    assert_ne!(id0, id1);
+    assert_eq!(tcs[0]["extra_content"]["google"]["thought_signature"], "sig_turn1_real");
+
+    // Verify Turn 1 Gemini payload: parametersJsonSchema normalized + toolConfig ANY
+    {
+        let guard = recorded.lock().unwrap();
+        let req0 = &guard[0];
+        let decl0 = &req0["tools"][0]["functionDeclarations"][0];
+        assert!(decl0.get("parameters").is_none());
+        let pjs = &decl0["parametersJsonSchema"];
+        assert!(pjs.get("$schema").is_none());
+        assert!(pjs.get("$defs").is_none());
+        assert_eq!(pjs["properties"]["path"]["type"], "string");
+        assert_eq!(pjs["properties"]["mode"]["enum"], json!(["utf8"]));
+        assert_eq!(req0["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+    }
+
+    // Turn 2: strip extra_content intentionally so gateway must recover signature from SQLite!
+    let mut assistant_msg = oa1["choices"][0]["message"].clone();
+    assistant_msg["tool_calls"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("extra_content");
+
+    let (status2, bytes2) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gem-tools",
+            "messages": [
+                {"role": "user", "content": "Inspect files"},
+                assistant_msg,
+                {"role": "tool", "tool_call_id": id0, "content": "{\"content\":\"[package]\"}"},
+                {"role": "tool", "tool_call_id": id1, "content": "{\"size\":42}"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    let oa2: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(oa2["choices"][0]["message"]["content"], "Both files inspected successfully.");
+
+    // Verify Turn 2 Gemini payload: signature echoed on part 0, omitted on part 1, 2 tool results coalesced
+    let guard = recorded.lock().unwrap();
+    let req1 = &guard[1];
+    let model_parts = req1["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(model_parts[0]["thoughtSignature"], "sig_turn1_real");
+    assert!(model_parts[1].get("thoughtSignature").is_none());
+    assert_eq!(req1["contents"].as_array().unwrap().len(), 3);
+    assert_eq!(req1["contents"][2]["role"], "user");
+    let fn_resps = req1["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(fn_resps.len(), 2);
+    assert_eq!(fn_resps[0]["functionResponse"]["name"], "read_file");
+    assert_eq!(fn_resps[1]["functionResponse"]["name"], "stat_file");
+}
+
+#[tokio::test]
+async fn test_mock_gemini3_missing_signature_uses_skip_validator_fallback() {
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = captured.clone();
+
+    let mock_app = Router::new().route(
+        "/v1beta/models/:action",
+        post(move |Json(body): Json<Value>| {
+            let captured = captured_clone.clone();
+            async move {
+                *captured.lock().unwrap() = Some(body);
+                Json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": "Done" }] },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 2 }
+                }))
+            }
+        }),
+    );
+
+    let mock_url = spawn_mock_server(mock_app).await;
+    let (app, _storage) = build_gemini_test_app(mock_url, "gemini-3-pro-preview", false);
+
+    let (status, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gem-tools",
+            "messages": [
+                {"role": "user", "content": "Run"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_from_other_provider",
+                        "type": "function",
+                        "function": {"name": "ping", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_from_other_provider", "content": "pong"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        sent["contents"][1]["parts"][0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+}
+
+#[tokio::test]
 async fn test_mock_gemini_streaming_tool_calls_and_turn2_signature() {
     let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_clone = recorded.clone();
@@ -234,6 +452,37 @@ async fn test_mock_gemini_streaming_tool_calls_and_turn2_signature() {
         "sig_sse_abc"
     );
 
+    // Turn 2: client sends streamed IDs without extra_content -> gateway attaches cached sig_sse_abc
+    let (status2, bytes2) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gem-tools",
+            "messages": [
+                {"role": "user", "content": "Fetch and log"},
+                {
+                    "role": "assistant",
+                    "content": "Thinking... ",
+                    "tool_calls": [
+                        {"id": call_id_0, "type": "function", "function": {"name": "fetch", "arguments": "{\"url\":\"https://a.test\"}"}},
+                        {"id": call_id_1, "type": "function", "function": {"name": "log", "arguments": "{\"msg\":\"hi\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": call_id_0, "content": "200 ok"},
+                {"role": "tool", "tool_call_id": call_id_1, "content": "logged"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    let oa2: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(oa2["choices"][0]["message"]["content"], "All done.");
+
+    let guard = recorded.lock().unwrap();
+    assert_eq!(
+        guard[1]["contents"][1]["parts"][1]["thoughtSignature"],
+        "sig_sse_abc"
+    );
 }
 
 #[tokio::test]
@@ -297,8 +546,9 @@ async fn test_mock_gemini_anthropic_ingress_streaming_and_multiturn() {
                     "properties": { "path": { "type": "string" } },
                     "required": ["path"]
                 }
-            }]
-                    }),
+            }],
+            "tool_choice": { "type": "tool", "name": "read_file" }
+        }),
     )
     .await;
     assert_eq!(status1, StatusCode::OK);
@@ -320,4 +570,71 @@ async fn test_mock_gemini_anthropic_ingress_streaming_and_multiturn() {
         .collect();
     assert_eq!(starts, [(0, "text".to_string()), (1, "tool_use".to_string())]);
 
+    // Extract generated tool_use id from Anthropic SSE
+    let mut tool_use_id = None;
+    for line in sse.lines() {
+        if let Some(d) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<Value>(d) {
+                if v.get("type").and_then(Value::as_str) == Some("content_block_start")
+                    && v["content_block"]["type"] == "tool_use"
+                {
+                    tool_use_id = v["content_block"]["id"].as_str().map(str::to_string);
+                }
+            }
+        }
+    }
+    let tool_use_id = tool_use_id.unwrap();
+    assert!(tool_use_id.starts_with("call_"));
+
+    // Turn 2 via Anthropic /v1/messages -> echoes cached thoughtSignature & functionResponse
+    let (status2, bytes2) = post_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gem-tools",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "Read Cargo.toml"},
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": tool_use_id,
+                        "name": "read_file",
+                        "input": {"path": "Cargo.toml"}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": "[package]\nname = \"open-gateway\""
+                    }]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    let ant2: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(ant2["content"][0]["text"], "Read Cargo.toml ok.");
+
+    let guard = recorded.lock().unwrap();
+    assert_eq!(
+        guard[0]["toolConfig"]["functionCallingConfig"]["mode"],
+        "ANY"
+    );
+    assert_eq!(
+        guard[0]["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+        json!(["read_file"])
+    );
+    assert_eq!(
+        guard[1]["contents"][1]["parts"][0]["thoughtSignature"],
+        "sig_ant_1"
+    );
+    assert_eq!(
+        guard[1]["contents"][2]["parts"][0]["functionResponse"]["name"],
+        "read_file"
+    );
 }

@@ -5,6 +5,7 @@ use crate::llm::types::{IngressFormat, PromptCacheUsage, UsageInfo};
 use crate::storage::Storage;
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 
 fn audio_format_to_mime(fmt: &str) -> &'static str {
     match fmt.trim().to_ascii_lowercase().as_str() {
@@ -603,6 +604,7 @@ pub fn anthropic_req_to_openai(req: &Value, upstream_model: &str) -> anyhow::Res
     if let Some(tc) = req.get("tool_choice") {
         let mapped = match tc.get("type").and_then(Value::as_str) {
             Some("auto") => Some(json!("auto")),
+            Some("none") => Some(json!("none")),
             Some("any") => Some(json!("required")),
             Some("tool") => tc
                 .get("name")
@@ -690,8 +692,279 @@ pub fn openai_resp_to_anthropic(resp: &Value, requested_model: &str) -> (Value, 
     (out, usage)
 }
 
+pub const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Gemini 3 and newer reject function-call history without a `thoughtSignature`.
+pub fn is_gemini_3_model(model: &str) -> bool {
+    let bare = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    bare.to_ascii_lowercase()
+        .strip_prefix("gemini-")
+        .and_then(|rest| rest.split(['.', '-']).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+}
+
+fn extract_inline_thought_signature(obj: &Value) -> Option<String> {
+    obj.get("extra_content")
+        .and_then(|ec| ec.get("google"))
+        .and_then(|g| g.get("thought_signature"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("thought_signature").and_then(Value::as_str))
+        .or_else(|| obj.get("thoughtSignature").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn decode_json_pointer_segment(seg: &str) -> String {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn resolve_local_ref<'a>(
+    reference: &str,
+    defs: &'a Map<String, Value>,
+    definitions: &'a Map<String, Value>,
+) -> Option<&'a Value> {
+    if let Some(name) = reference.strip_prefix("#/$defs/") {
+        let decoded = decode_json_pointer_segment(name);
+        return defs.get(&decoded);
+    }
+    if let Some(name) = reference.strip_prefix("#/definitions/") {
+        let decoded = decode_json_pointer_segment(name);
+        return definitions.get(&decoded);
+    }
+    None
+}
+
+fn schema_contains_ref(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            map.contains_key("$ref") || map.values().any(schema_contains_ref)
+        }
+        Value::Array(arr) => arr.iter().any(schema_contains_ref),
+        _ => false,
+    }
+}
+
+/// Cycle guard and total budget for `$ref` inlining; refs left over keep their `$defs`.
+struct RefExpansion {
+    active: HashSet<String>,
+    budget: usize,
+}
+
+const MAX_REF_EXPANSIONS: usize = 256;
+
+fn normalize_schema_node(
+    node: &Value,
+    defs: &Map<String, Value>,
+    definitions: &Map<String, Value>,
+    refs: &mut RefExpansion,
+) -> Value {
+    match node {
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| normalize_schema_node(item, defs, definitions, refs))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+                if refs.budget > 0 && !refs.active.contains(ref_str) {
+                    if let Some(target) = resolve_local_ref(ref_str, defs, definitions) {
+                        refs.budget -= 1;
+                        refs.active.insert(ref_str.to_string());
+                        let mut merged = match target {
+                            Value::Object(m) => m.clone(),
+                            _ => Map::new(),
+                        };
+                        for (k, v) in map {
+                            if k != "$ref" {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        let resolved = normalize_schema_node(
+                            &Value::Object(merged),
+                            defs,
+                            definitions,
+                            refs,
+                        );
+                        refs.active.remove(ref_str);
+                        return resolved;
+                    }
+                }
+            }
+
+            let mut out = Map::new();
+            for (k, v) in map {
+                match k.as_str() {
+                    "$schema" | "$id" | "$comment" | "$anchor" | "$vocabulary" => continue,
+                    "const" => {
+                        out.insert("enum".to_string(), Value::Array(vec![v.clone()]));
+                    }
+                    "properties" | "patternProperties" => {
+                        if let Some(props) = v.as_object() {
+                            let mut new_props = Map::new();
+                            for (pk, pv) in props {
+                                new_props.insert(
+                                    pk.clone(),
+                                    normalize_schema_node(pv, defs, definitions, refs),
+                                );
+                            }
+                            out.insert(k.clone(), Value::Object(new_props));
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "items" | "not" => {
+                        out.insert(
+                            k.clone(),
+                            normalize_schema_node(v, defs, definitions, refs),
+                        );
+                    }
+                    "additionalProperties" => {
+                        if v.is_object() {
+                            out.insert(
+                                k.clone(),
+                                normalize_schema_node(v, defs, definitions, refs),
+                            );
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                        if let Some(arr) = v.as_array() {
+                            out.insert(
+                                k.clone(),
+                                Value::Array(
+                                    arr.iter()
+                                        .map(|item| {
+                                            normalize_schema_node(
+                                                item,
+                                                defs,
+                                                definitions,
+                                                refs,
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            );
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "$defs" | "definitions" => {
+                        if let Some(sub) = v.as_object() {
+                            let mut new_sub = Map::new();
+                            for (dk, dv) in sub {
+                                new_sub.insert(
+                                    dk.clone(),
+                                    normalize_schema_node(dv, defs, definitions, refs),
+                                );
+                            }
+                            out.insert(k.clone(), Value::Object(new_sub));
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => node.clone(),
+    }
+}
+
+/// Normalize a JSON Schema from OpenAI/Anthropic tools into a clean JSON Schema suitable for Gemini `parametersJsonSchema`.
+pub fn normalize_gemini_tool_schema(schema: &Value) -> Value {
+    let Some(root_obj) = schema.as_object() else {
+        return json!({"type": "object", "properties": {}});
+    };
+
+    let defs = root_obj
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let definitions = root_obj
+        .get("definitions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut refs = RefExpansion {
+        active: HashSet::new(),
+        budget: MAX_REF_EXPANSIONS,
+    };
+    let mut normalized = normalize_schema_node(schema, &defs, &definitions, &mut refs);
+
+    if let Some(obj) = normalized.as_object_mut() {
+        let defs_val = obj.get("$defs").cloned();
+        let definitions_val = obj.get("definitions").cloned();
+        obj.remove("$defs");
+        obj.remove("definitions");
+        // Only keep $defs / definitions if an unresolved/cyclic $ref still references them
+        let remaining_has_ref =
+            obj.contains_key("$ref") || obj.values().any(schema_contains_ref);
+        if remaining_has_ref {
+            if let Some(d) = defs_val {
+                obj.insert("$defs".to_string(), d);
+            }
+            if let Some(d) = definitions_val {
+                obj.insert("definitions".to_string(), d);
+            }
+        }
+        if !obj.contains_key("type") {
+            obj.insert("type".to_string(), json!("object"));
+        }
+    } else {
+        return json!({"type": "object", "properties": {}});
+    }
+
+    normalized
+}
+
+fn openai_tool_choice_to_gemini(choice: &Value) -> Option<Value> {
+    match choice {
+        Value::String(s) => match s.as_str() {
+            "auto" => Some(json!({ "functionCallingConfig": { "mode": "AUTO" } })),
+            "none" => Some(json!({ "functionCallingConfig": { "mode": "NONE" } })),
+            "required" | "any" => Some(json!({ "functionCallingConfig": { "mode": "ANY" } })),
+            _ => None,
+        },
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("function") {
+                if let Some(name) = map
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                {
+                    return Some(json!({
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": [name]
+                        }
+                    }));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Convert an OpenAI Chat Completions request JSON into a Google Gemini `generateContent` payload
 pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
+    openai_req_to_gemini_with_context(req, None, None)
+}
+
+/// Convert an OpenAI Chat Completions request JSON into a Google Gemini `generateContent` payload,
+/// resolving cached `thoughtSignature` tokens and applying Gemini 3.x fallback rules when available.
+pub fn openai_req_to_gemini_with_context(
+    req: &Value,
+    upstream_model: Option<&str>,
+    storage: Option<&Storage>,
+) -> anyhow::Result<Value> {
     let messages = req
         .get("messages")
         .and_then(Value::as_array)
@@ -699,8 +972,11 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
 
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
-    let mut call_id_to_name: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+    let mut last_was_tool_turn = false;
+    let mut call_order: Vec<String> = Vec::new();
+    let mut tool_turn_positions: Vec<usize> = Vec::new();
+    let is_gem3 = upstream_model.is_some_and(is_gemini_3_model);
 
     for msg in messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -712,6 +988,7 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
                 }
             }
             "user" => {
+                last_was_tool_turn = false;
                 let parts = openai_content_to_gemini_parts(msg.get("content"));
                 contents.push(json!({
                     "role": "user",
@@ -719,6 +996,7 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
                 }));
             }
             "assistant" => {
+                last_was_tool_turn = false;
                 let mut parts: Vec<Value> = if msg.get("content").is_some() {
                     let raw = openai_content_to_gemini_parts(msg.get("content"));
                     raw.into_iter()
@@ -727,16 +1005,31 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
                 } else {
                     vec![]
                 };
+
+                // Echo a client-preserved text signature on the last assistant text part.
+                if let Some(sig) = extract_inline_thought_signature(msg) {
+                    if let Some(last_text_obj) = parts
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.get("text").is_some())
+                        .and_then(Value::as_object_mut)
+                    {
+                        last_text_obj.insert("thoughtSignature".to_string(), json!(sig));
+                    }
+                }
+
                 if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tool_calls {
+                    for (tc_idx, tc) in tool_calls.iter().enumerate() {
                         let func = tc.get("function").unwrap_or(&Value::Null);
                         let name = func
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        let call_id = tc.get("id").and_then(Value::as_str);
+                        if let Some(id) = call_id {
                             call_id_to_name.insert(id.to_string(), name.clone());
+                            call_order.push(id.to_string());
                         }
                         let args = match func.get("arguments") {
                             Some(Value::String(s)) => {
@@ -745,9 +1038,30 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
                             Some(v) if v.is_object() => v.clone(),
                             _ => json!({}),
                         };
-                        parts.push(json!({
+                        let sig = extract_inline_thought_signature(tc)
+                            .or_else(|| {
+                                storage.and_then(|st| {
+                                    call_id.and_then(|id| {
+                                        st.get_thought_signature(id).ok().flatten()
+                                    })
+                                })
+                            })
+                            .or_else(|| {
+                                if tc_idx == 0 && is_gem3 {
+                                    Some(GEMINI_SKIP_THOUGHT_SIGNATURE.to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                        let mut part = json!({
                             "functionCall": { "name": name, "args": args }
-                        }));
+                        });
+                        if let Some(s) = sig {
+                            part.as_object_mut()
+                                .unwrap()
+                                .insert("thoughtSignature".to_string(), json!(s));
+                        }
+                        parts.push(part);
                     }
                 }
                 if !parts.is_empty() {
@@ -762,21 +1076,41 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
                 let name = call_id_to_name
                     .get(call_id)
                     .cloned()
+                    .or_else(|| {
+                        msg.get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .unwrap_or_else(|| "tool".to_string());
                 let text = extract_text_from_content(msg.get("content").unwrap_or(&Value::Null));
                 let response_obj = serde_json::from_str::<Value>(&text)
                     .ok()
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({"result": text}));
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": name,
-                            "response": response_obj
-                        }
-                    }]
-                }));
+                let fn_resp_part = json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": response_obj
+                    }
+                });
+                let position = call_order
+                    .iter()
+                    .rposition(|id| id == call_id)
+                    .unwrap_or(usize::MAX);
+                if !last_was_tool_turn {
+                    contents.push(json!({ "role": "user", "parts": [] }));
+                    tool_turn_positions.clear();
+                    last_was_tool_turn = true;
+                }
+                let at = tool_turn_positions.partition_point(|p| *p <= position);
+                tool_turn_positions.insert(at, position);
+                if let Some(parts_arr) = contents
+                    .last_mut()
+                    .and_then(|c| c.get_mut("parts"))
+                    .and_then(Value::as_array_mut)
+                {
+                    parts_arr.insert(at, fn_resp_part);
+                }
             }
             _ => {}
         }
@@ -832,9 +1166,13 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
             .filter_map(|t| {
                 let func = t.get("function")?;
                 let name = func.get("name")?.as_str()?;
+                let raw_params = func
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
                 let mut d = json!({
                     "name": name,
-                    "parameters": func.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+                    "parametersJsonSchema": normalize_gemini_tool_schema(&raw_params)
                 });
                 if let Some(desc) = func.get("description") {
                     d["description"] = desc.clone();
@@ -844,6 +1182,9 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
             .collect();
         if !decls.is_empty() {
             body.insert("tools".to_string(), json!([{ "functionDeclarations": decls }]));
+            if let Some(tool_cfg) = req.get("tool_choice").and_then(openai_tool_choice_to_gemini) {
+                body.insert("toolConfig".to_string(), tool_cfg);
+            }
         }
     }
 
@@ -1104,6 +1445,18 @@ pub fn translate_chat_request(
     req: &Value,
     upstream_model: &str,
 ) -> anyhow::Result<Value> {
+    translate_chat_request_with_storage(ingress, provider_fmt, req, upstream_model, None)
+}
+
+/// Translate an incoming chat request payload into the upstream provider's wire format,
+/// optionally reading cached Gemini `thoughtSignature` tokens from `storage`.
+pub fn translate_chat_request_with_storage(
+    ingress: IngressFormat,
+    provider_fmt: ProviderFormat,
+    req: &Value,
+    upstream_model: &str,
+    storage: Option<&Storage>,
+) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
         (IngressFormat::GeminiDecision, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             let mut payload = req["native_payload"].clone();
@@ -1130,7 +1483,9 @@ pub fn translate_chat_request(
         (IngressFormat::OpenAi, ProviderFormat::Anthropic) => {
             openai_req_to_anthropic(req, upstream_model)
         }
-        (IngressFormat::OpenAi, ProviderFormat::Gemini) => openai_req_to_gemini(req),
+        (IngressFormat::OpenAi, ProviderFormat::Gemini) => {
+            openai_req_to_gemini_with_context(req, Some(upstream_model), storage)
+        }
         (IngressFormat::OpenAi, ProviderFormat::GeminiDecision) => {
             anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
         }
@@ -1149,7 +1504,7 @@ pub fn translate_chat_request(
         }
         (IngressFormat::Anthropic, ProviderFormat::Gemini) => {
             let openai_ir = anthropic_req_to_openai(req, upstream_model)?;
-            openai_req_to_gemini(&openai_ir)
+            openai_req_to_gemini_with_context(&openai_ir, Some(upstream_model), storage)
         }
         (IngressFormat::Anthropic, ProviderFormat::GeminiDecision) => {
             anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
@@ -1681,5 +2036,231 @@ mod tests {
         );
         assert_eq!(u_stats.prompt_tokens, 30);
         assert_eq!(out_stats["usage"]["total_tokens"], 30);
+    }
+
+    #[test]
+    fn test_gemini_unique_ids_and_thought_signature_roundtrip() {
+        let storage = Storage::open_in_memory().unwrap();
+        let gem_resp = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Checking files.", "thoughtSignature": "sig_text_abc" },
+                        {
+                            "functionCall": { "name": "read_file", "args": {"path": "Cargo.toml"} },
+                            "thoughtSignature": "sig_fc_0"
+                        },
+                        {
+                            "functionCall": { "name": "list_dir", "args": {"path": "."} }
+                        }
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8, "totalTokenCount": 18}
+        });
+
+        let (oa_1, _) = gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
+        let (oa_2, _) = gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
+
+        let id1 = oa_1["choices"][0]["message"]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap();
+        let id2 = oa_2["choices"][0]["message"]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap();
+        assert!(id1.starts_with("call_"));
+        assert_ne!(id1, id2);
+        assert_eq!(
+            oa_1["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_fc_0"
+        );
+        assert_eq!(
+            oa_1["choices"][0]["message"]["extra_content"]["google"]["thought_signature"],
+            "sig_text_abc"
+        );
+
+        // Turn 2 with stripped extra_content recovers thoughtSignature from SQLite storage
+        let mut tc0 = oa_1["choices"][0]["message"]["tool_calls"][0].clone();
+        tc0.as_object_mut().unwrap().remove("extra_content");
+        let tc1 = oa_1["choices"][0]["message"]["tool_calls"][1].clone();
+
+        let turn2_req = json!({
+            "model": "gemini-3-flash",
+            "messages": [
+                {"role": "user", "content": "Inspect workspace"},
+                {
+                    "role": "assistant",
+                    "content": "Checking files.",
+                    "extra_content": oa_1["choices"][0]["message"]["extra_content"],
+                    "tool_calls": [tc0, tc1]
+                },
+                {"role": "tool", "tool_call_id": tc1["id"].as_str().unwrap(), "content": "[\"src\"]"},
+                {"role": "tool", "tool_call_id": id1, "content": "{\"ok\":true}"}
+            ]
+        });
+
+        let gem_req =
+            openai_req_to_gemini_with_context(&turn2_req, Some("gemini-3-flash"), Some(&storage))
+                .unwrap();
+
+        let model_parts = gem_req["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["thoughtSignature"], "sig_text_abc");
+        assert_eq!(model_parts[1]["thoughtSignature"], "sig_fc_0");
+        assert!(model_parts[2].get("thoughtSignature").is_none());
+
+        // Consecutive tool results coalesced into one user turn in call order
+        assert_eq!(gem_req["contents"].as_array().unwrap().len(), 3);
+        let tool_user_parts = gem_req["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(gem_req["contents"][2]["role"], "user");
+        assert_eq!(tool_user_parts.len(), 2);
+        assert_eq!(tool_user_parts[0]["functionResponse"]["name"], "read_file");
+        assert_eq!(tool_user_parts[1]["functionResponse"]["name"], "list_dir");
+    }
+
+    #[test]
+    fn test_gemini3_missing_signature_fallback_only_for_gem3() {
+        let req = json!({
+            "model": "gemini",
+            "messages": [
+                {"role": "user", "content": "Go"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_unknown_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "call_unknown_2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                    ]
+                }
+            ]
+        });
+
+        let gem3_payload =
+            openai_req_to_gemini_with_context(&req, Some("gemini-3.5-flash"), None).unwrap();
+        let gem3_parts = gem3_payload["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(gem3_parts[0]["thoughtSignature"], GEMINI_SKIP_THOUGHT_SIGNATURE);
+        assert!(gem3_parts[1].get("thoughtSignature").is_none());
+
+        let gem2_payload =
+            openai_req_to_gemini_with_context(&req, Some("gemini-2.5-flash"), None).unwrap();
+        let gem2_parts = gem2_payload["contents"][1]["parts"].as_array().unwrap();
+        assert!(gem2_parts[0].get("thoughtSignature").is_none());
+
+        assert!(is_gemini_3_model("models/gemini-3.8-flash"));
+        assert!(is_gemini_3_model("gemini-4-pro"));
+        assert!(!is_gemini_3_model("gemini-flash-latest"));
+    }
+
+    #[test]
+    fn test_gemini_schema_normalization_and_tool_choice() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/tool.json",
+            "$comment": "generated by zod",
+            "$defs": {
+                "PathArg": {
+                    "type": "string",
+                    "description": "Relative file path"
+                },
+                "CycleA": {
+                    "$ref": "#/$defs/CycleB"
+                },
+                "CycleB": {
+                    "$ref": "#/$defs/CycleA"
+                }
+            },
+            "type": "object",
+            "properties": {
+                "path": { "$ref": "#/$defs/PathArg" },
+                "mode": { "const": "readonly" },
+                "tag": { "type": ["string", "null"] }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+
+        let norm = normalize_gemini_tool_schema(&schema);
+        assert!(norm.get("$schema").is_none());
+        assert!(norm.get("$id").is_none());
+        assert!(norm.get("$comment").is_none());
+        assert!(norm.get("$defs").is_none());
+        assert_eq!(norm["properties"]["path"]["type"], "string");
+        assert_eq!(norm["properties"]["mode"]["enum"], json!(["readonly"]));
+        assert!(norm["properties"]["mode"].get("const").is_none());
+        assert_eq!(norm["additionalProperties"], false);
+
+        // Cyclic $ref must not stack overflow
+        let cyclic = normalize_gemini_tool_schema(&json!({
+            "$defs": {
+                "Node": { "type": "object", "properties": { "next": { "$ref": "#/$defs/Node" } } }
+            },
+            "$ref": "#/$defs/Node"
+        }));
+        assert_eq!(cyclic["type"], "object");
+
+        // Shared refs must not expand exponentially
+        let mut defs = Map::new();
+        for i in 0..40 {
+            let next = format!("#/$defs/N{}", i + 1);
+            defs.insert(
+                format!("N{i}"),
+                json!({"type": "object", "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+            );
+        }
+        defs.insert("N40".into(), json!({"type": "string"}));
+        let wide = normalize_gemini_tool_schema(&json!({"$defs": defs, "$ref": "#/$defs/N0"}));
+        assert!(wide.get("$defs").is_some());
+        assert!(wide.to_string().len() < 200_000);
+
+        // tool_choice mappings
+        for (oa_choice, expected_mode, expected_allowed) in [
+            (json!("auto"), "AUTO", None),
+            (json!("none"), "NONE", None),
+            (json!("required"), "ANY", None),
+            (
+                json!({"type": "function", "function": {"name": "search"}}),
+                "ANY",
+                Some(json!(["search"])),
+            ),
+        ] {
+            let req = json!({
+                "model": "gemini-3-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "search", "parameters": schema}
+                }],
+                "tool_choice": oa_choice
+            });
+            let gem = openai_req_to_gemini(&req).unwrap();
+            assert_eq!(gem["toolConfig"]["functionCallingConfig"]["mode"], expected_mode);
+            if let Some(allowed) = expected_allowed {
+                assert_eq!(
+                    gem["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+                    allowed
+                );
+            }
+            let decl = &gem["tools"][0]["functionDeclarations"][0];
+            assert!(decl.get("parameters").is_none());
+            assert!(decl.get("parametersJsonSchema").is_some());
+        }
+
+        // Anthropic ingress tool_choice: none & tool
+        let ant_req = json!({
+            "model": "claude-sonnet",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "check"}],
+            "tools": [{"name": "ping", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "none"}
+        });
+        let gem_from_ant = translate_chat_request(
+            IngressFormat::Anthropic,
+            ProviderFormat::Gemini,
+            &ant_req,
+            "gemini-3-flash",
+        )
+        .unwrap();
+        assert_eq!(gem_from_ant["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
     }
 }
