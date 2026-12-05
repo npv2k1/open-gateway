@@ -592,7 +592,7 @@ export function SettingsPage({
           <div>
             <h2 className="text-sm font-semibold">OAuth &amp; Callback Settings</h2>
             <p className="text-xs text-slate-500">
-              Cấu hình URL công khai để dựng <code className="font-mono">redirect_uri</code> cho luồng OAuth2/MCP Discovery qua trình duyệt.
+              Public URL used to build the <code className="font-mono">redirect_uri</code> of browser OAuth2 / MCP Discovery flows.
             </p>
           </div>
           <span
@@ -609,7 +609,7 @@ export function SettingsPage({
 
         <label className="block">
           <span className="text-xs text-slate-500">
-            oauth.public_base_url (Google/GitHub thường yêu cầu https hoặc localhost)
+            oauth.public_base_url (Google/GitHub usually require https or localhost)
           </span>
           <input
             value={draft.oauth?.public_base_url || ''}
@@ -619,7 +619,7 @@ export function SettingsPage({
                 d.oauth.public_base_url = e.target.value.trim() || null;
               })
             }
-            placeholder="https://gateway.example.com hoặc http://localhost:28080"
+            placeholder="https://gateway.example.com or http://localhost:28080"
             className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
           />
         </label>

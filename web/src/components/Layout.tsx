@@ -190,7 +190,13 @@ export function Layout({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const gatewayList = useMemo(() => buildSidebarGatewayItems(draft, status), [draft, status]);
+  const adminEnabled = status?.endpoints.admin.enabled !== false;
+  const gatewayList = useMemo(
+    () => buildSidebarGatewayItems(draft, status).filter((g) => adminEnabled || g.configured),
+    [draft, status, adminEnabled],
+  );
+  const addGateway = adminEnabled ? onOpenAddGateway : undefined;
+  const defaultGateway = gatewayList.find((g) => g.configured && g.default) || gatewayList.find((g) => g.configured);
 
   const quickJumpItems: QuickJumpItem[] = useMemo(
     () => [
@@ -338,7 +344,7 @@ export function Layout({
                         setMobileOpen(false);
                       }}
                       title={compact ? item.label : undefined}
-                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
                         active
                           ? 'bg-[#1155CB] text-white shadow-sm'
                           : 'text-slate-300 hover:bg-[#142544] hover:text-white'
@@ -357,10 +363,10 @@ export function Layout({
             {!compact && (
               <div className="px-2.5 mb-1.5 flex items-center justify-between text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
                 <span>GATEWAYS</span>
-                {onOpenAddGateway && (
+                {addGateway && (
                   <button
                     type="button"
-                    onClick={onOpenAddGateway}
+                    onClick={addGateway}
                     title="Add another gateway group"
                     className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-blue-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-white/10"
                   >
@@ -400,7 +406,7 @@ export function Layout({
                       setMobileOpen(false);
                     }}
                     title={compact ? `${gw.id} (${gw.kind}) — ${dotTitle}` : dotTitle}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
                       active
                         ? 'bg-[#1155CB] text-white shadow-sm'
                         : 'text-slate-300 hover:bg-[#142544] hover:text-white'
@@ -438,20 +444,20 @@ export function Layout({
                   </a>
                 );
               })}
-              {compact && onOpenAddGateway && (
+              {compact && addGateway && (
                 <button
                   type="button"
-                  onClick={onOpenAddGateway}
+                  onClick={addGateway}
                   title="Add another gateway"
                   className="w-full flex items-center justify-center px-2.5 py-2 rounded-lg text-slate-300 hover:bg-[#142544] hover:text-white"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
               )}
-              {!compact && onOpenAddGateway && (
+              {!compact && addGateway && (
                 <button
                   type="button"
-                  onClick={onOpenAddGateway}
+                  onClick={addGateway}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-[#142544] transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5 shrink-0" />
@@ -484,7 +490,7 @@ export function Layout({
                         setMobileOpen(false);
                       }}
                       title={compact ? item.label : undefined}
-                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
                         active
                           ? 'bg-[#1155CB] text-white shadow-sm'
                           : 'text-slate-300 hover:bg-[#142544] hover:text-white'
@@ -513,10 +519,23 @@ export function Layout({
               <span className="text-slate-200">{fmtUptime(status.uptime_seconds)}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>LLM Router</span>
-              <span className={status.llm.enabled ? 'text-emerald-400' : 'text-slate-500'}>
-                {status.llm.enabled ? status.llm.path_prefix : 'disabled'}
-              </span>
+              <span>Gateway groups</span>
+              {defaultGateway ? (
+                <a
+                  href={buildGatewayHref(defaultGateway.id, 'overview')}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('gateway', undefined, { gatewayId: defaultGateway.id, gatewayTab: 'overview' });
+                    setMobileOpen(false);
+                  }}
+                  className="text-emerald-400 hover:underline font-mono"
+                >
+                  {gatewayList.filter((g) => g.configured).length} · {defaultGateway.id}
+                </a>
+              ) : (
+                <span className="text-slate-500">none</span>
+              )}
             </div>
           </div>
         )}

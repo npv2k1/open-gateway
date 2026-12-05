@@ -241,30 +241,30 @@ export function computeOnboardingSteps(params: {
   return [
     {
       id: 'provider',
-      title: '1. Thêm provider',
-      description: 'Kết nối ít nhất một provider hoặc chọn preset có sẵn.',
+      title: '1. Add a provider',
+      description: 'Connect at least one provider or pick a preset.',
       done: params.totalProviders > 0,
       gatewayId,
       gatewayTab: 'providers',
-      cta: 'Thêm provider',
+      cta: 'Add provider',
     },
     {
       id: 'combo',
-      title: '2. Tạo combo',
-      description: 'Định nghĩa combo/model routing đầu tiên trong gateway group.',
+      title: '2. Create a combo',
+      description: 'Define the first combo / model route in a gateway group.',
       done: params.totalCombos > 0,
       gatewayId,
       gatewayTab: 'combos',
-      cta: 'Tạo combo',
+      cta: 'Create combo',
     },
     {
       id: 'test',
-      title: '3. Gửi request thử',
-      description: 'Thử nghiệm endpoint ngay trong Playground.',
+      title: '3. Send a test request',
+      description: 'Try the endpoint in the Playground.',
       done: params.totalRequests > 0,
       gatewayId,
       gatewayTab: 'playground',
-      cta: 'Mở Playground',
+      cta: 'Open Playground',
     },
   ];
 }
@@ -298,19 +298,152 @@ export interface CatalogModelSuggestion {
   contextWindow?: number;
 }
 
+export interface CatalogModelRef {
+  id: string;
+  /** Field name served by `/api/llm/catalog`. */
+  model_type?: string;
+  modality?: string;
+  supports_audio?: boolean;
+}
+
+function catalogModality(m: CatalogModelRef): string {
+  return (m.model_type || m.modality || 'chat').toLowerCase();
+}
+
+export function isCatalogModelForKind(m: CatalogModelRef, kind: GatewayKind, providerFormat?: string): boolean {
+  const mod = catalogModality(m);
+  const isTts = /tts/i.test(m.id);
+  switch (kind) {
+    case 'llm':
+      return mod === 'chat';
+    case 'embedding':
+      return mod === 'embedding';
+    case 'decision':
+      return mod === 'chat' || mod === 'decision' || mod === 'jev';
+    case 'stt':
+      if (isTts) return false;
+      // Gemini transcribes with its audio-capable chat models.
+      return mod === 'audio' || (!!providerFormat?.startsWith('gemini') && !!m.supports_audio);
+    case 'tts':
+      return mod === 'audio' && isTts;
+    case 'image':
+      return mod === 'image';
+    case 'rerank':
+      return mod === 'rerank';
+  }
+}
+
+/** Model IDs to suggest for a target: catalog and cached/live IDs, minus models of another kind. */
+export function suggestModelsForKind<
+  T extends { id: string; format: string; base_url?: string; models: CatalogModelRef[] },
+>(
+  catalog: T[],
+  kind: GatewayKind,
+  provider: string,
+  baseUrl: string | undefined,
+  knownIds: string[],
+): { ids: string[]; providers: T[] } {
+  const norm = (u?: string) => (u || '').trim().replace(/\/+$/, '');
+  const url = norm(baseUrl);
+  const byId = catalog.filter((c) => c.id === provider);
+  const byUrl = url ? catalog.filter((c) => norm(c.base_url) === url) : [];
+  const matched = byId.length ? byId : byUrl;
+  const providers = matched.length ? matched : getPresetsForKind(catalog, kind);
+  const fromCatalog = providers.flatMap((p) =>
+    p.models.filter((m) => isCatalogModelForKind(m, kind, p.format)).map((m) => m.id),
+  );
+  // IDs the catalog knows only as another kind are hidden; unknown live IDs are kept.
+  const fits = new Map<string, boolean>();
+  for (const p of catalog) {
+    for (const m of p.models) {
+      fits.set(m.id, !!fits.get(m.id) || isCatalogModelForKind(m, kind, p.format));
+    }
+  }
+  const ids = [...knownIds.filter((id) => fits.get(id) !== false), ...fromCatalog];
+  return { ids: Array.from(new Set(ids)), providers };
+}
+
+const ADAPTER_SUFFIX: Partial<Record<GatewayKind, string>> = {
+  embedding: 'embedding',
+  stt: 'stt',
+  tts: 'tts',
+  image: 'image',
+};
+
+/** Rewrite a catalog preset so it uses the adapter of the gateway kind. */
+export function presetForKind<T extends { id: string; format: string; base_url?: string }>(
+  preset: T,
+  kind: GatewayKind,
+): T {
+  const { id, format } = preset;
+  if (kind === 'rerank') {
+    // Cohere's OpenAI-compatibility base has no rerank route.
+    if (id === 'cohere') return { ...preset, format: 'cohere_rerank', base_url: 'https://api.cohere.com/v2' };
+    return { ...preset, format: 'jina_rerank' };
+  }
+  if (kind === 'decision') {
+    return format === 'gemini' ? { ...preset, format: 'gemini_decision' } : preset;
+  }
+  if (id === 'groq-stt') return { ...preset, format: 'groq_stt' };
+  if (id === 'gcloud-stt') return { ...preset, format: 'gcloud_stt' };
+  const suffix = ADAPTER_SUFFIX[kind];
+  if (suffix && (format === 'openai' || format === 'gemini')) {
+    return { ...preset, format: `${format}_${suffix}` };
+  }
+  return preset;
+}
+
+export type CapabilityFlags = {
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  supports_tools?: boolean;
+};
+
+/** Capability flags only mean something for LLM targets; STT/TTS are audio by definition. */
+export function defaultCapabilityFlags(kind: GatewayKind): CapabilityFlags {
+  if (kind === 'llm') return { supports_vision: true, supports_audio: false, supports_tools: true };
+  if (kind === 'stt' || kind === 'tts') return { supports_audio: true };
+  return {};
+}
+
+export function normalizeTargetForKind<T extends CapabilityFlags>(target: T, kind: GatewayKind): T {
+  if (kind === 'llm') return target;
+  const { supports_vision, supports_audio, supports_tools, ...rest } = target;
+  return { ...rest, ...defaultCapabilityFlags(kind) } as T;
+}
+
+export function aliasPlaceholderForKind(kind: GatewayKind): string {
+  const examples: Record<GatewayKind, string> = {
+    llm: 'gpt-4o, default-chat',
+    embedding: 'text-embedding-3-small, default-embedding',
+    decision: 'router, default-decision',
+    stt: 'whisper-1, default-stt',
+    tts: 'tts-1, default-tts',
+    image: 'gpt-image-1, default-image',
+    rerank: 'rerank-v3.5, default-rerank',
+  };
+  return examples[kind];
+}
+
+export function quickComboModelForKind(kind: GatewayKind): string {
+  return kind === 'llm' ? 'gpt-4o-mini' : 'default';
+}
+
+export const ADMIN_DISABLED_MESSAGE = 'Enable [admin] enabled = true to configure gateway groups.';
+
 /** Strict catalog preset filter per GatewayKind so e.g. LLM excludes Jev & Google Cloud STT. */
 export function filterCatalogForKind<
   T extends {
     id: string;
     format: string;
-    models: { id: string; modality?: string }[];
+    models: CatalogModelRef[];
   },
 >(catalog: T[], kind: GatewayKind): T[] {
   const validFormats = GATEWAY_KIND_META[kind].validFormats as string[];
   const byKind = catalog.filter((p) => {
     const id = p.id.toLowerCase();
     const fmt = p.format.toLowerCase();
-    const mods = new Set(p.models.map((m) => (m.modality || 'chat').toLowerCase()));
+    const mods = new Set(p.models.map(catalogModality));
     switch (kind) {
       case 'llm':
         if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'typesafe') return false;
@@ -425,13 +558,13 @@ export function getPresetsForKind<
   T extends {
     id: string;
     format: string;
-    models: { id: string; modality?: string }[];
+    models: CatalogModelRef[];
   },
 >(catalog: T[], kind: GatewayKind): T[] {
   const filtered = filterCatalogForKind(catalog, kind);
   const existingIds = new Set(filtered.map((p) => p.id));
   const extras = (EXTRA_KIND_PRESETS[kind] || []).filter((p) => !existingIds.has(p.id)) as unknown as T[];
-  return [...filtered, ...extras];
+  return [...filtered, ...extras].map((p) => presetForKind(p, kind));
 }
 
 export function unitCostLabelForKind(kind: GatewayKind): string {

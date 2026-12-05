@@ -337,6 +337,14 @@ pub struct ComboAutoConfig {
     pub rules: Vec<AutoRoutingRule>,
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Target deployment inside a Gateway Group combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayTargetConfig {
@@ -352,11 +360,11 @@ pub struct GatewayTargetConfig {
     pub output_cost_per_million: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_cost: Option<f64>,
-    #[serde(default = "default_enabled")]
+    #[serde(default = "default_enabled", skip_serializing_if = "is_true")]
     pub supports_vision: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub supports_audio: bool,
-    #[serde(default = "default_enabled")]
+    #[serde(default = "default_enabled", skip_serializing_if = "is_true")]
     pub supports_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<TaskAdapter>,

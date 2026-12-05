@@ -1086,7 +1086,7 @@ export function McpGatewayPage({
             {drawerInspect.oauth_discovery?.requires_oauth && (
               <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
                 <div className="font-semibold">
-                  MCP Server trả về 401 kèm OAuth Discovery metadata (RFC 9728 / 8414{drawerInspect.oauth_discovery.supports_dcr ? ' + DCR' : ''})
+                  MCP server returned 401 with OAuth Discovery metadata (RFC 9728 / 8414{drawerInspect.oauth_discovery.supports_dcr ? ' + DCR' : ''})
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -1099,7 +1099,7 @@ export function McpGatewayPage({
                     }
                     className="px-3 py-1 rounded bg-[#1155CB] text-white font-medium"
                   >
-                    Tạo OAuth pool (discovery)
+                    Create OAuth pool (discovery)
                   </button>
                   {form.oauth_pool && onOpenOAuthPool && (
                     <button
@@ -1107,7 +1107,7 @@ export function McpGatewayPage({
                       onClick={() => onOpenOAuthPool(form.oauth_pool!)}
                       className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 font-medium"
                     >
-                      Mở OAuth pool ({form.oauth_pool}) →
+                      Open OAuth pool ({form.oauth_pool}) →
                     </button>
                   )}
                 </div>
@@ -1506,7 +1506,7 @@ export function McpGatewayPage({
               {inspectResult.oauth_discovery?.requires_oauth && inspectServerName && (
                 <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
                   <div className="font-semibold">
-                    Server yêu cầu OAuth 2.1 ({inspectResult.oauth_discovery.supports_dcr ? 'hỗ trợ Dynamic Client Registration' : 'cần Client ID'})
+                    Server requires OAuth 2.1 ({inspectResult.oauth_discovery.supports_dcr ? 'supports Dynamic Client Registration' : 'needs a Client ID'})
                   </div>
                   <button
                     type="button"
@@ -1519,7 +1519,7 @@ export function McpGatewayPage({
                     }
                     className="px-3 py-1.5 rounded bg-[#1155CB] text-white font-medium"
                   >
-                    Tạo OAuth pool (discovery) &amp; đi tới Connect →
+                    Create OAuth pool (discovery) &amp; go to Connect →
                   </button>
                 </div>
               )}

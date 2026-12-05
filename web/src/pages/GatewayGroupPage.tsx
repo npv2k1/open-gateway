@@ -28,7 +28,13 @@ import { api } from '../lib/api';
 import {
   defaultVirtualGroup,
   ensureDefaultGatewayGroup,
+  ADMIN_DISABLED_MESSAGE,
+  aliasPlaceholderForKind,
+  defaultCapabilityFlags,
   GATEWAY_KIND_META,
+  normalizeTargetForKind,
+  quickComboModelForKind,
+  suggestModelsForKind,
   gatewayIcon,
   getPresetsForKind,
   isDefaultGatewayKindId,
@@ -88,7 +94,7 @@ function emptyProvider(kind: GatewayKind): GatewayProviderConfig {
   };
 }
 
-function emptyTarget(provider: string, priority = 1): GatewayTargetConfig {
+function emptyTarget(provider: string, kind: GatewayKind, priority = 1): GatewayTargetConfig {
   return {
     provider,
     model: '',
@@ -97,19 +103,17 @@ function emptyTarget(provider: string, priority = 1): GatewayTargetConfig {
     input_cost_per_million: 0,
     output_cost_per_million: 0,
     unit_cost: null,
-    supports_vision: true,
-    supports_audio: false,
-    supports_tools: true,
+    ...defaultCapabilityFlags(kind),
     enabled: true,
   };
 }
 
-function emptyCombo(defaultProvider: string): GatewayComboConfig {
+function emptyCombo(defaultProvider: string, kind: GatewayKind): GatewayComboConfig {
   return {
     id: '',
     aliases: [],
     strategy: 'priority',
-    targets: defaultProvider ? [emptyTarget(defaultProvider, 1)] : [],
+    targets: defaultProvider ? [emptyTarget(defaultProvider, kind, 1)] : [],
     cooldown_seconds: null,
     max_retries: null,
     description: null,
@@ -159,7 +163,7 @@ export function GatewayGroupPage({
   if (!draft) {
     return (
       <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
-        Enable <code className="font-mono">[admin] enabled = true</code> to configure gateway groups.
+        {ADMIN_DISABLED_MESSAGE}
       </div>
     );
   }
@@ -253,7 +257,7 @@ export function GatewayGroupPage({
                   e.currentTarget.blur();
                   onSelectTab(t);
                 }}
-                className={`px-3 py-1.5 rounded-lg font-medium capitalize transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1155CB]/40 ${
+                className={`px-3 py-1.5 rounded-lg font-medium capitalize focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1155CB]/40 ${
                   active
                     ? 'bg-[#1155CB] text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -425,18 +429,37 @@ function TargetModelInput({
   const [fetchErr, setFetchErr] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
 
-  const catalogMatch = useMemo(() => {
-    const normUrl = providerConfig?.base_url?.trim().replace(/\/+$/, '');
-    const exact = catalog.find(
-      (c) => c.id === provider || (normUrl && c.base_url.replace(/\/+$/, '') === normUrl),
-    );
-    if (exact) return [exact];
-    return getPresetsForKind(catalog, kind);
-  }, [catalog, provider, providerConfig?.base_url, kind]);
+  const suggestions = useMemo(
+    () =>
+      suggestModelsForKind(catalog, kind, provider, providerConfig?.base_url, [
+        ...discoveredModels,
+        ...cachedModels,
+      ]),
+    [catalog, kind, provider, providerConfig?.base_url, discoveredModels, cachedModels],
+  );
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!catalogOpen) return;
+    const closeOutside = (e: Event) => {
+      if (!rootRef.current?.contains(e.target as Node)) setCatalogOpen(false);
+    };
+    const closeOnEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCatalogOpen(false);
+    };
+    document.addEventListener('mousedown', closeOutside);
+    document.addEventListener('focusin', closeOutside);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOutside);
+      document.removeEventListener('focusin', closeOutside);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [catalogOpen]);
 
   const catalogModelMap = useMemo(() => {
     const map = new Map<string, { name: string; inCost: number; outCost: number; ctx: number }>();
-    for (const catProv of catalogMatch) {
+    for (const catProv of suggestions.providers) {
       for (const m of catProv.models) {
         if (!map.has(m.id)) {
           map.set(m.id, {
@@ -449,15 +472,9 @@ function TargetModelInput({
       }
     }
     return map;
-  }, [catalogMatch]);
+  }, [suggestions]);
 
-  const combinedModels = useMemo(
-    () =>
-      Array.from(
-        new Set([...discoveredModels, ...cachedModels, ...Array.from(catalogModelMap.keys())]),
-      ),
-    [discoveredModels, cachedModels, catalogModelMap],
-  );
+  const combinedModels = suggestions.ids;
 
   const pickModel = (nextId: string) => {
     onChange(nextId);
@@ -497,8 +514,8 @@ function TargetModelInput({
   const effectiveOutCost = meta?.output_cost_per_million ?? catMeta?.outCost;
 
   return (
-    <div className="space-y-1 relative">
-      <div className="flex gap-1">
+    <div ref={rootRef} className="space-y-1 min-w-0">
+      <div className="flex gap-1 relative">
         <input
           list={datalistId}
           value={value}
@@ -529,45 +546,44 @@ function TargetModelInput({
           <RefreshCw className={`w-3 h-3 ${fetching ? 'animate-spin' : ''}`} />
           <span>Fetch</span>
         </button>
+        {catalogOpen && (
+          <div className="absolute left-0 right-0 top-full mt-1 z-20 max-h-48 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800">
+            {combinedModels.length === 0 ? (
+              <div className="p-2.5 text-[11px] text-slate-500">
+                No catalog models for this provider. Click <b>Fetch</b> or type a model ID.
+              </div>
+            ) : (
+              combinedModels.map((mId) => {
+                const info = catalogModelMap.get(mId);
+                const cm = metadata[mId];
+                const inC = cm?.input_cost_per_million ?? info?.inCost;
+                const outC = cm?.output_cost_per_million ?? info?.outCost;
+                return (
+                  <button
+                    key={mId}
+                    type="button"
+                    onClick={() => {
+                      pickModel(mId);
+                      setCatalogOpen(false);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium truncate">{mId}</div>
+                      {info?.name && <div className="text-[10px] text-slate-400 truncate">{info.name}</div>}
+                    </div>
+                    {(inC != null || outC != null) && (
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                        ${(inC || 0).toFixed(2)}/${(outC || 0).toFixed(2)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
-
-      {catalogOpen && (
-        <div className="z-20 max-h-48 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800">
-          {combinedModels.length === 0 ? (
-            <div className="p-2.5 text-[11px] text-slate-500">
-              Không có model trong catalog cho provider này. Nhấn <b>Fetch</b> hoặc nhập tay ID model.
-            </div>
-          ) : (
-            combinedModels.map((mId) => {
-              const info = catalogModelMap.get(mId);
-              const cm = metadata[mId];
-              const inC = cm?.input_cost_per_million ?? info?.inCost;
-              const outC = cm?.output_cost_per_million ?? info?.outCost;
-              return (
-                <button
-                  key={mId}
-                  type="button"
-                  onClick={() => {
-                    pickModel(mId);
-                    setCatalogOpen(false);
-                  }}
-                  className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center justify-between gap-2 text-[11px]"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono font-medium truncate">{mId}</div>
-                    {info?.name && <div className="text-[10px] text-slate-400 truncate">{info.name}</div>}
-                  </div>
-                  {(inC != null || outC != null) && (
-                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
-                      ${(inC || 0).toFixed(2)}/${(outC || 0).toFixed(2)}
-                    </span>
-                  )}
-                </button>
-              );
-            })
-          )}
-        </div>
-      )}
 
       <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
         {stale && <span className="text-amber-600">stale</span>}
@@ -694,23 +710,23 @@ function GroupOverviewTab({
           <div>
             <div className="text-sm font-semibold">
               {isVirtualUnconfigured
-                ? `Thiết lập ${gatewayId} (${meta.shortLabel})`
-                : `Hoàn tất cấu hình ${gatewayId}`}
+                ? `Set up ${gatewayId} (${meta.shortLabel})`
+                : `Finish setting up ${gatewayId}`}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               {isVirtualUnconfigured
-                ? `Group này chưa có trong config — thêm provider đầu tiên sẽ tự động tạo [${gatewayId}] vào draft.`
-                : 'Tạo ít nhất một combo để dùng endpoint và snippet cho group này.'}
+                ? `This group is not in the config yet — adding the first provider creates [${gatewayId}] in the draft.`
+                : 'Create at least one combo to use the endpoint and snippets of this group.'}
             </p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
             <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <div>
                 <div className="font-medium">
-                  {hasProvider ? '✓ ' : '1. '}Thêm provider
+                  {hasProvider ? '✓ ' : '1. '}Add a provider
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  {hasProvider ? `${Object.keys(group.providers).length} provider(s)` : 'Kết nối API upstream'}
+                  {hasProvider ? `${Object.keys(group.providers).length} provider(s)` : 'Connect an upstream API'}
                 </div>
               </div>
               <button
@@ -718,15 +734,15 @@ function GroupOverviewTab({
                 onClick={() => onSelectTab('providers')}
                 className="px-2.5 py-1 rounded bg-[#1155CB] text-white font-medium shrink-0"
               >
-                {hasProvider ? 'Providers' : 'Thêm'}
+                {hasProvider ? 'Providers' : 'Add'}
               </button>
             </div>
             <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <div>
                 <div className="font-medium">
-                  {hasCombo ? '✓ ' : '2. '}Tạo combo
+                  {hasCombo ? '✓ ' : '2. '}Create a combo
                 </div>
-                <div className="text-[11px] text-slate-500">Gán model & thứ tự fallback</div>
+                <div className="text-[11px] text-slate-500">Pick models and fallback order</div>
               </div>
               <button
                 type="button"
@@ -738,8 +754,8 @@ function GroupOverviewTab({
             </div>
             <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <div>
-                <div className="font-medium">3. Gửi request thử</div>
-                <div className="text-[11px] text-slate-500">Kiểm tra trong Playground</div>
+                <div className="font-medium">3. Send a test request</div>
+                <div className="text-[11px] text-slate-500">Verify in the Playground</div>
               </div>
               <button
                 type="button"
@@ -1650,7 +1666,7 @@ function GroupCombosTab({
   const [search, setSearch] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editIdx, setEditIdx] = useState<number | null>(null);
-  const [form, setForm] = useState<GatewayComboConfig>(() => emptyCombo(''));
+  const [form, setForm] = useState<GatewayComboConfig>(() => emptyCombo('', group.kind));
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
@@ -1691,7 +1707,7 @@ function GroupCombosTab({
 
   const openNew = () => {
     setEditIdx(null);
-    setForm(emptyCombo(providerNames[0] || ''));
+    setForm(emptyCombo(providerNames[0] || '', group.kind));
     setAliasesInput('');
     setFormErr(null);
     setDrawerOpen(true);
@@ -1768,7 +1784,8 @@ function GroupCombosTab({
       audio_bridge_prompt: form.audio_bridge_prompt?.trim()
         ? form.audio_bridge_prompt.trim()
         : null,
-      targets: form.strategy === 'auto' ? [] : form.targets,
+      targets:
+        form.strategy === 'auto' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
       auto: form.strategy === 'auto' ? form.auto : null,
     };
     onUpdateGroup((g) => {
@@ -1867,10 +1884,10 @@ function GroupCombosTab({
       {group.combos.length === 0 ? (
         <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center space-y-3">
           <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
-            Chưa có combo
+            No combos yet
           </div>
           <p className="text-xs text-slate-500">
-            Tạo combo để ánh xạ tên model đầu vào tới một hoặc nhiều provider target trong group{' '}
+            Create a combo to map a requested model name to one or more provider targets in group{' '}
             <span className="font-mono">{gatewayId}</span>.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -1884,7 +1901,7 @@ function GroupCombosTab({
               <button
                 onClick={() => {
                   const firstProvider = providerNames[0];
-                  const firstModel = group.kind === 'llm' ? 'gpt-4o-mini' : 'default';
+                  const firstModel = quickComboModelForKind(group.kind);
                   const candidateBase = `${group.kind}-default`;
                   let newId = candidateBase;
                   let idx = 2;
@@ -1892,9 +1909,9 @@ function GroupCombosTab({
                     newId = `${candidateBase}-${idx++}`;
                   }
                   const newCombo: GatewayComboConfig = {
-                    ...emptyCombo(firstProvider),
+                    ...emptyCombo(firstProvider, group.kind),
                     id: newId,
-                    targets: [{ ...emptyTarget(firstProvider, 1), model: firstModel }],
+                    targets: [{ ...emptyTarget(firstProvider, group.kind, 1), model: firstModel }],
                   };
                   onUpdateGroup((g) => {
                     g.combos.push(newCombo);
@@ -1903,7 +1920,7 @@ function GroupCombosTab({
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] text-slate-700 dark:text-slate-200"
               >
-                Tạo nhanh combo một model từ provider {providerNames[0]}
+                Quick single-model combo from provider {providerNames[0]}
               </button>
             )}
           </div>
@@ -2095,7 +2112,7 @@ function GroupCombosTab({
             <input
               value={aliasesInput}
               onChange={(e) => setAliasesInput(e.target.value)}
-              placeholder="gpt-4o, default-chat"
+              placeholder={aliasPlaceholderForKind(group.kind)}
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
@@ -2544,7 +2561,7 @@ function GroupCombosTab({
                     ...f,
                     targets: [
                       ...f.targets,
-                      emptyTarget(providerNames[0] || '', f.targets.length + 1),
+                      emptyTarget(providerNames[0] || '', group.kind, f.targets.length + 1),
                     ],
                   }))
                 }
@@ -2583,7 +2600,7 @@ function GroupCombosTab({
                   >
                     <GripVertical className="w-3.5 h-3.5" />
                   </span>
-                  <div className="flex-1 grid grid-cols-2 gap-2">
+                  <div className="flex-1 min-w-0 grid grid-cols-1 gap-2">
                     <select
                       value={t.provider}
                       onChange={(e) => {
@@ -2737,50 +2754,52 @@ function GroupCombosTab({
                     </>
                   )}
 
-                  <div className="flex items-center gap-2.5 text-[11px] text-slate-600 dark:text-slate-300">
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={t.supports_vision ?? false}
-                        onChange={(e) =>
-                          setForm((f) => {
-                            const arr = [...f.targets];
-                            arr[idx] = { ...t, supports_vision: e.target.checked };
-                            return { ...f, targets: arr };
-                          })
-                        }
-                      />
-                      <span>Vision</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={t.supports_audio ?? false}
-                        onChange={(e) =>
-                          setForm((f) => {
-                            const arr = [...f.targets];
-                            arr[idx] = { ...t, supports_audio: e.target.checked };
-                            return { ...f, targets: arr };
-                          })
-                        }
-                      />
-                      <span>Audio</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={t.supports_tools ?? true}
-                        onChange={(e) =>
-                          setForm((f) => {
-                            const arr = [...f.targets];
-                            arr[idx] = { ...t, supports_tools: e.target.checked };
-                            return { ...f, targets: arr };
-                          })
-                        }
-                      />
-                      <span>Tools</span>
-                    </label>
-                  </div>
+                  {group.kind === 'llm' && (
+                    <div className="flex items-center gap-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                      <label className="inline-flex items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={t.supports_vision ?? true}
+                          onChange={(e) =>
+                            setForm((f) => {
+                              const arr = [...f.targets];
+                              arr[idx] = { ...t, supports_vision: e.target.checked };
+                              return { ...f, targets: arr };
+                            })
+                          }
+                        />
+                        <span>Vision</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={t.supports_audio ?? false}
+                          onChange={(e) =>
+                            setForm((f) => {
+                              const arr = [...f.targets];
+                              arr[idx] = { ...t, supports_audio: e.target.checked };
+                              return { ...f, targets: arr };
+                            })
+                          }
+                        />
+                        <span>Audio</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={t.supports_tools ?? true}
+                          onChange={(e) =>
+                            setForm((f) => {
+                              const arr = [...f.targets];
+                              arr[idx] = { ...t, supports_tools: e.target.checked };
+                              return { ...f, targets: arr };
+                            })
+                          }
+                        />
+                        <span>Tools</span>
+                      </label>
+                    </div>
+                  )}
 
                   <div className="ml-auto flex items-center gap-1">
                     {idx > 0 && (

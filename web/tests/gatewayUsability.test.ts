@@ -3,6 +3,9 @@ import {
   ALL_GATEWAY_KINDS,
   buildSidebarGatewayItems,
   computeOnboardingSteps,
+  defaultCapabilityFlags,
+  normalizeTargetForKind,
+  suggestModelsForKind,
   ensureDefaultGatewayGroup,
   filterCatalogForKind,
   getPresetsForKind,
@@ -181,5 +184,38 @@ describe('U3 presets, target reorder, and playground endpoints', () => {
     expect(resolvePlaygroundEndpoint('rerank', '/rerank/v1')).toBe('/rerank/v1/rerank');
     expect(unitCostLabelForKind('stt')).toBe('Cost $/minute');
     expect(unitCostLabelForKind('image')).toBe('Cost $/image');
+  });
+});
+
+describe('kind-aware catalog, presets and capability flags', () => {
+  // Shaped like `/api/llm/catalog`: groq and groq-stt share a base URL.
+  const url = 'https://api.groq.com/openai/v1';
+  const catalog = [
+    { id: 'groq', format: 'openai', base_url: url, models: [{ id: 'llama-3.3-70b-versatile', model_type: 'chat' }] },
+    { id: 'groq-stt', format: 'openai', base_url: url, models: [{ id: 'whisper-large-v3', model_type: 'audio' }] },
+    { id: 'gcloud-stt', format: 'gemini', base_url: 'https://speech.googleapis.com', models: [{ id: 'chirp_3', model_type: 'audio' }] },
+    { id: 'openai', format: 'openai', base_url: 'https://api.openai.com/v1', models: [{ id: 'gpt-4o-mini-tts', model_type: 'audio' }, { id: 'whisper-1', model_type: 'audio' }] },
+  ];
+
+  test('STT suggestions never include chat or TTS models', () => {
+    const live = ['llama-3.3-70b-versatile', 'my-custom-asr'];
+    expect(suggestModelsForKind(catalog, 'stt', 'groq-stt', url, live).ids).toEqual(['my-custom-asr', 'whisper-large-v3']);
+    expect(suggestModelsForKind(catalog, 'stt', 'mine', url, []).ids).toEqual(['whisper-large-v3']);
+    expect(suggestModelsForKind(catalog, 'tts', 'openai', undefined, []).ids).toEqual(['gpt-4o-mini-tts']);
+  });
+
+  test('presets use the adapter of the gateway kind', () => {
+    const formats = (kind: 'stt' | 'tts') =>
+      Object.fromEntries(getPresetsForKind(catalog, kind).map((p) => [p.id, p.format as string]));
+    expect(formats('stt')).toMatchObject({ 'groq-stt': 'groq_stt', 'gcloud-stt': 'gcloud_stt', openai: 'openai_stt' });
+    expect(formats('tts').openai).toBe('openai_tts');
+  });
+
+  test('capability flags are only kept for LLM targets', () => {
+    expect(defaultCapabilityFlags('stt')).toEqual({ supports_audio: true });
+    expect(defaultCapabilityFlags('rerank')).toEqual({});
+    const target = { model: 'm', supports_vision: true, supports_tools: true, supports_audio: false };
+    expect(normalizeTargetForKind(target, 'stt')).toEqual({ model: 'm', supports_audio: true } as typeof target);
+    expect(normalizeTargetForKind(target, 'llm')).toBe(target);
   });
 });

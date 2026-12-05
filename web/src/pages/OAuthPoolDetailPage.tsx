@@ -349,7 +349,7 @@ export function OAuthPoolDetailPage({
 
       {notSavedYet && (
         <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200">
-          Pool này mới có trong bản nháp (draft). Nhấn <b>Review changes</b> ở thanh dưới để lưu cấu hình trước khi thêm hoặc kết nối tài khoản.
+          This pool only exists in the draft. Click <b>Review changes</b> in the bottom bar to save it before adding or connecting accounts.
         </div>
       )}
 
@@ -357,7 +357,7 @@ export function OAuthPoolDetailPage({
         <div className="p-3.5 rounded-xl border border-red-200 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/30 text-red-800 dark:text-red-200 flex items-start gap-2">
           <KeyRound className="w-4 h-4 shrink-0 mt-0.5" />
           <div>
-            <b>Thiếu OPEN_GATEWAY_SECRET_KEY:</b> Đặt biến môi trường 32 byte base64 để mã hoá token trước khi tạo connection.
+            <b>OPEN_GATEWAY_SECRET_KEY missing:</b> set the 32-byte base64 environment variable so tokens can be encrypted before creating a connection.
           </div>
         </div>
       )}
@@ -367,7 +367,7 @@ export function OAuthPoolDetailPage({
           <div className="flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Cần cấu hình <code className="font-mono">oauth.public_base_url</code> trong Settings trước khi Connect qua trình duyệt (Google/GitHub thường yêu cầu <code className="font-mono">https</code> hoặc <code className="font-mono">localhost</code>).
+              Set <code className="font-mono">oauth.public_base_url</code> in Settings before connecting through the browser (Google/GitHub usually require <code className="font-mono">https</code> or <code className="font-mono">localhost</code>).
             </span>
           </div>
           <a
@@ -379,7 +379,7 @@ export function OAuthPoolDetailPage({
             }}
             className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline"
           >
-            Mở Settings →
+            Open Settings →
           </a>
         </div>
       )}
@@ -387,7 +387,7 @@ export function OAuthPoolDetailPage({
       {connectUrlNotice && (
         <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/70 dark:border-blue-900/60 dark:bg-blue-950/30 space-y-1">
           <div className="font-semibold text-blue-900 dark:text-blue-200">
-            Hoàn tất uỷ quyền trong tab trình duyệt mới mở:
+            Finish authorization in the newly opened browser tab:
           </div>
           <a
             href={connectUrlNotice}
@@ -426,17 +426,19 @@ export function OAuthPoolDetailPage({
           <div>
             <h3 className="text-sm font-semibold">Connections ({connections.length})</h3>
             <p className="text-[11px] text-slate-500">
-              Token được mã hoá AES-256-GCM trong SQLite và chỉ hiển thị phần che (<code className="font-mono">prefix…suffix</code>).
+              Tokens are AES-256-GCM encrypted in SQLite and only shown masked (<code className="font-mono">prefix…suffix</code>).
             </p>
           </div>
           {draftConfig.grant === 'static_token' && (
-            <Badge tone="amber">Static tokens không tự refresh — nhớ cập nhật trước khi hết hạn</Badge>
+            <Badge tone="amber">Static tokens do not auto-refresh — replace them before they expire</Badge>
           )}
         </div>
 
         {connections.length === 0 ? (
           <div className="p-8 text-center text-slate-400">
-            Chưa có connection nào trong pool <code className="font-mono">{poolId}</code>.
+            No connections in pool <code className="font-mono">{poolId}</code> yet.
+            {draftConfig.grant === 'client_credentials' &&
+              ' With client_id, client_secret and token_url in the config, one is created on the first request.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -675,7 +677,7 @@ export function OAuthPoolDetailPage({
           <h3 className="text-sm font-semibold">Used By ({usedRefs.length})</h3>
           {usedRefs.length === 0 ? (
             <p className="text-slate-400">
-              Chưa có provider, MCP server hoặc API route nào gán <code className="font-mono">oauth_pool = "{poolId}"</code>.
+              No provider, MCP server or API route uses <code className="font-mono">oauth_pool = "{poolId}"</code> yet.
             </p>
           ) : (
             <div className="space-y-1.5">
@@ -821,7 +823,7 @@ export function OAuthPoolDetailPage({
           {draftConfig.grant === 'static_token' && (
             <div className="space-y-2">
               <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
-                Token tĩnh chỉ nên dùng tạm thời; bạn sẽ cần thay token thủ công khi hết hạn.
+                Use static tokens only temporarily; you must replace them by hand when they expire.
               </div>
               <label className="block">
                 <span className="font-medium">Access Token</span>

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-pub use crypto::{mask_token_preview, OAuthCipher};
+pub use crypto::{connection_aad, mask_token_preview, OAuthCipher};
 pub use discovery::McpOAuthProbeResult;
 pub use presets::{builtin_oauth_presets, resolve_effective_pool, OAuthPresetInfo};
 
@@ -203,6 +203,15 @@ impl std::fmt::Display for RefreshFailure {
             Self::InvalidGrant(s) | Self::Transient(s) => f.write_str(s),
         }
     }
+}
+
+/// True when config alone is enough to mint a `client_credentials` token.
+fn has_configured_client_credentials(pool: &OAuthPoolConfig) -> bool {
+    if pool.grant != OAuthGrantType::ClientCredentials {
+        return false;
+    }
+    let eff = resolve_effective_pool(pool);
+    eff.token_url.is_some() && eff.client_id.is_some() && eff.client_secret.is_some()
 }
 
 fn now_unix() -> i64 {
@@ -624,7 +633,7 @@ impl OAuthManager {
 
         let preview = mask_token_preview(&secret.access_token);
         let secret_json = serde_json::to_vec(&secret)?;
-        let ciphertext = cipher.encrypt(&secret_json)?;
+        let ciphertext = cipher.encrypt(&secret_json, &connection_aad(pool_id, &conn_id))?;
         let row = OAuthConnectionRow {
             id: conn_id.clone(),
             pool_id: pool_id.to_string(),
@@ -667,7 +676,18 @@ impl OAuthManager {
         if !pool.enabled {
             anyhow::bail!("OAuth pool '{}' is disabled", pool_id);
         }
-        let rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
+        let mut rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
+        if rows.is_empty() && has_configured_client_credentials(&pool) {
+            // Single-flight so concurrent first requests create one connection.
+            let lock = self.connection_lock(&format!("auto:{pool_id}"));
+            let _guard = lock.lock().await;
+            if self.storage.list_oauth_connection_rows(Some(pool_id))?.is_empty() {
+                self.create_connection(pool_id, CreateOAuthConnectionRequest::default(), "auto")
+                    .await
+                    .map_err(|e| anyhow::anyhow!("OAuth pool '{}' could not connect: {}", pool_id, e))?;
+            }
+            rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
+        }
         let now = now_unix();
 
         let mut usable: Vec<(OAuthConnectionRow, OAuthConnectionSecret)> = Vec::new();
@@ -712,7 +732,7 @@ impl OAuthManager {
             }
 
             let cipher = self.cipher()?;
-            let plain = cipher.decrypt(&row.secret_ciphertext)?;
+            let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id))?;
             let sec: OAuthConnectionSecret = serde_json::from_slice(&plain)?;
             usable.push((row, sec));
         }
@@ -808,7 +828,7 @@ impl OAuthManager {
             .ok_or_else(|| anyhow::anyhow!("Unknown OAuth pool '{}'", row.pool_id))?;
         let eff = resolve_effective_pool(&pool);
         let cipher = self.cipher()?;
-        let plain = cipher.decrypt(&row.secret_ciphertext)?;
+        let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id))?;
         let mut secret: OAuthConnectionSecret = serde_json::from_slice(&plain)?;
         let now = now_unix();
 
@@ -936,7 +956,10 @@ impl OAuthManager {
                 }
 
                 row.token_preview = mask_token_preview(&secret.access_token);
-                row.secret_ciphertext = cipher.encrypt(&serde_json::to_vec(&secret)?)?;
+                row.secret_ciphertext = cipher.encrypt(
+                    &serde_json::to_vec(&secret)?,
+                    &connection_aad(&row.pool_id, &row.id),
+                )?;
                 row.issued_at = Some(now);
                 row.expires_at = tok.expires_in.map(|ttl| now + ttl);
                 row.last_refreshed_at = Some(now);
@@ -1070,7 +1093,7 @@ impl OAuthManager {
             if let Some(pool) = self.get_pool(&r.pool_id) {
                 let eff = resolve_effective_pool(&pool);
                 if let Ok(cipher) = self.cipher() {
-                    if let Ok(plain) = cipher.decrypt(&r.secret_ciphertext) {
+                    if let Ok(plain) = cipher.decrypt(&r.secret_ciphertext, &connection_aad(&r.pool_id, &r.id)) {
                         if let Ok(sec) = serde_json::from_slice::<OAuthConnectionSecret>(&plain) {
                             let revoke_url = sec.revoke_url.or(eff.revoke_url);
                             if let Some(url) = revoke_url {
@@ -1126,7 +1149,7 @@ impl OAuthManager {
             let mcp_url = eff.resource.clone().or_else(|| {
                 let cipher = self.cipher().ok()?;
                 let row = self.storage.get_oauth_connection_row(&tok.connection_id).ok()??;
-                let plain = cipher.decrypt(&row.secret_ciphertext).ok()?;
+                let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id)).ok()?;
                 let sec = serde_json::from_slice::<OAuthConnectionSecret>(&plain).ok()?;
                 sec.resource
             });
@@ -1542,8 +1565,11 @@ impl OAuthManager {
         };
 
         let preview = mask_token_preview(&sec.access_token);
-        let ciphertext = cipher.encrypt(&serde_json::to_vec(&sec)?)?;
         let conn_id = uuid::Uuid::new_v4().to_string();
+        let ciphertext = cipher.encrypt(
+            &serde_json::to_vec(&sec)?,
+            &connection_aad(&pending.pool_id, &conn_id),
+        )?;
         let ts = now_iso();
         let row = OAuthConnectionRow {
             id: conn_id.clone(),

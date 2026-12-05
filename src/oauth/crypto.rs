@@ -4,7 +4,8 @@ use base64::{engine::general_purpose, Engine as _};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
 
-const CIPHER_VERSION_V1: u8 = 1;
+/// v2 binds the ciphertext to its row through AAD.
+const CIPHER_VERSION: u8 = 2;
 pub const SECRET_KEY_ENV: &str = "OPEN_GATEWAY_SECRET_KEY";
 
 /// Decode and validate a 32-byte base64 key string (rejects missing/wrong-length keys).
@@ -74,7 +75,7 @@ impl OAuthCipher {
         Self::from_key_bytes(bytes)
     }
 
-    pub fn encrypt(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
@@ -82,22 +83,25 @@ impl OAuthCipher {
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = plaintext.to_vec();
         self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
             .map_err(|_| anyhow::anyhow!("AES-256-GCM encryption failed"))?;
 
         let mut out = Vec::with_capacity(1 + NONCE_LEN + in_out.len());
-        out.push(CIPHER_VERSION_V1);
+        out.push(CIPHER_VERSION);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&in_out);
         Ok(out)
     }
 
-    pub fn decrypt(&self, blob: &[u8]) -> anyhow::Result<Vec<u8>> {
+    pub fn decrypt(&self, blob: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
         if blob.len() < 1 + NONCE_LEN + AES_256_GCM.tag_len() {
             anyhow::bail!("Encrypted OAuth secret payload is truncated");
         }
-        if blob[0] != CIPHER_VERSION_V1 {
-            anyhow::bail!("Unsupported encrypted OAuth secret version {}", blob[0]);
+        if blob[0] != CIPHER_VERSION {
+            anyhow::bail!(
+                "Unsupported encrypted OAuth secret version {}; delete and reconnect this connection",
+                blob[0]
+            );
         }
         let nonce_slice: [u8; NONCE_LEN] = blob[1..1 + NONCE_LEN]
             .try_into()
@@ -106,10 +110,15 @@ impl OAuthCipher {
         let mut in_out = blob[1 + NONCE_LEN..].to_vec();
         let plain = self
             .key
-            .open_in_place(nonce, Aad::empty(), &mut in_out)
-            .map_err(|_| anyhow::anyhow!("Failed decrypting OAuth secret (wrong OPEN_GATEWAY_SECRET_KEY or corrupted ciphertext)"))?;
+            .open_in_place(nonce, Aad::from(aad), &mut in_out)
+            .map_err(|_| anyhow::anyhow!("Failed decrypting OAuth secret (wrong OPEN_GATEWAY_SECRET_KEY, corrupted or relocated ciphertext)"))?;
         Ok(plain.to_vec())
     }
+}
+
+/// AAD of a connection secret: `pool_id:connection_id`.
+pub fn connection_aad(pool_id: &str, connection_id: &str) -> Vec<u8> {
+    format!("{pool_id}:{connection_id}").into_bytes()
 }
 
 /// Mask an access token for UI / API display (e.g. `ya29…abcd`). Never returns raw secrets.
@@ -141,20 +150,22 @@ mod tests {
         let key = [0x42u8; 32];
         let cipher = OAuthCipher::from_key_bytes(key).unwrap();
         let plain = br#"{"access_token":"ya29.super-secret-value","refresh_token":"1//rt"}"#;
-        let enc = cipher.encrypt(plain).unwrap();
+        let enc = cipher.encrypt(plain, b"pool:a").unwrap();
         assert_ne!(enc, plain);
         assert!(!String::from_utf8_lossy(&enc).contains("super-secret-value"));
 
-        let dec = cipher.decrypt(&enc).unwrap();
+        let dec = cipher.decrypt(&enc, b"pool:a").unwrap();
         assert_eq!(dec, plain);
 
         let mut tampered = enc.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
-        assert!(cipher.decrypt(&tampered).is_err());
+        assert!(cipher.decrypt(&tampered, b"pool:a").is_err());
+        // Ciphertext moved to another row must not decrypt
+        assert!(cipher.decrypt(&enc, b"pool:b").is_err());
 
         let wrong_cipher = OAuthCipher::from_key_bytes([0x99u8; 32]).unwrap();
-        assert!(wrong_cipher.decrypt(&enc).is_err());
+        assert!(wrong_cipher.decrypt(&enc, b"pool:a").is_err());
     }
 
     #[test]

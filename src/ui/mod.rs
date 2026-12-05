@@ -2394,6 +2394,13 @@ struct OAuthCallbackQuery {
     error_description: Option<String>,
 }
 
+/// JSON string literal safe to embed inside an inline `<script>`.
+fn js_string_literal(value: &str) -> String {
+    serde_json::Value::from(value)
+        .to_string()
+        .replace('<', "\\u003c")
+}
+
 async fn oauth_callback_handler(
     State(state): State<AppState>,
     Query(q): Query<OAuthCallbackQuery>,
@@ -2402,10 +2409,10 @@ async fn oauth_callback_handler(
         let safe_title = escape_html_attr(title);
         let safe_msg = escape_html_attr(msg);
         let notify_script = if ok {
-            let safe_pool = pool_id.map(escape_html_attr).unwrap_or_default();
+            let pool_js = js_string_literal(pool_id.unwrap_or_default());
             format!(
-                "<script>try{{if(window.opener){{window.opener.postMessage({{type:'og-oauth-connected',poolId:'{}'}},window.location.origin);}}}}catch(e){{}}</script>",
-                safe_pool
+                "<script>try{{if(window.opener){{window.opener.postMessage({{type:'og-oauth-connected',poolId:{}}},window.location.origin);}}}}catch(e){{}}</script>",
+                pool_js
             )
         } else {
             String::new()
@@ -2461,6 +2468,13 @@ mod tests {
         config.ui.enabled = true;
         config.ui.path = path.to_string();
         config
+    }
+
+    #[test]
+    fn js_string_literal_cannot_leave_script_or_string() {
+        let out = js_string_literal("a'\"</script>");
+        assert_eq!(serde_json::from_str::<String>(&out).unwrap(), "a'\"</script>");
+        assert!(!out.contains('<'));
     }
 
     #[test]

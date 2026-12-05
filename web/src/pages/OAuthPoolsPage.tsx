@@ -236,7 +236,7 @@ export function OAuthPoolsPage({
             OAuth Pools
           </h2>
           <p className="text-xs text-slate-500">
-            Quản lý tập trung OAuth2 / OAuth 2.1 / Google Service Account connections với mã hoá AES-256-GCM và tự động refresh token.
+            Central OAuth2 / OAuth 2.1 / Google Service Account connections, encrypted with AES-256-GCM and refreshed automatically.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -262,10 +262,10 @@ export function OAuthPoolsPage({
           <KeyRound className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
           <div className="space-y-1">
             <div className="font-semibold">
-              Chưa cấu hình biến môi trường <code className="font-mono">OPEN_GATEWAY_SECRET_KEY</code>
+              Environment variable not set: <code className="font-mono">OPEN_GATEWAY_SECRET_KEY</code>
             </div>
             <p>
-              Không thể mã hoá hoặc thêm connection mới khi thiếu khoá 32 byte (base64). Tạo khoá bằng:
+              Connections cannot be encrypted or added without a 32-byte base64 key. Generate one with:
               <code className="ml-1.5 px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950 font-mono">
                 export OPEN_GATEWAY_SECRET_KEY=$(openssl rand -base64 32)
               </code>
@@ -279,7 +279,7 @@ export function OAuthPoolsPage({
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
             <span>
-              Chưa đặt <code className="font-mono">oauth.public_base_url</code>. Các pool dùng trình duyệt (<code className="font-mono">authorization_code</code> / <code className="font-mono">mcp_discovery</code>) sẽ bị chặn nút Connect cho đến khi đặt URL callback (Google/GitHub thường yêu cầu <code className="font-mono">https</code> hoặc <code className="font-mono">localhost</code>).
+              <code className="font-mono">oauth.public_base_url</code> is not set. Connect stays disabled for browser pools (<code className="font-mono">authorization_code</code> / <code className="font-mono">mcp_discovery</code>) until the callback URL is set (Google/GitHub usually require <code className="font-mono">https</code> or <code className="font-mono">localhost</code>).
             </span>
           </div>
           <button
@@ -287,7 +287,7 @@ export function OAuthPoolsPage({
             onClick={onOpenSettings}
             className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline shrink-0"
           >
-            Mở Settings →
+            Open Settings →
           </button>
         </div>
       )}
@@ -295,17 +295,17 @@ export function OAuthPoolsPage({
       {draftPools.length === 0 ? (
         <div className="p-10 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center space-y-3">
           <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
-            Chưa có OAuth pool nào được cấu hình
+            No OAuth pools configured
           </div>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Tạo OAuth pool để kết nối Google Cloud STT v2 (Service Account), GitHub/Google OAuth2, hoặc remote MCP servers (Notion, Linear, Atlassian) qua Discovery/DCR.
+            Create an OAuth pool to connect Google Cloud STT v2 (Service Account), GitHub/Google OAuth2, or remote MCP servers (Notion, Linear, Atlassian) via Discovery/DCR.
           </p>
           <button
             type="button"
             onClick={openCreateDrawer}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
           >
-            <Plus className="w-4 h-4" /> Tạo OAuth Pool đầu tiên
+            <Plus className="w-4 h-4" /> Create the first OAuth pool
           </button>
         </div>
       ) : (
@@ -396,6 +396,9 @@ export function OAuthPoolsPage({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-100 dark:border-slate-800">
                   <div className="flex flex-wrap items-center gap-2">
                     <span>Connections: <b>{totalConns}</b></span>
+                    {totalConns === 0 && cfg.grant === 'client_credentials' && (
+                      <Badge tone="cyan">connects on first request</Badge>
+                    )}
                     {activeConns > 0 && <Badge tone="emerald">{activeConns} active</Badge>}
                     {expiringConns > 0 && <Badge tone="amber">{expiringConns} expiring</Badge>}
                     {errConns > 0 && <Badge tone="red">{errConns} error</Badge>}
@@ -420,7 +423,7 @@ export function OAuthPoolsPage({
       <Drawer
         open={drawerOpen}
         title="New OAuth Pool"
-        subtitle="Token/secret thực lưu mã hoá trong SQLite; config TOML chỉ lưu định nghĩa pool."
+        subtitle="Tokens and secrets are stored encrypted in SQLite; the TOML config only holds the pool definition."
         onClose={() => setDrawerOpen(false)}
         footer={
           <>

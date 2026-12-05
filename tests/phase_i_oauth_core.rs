@@ -1079,3 +1079,74 @@ targets = [{{ provider = "oa", model = "m" }}]
         ]
     );
 }
+
+#[tokio::test]
+async fn client_credentials_pool_connects_on_first_request() {
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let hits = token_hits.clone();
+    let mock = spawn_mock(
+        Router::new()
+            .route(
+                "/oauth/token",
+                axum::routing::post(move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        axum::Json(json!({"access_token": "auto-token-123456", "expires_in": 3600}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer auto-token-123456");
+                    axum::Json(json!({
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                    }))
+                }),
+            ),
+    )
+    .await;
+    let toml = format!(
+        r#"
+[oauth_pools.m2m]
+grant = "client_credentials"
+token_url = "{mock}/oauth/token"
+client_id = "cid"
+client_secret = "csec"
+
+[gateways.llm]
+kind = "llm"
+path = "/llm/v1"
+default = true
+
+[gateways.llm.providers.oa]
+format = "openai"
+base_url = "{mock}/v1"
+oauth_pool = "m2m"
+
+[[gateways.llm.combos]]
+id = "chat"
+targets = [{{ provider = "oa", model = "m" }}]
+"#
+    );
+    let (app, storage, _oauth, _metrics, _logs) = build_app(&toml, Some([0x31u8; 32]));
+    let call = || {
+        app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/llm/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"chat","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(call(), call());
+    assert_eq!(a.unwrap().status(), StatusCode::OK);
+    assert_eq!(b.unwrap().status(), StatusCode::OK);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(storage.list_oauth_connections(Some("m2m")).unwrap().len(), 1);
+}

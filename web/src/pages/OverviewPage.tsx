@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import { computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
+import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
 import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
 
@@ -50,10 +50,10 @@ export function OverviewPage({
             <KeyRound className="w-5 h-5" />
           </div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            Cần access token
+            Access token required
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Control plane yêu cầu Master Access Token để xem cấu hình và trạng thái hệ thống.
+            The control plane needs the Master Access Token to show configuration and status.
           </p>
           {onOpenToken && (
             <div>
@@ -227,10 +227,10 @@ export function OverviewPage({
           <div className="flex items-center gap-2.5 text-xs">
             <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
             <span className="font-semibold text-red-800 dark:text-red-200">
-              {status.oauth_needs_reauth} OAuth connection cần kết nối lại (needs_reauth).
+              {status.oauth_needs_reauth} OAuth connection(s) need to be reconnected (needs_reauth).
             </span>
             <span className="text-red-700 dark:text-red-300">
-              Token đã hết hạn hoặc bị thu hồi; gateway đã ngừng dùng connection này.
+              The token expired or was revoked; the gateway stopped using the connection.
             </span>
           </div>
           <a
@@ -242,23 +242,29 @@ export function OverviewPage({
             }}
             className="text-xs font-semibold text-red-700 dark:text-red-300 hover:underline"
           >
-            Mở OAuth Pools để Reconnect →
+            Open OAuth Pools to reconnect →
           </a>
         </div>
       )}
 
       {/* Onboarding Get Started checklist when no combos are configured yet */}
-      {liveCombos === 0 && (
+      {!status.endpoints.admin.enabled && (
+        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+          {ADMIN_DISABLED_MESSAGE}
+        </div>
+      )}
+
+      {status.endpoints.admin.enabled && liveCombos === 0 && (
         <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-900/60 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Get started</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Thiết lập gateway trong 3 bước để bắt đầu gửi request đầu tiên.
+                Set up the gateway in 3 steps to send your first request.
               </p>
             </div>
             <span className="text-[11px] font-medium text-slate-500">
-              {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} hoàn thành
+              {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} done
             </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

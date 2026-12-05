@@ -943,7 +943,7 @@ export function PlaygroundPage({
 
   const runNonLlmRequest = async () => {
     const modelToUse = selectedCombo || combos[0]?.id || '';
-    if (!modelToUse) return onToast('Chưa có combo, tạo combo trước.');
+    if (!modelToUse) return onToast('No combo yet, create one first.');
     setKindRunning(true);
     setKindResultText('');
     setKindImageUrls([]);
@@ -1072,7 +1072,7 @@ export function PlaygroundPage({
     const combosHref = buildGatewayHref(activeGatewayId, 'combos');
     return (
       <div className="mt-1 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
-        <span>Chưa có combo, tạo combo trước</span>
+        <span>No combo yet, create one first</span>
         <a
           href={combosHref}
           onClick={(e) => {
@@ -1088,7 +1088,7 @@ export function PlaygroundPage({
           }}
           className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline shrink-0"
         >
-          Tạo combo →
+          Create combo →
         </a>
       </div>
     );
