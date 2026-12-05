@@ -75,6 +75,7 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
     items: [
       { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
       { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
+      { id: 'oauth-pools', label: 'OAuth Pools', icon: Lock, keywords: ['oauth', 'pkce', 'mcp', 'refresh'] },
     ],
   },
   {
@@ -577,6 +578,22 @@ export function Layout({
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
                 <span>Capturing</span>
+              </a>
+            )}
+
+            {(status?.oauth_needs_reauth ?? 0) > 0 && (
+              <a
+                href={buildHref('oauth-pools')}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('oauth-pools');
+                }}
+                title="OAuth connections require re-authentication"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/60 dark:text-red-300 dark:border-red-800 hover:border-red-400 transition-colors"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>{status?.oauth_needs_reauth} OAuth needs reauth</span>
               </a>
             )}
 

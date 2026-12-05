@@ -10,16 +10,23 @@ import type {
   ComboSloThreshold,
   ComboSloThresholdInput,
   ConfigPreview,
+  ConnectFlowResponse,
   CreateCaptureSessionRequest,
   CreatedVirtualKey,
   DiscoverModelsResult,
   GatewayConfig,
   GatewayProviderConfig,
   McpKeyHealthSnapshot,
+  McpOAuthProbeResult,
   McpServerConfig,
   McpServerInspectResult,
   McpToolCallResult,
   McpToolsSnapshot,
+  OAuthAuditEntry,
+  OAuthConnectionSummary,
+  OAuthPoolSummary,
+  OAuthPoolTestResult,
+  OAuthPresetInfo,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
   ProviderKeyProbeResult,
@@ -500,7 +507,102 @@ export const api = {
     }),
   deleteCaptureSession: (id: string) =>
     requestJson<{ ok: boolean }>(
-      `${getBasePath()}/api/captures/sessions/${encodeURIComponent(id)}`,
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}`.replace('/api/captures/', '/api/captures/sessions/'),
       { method: 'DELETE' },
     ),
+  getOAuthPresets: (signal?: AbortSignal) =>
+    requestJson<{ presets: OAuthPresetInfo[] }>(`${getBasePath()}/api/oauth/presets`, { signal }),
+  listOAuthPools: (signal?: AbortSignal) =>
+    requestJson<{
+      pools: OAuthPoolSummary[];
+      secret_key_configured: boolean;
+      public_base_url: string | null;
+      redirect_uri: string | null;
+    }>(`${getBasePath()}/api/oauth/pools`, { signal }),
+  getOAuthPool: (id: string, signal?: AbortSignal) =>
+    requestJson<{
+      pool: OAuthPoolSummary;
+      connections: OAuthConnectionSummary[];
+      audit: OAuthAuditEntry[];
+      secret_key_configured: boolean;
+      public_base_url: string | null;
+      redirect_uri: string | null;
+    }>(`${getBasePath()}/api/oauth/pools/${encodeURIComponent(id)}`, { signal }),
+  listOAuthPoolConnections: (id: string, signal?: AbortSignal) =>
+    requestJson<{ connections: OAuthConnectionSummary[] }>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(id)}/connections`,
+      { signal },
+    ),
+  createOAuthConnection: (
+    poolId: string,
+    payload: {
+      label?: string;
+      owner?: string;
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      expires_at?: number;
+      service_account_json?: string;
+      scopes?: string[];
+      client_id?: string;
+      client_secret?: string;
+      token_url?: string;
+    },
+  ) =>
+    requestJson<{ connection: OAuthConnectionSummary }>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/connections`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  startOAuthConnect: (poolId: string, label?: string) =>
+    requestJson<ConnectFlowResponse>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/connect`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(label ? { label } : {}),
+      },
+    ),
+  refreshOAuthConnection: (cid: string) =>
+    requestJson<{ connection: OAuthConnectionSummary }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}/refresh`,
+      { method: 'POST' },
+    ),
+  setOAuthConnectionEnabled: (cid: string, enabled: boolean) =>
+    requestJson<{ ok: boolean; enabled: boolean }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}/disable`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      },
+    ),
+  deleteOAuthConnection: (cid: string) =>
+    requestJson<{ ok: boolean; deleted: boolean }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}`,
+      { method: 'DELETE' },
+    ),
+  testOAuthPool: (poolId: string) =>
+    requestJson<OAuthPoolTestResult>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/test`,
+      { method: 'POST' },
+    ),
+  listOAuthAudit: (poolId?: string, limit = 50, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (poolId) qs.set('pool_id', poolId);
+    qs.set('limit', String(limit));
+    return requestJson<{ entries: OAuthAuditEntry[] }>(
+      `${getBasePath()}/api/oauth/audit?${qs.toString()}`,
+      { signal },
+    );
+  },
+  probeMcpOAuth: (url: string) =>
+    requestJson<McpOAuthProbeResult>(`${getBasePath()}/api/oauth/probe-mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    }),
 };

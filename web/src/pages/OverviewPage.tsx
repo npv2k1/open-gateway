@@ -221,6 +221,32 @@ export function OverviewPage({
         })}
       </div>
 
+      {/* OAuth needs_reauth warning banner */}
+      {(status.oauth_needs_reauth ?? 0) > 0 && (
+        <div className="rounded-xl border border-red-200 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span className="font-semibold text-red-800 dark:text-red-200">
+              {status.oauth_needs_reauth} OAuth connection cần kết nối lại (needs_reauth).
+            </span>
+            <span className="text-red-700 dark:text-red-300">
+              Token đã hết hạn hoặc bị thu hồi; gateway đã ngừng dùng connection này.
+            </span>
+          </div>
+          <a
+            href={buildHref('oauth-pools')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('oauth-pools');
+            }}
+            className="text-xs font-semibold text-red-700 dark:text-red-300 hover:underline"
+          >
+            Mở OAuth Pools để Reconnect →
+          </a>
+        </div>
+      )}
+
       {/* Onboarding Get Started checklist when no combos are configured yet */}
       {liveCombos === 0 && (
         <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-900/60 space-y-3">

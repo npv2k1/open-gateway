@@ -1,5 +1,6 @@
 import { Plus, Trash2 } from 'lucide-react';
-import type { CaptureConfig, CaptureRuleConfig, GatewayConfig } from '../types';
+import { getBasePath } from '../lib/api';
+import type { CaptureConfig, CaptureRuleConfig, GatewayConfig, UiStatus } from '../types';
 
 function ensureCaptureConfig(d: GatewayConfig): CaptureConfig {
   if (!d.capture) {
@@ -36,9 +37,11 @@ const DEFAULT_CAPTURE: CaptureConfig = {
 
 export function SettingsPage({
   draft,
+  status,
   onChangeDraft,
 }: {
   draft: GatewayConfig | null;
+  status?: UiStatus | null;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
 }) {
   if (!draft) {
@@ -582,6 +585,55 @@ export function SettingsPage({
           </div>
         );
       })()}
+
+      {/* OAuth Settings */}
+      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">OAuth &amp; Callback Settings</h2>
+            <p className="text-xs text-slate-500">
+              Cấu hình URL công khai để dựng <code className="font-mono">redirect_uri</code> cho luồng OAuth2/MCP Discovery qua trình duyệt.
+            </p>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+              status?.oauth_secret_key_configured
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
+            }`}
+          >
+            OPEN_GATEWAY_SECRET_KEY:{' '}
+            {status?.oauth_secret_key_configured ? 'configured' : 'missing'}
+          </span>
+        </div>
+
+        <label className="block">
+          <span className="text-xs text-slate-500">
+            oauth.public_base_url (Google/GitHub thường yêu cầu https hoặc localhost)
+          </span>
+          <input
+            value={draft.oauth?.public_base_url || ''}
+            onChange={(e) =>
+              onChangeDraft((d) => {
+                if (!d.oauth) d.oauth = {};
+                d.oauth.public_base_url = e.target.value.trim() || null;
+              })
+            }
+            placeholder="https://gateway.example.com hoặc http://localhost:28080"
+            className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          />
+        </label>
+
+        {draft.oauth?.public_base_url && (
+          <div className="text-[11px] text-slate-500">
+            Callback URI:{' '}
+            <code className="font-mono text-slate-700 dark:text-slate-300">
+              {draft.oauth.public_base_url.replace(/\/+$/, '')}
+              {getBasePath() || ''}/oauth/callback
+            </code>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

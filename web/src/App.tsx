@@ -18,6 +18,8 @@ import { OverviewPage } from './pages/OverviewPage';
 import { CapturesPage } from './pages/CapturesPage';
 import { CaptureDetailPage } from './pages/CaptureDetailPage';
 import { RawConfigPage } from './pages/RawConfigPage';
+import { OAuthPoolsPage } from './pages/OAuthPoolsPage';
+import { OAuthPoolDetailPage } from './pages/OAuthPoolDetailPage';
 import { TestHubPage } from './pages/TestHubPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { RoutesPage } from './pages/RoutesPage';
@@ -305,7 +307,12 @@ export function App() {
         />
       )}
       {tab === 'mcp' && (
-        <McpGatewayPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
+        <McpGatewayPage
+          draft={draft}
+          onChangeDraft={updateDraft}
+          onOpenOAuthPool={(poolId) => navigate('oauth-pools', undefined, { oauthPoolId: poolId })}
+          onToast={showToast}
+        />
       )}
       {tab === 'usage' && (
         <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
@@ -340,7 +347,29 @@ export function App() {
       {tab === 'key-pools' && (
         <KeyPoolsPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
-      {tab === 'settings' && <SettingsPage draft={draft} onChangeDraft={updateDraft} />}
+      {tab === 'oauth-pools' &&
+        (route.oauthPoolId ? (
+          <OAuthPoolDetailPage
+            poolId={route.oauthPoolId}
+            draft={draft}
+            status={status}
+            dirty={dirty}
+            onChangeDraft={updateDraft}
+            onBack={() => navigate('oauth-pools')}
+            onNavigate={navigate}
+            onToast={showToast}
+          />
+        ) : (
+          <OAuthPoolsPage
+            draft={draft}
+            status={status}
+            onChangeDraft={updateDraft}
+            onOpenPool={(poolId) => navigate('oauth-pools', undefined, { oauthPoolId: poolId })}
+            onOpenSettings={() => navigate('settings')}
+            onToast={showToast}
+          />
+        ))}
+      {tab === 'settings' && <SettingsPage draft={draft} status={status} onChangeDraft={updateDraft} />}
       {tab === 'raw' && (
         <RawConfigPage draft={draft} onReplaceDraft={(next) => setDraft(next)} onToast={showToast} />
       )}

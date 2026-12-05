@@ -152,6 +152,9 @@ export function LiveLogsPanel({
           <option value="attempt">attempt</option>
           <option value="auto_decision">auto_decision</option>
           <option value="request_finished">request_finished</option>
+          <option value="oauth_refreshed">oauth_refreshed</option>
+          <option value="oauth_refresh_failed">oauth_refresh_failed</option>
+          <option value="oauth_needs_reauth">oauth_needs_reauth</option>
         </select>
         <label className="inline-flex items-center gap-1.5 px-2">
           <input
@@ -207,6 +210,20 @@ export function LiveLogsPanel({
                       {r.autoDecision && (
                         <Badge tone="purple" className="ml-1.5">
                           <Split className="w-2.5 h-2.5" /> {r.autoDecision.chosen_combo}
+                        </Badge>
+                      )}
+                      {r.oauthEvent && (
+                        <Badge
+                          tone={
+                            r.oauthEvent === 'oauth_refreshed'
+                              ? 'emerald'
+                              : r.oauthEvent === 'oauth_needs_reauth'
+                                ? 'red'
+                                : 'amber'
+                          }
+                          className="ml-1.5"
+                        >
+                          {r.oauthEvent}
                         </Badge>
                       )}
                     </td>

@@ -10,6 +10,7 @@ export type NavTab =
   | 'gateway'
   | 'virtual-keys'
   | 'key-pools'
+  | 'oauth-pools'
   | 'playground'
   | 'usage'
   | 'captures'
@@ -29,6 +30,7 @@ export const TAB_PATHS: Record<NavTab, string> = {
   gateway: '/gateways',
   'virtual-keys': '/access/virtual-keys',
   'key-pools': '/access/key-pools',
+  'oauth-pools': '/access/oauth-pools',
   playground: '/playground',
   usage: '/observe/usage',
   captures: '/observe/captures',
@@ -78,6 +80,7 @@ const LEGACY_PATH_ALIASES: Record<string, LegacyAliasTarget> = {
   },
   '/virtual-keys': { tab: 'virtual-keys' },
   '/key-pools': { tab: 'key-pools' },
+  '/oauth-pools': { tab: 'oauth-pools' },
   '/simulator': { tab: 'playground', query: { tab: 'simulate' } },
   '/route-preview': { tab: 'playground', query: { tab: 'route-preview' } },
   '/usage': { tab: 'usage' },
@@ -97,6 +100,7 @@ export interface ParsedRoute {
   gatewayId?: string;
   gatewayTab?: GatewayTab;
   captureId?: string;
+  oauthPoolId?: string;
   query: Record<string, string>;
   canonical: boolean;
 }
@@ -126,7 +130,7 @@ export function buildHref(
   tab: NavTab,
   query?: Record<string, string | null | undefined>,
   base = getBasePath(),
-  gateway?: { id?: string; tab?: GatewayTab; captureId?: string },
+  gateway?: { id?: string; tab?: GatewayTab; captureId?: string; oauthPoolId?: string },
 ): string {
   const normBase = normalizeBase(base);
   let rel = TAB_PATHS[tab];
@@ -135,6 +139,8 @@ export function buildHref(
     rel = `/gateways/${encodeURIComponent(gateway.id)}/${gTab}`;
   } else if (tab === 'captures' && gateway?.captureId) {
     rel = `/observe/captures/${encodeURIComponent(gateway.captureId)}`;
+  } else if (tab === 'oauth-pools' && gateway?.oauthPoolId) {
+    rel = `/access/oauth-pools/${encodeURIComponent(gateway.oauthPoolId)}`;
   }
   const path = rel === '/' ? `${normBase}/` : `${normBase}${rel}`;
   if (!query) return path;
@@ -164,6 +170,14 @@ export function buildGatewayHref(
   base = getBasePath(),
 ): string {
   return buildHref('gateway', query, base, { id: gatewayId, tab: gatewayTab });
+}
+
+export function buildOAuthPoolHref(
+  poolId: string,
+  query?: Record<string, string | null | undefined>,
+  base = getBasePath(),
+): string {
+  return buildHref('oauth-pools', query, base, { oauthPoolId: poolId });
 }
 
 export function parseRoute(
@@ -225,6 +239,24 @@ export function parseRoute(
         gatewayTab: validTab,
         query: parsedParams,
         canonical,
+      };
+    }
+  }
+
+  if (rel.startsWith('/access/oauth-pools/')) {
+    const rest = rel.slice('/access/oauth-pools/'.length);
+    if (rest && !rest.includes('/')) {
+      let oauthPoolId = rest;
+      try {
+        oauthPoolId = decodeURIComponent(rest);
+      } catch {
+        // Keep raw segment if invalid percent encoding
+      }
+      return {
+        tab: 'oauth-pools',
+        oauthPoolId,
+        query: parsedParams,
+        canonical: !hadTrailingSlashOnSubpath && !(normBase && pathname === normBase),
       };
     }
   }
@@ -339,6 +371,7 @@ export function useRouter() {
         id: current.gatewayId,
         tab: current.gatewayTab,
         captureId: current.captureId,
+        oauthPoolId: current.oauthPoolId,
       });
       window.history.replaceState(window.history.state, '', targetUrl);
       const normalized: ParsedRoute = { ...current, canonical: true };
@@ -361,12 +394,19 @@ export function useRouter() {
     (
       tab: NavTab,
       query?: Record<string, string | null | undefined>,
-      opts?: { replace?: boolean; gatewayId?: string; gatewayTab?: GatewayTab; captureId?: string },
+      opts?: {
+        replace?: boolean;
+        gatewayId?: string;
+        gatewayTab?: GatewayTab;
+        captureId?: string;
+        oauthPoolId?: string;
+      },
     ) => {
       const targetUrl = buildHref(tab, query, getBasePath(), {
         id: opts?.gatewayId,
         tab: opts?.gatewayTab,
         captureId: opts?.captureId,
+        oauthPoolId: opts?.oauthPoolId,
       });
       const currentUrl = window.location.pathname + window.location.search;
       if (targetUrl !== currentUrl) {
@@ -382,6 +422,7 @@ export function useRouter() {
         gatewayId: opts?.gatewayId,
         gatewayTab: opts?.gatewayTab,
         captureId: opts?.captureId,
+        oauthPoolId: opts?.oauthPoolId,
         query: nextQuery,
         canonical: true,
       };
@@ -418,6 +459,7 @@ export function useRouter() {
         id: prev.gatewayId,
         tab: prev.gatewayTab,
         captureId: prev.captureId,
+        oauthPoolId: prev.oauthPoolId,
       });
       const currentUrl = window.location.pathname + window.location.search;
       const nextState =

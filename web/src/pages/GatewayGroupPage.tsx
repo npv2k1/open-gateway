@@ -60,7 +60,7 @@ import type {
   UsageLogRow,
 } from '../types';
 
-type CredMode = 'single' | 'multi' | 'pool';
+type CredMode = 'single' | 'multi' | 'pool' | 'oauth';
 
 function effectiveGroupPath(id: string, group: GatewayGroupConfig): string {
   const raw = (group.path || `/${id}/v1`).trim();
@@ -977,7 +977,13 @@ function GroupProvidersTab({
     setEditingKey(name);
     setNameInput(name);
     setCredMode(
-      p.api_keys && p.api_keys.length > 0 ? 'multi' : p.api_key_pool ? 'pool' : 'single',
+      p.oauth_pool
+        ? 'oauth'
+        : p.api_keys && p.api_keys.length > 0
+          ? 'multi'
+          : p.api_key_pool
+            ? 'pool'
+            : 'single',
     );
     setForm(p);
     setBulkText('');
@@ -995,6 +1001,7 @@ function GroupProvidersTab({
     api_key: credMode === 'single' ? form.api_key || null : null,
     api_keys: credMode === 'multi' ? (form.api_keys || []) : [],
     api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
+    oauth_pool: credMode === 'oauth' ? form.oauth_pool || null : null,
   });
 
   const runDraftTest = async () => {
@@ -1081,6 +1088,10 @@ function GroupProvidersTab({
 
   const providers = Object.entries(group.providers);
   const pools = Object.keys(draft.api_key_pools || {}).sort();
+  const oauthPools = Object.entries(draft.oauth_pools || {})
+    .filter(([, op]) => op.grant !== 'mcp_discovery')
+    .map(([id]) => id)
+    .sort();
 
   return (
     <div className="space-y-4">
@@ -1120,13 +1131,15 @@ function GroupProvidersTab({
           {providers.map(([name, p]) => {
             const pHealth = keyHealth.filter((h) => h.provider === name);
             const cooling = pHealth.filter((h) => !h.healthy).length;
-            const credDesc = p.api_key_pool
-              ? `pool:${p.api_key_pool}`
-              : p.api_keys?.length
-                ? `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
-                : p.api_key
-                  ? '1 inline key'
-                  : 'no key';
+            const credDesc = p.oauth_pool
+              ? `oauth:${p.oauth_pool}`
+              : p.api_key_pool
+                ? `pool:${p.api_key_pool}`
+                : p.api_keys?.length
+                  ? `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
+                  : p.api_key
+                    ? '1 inline key'
+                    : 'no key';
             return (
               <div
                 key={name}
@@ -1307,8 +1320,8 @@ function GroupProvidersTab({
             <span className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
               Authentication
             </span>
-            <div className="flex gap-1.5 mb-2">
-              {(['single', 'multi', 'pool'] as CredMode[]).map((m) => (
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {(['single', 'multi', 'pool', 'oauth'] as CredMode[]).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -1319,7 +1332,13 @@ function GroupProvidersTab({
                       : 'border-slate-200 dark:border-slate-700'
                   }`}
                 >
-                  {m === 'single' ? 'Single Key' : m === 'multi' ? 'Multiple Keys' : 'Shared Key Pool'}
+                  {m === 'single'
+                    ? 'API Key'
+                    : m === 'multi'
+                      ? 'Multiple Keys'
+                      : m === 'pool'
+                        ? 'Key Pool'
+                        : 'OAuth Pool'}
                 </button>
               ))}
             </div>
@@ -1355,6 +1374,23 @@ function GroupProvidersTab({
               >
                 <option value="">-- select API key pool --</option>
                 {pools.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {credMode === 'oauth' && (
+              <select
+                value={form.oauth_pool || ''}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, oauth_pool: e.target.value || null }))
+                }
+                className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="">-- select OAuth pool --</option>
+                {oauthPools.map((p) => (
                   <option key={p} value={p}>
                     {p}
                   </option>

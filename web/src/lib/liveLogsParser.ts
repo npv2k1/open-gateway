@@ -40,6 +40,7 @@ export interface LiveRequestRow {
   capture_id?: string | null;
   attempts: LiveAttemptEntry[];
   autoDecision?: LiveAutoDecisionInfo;
+  oauthEvent?: 'oauth_refreshed' | 'oauth_refresh_failed' | 'oauth_needs_reauth';
 }
 
 export const MAX_LIVE_LOG_ROWS = 500;
@@ -53,6 +54,41 @@ export function mergeLiveLogEvent(
   ev: LiveLogEvent,
   maxRows = MAX_LIVE_LOG_ROWS,
 ): LiveRequestRow[] {
+  if (
+    ev.event === 'oauth_refreshed' ||
+    ev.event === 'oauth_refresh_failed' ||
+    ev.event === 'oauth_needs_reauth'
+  ) {
+    const isErr = ev.event !== 'oauth_refreshed';
+    const msg =
+      ev.event === 'oauth_refreshed'
+        ? ev.expires_in != null
+          ? `Refreshed (expires in ${ev.expires_in}s)`
+          : 'Refreshed cleanly'
+        : ev.event === 'oauth_refresh_failed'
+          ? ev.error
+          : ev.reason;
+    const row: LiveRequestRow = {
+      request_id: `${ev.event}:${ev.connection_id}:${ev.timestamp}`,
+      timestamp: ev.timestamp,
+      gateway: 'oauth',
+      combo: ev.pool,
+      client: ev.connection_id,
+      ingress: ev.event,
+      state: isErr ? 'error' : 'success',
+      provider: 'oauth',
+      model: ev.connection_id.slice(0, 12),
+      status: isErr ? 401 : 200,
+      total_tokens: 0,
+      cost_usd: 0,
+      latency_ms: null,
+      error: msg,
+      attempts: [],
+      oauthEvent: ev.event,
+    };
+    return [row, ...prev].slice(0, maxRows);
+  }
+
   const list = [...prev];
   const idx = list.findIndex((r) => r.request_id === ev.request_id);
 

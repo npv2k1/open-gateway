@@ -158,3 +158,32 @@ describe('sortGatewayGroups', () => {
     ]);
   });
 });
+
+describe('Phase K OAuth live log events', () => {
+  test('parses and merges oauth_refreshed, oauth_refresh_failed, and oauth_needs_reauth without tokens', () => {
+    const out: ParsedSseMessage[] = [];
+    const parser = createSseFrameParser((m) => out.push(m));
+
+    parser.push(
+      'event: oauth_refreshed\ndata: {"event":"oauth_refreshed","timestamp":"2026-12-05T03:00:00Z","pool":"google-stt","connection_id":"c1","expires_in":3600}\n\n',
+    );
+    parser.push(
+      'event: oauth_refresh_failed\ndata: {"event":"oauth_refresh_failed","timestamp":"2026-12-05T03:01:00Z","pool":"github","connection_id":"c2","error":"timeout"}\n\n',
+    );
+    parser.push(
+      'event: oauth_needs_reauth\ndata: {"event":"oauth_needs_reauth","timestamp":"2026-12-05T03:02:00Z","pool":"notion-mcp","connection_id":"c3","reason":"invalid_grant"}\n\n',
+    );
+    parser.finish();
+
+    expect(out.length).toBe(3);
+    let rows: LiveRequestRow[] = [];
+    for (const msg of out) {
+      if (msg.kind === 'event') rows = mergeLiveLogEvent(rows, msg.event);
+    }
+    expect(rows.map((r) => [r.oauthEvent, r.state, r.combo])).toEqual([
+      ['oauth_needs_reauth', 'error', 'notion-mcp'],
+      ['oauth_refresh_failed', 'error', 'github'],
+      ['oauth_refreshed', 'success', 'google-stt'],
+    ]);
+  });
+});

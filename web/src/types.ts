@@ -45,6 +45,7 @@ export interface GatewayProviderConfig {
   api_keys?: ProviderApiKeyConfig[];
   key_strategy?: ApiKeyStrategy;
   api_key_pool?: string | null;
+  oauth_pool?: string | null;
   auth_header?: string | null;
   auth_prefix?: string | null;
   headers?: Record<string, string>;
@@ -196,6 +197,7 @@ export interface LlmProviderConfig {
   api_keys: ProviderApiKeyConfig[];
   key_strategy: ApiKeyStrategy;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   timeout_seconds: number | null;
   description: string | null;
@@ -263,6 +265,7 @@ export interface McpServerConfig {
   api_keys: ProviderApiKeyConfig[];
   key_strategy: ApiKeyStrategy;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   tool_prefix: string | null;
   allowed_tools: string[];
@@ -342,6 +345,7 @@ export interface RouteConfig {
   methods: string[];
   strip_prefix: boolean;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   description: string | null;
   enabled: boolean;
@@ -390,6 +394,8 @@ export interface GatewayConfig {
   static_files: StaticFilesConfig[];
   routes: RouteConfig[];
   api_key_pools: Record<string, ApiKeyPool>;
+  oauth?: OAuthGlobalConfig;
+  oauth_pools?: Record<string, OAuthPoolConfig>;
   gateways?: Record<string, GatewayGroupConfig>;
   model_list_ttl_hours?: number;
   migration_warnings?: string[];
@@ -583,6 +589,9 @@ export interface UiStatus {
   gateways?: GatewayGroupStatus[];
   capturing?: boolean;
   active_capture_sessions?: number;
+  oauth_needs_reauth?: number;
+  oauth_secret_key_configured?: boolean;
+  oauth_public_base_url?: string | null;
 }
 
 export interface TargetHealthSnapshot {
@@ -814,6 +823,27 @@ export type LiveLogEvent =
       error: string | null;
       captured?: boolean;
       capture_id?: string | null;
+    }
+  | {
+      event: 'oauth_refreshed';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      expires_in?: number | null;
+    }
+  | {
+      event: 'oauth_refresh_failed';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      error: string;
+    }
+  | {
+      event: 'oauth_needs_reauth';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      reason: string;
     };
 
 export type CapturePolicy = 'never' | 'allow' | 'always';
@@ -996,6 +1026,144 @@ export interface McpServerInspectResult {
   resources_count: number;
   prompts_count: number;
   error: string | null;
+  oauth_discovery?: McpOAuthProbeResult | null;
+}
+
+export type OAuthGrantType =
+  | 'authorization_code'
+  | 'mcp_discovery'
+  | 'client_credentials'
+  | 'google_service_account'
+  | 'static_token';
+
+export type OAuthPoolStrategy = 'failover' | 'round_robin' | 'least_used';
+
+export interface OAuthInjectConfig {
+  header: string;
+  prefix: string;
+}
+
+export interface OAuthGlobalConfig {
+  public_base_url?: string | null;
+}
+
+export interface OAuthPoolConfig {
+  grant: OAuthGrantType;
+  preset?: string | null;
+  strategy?: OAuthPoolStrategy;
+  client_id?: string | null;
+  client_secret?: string | null;
+  authorize_url?: string | null;
+  token_url?: string | null;
+  revoke_url?: string | null;
+  userinfo_url?: string | null;
+  resource?: string | null;
+  scopes?: string[];
+  inject?: OAuthInjectConfig;
+  extra_headers?: Record<string, string>;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export interface OAuthPresetInfo {
+  id: string;
+  label: string;
+  grant: OAuthGrantType;
+  description: string;
+  authorize_url?: string | null;
+  token_url?: string | null;
+  revoke_url?: string | null;
+  userinfo_url?: string | null;
+  resource?: string | null;
+  default_scopes: string[];
+  redirect_hint?: string | null;
+}
+
+export interface OAuthConnectionSummary {
+  id: string;
+  pool_id: string;
+  owner?: string | null;
+  label?: string | null;
+  subject?: string | null;
+  email?: string | null;
+  scopes: string[];
+  state: 'active' | 'expiring' | 'refreshing' | 'needs_reauth' | 'revoked' | 'error' | string;
+  enabled: boolean;
+  token_preview: string;
+  issued_at?: number | null;
+  expires_at?: number | null;
+  last_refreshed_at?: number | null;
+  last_used_at?: number | null;
+  use_count: number;
+  last_error?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OAuthPoolUsageRef {
+  kind: string;
+  id: string;
+  gateway?: string | null;
+  label: string;
+}
+
+export interface OAuthPoolSummary {
+  id: string;
+  config: OAuthPoolConfig;
+  total_connections: number;
+  active_connections: number;
+  expiring_connections: number;
+  needs_reauth_connections: number;
+  error_connections: number;
+  redirect_uri?: string | null;
+  used_by: OAuthPoolUsageRef[];
+}
+
+export interface OAuthPoolTestResult {
+  ok: boolean;
+  pool_id: string;
+  connection_id?: string | null;
+  token_preview?: string | null;
+  status?: number | null;
+  message: string;
+}
+
+export interface OAuthAuditEntry {
+  id: number;
+  timestamp: string;
+  actor: string;
+  action: string;
+  pool_id: string;
+  connection_id?: string | null;
+  detail?: string | null;
+}
+
+export interface McpOAuthProbeResult {
+  requires_oauth: boolean;
+  status_code?: number | null;
+  resource?: string | null;
+  resource_metadata_url?: string | null;
+  authorization_server?: string | null;
+  authorization_endpoint?: string | null;
+  token_endpoint?: string | null;
+  registration_endpoint?: string | null;
+  revocation_endpoint?: string | null;
+  userinfo_endpoint?: string | null;
+  scopes_supported: string[];
+  suggested_scopes: string[];
+  supports_pkce_s256: boolean;
+  supports_dcr: boolean;
+  error?: string | null;
+}
+
+export interface ConnectFlowResponse {
+  pool_id: string;
+  authorize_url: string;
+  redirect_uri: string;
+  state: string;
+  expires_in_secs: number;
+  discovered?: McpOAuthProbeResult | null;
 }
 
 export interface McpKeyHealthSnapshot {

@@ -30,6 +30,7 @@ import type {
   ApiKeyStrategy,
   GatewayConfig,
   McpKeyHealthSnapshot,
+  McpOAuthProbeResult,
   McpServerConfig,
   McpServerInspectResult,
   McpToolCallResult,
@@ -37,7 +38,7 @@ import type {
   ProviderApiKeyConfig,
 } from '../types';
 
-type CredMode = 'single' | 'multi' | 'pool';
+type CredMode = 'single' | 'multi' | 'pool' | 'oauth';
 
 function defaultMcpConfig(): NonNullable<GatewayConfig['mcp']> {
   return {
@@ -100,10 +101,12 @@ function buildInitialArgsFromSchema(schema: Record<string, unknown>): Record<str
 export function McpGatewayPage({
   draft,
   onChangeDraft,
+  onOpenOAuthPool,
   onToast,
 }: {
   draft: GatewayConfig | null;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
+  onOpenOAuthPool?: (poolId: string) => void;
   onToast: (msg: string) => void;
 }) {
   const [toolsSnap, setToolsSnap] = useState<McpToolsSnapshot | null>(null);
@@ -185,6 +188,7 @@ export function McpGatewayPage({
   const mcp = draft.mcp || defaultMcpConfig();
   const servers = Object.entries(mcp.servers || {}).sort(([a], [b]) => a.localeCompare(b));
   const poolNames = Object.keys(draft.api_key_pools).sort();
+  const oauthPoolNames = Object.keys(draft.oauth_pools || {}).sort();
 
   const ensureMcp = (d: GatewayConfig) => {
     if (!d.mcp) d.mcp = defaultMcpConfig();
@@ -258,6 +262,7 @@ export function McpGatewayPage({
     let api_key: string | null = null;
     let api_keys: ProviderApiKeyConfig[] = [];
     let api_key_pool: string | null = null;
+    let oauth_pool: string | null = null;
 
     if (credMode === 'multi') {
       api_keys = (form.api_keys || [])
@@ -270,6 +275,9 @@ export function McpGatewayPage({
     } else if (credMode === 'pool') {
       api_key_pool = form.api_key_pool?.trim() || null;
       if (!api_key_pool) return { err: 'Select a shared API key pool.' };
+    } else if (credMode === 'oauth') {
+      oauth_pool = form.oauth_pool?.trim() || null;
+      if (!oauth_pool) return { err: 'Select an OAuth pool.' };
     } else {
       api_key = form.api_key?.trim() || null;
     }
@@ -283,6 +291,7 @@ export function McpGatewayPage({
         api_key,
         api_keys,
         api_key_pool,
+        oauth_pool,
         headers,
         tool_prefix: form.tool_prefix !== null ? form.tool_prefix.trim() : null,
         allowed_tools: allowedInput
@@ -310,6 +319,7 @@ export function McpGatewayPage({
       api_keys: [],
       key_strategy: 'round_robin',
       api_key_pool: null,
+      oauth_pool: null,
       headers: {},
       tool_prefix: null,
       allowed_tools: [],
@@ -333,8 +343,13 @@ export function McpGatewayPage({
     const s = mcp.servers[key];
     setEditingKey(key);
     setNameInput(key);
-    const mode: CredMode =
-      s.api_keys && s.api_keys.length > 0 ? 'multi' : s.api_key_pool ? 'pool' : 'single';
+    const mode: CredMode = s.oauth_pool
+      ? 'oauth'
+      : s.api_keys && s.api_keys.length > 0
+        ? 'multi'
+        : s.api_key_pool
+          ? 'pool'
+          : 'single';
     setCredMode(mode);
     setForm({
       ...s,
@@ -354,6 +369,62 @@ export function McpGatewayPage({
     setFormErr(null);
     setDrawerInspect(null);
     setDrawerOpen(true);
+  };
+
+  const createDiscoveryOAuthPool = (
+    probe: McpOAuthProbeResult,
+    targetUrl: string,
+    serverKey?: string,
+  ) => {
+    const rawStem = (serverKey || nameInput || 'mcp-server')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-');
+    let poolId = `${rawStem || 'mcp'}-oauth`;
+    let n = 2;
+    while (draft.oauth_pools?.[poolId]) {
+      poolId = `${rawStem || 'mcp'}-oauth-${n++}`;
+    }
+
+    onChangeDraft((d) => {
+      if (!d.oauth_pools) d.oauth_pools = {};
+      d.oauth_pools[poolId] = {
+        grant: 'mcp_discovery',
+        strategy: 'failover',
+        resource: probe.resource || targetUrl,
+        authorize_url: probe.authorization_endpoint || null,
+        token_url: probe.token_endpoint || null,
+        revoke_url: probe.revocation_endpoint || null,
+        userinfo_url: probe.userinfo_endpoint || null,
+        scopes: probe.suggested_scopes || [],
+        inject: { header: 'Authorization', prefix: 'Bearer ' },
+        extra_headers: {},
+        description: `Auto-discovered MCP OAuth for ${targetUrl}`,
+        enabled: true,
+      };
+      if (serverKey && d.mcp?.servers?.[serverKey]) {
+        d.mcp.servers[serverKey].oauth_pool = poolId;
+        d.mcp.servers[serverKey].api_key = null;
+        d.mcp.servers[serverKey].api_keys = [];
+        d.mcp.servers[serverKey].api_key_pool = null;
+      }
+    });
+
+    if (!serverKey) {
+      setCredMode('oauth');
+      setForm((f) => ({
+        ...f,
+        oauth_pool: poolId,
+        api_key: null,
+        api_keys: [],
+        api_key_pool: null,
+      }));
+    }
+    onToast(`Created OAuth pool "${poolId}" (mcp_discovery) in draft. Save changes then Connect.`);
+    if (onOpenOAuthPool && serverKey) {
+      setInspectServerName(null);
+      onOpenOAuthPool(poolId);
+    }
   };
 
   const testDrawerServer = async () => {
@@ -660,7 +731,9 @@ export function McpGatewayPage({
                         </Badge>
                       </button>
                       <Badge tone="blue">prefix: {prefix || '(none)'}</Badge>
-                      {s.api_keys && s.api_keys.length > 0 ? (
+                      {s.oauth_pool ? (
+                        <Badge tone="purple">oauth: {s.oauth_pool}</Badge>
+                      ) : s.api_keys && s.api_keys.length > 0 ? (
                         <>
                           <Badge tone="purple">{keysCount} keys LB</Badge>
                           <StrategyBadge strategy={s.key_strategy} />
@@ -1010,6 +1083,36 @@ export function McpGatewayPage({
                 {drawerInspect.error}
               </div>
             )}
+            {drawerInspect.oauth_discovery?.requires_oauth && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
+                <div className="font-semibold">
+                  MCP Server trả về 401 kèm OAuth Discovery metadata (RFC 9728 / 8414{drawerInspect.oauth_discovery.supports_dcr ? ' + DCR' : ''})
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      createDiscoveryOAuthPool(
+                        drawerInspect.oauth_discovery!,
+                        form.url.trim(),
+                      )
+                    }
+                    className="px-3 py-1 rounded bg-[#1155CB] text-white font-medium"
+                  >
+                    Tạo OAuth pool (discovery)
+                  </button>
+                  {form.oauth_pool && onOpenOAuthPool && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenOAuthPool(form.oauth_pool!)}
+                      className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 font-medium"
+                    >
+                      Mở OAuth pool ({form.oauth_pool}) →
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1075,8 +1178,8 @@ export function McpGatewayPage({
         <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold">MCP Server Key Load Balancing</span>
-            <div className="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
-              {(['single', 'multi', 'pool'] as const).map((m) => (
+            <div className="flex flex-wrap rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+              {(['single', 'multi', 'pool', 'oauth'] as const).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -1097,7 +1200,13 @@ export function McpGatewayPage({
                       : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {m === 'single' ? 'Single Key' : m === 'multi' ? 'Multi-Key LB' : 'Shared Pool'}
+                  {m === 'single'
+                    ? 'API Key'
+                    : m === 'multi'
+                      ? 'Multi-Key LB'
+                      : m === 'pool'
+                        ? 'Key Pool'
+                        : 'OAuth Pool'}
                 </button>
               ))}
             </div>
@@ -1271,6 +1380,21 @@ export function McpGatewayPage({
               ))}
             </select>
           )}
+
+          {credMode === 'oauth' && (
+            <select
+              value={form.oauth_pool || ''}
+              onChange={(e) => setForm({ ...form, oauth_pool: e.target.value || null })}
+              className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              <option value="">-- Select OAuth Pool --</option>
+              {oauthPoolNames.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">
@@ -1377,6 +1501,26 @@ export function McpGatewayPage({
               {inspectResult.error && (
                 <div className="font-mono text-[11px] text-red-700 dark:text-red-300">
                   {inspectResult.error}
+                </div>
+              )}
+              {inspectResult.oauth_discovery?.requires_oauth && inspectServerName && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
+                  <div className="font-semibold">
+                    Server yêu cầu OAuth 2.1 ({inspectResult.oauth_discovery.supports_dcr ? 'hỗ trợ Dynamic Client Registration' : 'cần Client ID'})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      createDiscoveryOAuthPool(
+                        inspectResult.oauth_discovery!,
+                        inspectResult.url,
+                        inspectServerName,
+                      )
+                    }
+                    className="px-3 py-1.5 rounded bg-[#1155CB] text-white font-medium"
+                  >
+                    Tạo OAuth pool (discovery) &amp; đi tới Connect →
+                  </button>
                 </div>
               )}
             </div>

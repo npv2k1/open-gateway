@@ -3,6 +3,7 @@ import {
   buildCaptureDetailHref,
   buildGatewayHref,
   buildHref,
+  buildOAuthPoolHref,
   isModifiedEvent,
   mergeQuery,
   parseRoute,
@@ -318,5 +319,30 @@ describe('playMode query mapping', () => {
     expect(playModeToQuery('embeddings')).toBe('embeddings');
     expect(playModeToQuery('jev')).toBe('decision');
     expect(playModeToQuery('compare')).toBe('compare');
+  });
+});
+
+describe('Phase K OAuth pool routes', () => {
+  test('builds and parses /access/oauth-pools and /access/oauth-pools/:id routes', () => {
+    expect(buildHref('oauth-pools', undefined, '/_gateway')).toBe('/_gateway/access/oauth-pools');
+    expect(buildOAuthPoolHref('notion-mcp', undefined, '/_gateway')).toBe(
+      '/_gateway/access/oauth-pools/notion-mcp',
+    );
+    expect(parseRoute('/_gateway/access/oauth-pools', '', '/_gateway')).toEqual({
+      tab: 'oauth-pools',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/access/oauth-pools/google-stt', '', '/_gateway')).toEqual({
+      tab: 'oauth-pools',
+      oauthPoolId: 'google-stt',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/oauth-pools', '', '/_gateway')).toEqual({
+      tab: 'oauth-pools',
+      query: {},
+      canonical: false,
+    });
   });
 });
