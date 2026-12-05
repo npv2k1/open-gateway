@@ -1803,16 +1803,30 @@ impl LlmRouter {
                 } else {
                     "{}".to_string()
                 };
-                let err_body_raw = if provider_cfg.format == ProviderFormat::Gemini && !collector.is_active() {
-                    String::new()
+                let mut err_body_raw = upstream_resp.text().await.unwrap_or_default();
+                if provider_cfg.format == ProviderFormat::Gemini {
+                    err_body_raw = redact_known_secret(err_body_raw, key.secret.as_deref());
+                }
+                last_error = if provider_cfg.format == ProviderFormat::Gemini {
+                    sanitize_gemini_error_body(status_code, &err_body_raw)
                 } else {
-                    upstream_resp.text().await.unwrap_or_default()
+                    truncate_error(&err_body_raw)
                 };
                 if collector.is_active() {
                     let stored_err = if provider_cfg.format == ProviderFormat::Gemini {
-                        format!("Gemini upstream returned HTTP {}", status_code)
+                        let redacted = redact_gemini_secrets(&err_body_raw);
+                        if redacted.trim().is_empty() {
+                            last_error.clone()
+                        } else {
+                            redacted
+                        }
                     } else {
                         err_body_raw.clone()
+                    };
+                    let mime = if serde_json::from_str::<Value>(&stored_err).is_ok() {
+                        "application/json"
+                    } else {
+                        "text/plain"
                     };
                     collector.record_attempt_response(
                         ordinal,
@@ -1821,15 +1835,9 @@ impl LlmRouter {
                         Some(status_code),
                         err_resp_hdrs,
                         stored_err.as_bytes(),
-                        "text/plain",
+                        mime,
                     );
                 }
-                last_error = if provider_cfg.format == ProviderFormat::Gemini {
-                    // Google error messages may include the API key or other credential details.
-                    format!("Gemini upstream returned HTTP {}", status_code)
-                } else {
-                    truncate_error(&err_body_raw)
-                };
 
                 let retryable = is_retryable_status(status_code);
                 attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
@@ -2379,10 +2387,12 @@ impl LlmRouter {
                         let sc = resp.status().as_u16();
                         attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
+                        let mut err_raw = resp.text().await.unwrap_or_default();
                         last_error = if provider_cfg.format == ProviderFormat::Gemini {
-                            format!("Gemini upstream returned HTTP {}", sc)
+                            err_raw = redact_known_secret(err_raw, key.secret.as_deref());
+                            sanitize_gemini_error_body(sc, &err_raw)
                         } else {
-                            truncate_error(&resp.text().await.unwrap_or_default())
+                            truncate_error(&err_raw)
                         };
                         let retryable = is_retryable_status(sc);
                         attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
@@ -3607,12 +3617,89 @@ async fn google_key_rejected(response: &mut reqwest::Response) -> bool {
     })
 }
 
+/// Remove the credential actually sent upstream, whatever its format.
+fn redact_known_secret(body: String, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|s| s.len() >= 8) {
+        Some(secret) => body.replace(secret, "[REDACTED_API_KEY]"),
+        None => body,
+    }
+}
+
+/// Redact Google API keys, OAuth tokens, and `key=` query parameters from error text.
+pub fn redact_gemini_secrets(input: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static AIZA_RE: OnceLock<Regex> = OnceLock::new();
+    static YA29_RE: OnceLock<Regex> = OnceLock::new();
+    static KEY_PARAM_RE: OnceLock<Regex> = OnceLock::new();
+
+    let aiza = AIZA_RE.get_or_init(|| Regex::new(r"AIza[0-9A-Za-z_-]{30,}").unwrap());
+    let ya29 = YA29_RE.get_or_init(|| Regex::new(r"ya29\.[0-9A-Za-z._-]+").unwrap());
+    let key_param =
+        KEY_PARAM_RE.get_or_init(|| Regex::new(r#"(?i)(^|[?&\s"'])(key=)([^&\s"'<>]+)"#).unwrap());
+
+    let step1 = aiza.replace_all(input, "[REDACTED_API_KEY]");
+    let step2 = ya29.replace_all(&step1, "[REDACTED_OAUTH_TOKEN]");
+    key_param
+        .replace_all(&step2, "${1}${2}[REDACTED]")
+        .into_owned()
+}
+
+/// Extract diagnostic `error.status`/`error.message` from a Gemini upstream error body and redact secrets.
+pub fn sanitize_gemini_error_body(status_code: u16, raw_body: &str) -> String {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return format!("Gemini upstream returned HTTP {}", status_code);
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let err_obj = val
+            .get("error")
+            .or_else(|| val.as_array().and_then(|a| a.first()).and_then(|v| v.get("error")));
+        if let Some(err) = err_obj {
+            let status = err
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(msg) = message {
+                let redacted_msg = redact_gemini_secrets(msg);
+                let formatted = match status {
+                    Some(st) => format!(
+                        "Gemini upstream HTTP {} ({}): {}",
+                        status_code, st, redacted_msg
+                    ),
+                    None => format!("Gemini upstream HTTP {}: {}", status_code, redacted_msg),
+                };
+                return truncate_error(&formatted);
+            }
+        }
+    }
+
+    let redacted_raw = redact_gemini_secrets(trimmed);
+    truncate_error(&format!(
+        "Gemini upstream HTTP {}: {}",
+        status_code,
+        redacted_raw.trim()
+    ))
+}
+
 fn truncate_error(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.len() <= 500 {
         trimmed.to_string()
     } else {
-        format!("{}…", &trimmed[..500])
+        let mut idx = 500;
+        while idx > 0 && !trimmed.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        format!("{}…", &trimmed[..idx])
     }
 }
 
@@ -4139,5 +4226,40 @@ mod tests {
         );
         assert_eq!(resolve_env_value("   "), None);
         std::env::remove_var("OG_TEST_API_KEY_123");
+    }
+
+    #[test]
+    fn test_redact_gemini_secrets_and_sanitize_error_body() {
+        let raw = r#"{
+            "error": {
+                "code": 400,
+                "message": "Invalid API key AIzaSyD1234567890abcdefghijklmnopqrstuvwx at https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:generateContent?key=AIzaSySecondKey999999999999999999999999&alt=sse token ya29.a0AfH6SMC_fake_oauth_token.xyz",
+                "status": "INVALID_ARGUMENT"
+            }
+        }"#;
+        let sanitized = sanitize_gemini_error_body(400, raw);
+        assert!(sanitized.contains("INVALID_ARGUMENT"));
+        assert!(sanitized.contains("Invalid API key"));
+        assert!(!sanitized.contains("AIzaSyD123456"));
+        assert!(!sanitized.contains("AIzaSySecondKey"));
+        assert!(!sanitized.contains("ya29.a0AfH6SMC"));
+        assert!(sanitized.contains("[REDACTED_API_KEY]"));
+        assert!(sanitized.contains("[REDACTED_OAUTH_TOKEN]"));
+
+        // Array-wrapped stream error + literal query param key=secret
+        let raw_arr = r#"[{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Call https://example.test/v1?key=plain_query_secret&x=1 failed"}}]"#;
+        let sanitized_arr = sanitize_gemini_error_body(400, raw_arr);
+        assert!(sanitized_arr.contains("FAILED_PRECONDITION"));
+        assert!(!sanitized_arr.contains("plain_query_secret"));
+        assert!(sanitized_arr.contains("key=[REDACTED]"));
+
+        // Empty body fallback + safe UTF-8 truncation
+        assert_eq!(
+            sanitize_gemini_error_body(502, "   "),
+            "Gemini upstream returned HTTP 502"
+        );
+        let long_vi = "Lỗi tiếng Việt có dấu ".repeat(40);
+        let truncated = truncate_error(&long_vi);
+        assert!(truncated.ends_with('…'));
     }
 }

@@ -24,7 +24,7 @@ use open_gateway::{
     oauth::OAuthManager,
     proxy::ProxyService,
     server::build_inner_router,
-    storage::Storage,
+    storage::{captures::CaptureFilter, Storage, UsageLogFilter},
     tasks::TaskGateway,
     AppState, GatewayConfig,
 };
@@ -637,4 +637,75 @@ async fn test_mock_gemini_anthropic_ingress_streaming_and_multiturn() {
         guard[1]["contents"][2]["parts"][0]["functionResponse"]["name"],
         "read_file"
     );
+}
+
+#[tokio::test]
+async fn test_mock_gemini_error_body_preserved_with_secret_redaction() {
+    let secret_key = "AIzaSyTestMockSecretKey0123456789abcdefghijk";
+    let secret_oauth = "ya29.a0FakeOauthTokenSecretXYZ.12345";
+    let secret_q = "super_query_secret_987";
+
+    let mock_app = Router::new().route(
+        "/v1beta/models/:action",
+        post(move || {
+            let body = json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": format!(
+                        "Unknown field parameters in schema for https://generativelanguage.googleapis.com/v1beta?key={}&alt=json (k={}, tok={})",
+                        secret_q, secret_key, secret_oauth
+                    )
+                }
+            });
+            async move { (StatusCode::BAD_REQUEST, Json(body)) }
+        }),
+    );
+
+    let mock_url = spawn_mock_server(mock_app).await;
+    let (app, storage) = build_gemini_test_app(mock_url, "gemini-3-flash-preview", true);
+
+    let (status, bytes) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gem-tools",
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err_resp = String::from_utf8(bytes).unwrap();
+    assert!(err_resp.contains("INVALID_ARGUMENT"));
+    assert!(err_resp.contains("Unknown field parameters in schema"));
+    assert!(!err_resp.contains(secret_key));
+    assert!(!err_resp.contains(secret_oauth));
+    assert!(!err_resp.contains(secret_q));
+    assert!(err_resp.contains("[REDACTED_API_KEY]"));
+    assert!(err_resp.contains("[REDACTED_OAUTH_TOKEN]"));
+    assert!(err_resp.contains("key=[REDACTED]"));
+
+    // Usage log has sanitized diagnostic error
+    let logs = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
+    assert_eq!(logs.rows.len(), 1);
+    let logged_err = logs.rows[0].error_message.as_deref().unwrap();
+    assert!(logged_err.contains("INVALID_ARGUMENT"));
+    assert!(!logged_err.contains(secret_key));
+    assert!(!logged_err.contains(secret_oauth));
+    assert!(!logged_err.contains(secret_q));
+
+    // Wait briefly for async capture writer and check capture record has redacted attempt body
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let captures = storage.list_captures(&CaptureFilter::default()).unwrap();
+    assert_eq!(captures.items.len(), 1);
+    let detail = storage.get_capture(&captures.items[0].id).unwrap().unwrap();
+    let att_resp = detail
+        .parts
+        .iter()
+        .find(|p| p.kind == "attempt_response")
+        .unwrap();
+    assert!(att_resp.body.contains("INVALID_ARGUMENT"));
+    assert!(!att_resp.body.contains(secret_key));
+    assert!(!att_resp.body.contains(secret_oauth));
+    assert!(!att_resp.body.contains(secret_q));
 }
