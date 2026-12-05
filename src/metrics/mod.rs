@@ -7,7 +7,8 @@
 //! - API key usage counter
 
 use prometheus::{
-    CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntGauge, Opts,
+    Registry, TextEncoder,
 };
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
@@ -31,6 +32,11 @@ pub struct GatewayMetrics {
     llm_requests_counter: CounterVec,
     llm_tokens_counter: CounterVec,
     llm_fallbacks_counter: CounterVec,
+    capture_written_total: IntCounter,
+    capture_dropped_total: IntCounter,
+    capture_storage_bytes: IntGauge,
+    oauth_refresh_total: CounterVec,
+    oauth_connections: GaugeVec,
     // Simple counters for TUI display
     total_requests: Arc<AtomicU64>,
     total_errors: Arc<AtomicU64>,
@@ -139,6 +145,42 @@ impl GatewayMetrics {
         )
         .expect("Failed to create LLM fallbacks counter");
 
+        let capture_written_total = IntCounter::new(
+            "capture_written_total",
+            "Total number of full request captures persisted",
+        )
+        .expect("Failed to create capture_written_total metric");
+
+        let capture_dropped_total = IntCounter::new(
+            "capture_dropped_total",
+            "Total number of request captures dropped due to full queue",
+        )
+        .expect("Failed to create capture_dropped_total metric");
+
+        let capture_storage_bytes = IntGauge::new(
+            "capture_storage_bytes",
+            "Total compressed capture payload size stored in SQLite",
+        )
+        .expect("Failed to create capture_storage_bytes metric");
+
+        let oauth_refresh_total = CounterVec::new(
+            Opts::new(
+                "oauth_refresh_total",
+                "Total OAuth token refresh attempts by pool and result",
+            ),
+            &["pool", "result"],
+        )
+        .expect("Failed to create oauth_refresh_total metric");
+
+        let oauth_connections = GaugeVec::new(
+            Opts::new(
+                "oauth_connections",
+                "Number of OAuth connections by pool and state",
+            ),
+            &["pool", "state"],
+        )
+        .expect("Failed to create oauth_connections metric");
+
         registry
             .register(Box::new(request_counter.clone()))
             .expect("Failed to register request counter");
@@ -160,6 +202,21 @@ impl GatewayMetrics {
         registry
             .register(Box::new(llm_fallbacks_counter.clone()))
             .expect("Failed to register LLM fallbacks counter");
+        registry
+            .register(Box::new(capture_written_total.clone()))
+            .expect("Failed to register capture_written_total");
+        registry
+            .register(Box::new(capture_dropped_total.clone()))
+            .expect("Failed to register capture_dropped_total");
+        registry
+            .register(Box::new(capture_storage_bytes.clone()))
+            .expect("Failed to register capture_storage_bytes");
+        registry
+            .register(Box::new(oauth_refresh_total.clone()))
+            .expect("Failed to register oauth_refresh_total");
+        registry
+            .register(Box::new(oauth_connections.clone()))
+            .expect("Failed to register oauth_connections");
 
         Self {
             registry,
@@ -170,12 +227,44 @@ impl GatewayMetrics {
             llm_requests_counter,
             llm_tokens_counter,
             llm_fallbacks_counter,
+            capture_written_total,
+            capture_dropped_total,
+            capture_storage_bytes,
+            oauth_refresh_total,
+            oauth_connections,
             total_requests: Arc::new(AtomicU64::new(0)),
             total_errors: Arc::new(AtomicU64::new(0)),
             path_stats: Arc::new(Mutex::new(HashMap::new())),
             recent_requests: Arc::new(Mutex::new(VecDeque::with_capacity(
                 RECENT_REQUESTS_CAPACITY,
             ))),
+        }
+    }
+
+    pub fn record_capture_written(&self) {
+        self.capture_written_total.inc();
+    }
+
+    pub fn record_capture_dropped(&self) {
+        self.capture_dropped_total.inc();
+    }
+
+    pub fn set_capture_storage_bytes(&self, bytes: u64) {
+        self.capture_storage_bytes.set(bytes.min(i64::MAX as u64) as i64);
+    }
+
+    pub fn record_oauth_refresh(&self, pool: &str, result: &str) {
+        self.oauth_refresh_total
+            .with_label_values(&[pool, result])
+            .inc();
+    }
+
+    pub fn sync_oauth_connection_counts(&self, counts: &[(String, String, usize)]) {
+        self.oauth_connections.reset();
+        for (pool, state, count) in counts {
+            self.oauth_connections
+                .with_label_values(&[pool.as_str(), state.as_str()])
+                .set(*count as f64);
         }
     }
 

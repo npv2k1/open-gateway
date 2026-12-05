@@ -16,17 +16,40 @@ use std::time::{Duration, Instant};
 pub struct ResolvedProviderKey {
     /// Index in `provider.api_keys` or `api_key_pools.<name>.keys`
     pub key_index: Option<usize>,
-    /// Shared pool name when resolved from `[api_key_pools.<name>]`
+    /// Shared pool name when resolved from `[api_key_pools.<name>]` or `[oauth_pools.<name>]`
     pub pool: Option<String>,
     /// Human-readable label for telemetry / headers
     pub label: String,
-    /// Actual secret to inject (resolved from literal or `$ENV_VAR`)
+    /// Actual secret to inject (resolved from literal, `$ENV_VAR`, or OAuth token)
     pub secret: Option<String>,
-    /// Optional header name override from `api_key_pool`
+    /// Optional header name override from `api_key_pool` or `oauth_pool`
     pub header_name: Option<String>,
     /// Optional query parameter override from `api_key_pool`
     pub query_param_name: Option<String>,
     pub(crate) quota: Option<QuotaKey>,
+    /// Connection ID when credential came from an OAuth pool
+    pub oauth_connection_id: Option<String>,
+    /// Token injection prefix (e.g. `"Bearer "`) for OAuth pool credentials
+    pub oauth_header_prefix: Option<String>,
+    /// Extra headers attached by the OAuth pool (e.g. `"x-goog-user-project"`)
+    pub oauth_extra_headers: HashMap<String, String>,
+}
+
+impl ResolvedProviderKey {
+    pub fn from_oauth(tok: &crate::oauth::ResolvedOAuthToken) -> Self {
+        Self {
+            key_index: None,
+            pool: Some(tok.pool_id.clone()),
+            label: tok.label.clone(),
+            secret: Some(tok.access_token.clone()),
+            header_name: Some(tok.header_name.clone()),
+            query_param_name: None,
+            quota: None,
+            oauth_connection_id: Some(tok.connection_id.clone()),
+            oauth_header_prefix: Some(tok.header_prefix.clone()),
+            oauth_extra_headers: tok.extra_headers.clone(),
+        }
+    }
 }
 
 /// The same shared-pool credential uses one counter across its LLM consumers.
@@ -149,6 +172,9 @@ impl ProviderKeyBalancer {
                     header_name: None,
                     query_param_name: None,
                     quota: None,
+                    oauth_connection_id: None,
+                    oauth_header_prefix: None,
+                    oauth_extra_headers: HashMap::new(),
                 }];
             }
 
@@ -187,6 +213,9 @@ impl ProviderKeyBalancer {
                     secret: Some(secret),
                     header_name: None,
                     query_param_name: None,
+                    oauth_connection_id: None,
+                    oauth_header_prefix: None,
+                    oauth_extra_headers: HashMap::new(),
                 })
                 .collect();
 
@@ -198,6 +227,9 @@ impl ProviderKeyBalancer {
                 secret: Some(secret),
                 header_name: None,
                 query_param_name: None,
+                oauth_connection_id: None,
+                oauth_header_prefix: None,
+                oauth_extra_headers: HashMap::new(),
             }));
 
             return out;
@@ -227,6 +259,9 @@ impl ProviderKeyBalancer {
                             secret: Some(secret),
                             header_name: Some(sel.header_name.clone()),
                             query_param_name: sel.query_param_name.clone(),
+                            oauth_connection_id: None,
+                            oauth_header_prefix: None,
+                            oauth_extra_headers: HashMap::new(),
                         };
                         let until = states
                             .as_ref()
@@ -264,6 +299,9 @@ impl ProviderKeyBalancer {
             secret,
             header_name: None,
             query_param_name: None,
+            oauth_connection_id: None,
+            oauth_header_prefix: None,
+            oauth_extra_headers: HashMap::new(),
         }]
     }
 
@@ -579,6 +617,9 @@ pub(super) fn diagnostic_keys(
                 header_name: pool.map(|pool| pool.header_name.clone()),
                 query_param_name: pool.and_then(|pool| pool.query_param_name.clone()),
                 quota: None,
+                oauth_connection_id: None,
+                oauth_header_prefix: None,
+                oauth_extra_headers: HashMap::new(),
             },
             missing_credential,
         }
@@ -722,6 +763,7 @@ mod tests {
                 ],
                 key_strategy: strategy,
                 api_key_pool: None,
+                oauth_pool: None,
                 headers: HashMap::new(),
                 timeout_seconds: None,
                 description: None,

@@ -54,10 +54,11 @@ pub fn request_exclusion(
 ) -> Option<Exclusion> {
     let format = config.providers.get(provider).map(|p| p.format);
     if format == Some(ProviderFormat::Jev) {
-        return exclusion("jev_provider", "Jev providers serve /jev/decide only, not chat");
+        return exclusion("jev_provider", "Jev providers serve /decisions only, not chat");
     }
     let is_gemini = format == Some(ProviderFormat::Gemini);
-    let is_decision_model = is_gemini && catalog::is_gemini_decision_model(model);
+    let is_decision_model = format == Some(ProviderFormat::GeminiDecision)
+        || (is_gemini && catalog::is_gemini_decision_model(model));
     let is_decision = ingress == IngressFormat::GeminiDecision;
     if is_decision && !is_decision_model {
         return exclusion("ingress_mismatch", "Gemini /decisions requires a Gemini Decision 1 target");
@@ -99,6 +100,8 @@ pub fn no_target_message(ingress: IngressFormat, reasons: &[Exclusion]) -> &'sta
 /// Minimal sample request metadata entered by an administrator
 #[derive(Debug, Clone, Deserialize)]
 pub struct SampleRequest {
+    #[serde(default)]
+    pub gateway: Option<String>,
     pub model: String,
     #[serde(default = "default_ingress")]
     pub ingress: String,
@@ -247,7 +250,42 @@ pub fn preview(
         },
     };
 
-    if let Some(model) = model_cfg.filter(|m| m.id == "auto") {
+    if let Some(model) = model_cfg.filter(|m| m.strategy == LlmRoutingStrategy::Auto) {
+        if let Some(auto) = model.auto.as_ref() {
+            let mut combos: Vec<String> = match auto.mode {
+                crate::config::gateways::ComboAutoMode::Difficulty => [
+                    auto.fast_combo.clone(),
+                    auto.strong_combo.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                crate::config::gateways::ComboAutoMode::Rules => auto
+                    .rules
+                    .iter()
+                    .map(|r| r.combo.clone())
+                    .chain(auto.strong_combo.clone())
+                    .collect(),
+            };
+            combos.dedup();
+            out.candidate_combos = combos;
+            out.deterministic = false;
+            let mode_label = match auto.mode {
+                crate::config::gateways::ComboAutoMode::Difficulty => "difficulty",
+                crate::config::gateways::ComboAutoMode::Rules => "rules",
+            };
+            out.uncertainties.push(Uncertainty {
+                kind: "classifier",
+                message: format!(
+                    "Combo '{}' uses strategy 'auto' (mode={}, decision_gateway='{}', decision_combo='{}', shadow={}): a classifier call at request time picks the combo",
+                    model.id, mode_label, auto.decision_gateway, auto.decision_combo, auto.shadow
+                ),
+            });
+            if ingress != IngressFormat::OpenAi {
+                out.error = Some("Auto routing is supported only on /chat/completions".into());
+            }
+        }
+    } else if let Some(model) = model_cfg.filter(|m| m.id == "auto") {
         if let Some(auto) = config.auto_routing.as_ref() {
             let mut combos: Vec<String> = match auto.strategy {
                 AutoRoutingStrategy::Difficulty => {
@@ -347,7 +385,7 @@ pub fn preview(
     let (mut healthy, cooled): (Vec<usize>, Vec<usize>) =
         eligible.into_iter().partition(|&i| !out.targets[i].cooling_down);
     match out.strategy.unwrap_or_default() {
-        LlmRoutingStrategy::Priority => healthy.sort_by_key(|&i| targets[i].priority),
+        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|&i| targets[i].priority),
         strategy if healthy.len() > 1 => {
             out.deterministic = false;
             let (kind, message) = match strategy {
@@ -422,7 +460,7 @@ mod tests {
     }
 
     fn sample(model: &str, tools: bool) -> SampleRequest {
-        SampleRequest { model: model.into(), ingress: "openai".into(), tools, image: false, audio: false }
+        SampleRequest { gateway: None, model: model.into(), ingress: "openai".into(), tools, image: false, audio: false }
     }
 
     #[test]

@@ -23,8 +23,16 @@ interface Props {
 /** Read-only preview of how the router treats a sample request. */
 export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
   const [source, setSource] = useState<'active' | 'draft'>('active');
+  const gwIds = Object.entries(draft?.gateways || {})
+    .filter(([, g]) => ['llm', 'embedding', 'decision'].includes(g.kind))
+    .map(([id]) => id);
+  const [gateway, setGateway] = useState<string>(gwIds[0] || '');
+  const resolvedGateway = gateway && draft?.gateways?.[gateway] ? gateway : gwIds[0] || '';
+  const gwModels = resolvedGateway && draft?.gateways?.[resolvedGateway]
+    ? draft.gateways[resolvedGateway].combos
+    : draft?.llm.models ?? [];
   const [sample, setSample] = useState<RouteSampleRequest>({
-    model: draft?.llm.models.find((m) => m.enabled)?.id ?? '',
+    model: gwModels.find((m) => m.enabled)?.id ?? '',
     ingress: 'openai',
     tools: false,
     image: false,
@@ -33,7 +41,7 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
   const [result, setResult] = useState<RoutePreview | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const models = draft?.llm.models ?? [];
+  const models = gwModels;
 
   async function run() {
     if (!adminPath) return;
@@ -41,7 +49,13 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
     setError('');
     try {
       const useDraft = source === 'draft' && draft ? draft : undefined;
-      setResult(await api.previewRoute(adminPath, sample, useDraft));
+      setResult(
+        await api.previewRoute(
+          adminPath,
+          { ...sample, gateway: gateway || undefined },
+          useDraft,
+        ),
+      );
     } catch (e) {
       setResult(null);
       setError(e instanceof Error ? e.message : 'Preview failed');
@@ -100,6 +114,22 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
               Unapplied draft {dirty ? '' : <span className="text-xs text-slate-500">(no changes yet)</span>}
             </label>
           </fieldset>
+          {gwIds.length > 0 && (
+            <label className="mb-4 block text-sm font-medium">
+              Gateway Group
+              <select
+                className={field}
+                value={gateway}
+                onChange={(e) => setGateway(e.target.value)}
+              >
+                {gwIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id} ({draft?.gateways?.[id]?.kind})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="block text-sm font-medium">
             Model, alias or provider/model
             <input
@@ -110,7 +140,7 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
               onChange={(e) => setSample({ ...sample, model: e.target.value })}
             />
             <datalist id="route-preview-models">
-              {models.flatMap((m) => [m.id, ...m.aliases]).map((id) => (
+              {models.flatMap((m) => [m.id, ...(m.aliases || [])]).map((id) => (
                 <option key={id} value={id} />
               ))}
             </datalist>

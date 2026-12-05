@@ -151,6 +151,7 @@ export function buildTopologyGraph(
   config: GatewayConfig,
   status: UiStatus | null,
   health: TargetHealthSnapshot[],
+  gatewayFilter?: string,
 ): FlowGraph {
   const g = new GraphBuilder();
   const usage = status?.llm.usage_24h ?? null;
@@ -159,7 +160,122 @@ export function buildTopologyGraph(
   const healthKey = (m: string, p: string, tm: string) => `${m}|${p}|${tm}`;
   const healthMap = new Map(health.map((h) => [healthKey(h.model_id, h.provider, h.target_model), h]));
 
-  // ---- LLM router ----
+  const gwEntries = Object.entries(config.gateways || {}).filter(
+    ([id]) => !gatewayFilter || gatewayFilter === 'all' || id === gatewayFilter,
+  );
+
+  if (gwEntries.length > 0) {
+    for (const [gwId, group] of gwEntries) {
+      const prefix = (group.path || `/${gwId}/v1`).replace(/\/+$/, '');
+      const gwStat = status?.gateways?.find((x) => x.id === gwId);
+      const epNode = g.node(`ep:gw:${gwId}`, 0, {
+        kind: 'endpoint',
+        title: `${gwId} (${group.kind})`,
+        subtitle: `${prefix || '/'} · ${Object.keys(group.providers).length} providers`,
+        stats: gwStat ? [`${fmtInt(gwStat.requests_24h)} req/24h`] : [],
+        health: group.enabled ? 'ok' : 'disabled',
+        details: [
+          ['Gateway ID', gwId],
+          ['Kind', group.kind],
+          ['Base path', prefix || '/'],
+          ['Enabled', group.enabled ? 'yes' : 'no'],
+          ['Default alias target', group.default ? 'yes' : 'no'],
+          ...(gwStat
+            ? ([
+                ['Requests (24h)', fmtInt(gwStat.requests_24h)],
+                ['Errors (24h)', fmtInt(gwStat.errors_24h)],
+              ] as [string, string][])
+            : []),
+        ],
+      });
+
+      for (const c of group.combos) {
+        const u = modelUsage.get(c.id);
+        const snaps = health.filter((h) => h.model_id === c.id);
+        const unhealthy = snaps.filter((h) => !h.healthy).length;
+        const cHealth: FlowHealth = !group.enabled || !c.enabled
+          ? 'disabled'
+          : unhealthy === 0
+            ? 'ok'
+            : unhealthy >= c.targets.filter((t) => t.enabled).length
+              ? 'error'
+              : 'warn';
+        const comboNode = g.node(`gw:${gwId}:combo:${c.id}`, 2, {
+          kind: c.strategy === 'auto' ? 'router' : 'model',
+          title: c.id,
+          subtitle: `${c.strategy} · ${c.targets.length} target(s)`,
+          stats: u ? [`${fmtInt(u.requests)} req`, fmtUsd(u.cost_usd)] : [],
+          health: cHealth,
+          details: [
+            ['Gateway', gwId],
+            ['Aliases', (c.aliases || []).join(', ') || '—'],
+            ['Strategy', c.strategy],
+            ['Enabled', c.enabled ? 'yes' : 'no'],
+          ],
+        });
+        styleEdge(g.edge(epNode, comboNode), COLORS.muted, !group.enabled || !c.enabled);
+
+        if (c.strategy === 'auto' && c.auto) {
+          for (const branch of [c.auto.fast_combo, c.auto.strong_combo].filter(Boolean) as string[]) {
+            styleEdge(
+              g.edge(comboNode, `gw:${gwId}:combo:${branch}`, {
+                id: `auto:${gwId}:${c.id}:${branch}`,
+                label: branch === c.auto.fast_combo ? 'fast' : 'strong',
+              }),
+              COLORS.primary,
+              true,
+            );
+          }
+          c.auto.rules?.forEach((r, idx) => {
+            styleEdge(
+              g.edge(comboNode, `gw:${gwId}:combo:${r.combo}`, {
+                id: `auto-rule:${gwId}:${c.id}:${idx}`,
+                label: 'rule',
+              }),
+              COLORS.muted,
+              true,
+            );
+          });
+        }
+
+        for (const t of c.targets) {
+          const pcfg = group.providers[t.provider];
+          const pNode = g.node(`gw:${gwId}:provider:${t.provider}`, 3, {
+            kind: 'provider',
+            title: `${gwId}/${t.provider}`,
+            subtitle: pcfg ? `${pcfg.format} · ${hostOf(pcfg.base_url)}` : 'missing provider',
+            health: !pcfg ? 'error' : pcfg.enabled ? 'ok' : 'disabled',
+            details: pcfg
+              ? [
+                  ['Gateway', gwId],
+                  ['Format', pcfg.format],
+                  ['Base URL', pcfg.base_url],
+                  ...(pcfg.api_key_pool ? ([['Key pool', pcfg.api_key_pool]] as [string, string][]) : []),
+                ]
+              : [['Error', 'Provider missing from group']],
+          });
+          const h = healthMap.get(healthKey(c.id, t.provider, t.model));
+          const edge = g.edge(comboNode, pNode, {
+            id: `gw-target:${gwId}:${c.id}:${t.provider}:${t.model}`,
+            label: `#${t.priority} ${t.model}`,
+            data: {
+              count: h?.total_requests,
+              errors: h?.total_failures,
+              details: [
+                ['Target model', t.model],
+                ['Priority', String(t.priority)],
+                ['Weight', String(t.weight)],
+              ],
+            },
+          });
+          const color = !t.enabled ? COLORS.muted : h && !h.healthy ? COLORS.error : COLORS.ok;
+          styleEdge(edge, color, !t.enabled, 1.5);
+          edge.animated = t.enabled && !!h && !h.healthy;
+        }
+      }
+    }
+  } else {
+  // ---- Legacy LLM router (when config.gateways is empty) ----
   const llm = config.llm;
   if (llm.enabled) {
     const prefix = llm.path_prefix.replace(/\/+$/, '');
@@ -347,9 +463,9 @@ export function buildTopologyGraph(
     }
   }
 
-  // ---- Task pipelines ----
+  // ---- Task pipelines (only shown if legacy mode without gateways) ----
   const tasks = config.tasks;
-  if (tasks?.enabled) {
+  if (gwEntries.length === 0 && tasks?.enabled) {
     const prefix = tasks.path_prefix.replace(/\/+$/, '');
     const taskId = g.node('ep:tasks', 0, {
       kind: 'endpoint',
@@ -407,6 +523,7 @@ export function buildTopologyGraph(
       }
     }
   }
+  } // end legacy gateway fallback
 
   // ---- Reverse-proxy routes ----
   const pathStats = status?.metrics.paths ?? [];

@@ -1,7 +1,135 @@
-export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'jev';
-export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random';
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev';
+export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
+
+export type GatewayKind =
+  | 'llm'
+  | 'embedding'
+  | 'decision'
+  | 'stt'
+  | 'tts'
+  | 'image'
+  | 'rerank';
+
+export type GatewayProviderFormat =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'gemini_decision'
+  | 'jev'
+  | 'openai_tts'
+  | 'elevenlabs_tts'
+  | 'gemini_tts'
+  | 'openai_stt'
+  | 'groq_stt'
+  | 'deepgram_stt'
+  | 'gemini_stt'
+  | 'gcloud_stt'
+  | 'gemini_live_stt'
+  | 'deepgram_live_stt'
+  | 'openai_image'
+  | 'gemini_image'
+  | 'openai_embedding'
+  | 'gemini_embedding'
+  | 'cohere_rerank'
+  | 'jina_rerank'
+  | 'jev_systemone'
+  | 'template';
+
+export interface GatewayProviderConfig {
+  format: GatewayProviderFormat;
+  base_url: string;
+  api_key?: string | null;
+  api_key_limits?: UpstreamKeyLimits;
+  api_keys?: ProviderApiKeyConfig[];
+  key_strategy?: ApiKeyStrategy;
+  api_key_pool?: string | null;
+  oauth_pool?: string | null;
+  auth_header?: string | null;
+  auth_prefix?: string | null;
+  headers?: Record<string, string>;
+  timeout_seconds?: number | null;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export type ComboAutoMode = 'difficulty' | 'rules';
+
+export interface ComboAutoConfig {
+  decision_combo: string;
+  decision_gateway: string;
+  mode: ComboAutoMode;
+  fast_combo?: string | null;
+  strong_combo?: string | null;
+  fast_threshold: number;
+  timeout_ms: number;
+  shadow: boolean;
+  rules?: { condition: string; combo: string }[];
+}
+
+export interface GatewayTargetConfig {
+  provider: string;
+  model: string;
+  priority: number;
+  weight: number;
+  input_cost_per_million?: number;
+  output_cost_per_million?: number;
+  unit_cost?: number | null;
+  supports_vision?: boolean;
+  supports_audio?: boolean;
+  supports_tools?: boolean;
+  adapter?: TaskAdapter | null;
+  method?: string | null;
+  endpoint_path?: string | null;
+  headers?: Record<string, string>;
+  static_params?: Record<string, unknown>;
+  param_value_map?: Record<string, Record<string, string>>;
+  request_template?: unknown;
+  response_map?: Record<string, string>;
+  output_mode?: TaskOutputMode;
+  timeout_seconds?: number | null;
+  enabled: boolean;
+}
+
+export interface GatewayComboConfig {
+  id: string;
+  aliases?: string[];
+  strategy: LlmRoutingStrategy;
+  targets: GatewayTargetConfig[];
+  auto?: ComboAutoConfig | null;
+  vision_fallback_model?: string | null;
+  audio_fallback_model?: string | null;
+  vision_bridge_prompt?: string | null;
+  audio_bridge_prompt?: string | null;
+  cooldown_seconds?: number | null;
+  max_retries?: number | null;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export interface GatewayGroupConfig {
+  kind: GatewayKind;
+  path?: string | null;
+  ingress?: string[];
+  enabled: boolean;
+  default?: boolean;
+  description?: string | null;
+  providers: Record<string, GatewayProviderConfig>;
+  combos: GatewayComboConfig[];
+}
+
+export interface GatewayGroupStatus {
+  id: string;
+  kind: GatewayKind;
+  path: string;
+  enabled: boolean;
+  default: boolean;
+  providers_count: number;
+  combos_count: number;
+  requests_24h: number;
+  errors_24h: number;
+}
 
 export type TaskType =
   | 'text_to_audio'
@@ -69,6 +197,7 @@ export interface LlmProviderConfig {
   api_keys: ProviderApiKeyConfig[];
   key_strategy: ApiKeyStrategy;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   timeout_seconds: number | null;
   description: string | null;
@@ -136,6 +265,7 @@ export interface McpServerConfig {
   api_keys: ProviderApiKeyConfig[];
   key_strategy: ApiKeyStrategy;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   tool_prefix: string | null;
   allowed_tools: string[];
@@ -215,6 +345,7 @@ export interface RouteConfig {
   methods: string[];
   strip_prefix: boolean;
   api_key_pool: string | null;
+  oauth_pool?: string | null;
   headers: Record<string, string>;
   description: string | null;
   enabled: boolean;
@@ -263,9 +394,15 @@ export interface GatewayConfig {
   static_files: StaticFilesConfig[];
   routes: RouteConfig[];
   api_key_pools: Record<string, ApiKeyPool>;
+  oauth?: OAuthGlobalConfig;
+  oauth_pools?: Record<string, OAuthPoolConfig>;
+  gateways?: Record<string, GatewayGroupConfig>;
+  model_list_ttl_hours?: number;
+  migration_warnings?: string[];
   llm: LlmConfig;
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
+  capture?: CaptureConfig;
 }
 
 export interface PathStats {
@@ -449,6 +586,12 @@ export interface UiStatus {
     pipelines_count: number;
     enabled_pipelines_count: number;
   };
+  gateways?: GatewayGroupStatus[];
+  capturing?: boolean;
+  active_capture_sessions?: number;
+  oauth_needs_reauth?: number;
+  oauth_secret_key_configured?: boolean;
+  oauth_public_base_url?: string | null;
 }
 
 export interface TargetHealthSnapshot {
@@ -499,6 +642,8 @@ export interface VirtualKeyRecord {
   name: string;
   key_prefix: string;
   allowed_models: string[];
+  allowed_gateways: string[];
+  capture?: CapturePolicy;
   max_budget_usd: number | null;
   spend_usd: number;
   rpm_limit: number | null;
@@ -527,6 +672,7 @@ export interface PromptCacheUsage {
 export interface UsageLogRow {
   id: number;
   request_id: string;
+  gateway?: string;
   timestamp: string;
   virtual_key_id: string | null;
   virtual_key_name: string | null;
@@ -548,6 +694,7 @@ export interface UsageLogRow {
   latency_ms: number;
   ttft_ms: number | null;
   error_message: string | null;
+  capture_id?: string | null;
 }
 
 export interface ProviderAttempt {
@@ -599,6 +746,205 @@ export interface CatalogProvider {
   default_key_limits?: UpstreamKeyLimits;
   default_headers: CatalogHeader[];
   models: CatalogModel[];
+}
+
+export interface ProviderModelMeta {
+  context_window?: number;
+  max_output_tokens?: number;
+  input_cost_per_million?: number;
+  output_cost_per_million?: number;
+  capabilities?: string[];
+}
+
+export interface CachedProviderModelsResponse {
+  gateway: string;
+  provider: string;
+  models: string[];
+  metadata: Record<string, ProviderModelMeta>;
+  source: 'live' | 'catalog';
+  fetched_at: number;
+  stale: boolean;
+  error: string | null;
+}
+
+export type LiveLogEvent =
+  | {
+      event: 'request_started';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      client: string;
+      ingress: string;
+    }
+  | {
+      event: 'attempt';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      ordinal: number;
+      provider: string;
+      model: string;
+      key_label: string | null;
+      status: number | null;
+      latency_ms: number;
+      outcome: string;
+      reason: string | null;
+    }
+  | {
+      event: 'auto_decision';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      decision_gateway: string;
+      decision_combo: string;
+      mode: string;
+      chosen_combo: string;
+      confidence: number | null;
+      shadow: boolean;
+      latency_ms: number;
+    }
+  | {
+      event: 'request_finished';
+      request_id: string;
+      timestamp: string;
+      gateway: string;
+      combo: string;
+      provider: string;
+      model: string;
+      status: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      total_tokens: number;
+      cost_usd: number;
+      latency_ms: number;
+      error: string | null;
+      captured?: boolean;
+      capture_id?: string | null;
+    }
+  | {
+      event: 'oauth_refreshed';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      expires_in?: number | null;
+    }
+  | {
+      event: 'oauth_refresh_failed';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      error: string;
+    }
+  | {
+      event: 'oauth_needs_reauth';
+      timestamp: string;
+      pool: string;
+      connection_id: string;
+      reason: string;
+    };
+
+export type CapturePolicy = 'never' | 'allow' | 'always';
+
+export interface CaptureRuleConfig {
+  gateway?: string | null;
+  combo?: string | null;
+  virtual_key?: string | null;
+  sample_rate: number;
+  status?: string | null;
+  only_errors: boolean;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CaptureConfig {
+  enabled: boolean;
+  retention_days: number;
+  max_storage_mb: number;
+  max_body_kb: number;
+  queue_size: number;
+  redact_headers: string[];
+  redact_json_paths: string[];
+  redact_patterns: string[];
+  rules: CaptureRuleConfig[];
+}
+
+export interface CaptureSummary {
+  id: string;
+  request_id: string;
+  created_at: string;
+  gateway: string;
+  combo: string;
+  virtual_key_id: string | null;
+  status: number;
+  latency_ms: number;
+  fallback_count: number;
+  size_bytes: number;
+  truncated: boolean;
+  session_id: string | null;
+  attempt_count: number;
+}
+
+export interface CapturePartDetail {
+  seq: number;
+  kind: 'ingress_request' | 'attempt_request' | 'attempt_response' | 'stream_chunks' | 'ingress_response' | string;
+  attempt_no: number;
+  provider: string | null;
+  model: string | null;
+  status: number | null;
+  headers: Record<string, string>;
+  body: string;
+  body_json: unknown | null;
+  body_mime: string;
+  truncated: boolean;
+}
+
+export interface CaptureDetail extends CaptureSummary {
+  parts: CapturePartDetail[];
+}
+
+export interface CaptureListPage {
+  items: CaptureSummary[];
+  next_cursor: string | null;
+}
+
+export interface CaptureSession {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  gateway?: string | null;
+  combo?: string | null;
+  vk?: string | null;
+  duration_minutes: number;
+  max_requests: number;
+  captured_requests: number;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CreateCaptureSessionRequest {
+  gateway?: string | null;
+  combo?: string | null;
+  vk?: string | null;
+  duration_minutes: number;
+  max_requests: number;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+}
+
+export interface CaptureReplayResponse {
+  target: 'combo' | 'attempt';
+  attempt_no?: number;
+  status: number;
+  gateway?: string;
+  combo?: string;
+  provider?: string;
+  model?: string;
+  latency_ms: number;
+  body: string;
+  body_json?: unknown | null;
 }
 
 export interface DiscoverModelsResult {
@@ -680,6 +1026,144 @@ export interface McpServerInspectResult {
   resources_count: number;
   prompts_count: number;
   error: string | null;
+  oauth_discovery?: McpOAuthProbeResult | null;
+}
+
+export type OAuthGrantType =
+  | 'authorization_code'
+  | 'mcp_discovery'
+  | 'client_credentials'
+  | 'google_service_account'
+  | 'static_token';
+
+export type OAuthPoolStrategy = 'failover' | 'round_robin' | 'least_used';
+
+export interface OAuthInjectConfig {
+  header: string;
+  prefix: string;
+}
+
+export interface OAuthGlobalConfig {
+  public_base_url?: string | null;
+}
+
+export interface OAuthPoolConfig {
+  grant: OAuthGrantType;
+  preset?: string | null;
+  strategy?: OAuthPoolStrategy;
+  client_id?: string | null;
+  client_secret?: string | null;
+  authorize_url?: string | null;
+  token_url?: string | null;
+  revoke_url?: string | null;
+  userinfo_url?: string | null;
+  resource?: string | null;
+  scopes?: string[];
+  inject?: OAuthInjectConfig;
+  extra_headers?: Record<string, string>;
+  description?: string | null;
+  enabled: boolean;
+}
+
+export interface OAuthPresetInfo {
+  id: string;
+  label: string;
+  grant: OAuthGrantType;
+  description: string;
+  authorize_url?: string | null;
+  token_url?: string | null;
+  revoke_url?: string | null;
+  userinfo_url?: string | null;
+  resource?: string | null;
+  default_scopes: string[];
+  redirect_hint?: string | null;
+}
+
+export interface OAuthConnectionSummary {
+  id: string;
+  pool_id: string;
+  owner?: string | null;
+  label?: string | null;
+  subject?: string | null;
+  email?: string | null;
+  scopes: string[];
+  state: 'active' | 'expiring' | 'refreshing' | 'needs_reauth' | 'revoked' | 'error' | string;
+  enabled: boolean;
+  token_preview: string;
+  issued_at?: number | null;
+  expires_at?: number | null;
+  last_refreshed_at?: number | null;
+  last_used_at?: number | null;
+  use_count: number;
+  last_error?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OAuthPoolUsageRef {
+  kind: string;
+  id: string;
+  gateway?: string | null;
+  label: string;
+}
+
+export interface OAuthPoolSummary {
+  id: string;
+  config: OAuthPoolConfig;
+  total_connections: number;
+  active_connections: number;
+  expiring_connections: number;
+  needs_reauth_connections: number;
+  error_connections: number;
+  redirect_uri?: string | null;
+  used_by: OAuthPoolUsageRef[];
+}
+
+export interface OAuthPoolTestResult {
+  ok: boolean;
+  pool_id: string;
+  connection_id?: string | null;
+  token_preview?: string | null;
+  status?: number | null;
+  message: string;
+}
+
+export interface OAuthAuditEntry {
+  id: number;
+  timestamp: string;
+  actor: string;
+  action: string;
+  pool_id: string;
+  connection_id?: string | null;
+  detail?: string | null;
+}
+
+export interface McpOAuthProbeResult {
+  requires_oauth: boolean;
+  status_code?: number | null;
+  resource?: string | null;
+  resource_metadata_url?: string | null;
+  authorization_server?: string | null;
+  authorization_endpoint?: string | null;
+  token_endpoint?: string | null;
+  registration_endpoint?: string | null;
+  revocation_endpoint?: string | null;
+  userinfo_endpoint?: string | null;
+  scopes_supported: string[];
+  suggested_scopes: string[];
+  supports_pkce_s256: boolean;
+  supports_dcr: boolean;
+  error?: string | null;
+}
+
+export interface ConnectFlowResponse {
+  pool_id: string;
+  authorize_url: string;
+  redirect_uri: string;
+  state: string;
+  expires_in_secs: number;
+  discovered?: McpOAuthProbeResult | null;
 }
 
 export interface McpKeyHealthSnapshot {
@@ -755,6 +1239,7 @@ export interface ConfigPreview {
 }
 
 export interface RouteSampleRequest {
+  gateway?: string;
   model: string;
   ingress: 'openai' | 'anthropic' | 'gemini' | 'gemini_decision';
   tools: boolean;

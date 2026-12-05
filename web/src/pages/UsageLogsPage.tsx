@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Download, Flame, RefreshCw, Search } from 'lucide-react';
+import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import {
   BarSeries,
   HorizontalBarChart,
@@ -9,6 +10,7 @@ import {
   type HorizontalBarItem,
 } from '../components/MiniCharts';
 import { api } from '../lib/api';
+import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   ProviderAttempt,
   TimeSeriesBucket,
@@ -93,7 +95,19 @@ function ProviderAttempts({ requestId }: { requestId: string }) {
   );
 }
 
-export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
+export function UsageLogsPage({
+  query,
+  onUpdateQuery,
+  onToast,
+}: {
+  query?: Record<string, string>;
+  onUpdateQuery?: (
+    patch: Record<string, string | null | undefined>,
+    opts?: { replace?: boolean },
+  ) => void;
+  onToast: (msg: string) => void;
+}) {
+  const activeTab: 'analytics' | 'live' = query?.tab === 'live' ? 'live' : 'analytics';
   const [hours, setHours] = useState(24);
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [logs, setLogs] = useState<UsageLogPage | null>(null);
@@ -346,12 +360,39 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold">SQLite Usage Analytics &amp; Audit Logs</h2>
-          <p className="text-xs text-slate-500">
-            Per-key &amp; per-account charts, embedding input token accounting, and failing key diagnostics.
-          </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <h2 className="text-base font-semibold">SQLite Usage Analytics &amp; Audit Logs</h2>
+            <p className="text-xs text-slate-500">
+              Per-key &amp; per-account charts, embedding input token accounting, and live request stream.
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => onUpdateQuery?.({ tab: null, event: null }, { replace: false })}
+              className={`px-3 py-1 rounded-md font-medium ${
+                activeTab === 'analytics'
+                  ? 'bg-[#1155CB] text-white'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Analytics &amp; History
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateQuery?.({ tab: 'live' }, { replace: false })}
+              className={`px-3 py-1 rounded-md font-medium ${
+                activeTab === 'live'
+                  ? 'bg-[#1155CB] text-white'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Live
+            </button>
+          </div>
         </div>
+        {activeTab === 'analytics' && (
         <div className="flex items-center gap-2">
           {[
             { label: '1h', val: 1 },
@@ -379,7 +420,13 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
             <RefreshCw className="w-4 h-4" />
           </button>
         </div>
+        )}
       </div>
+
+      {activeTab === 'live' ? (
+        <LiveLogsPanel initialEvent={query?.event} onToast={onToast} />
+      ) : (
+      <>
 
       {/* 5-KPI Strip */}
       {summary && (
@@ -1087,7 +1134,25 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
                   </td>
                   <td className="px-4 py-2.5 text-slate-500">{r.virtual_key_name || 'master/anon'}</td>
                   <td className="px-4 py-2.5">
-                    <StatusCodeBadge code={r.status_code} />
+                    <div className="inline-flex items-center gap-1.5">
+                      <StatusCodeBadge code={r.status_code} />
+                      {r.capture_id && (
+                        <a
+                          href={buildCaptureDetailHref(r.capture_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isModifiedEvent(e)) return;
+                            e.preventDefault();
+                            window.history.pushState(null, '', buildCaptureDetailHref(r.capture_id!));
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          }}
+                          title="Inspect captured payload"
+                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60 hover:border-rose-400"
+                        >
+                          <Camera className="w-2.5 h-2.5" />
+                        </a>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-2.5 text-right tabular-nums">
                     {formatTokens(r.reported_total_tokens ?? r.total_tokens)}
@@ -1149,9 +1214,24 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
             </div>
             <div>
               <dt className="text-slate-400">Status / Stream</dt>
-              <dd className="mt-0.5">
-                <StatusCodeBadge code={selected.status_code} />{' '}
+              <dd className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                <StatusCodeBadge code={selected.status_code} />
                 {selected.stream ? <Badge tone="blue">SSE</Badge> : null}
+                {selected.capture_id && (
+                  <a
+                    href={buildCaptureDetailHref(selected.capture_id)}
+                    onClick={(e) => {
+                      if (isModifiedEvent(e)) return;
+                      e.preventDefault();
+                      window.history.pushState(null, '', buildCaptureDetailHref(selected.capture_id!));
+                      window.dispatchEvent(new PopStateEvent('popstate'));
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:border-rose-400 font-medium"
+                  >
+                    <Camera className="w-3 h-3" />
+                    Inspect Capture
+                  </a>
+                )}
               </dd>
             </div>
             <div>
@@ -1203,6 +1283,8 @@ export function UsageLogsPage({ onToast }: { onToast: (msg: string) => void }) {
         )}
         {selected && <ProviderAttempts key={selected.request_id} requestId={selected.request_id} />}
       </Drawer>
+      </>
+      )}
     </div>
   );
 }

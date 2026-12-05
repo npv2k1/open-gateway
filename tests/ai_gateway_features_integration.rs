@@ -63,6 +63,12 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         vec![],
@@ -70,6 +76,18 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -82,6 +100,10 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         llm,
         mcp,
         tasks,
+        gateways,
+        live_logs,
+        capture,
+        oauth,
         live: None,
     };
 
@@ -106,6 +128,7 @@ fn base_provider(format: ProviderFormat, base_url: String) -> LlmProviderConfig 
         api_keys: vec![],
         key_strategy: ApiKeyStrategy::RoundRobin,
         api_key_pool: None,
+        oauth_pool: None,
         headers: HashMap::new(),
         timeout_seconds: Some(10),
         description: None,
@@ -232,6 +255,7 @@ async fn test_multimodal_vision_and_audio_fallback_bridge() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: None,
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             }],
@@ -347,6 +371,7 @@ async fn test_batch_embeddings_openai_and_gemini_with_base64() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: None,
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             }],
@@ -488,6 +513,7 @@ async fn test_jev_native_and_llm_fallback_emulation() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: Some(60),
                 max_retries: Some(2),
+                auto: None,
                 description: None,
                 enabled: true,
             }],
@@ -654,6 +680,7 @@ async fn test_mcp_gateway_multi_key_lb_and_tool_aggregation() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             tool_prefix: Some("gh".into()),
             allowed_tools: vec![],
@@ -673,6 +700,7 @@ async fn test_mcp_gateway_multi_key_lb_and_tool_aggregation() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             tool_prefix: None,
             allowed_tools: vec![],
@@ -866,6 +894,7 @@ async fn test_task_gateway_text_to_audio_provider_switching_and_custom_template(
                         api_keys: vec![],
                         key_strategy: ApiKeyStrategy::RoundRobin,
                         api_key_pool: None,
+                        oauth_pool: None,
                         auth_header: None,
                         auth_prefix: None,
                         adapter: TaskAdapter::OpenaiTts,
@@ -890,6 +919,7 @@ async fn test_task_gateway_text_to_audio_provider_switching_and_custom_template(
                         api_keys: vec![],
                         key_strategy: ApiKeyStrategy::RoundRobin,
                         api_key_pool: None,
+                        oauth_pool: None,
                         auth_header: None,
                         auth_prefix: None,
                         adapter: TaskAdapter::ElevenlabsTts,
@@ -926,6 +956,7 @@ async fn test_task_gateway_text_to_audio_provider_switching_and_custom_template(
                     api_keys: vec![],
                     key_strategy: ApiKeyStrategy::RoundRobin,
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: None,
                     auth_prefix: None,
                     adapter: TaskAdapter::Template,
@@ -1098,6 +1129,7 @@ async fn test_mcp_inspect_direct_call_and_tool_toggle_visibility() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             tool_prefix: Some("docs".into()),
             allowed_tools: vec![],
@@ -1247,6 +1279,12 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         vec![],
@@ -1254,6 +1292,18 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -1266,6 +1316,10 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         llm,
         mcp,
         tasks,
+        gateways,
+        live_logs,
+        capture,
+        oauth,
         live: None,
     };
 
@@ -1349,6 +1403,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                     audio_bridge_prompt: None,
                     cooldown_seconds: None,
                     max_retries: None,
+                    auto: None,
                     description: None,
                     enabled: true,
                 },
@@ -1374,6 +1429,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                     audio_bridge_prompt: None,
                     cooldown_seconds: None,
                     max_retries: None,
+                    auto: None,
                     description: None,
                     enabled: true,
                 },
@@ -1388,6 +1444,8 @@ async fn test_embedding_input_token_counting_and_account_summary() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "memory".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1536,6 +1594,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -1552,6 +1611,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: Some("shared_pool".into()),
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -1617,6 +1677,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                     audio_bridge_prompt: None,
                     cooldown_seconds: Some(0),
                     max_retries: None,
+                    auto: None,
                     description: None,
                     enabled: true,
                 },
@@ -1642,6 +1703,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                     audio_bridge_prompt: None,
                     cooldown_seconds: Some(0),
                     max_retries: None,
+                    auto: None,
                     description: None,
                     enabled: true,
                 },
@@ -1656,6 +1718,8 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "acct-1".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1668,6 +1732,8 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         .create_virtual_key(open_gateway::storage::CreateVirtualKeyRequest {
             name: "acct-2".into(),
             allowed_models: vec![],
+            allowed_gateways: vec![],
+            capture: None,
             max_budget_usd: None,
             rpm_limit: None,
             tpm_limit: None,
@@ -1891,6 +1957,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -1934,6 +2001,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -1975,6 +2043,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
                     api_keys: vec![],
                     key_strategy: ApiKeyStrategy::RoundRobin,
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: None,
                     auth_prefix: None,
                     adapter: TaskAdapter::GroqStt,
@@ -2128,6 +2197,7 @@ async fn test_groq_llm_tpd_quota_failover() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2166,6 +2236,7 @@ async fn test_groq_llm_tpd_quota_failover() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: Some(0),
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             }],
@@ -2337,6 +2408,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2353,6 +2425,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2369,6 +2442,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2383,6 +2457,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         api_keys: vec![],
         key_strategy: ApiKeyStrategy::RoundRobin,
         api_key_pool: None,
+        oauth_pool: None,
         auth_header: None,
         auth_prefix: None,
         adapter: TaskAdapter::GcloudStt,
@@ -2637,6 +2712,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2653,6 +2729,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2667,6 +2744,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         api_keys: vec![],
         key_strategy: ApiKeyStrategy::RoundRobin,
         api_key_pool: None,
+        oauth_pool: None,
         auth_header: None,
         auth_prefix: None,
         adapter: TaskAdapter::GroqStt,
@@ -2851,6 +2929,7 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -2888,6 +2967,7 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
                     api_keys: vec![],
                     key_strategy: ApiKeyStrategy::RoundRobin,
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: None,
                     auth_prefix: None,
                     adapter: TaskAdapter::GeminiLiveStt,
@@ -3030,6 +3110,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -3046,6 +3127,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(10),
             description: None,
@@ -3060,6 +3142,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         api_keys: vec![],
         key_strategy: ApiKeyStrategy::RoundRobin,
         api_key_pool: None,
+        oauth_pool: None,
         auth_header: None,
         auth_prefix: None,
         adapter: TaskAdapter::GroqStt,

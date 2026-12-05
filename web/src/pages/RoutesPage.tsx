@@ -107,6 +107,7 @@ export function RoutesPage({
       target,
       headers,
       api_key_pool: form.api_key_pool?.trim() || null,
+      oauth_pool: form.oauth_pool?.trim() || null,
       description: form.description?.trim() || null,
     };
 
@@ -187,7 +188,9 @@ export function RoutesPage({
                       <td className="px-4 py-3 font-mono">
                         {r.methods?.length ? r.methods.join(', ') : <span className="text-slate-400">any</span>}
                       </td>
-                      <td className="px-4 py-3">{r.api_key_pool || '–'}</td>
+                      <td className="px-4 py-3 font-mono text-xs">
+                      {r.oauth_pool ? `oauth:${r.oauth_pool}` : r.api_key_pool || '–'}
+                    </td>
                       <td className="px-4 py-3">
                         {!r.enabled ? (
                           <Badge tone="neutral">disabled</Badge>
@@ -333,14 +336,20 @@ export function RoutesPage({
             ))}
           </div>
         </div>
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 gap-3">
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               API Key Pool
             </span>
             <select
               value={form.api_key_pool || ''}
-              onChange={(e) => setForm({ ...form, api_key_pool: e.target.value || null })}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  api_key_pool: e.target.value || null,
+                  oauth_pool: e.target.value ? null : form.oauth_pool,
+                })
+              }
               className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             >
               <option value="">(none)</option>
@@ -349,6 +358,33 @@ export function RoutesPage({
               ))}
             </select>
           </label>
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              OAuth Pool
+            </span>
+            <select
+              value={form.oauth_pool || ''}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  oauth_pool: e.target.value || null,
+                  api_key_pool: e.target.value ? null : form.api_key_pool,
+                })
+              }
+              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              <option value="">(none)</option>
+              {Object.entries(draft?.oauth_pools || {})
+                .filter(([, op]) => op.grant !== 'mcp_discovery')
+                .map(([p]) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+            </select>
+          </label>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Protocol</span>
             <select

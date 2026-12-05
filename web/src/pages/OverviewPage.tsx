@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Boxes,
   CheckCircle2,
+  Circle,
   Cpu,
   Flame,
   KeyRound,
@@ -11,27 +12,62 @@ import {
   Network,
   Plug,
   RefreshCw,
-  Workflow,
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import type { NavTab } from '../components/Layout';
-import type { TargetHealthSnapshot, UiStatus } from '../types';
+import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
+import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
+import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
 
 export function OverviewPage({
   status,
+  draft,
+  authError,
+  onOpenToken,
   healthSnapshots,
   rpsSeries,
   onNavigate,
   onResetAllCooldowns,
 }: {
   status: UiStatus | null;
+  draft?: GatewayConfig | null;
+  authError?: boolean;
+  onOpenToken?: () => void;
   healthSnapshots: TargetHealthSnapshot[];
   rpsSeries: number[];
-  onNavigate: (tab: NavTab) => void;
+  onNavigate: (
+    tab: NavTab,
+    query?: Record<string, string>,
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
+  ) => void;
   onResetAllCooldowns: () => void;
 }) {
   if (!status) {
+    if (authError) {
+      return (
+        <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-amber-200 dark:border-amber-900/60 text-center space-y-3 max-w-lg mx-auto my-8">
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
+            <KeyRound className="w-5 h-5" />
+          </div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            Access token required
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            The control plane needs the Master Access Token to show configuration and status.
+          </p>
+          {onOpenToken && (
+            <div>
+              <button
+                onClick={onOpenToken}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+              >
+                <KeyRound className="w-3.5 h-3.5" /> Set token
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="p-8 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-500">
         Connecting to Open Gateway control plane…
@@ -43,28 +79,43 @@ export function OverviewPage({
   const latestRps = rpsSeries.length ? rpsSeries[rpsSeries.length - 1] : null;
   const activeRoutes = status.routes.filter((r) => r.active).length;
 
+  const gatewaysList = status.gateways || [];
+  const draftGateways = Object.values(draft?.gateways || {});
+  const draftProviders = draftGateways.reduce(
+    (acc, g) => acc + Object.keys(g.providers || {}).length,
+    0,
+  );
+  const draftCombos = draftGateways.reduce((acc, g) => acc + (g.combos?.length || 0), 0);
+  const liveCombos = gatewaysList.reduce((acc, g) => acc + g.combos_count, 0) || status.llm.models_count;
+  const liveProviders =
+    gatewaysList.reduce((acc, g) => acc + g.providers_count, 0) || status.llm.providers_count;
+  const totalCombos = Math.max(liveCombos, draftCombos);
+  const totalProviders = Math.max(liveProviders, draftProviders);
+  const totalRequests = Math.max(status.metrics.total_requests ?? 0, u?.total_requests ?? 0);
+  const defaultGatewayId = gatewaysList[0]?.id || Object.keys(draft?.gateways || {})[0] || 'llm';
+  const onboardingSteps = computeOnboardingSteps({
+    totalProviders,
+    totalCombos,
+    totalRequests,
+    defaultGatewayId,
+  });
+
   const entityCounters: {
     label: string;
     value: string | number;
     sub: string;
     tab: NavTab;
+    gatewayId?: string;
+    gatewayTab?: GatewayTab;
     icon: typeof Cpu;
   }[] = [
     {
-      label: 'LLM Providers',
-      value: status.llm.providers_count,
-      sub: status.llm.enabled ? `Mounted at ${status.llm.path_prefix}` : 'LLM Router disabled',
-      tab: 'providers',
-      icon: Cpu,
-    },
-    {
-      label: 'Models & Combos',
-      value: status.llm.models_count,
-      sub:
-        status.llm.active_cooldowns > 0
-          ? `${status.llm.active_cooldowns} target(s) in cooldown`
-          : 'All targets healthy',
-      tab: 'models',
+      label: 'Gateway Groups',
+      value: gatewaysList.filter((g) => g.enabled).length || (status.llm.enabled ? 1 : 0),
+      sub: `${totalProviders} providers · ${totalCombos} combos`,
+      tab: 'gateway',
+      gatewayId: gatewaysList[0]?.id || 'llm',
+      gatewayTab: 'overview',
       icon: Layers,
     },
     {
@@ -80,13 +131,6 @@ export function OverviewPage({
       sub: status.mcp?.enabled ? `Unified at ${status.mcp.path}` : 'MCP Gateway disabled',
       tab: 'mcp',
       icon: Plug,
-    },
-    {
-      label: 'Task Pipelines',
-      value: `${status.tasks?.enabled_pipelines_count ?? 0}/${status.tasks?.pipelines_count ?? 0}`,
-      sub: status.tasks?.enabled ? `Mounted at ${status.tasks.path_prefix}` : 'Tasks disabled',
-      tab: 'tasks',
-      icon: Workflow,
     },
     {
       label: 'Gateway Routes',
@@ -141,11 +185,23 @@ export function OverviewPage({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {entityCounters.map((c) => {
           const Icon = c.icon;
+          const href =
+            c.tab === 'gateway' && c.gatewayId
+              ? buildGatewayHref(c.gatewayId, c.gatewayTab || 'overview')
+              : buildHref(c.tab);
           return (
-            <button
+            <a
               key={c.label}
-              onClick={() => onNavigate(c.tab)}
-              className="group text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
+              href={href}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate(c.tab, undefined, {
+                  gatewayId: c.gatewayId,
+                  gatewayTab: c.gatewayTab,
+                });
+              }}
+              className="group block text-left p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-all shadow-xs"
             >
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="font-medium">{c.label}</span>
@@ -160,10 +216,140 @@ export function OverviewPage({
               <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 {c.sub}
               </div>
-            </button>
+            </a>
           );
         })}
       </div>
+
+      {/* OAuth needs_reauth warning banner */}
+      {(status.oauth_needs_reauth ?? 0) > 0 && (
+        <div className="rounded-xl border border-red-200 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span className="font-semibold text-red-800 dark:text-red-200">
+              {status.oauth_needs_reauth} OAuth connection(s) need to be reconnected (needs_reauth).
+            </span>
+            <span className="text-red-700 dark:text-red-300">
+              The token expired or was revoked; the gateway stopped using the connection.
+            </span>
+          </div>
+          <a
+            href={buildHref('oauth-pools')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('oauth-pools');
+            }}
+            className="text-xs font-semibold text-red-700 dark:text-red-300 hover:underline"
+          >
+            Open OAuth Pools to reconnect →
+          </a>
+        </div>
+      )}
+
+      {/* Onboarding Get Started checklist when no combos are configured yet */}
+      {!status.endpoints.admin.enabled && (
+        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+          {ADMIN_DISABLED_MESSAGE}
+        </div>
+      )}
+
+      {status.endpoints.admin.enabled && liveCombos === 0 && (
+        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-900/60 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Get started</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Set up the gateway in 3 steps to send your first request.
+              </p>
+            </div>
+            <span className="text-[11px] font-medium text-slate-500">
+              {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} done
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {onboardingSteps.map((step) => (
+              <div
+                key={step.id}
+                className={`p-3.5 rounded-lg border flex flex-col justify-between gap-2.5 ${
+                  step.done
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40'
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  {step.done ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Circle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {step.title}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {step.description}
+                    </div>
+                  </div>
+                </div>
+                <a
+                  href={buildGatewayHref(step.gatewayId, step.gatewayTab)}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('gateway', undefined, {
+                      gatewayId: step.gatewayId,
+                      gatewayTab: step.gatewayTab,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#1155CB] dark:text-blue-400 hover:underline self-start"
+                >
+                  {step.cta} <ArrowRight className="w-3 h-3" />
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Gateway Groups Quick Grid */}
+      {gatewaysList.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {gatewaysList.map((gw) => {
+            const Icon = gatewayIcon(gw.kind);
+            const href = buildGatewayHref(gw.id, 'overview');
+            return (
+              <a
+                key={gw.id}
+                href={href}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: 'overview' });
+                }}
+                className="flex items-center justify-between p-3.5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-[#1155CB] transition-colors"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Icon className="w-4 h-4 text-[#1155CB] shrink-0" />
+                    <span className="font-mono font-semibold text-xs truncate">{gw.id}</span>
+                    <Badge tone={gw.enabled ? 'emerald' : 'neutral'}>{gw.kind}</Badge>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono text-slate-500 truncate">
+                    {gw.path} · {gw.providers_count}p / {gw.combos_count}c
+                  </div>
+                </div>
+                <div className="text-right shrink-0 ml-2 text-[11px] tabular-nums">
+                  <div className="font-semibold">{gw.requests_24h} req</div>
+                  <div className={gw.errors_24h > 0 ? 'text-red-500' : 'text-slate-400'}>
+                    {gw.errors_24h} err
+                  </div>
+                </div>
+              </a>
+            );
+          })}
+        </div>
+      )}
 
       {/* 24h AI Gateway KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
@@ -199,12 +385,17 @@ export function OverviewPage({
               {(u.most_failing_key.error_rate * 100).toFixed(1)}%)
             </span>
           </div>
-          <button
-            onClick={() => onNavigate('usage')}
+          <a
+            href={buildHref('usage')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('usage');
+            }}
             className="text-xs font-medium text-red-700 dark:text-red-300 hover:underline"
           >
             View key analytics →
-          </button>
+          </a>
         </div>
       )}
 
@@ -218,12 +409,17 @@ export function OverviewPage({
               </h2>
               <p className="text-xs text-slate-500">Hourly token consumption from SQLite</p>
             </div>
-            <button
-              onClick={() => onNavigate('usage')}
+            <a
+              href={buildHref('usage')}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate('usage');
+              }}
               className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
             >
               View analytics →
-            </button>
+            </a>
           </div>
           <BarSeries buckets={u?.timeseries || []} valueKey="tokens" height={110} />
         </div>
@@ -260,12 +456,17 @@ export function OverviewPage({
                 Requests, errors, and embedding input tokens per consumer key
               </p>
             </div>
-            <button
-              onClick={() => onNavigate('usage')}
+            <a
+              href={buildHref('usage')}
+              onClick={(e) => {
+                if (isModifiedEvent(e)) return;
+                e.preventDefault();
+                onNavigate('usage');
+              }}
               className="text-xs text-[#1155CB] dark:text-blue-400 hover:underline font-medium"
             >
               Account &amp; key charts →
-            </button>
+            </a>
           </div>
           <HorizontalBarChart
             items={u.by_account.slice(0, 5).map((a) => ({
@@ -338,12 +539,20 @@ export function OverviewPage({
             ) : (
               <div className="p-6 text-center text-xs text-slate-400">
                 No LLM model targets configured yet.{' '}
-                <button
-                  onClick={() => onNavigate('models')}
+                <a
+                  href={buildGatewayHref(gatewaysList[0]?.id || 'llm', 'combos')}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('gateway', undefined, {
+                      gatewayId: gatewaysList[0]?.id || 'llm',
+                      gatewayTab: 'combos',
+                    });
+                  }}
                   className="text-[#1155CB] hover:underline"
                 >
-                  Configure models
-                </button>
+                  Configure combos
+                </a>
               </div>
             )}
           </div>

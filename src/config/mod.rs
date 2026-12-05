@@ -2,8 +2,12 @@
 //!
 //! This module handles loading and parsing configuration from TOML files.
 
+pub mod gateways;
+pub mod migration;
 pub(crate) mod preview;
 
+pub use gateways::*;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -134,6 +138,9 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     /// API key pool name to use for this route
     pub api_key_pool: Option<String>,
+    /// OAuth pool name to use for this route (mutually exclusive with `api_key_pool`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Additional headers to add to the request
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -369,6 +376,8 @@ pub enum ProviderFormat {
     Anthropic,
     /// Google Gemini API (`/v1beta/models/{model}:generateContent`)
     Gemini,
+    /// Google Gemini Decision API (`/v1beta/decisions`)
+    GeminiDecision,
     /// TypeSafe AI Jev System One structured decision API (`/v1/systemone`)
     Jev,
 }
@@ -386,6 +395,8 @@ pub enum LlmRoutingStrategy {
     Weighted,
     /// Uniform random across healthy targets
     Random,
+    /// Classifier-driven automatic routing across combos (LLM kind only)
+    Auto,
 }
 
 /// Inline API key entry for an LLM provider
@@ -428,6 +439,9 @@ pub struct LlmProviderConfig {
     /// Reference to `[api_key_pools.<name>]` for key rotation
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Reference to `[oauth_pools.<name>]` (mutually exclusive with API keys / key pool)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Extra headers added when calling this provider
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -511,6 +525,9 @@ pub struct LlmModelConfig {
     /// Max fallback retries override for this model
     #[serde(default)]
     pub max_retries: Option<u32>,
+    /// Combo-scoped auto-routing settings when `strategy == auto`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<crate::config::gateways::ComboAutoConfig>,
     /// Optional description
     #[serde(default)]
     pub description: Option<String>,
@@ -670,7 +687,7 @@ impl LlmConfig {
         !model_id.trim().is_empty()
             && model.trim() == model
             && self.providers.get(provider).is_some_and(|provider| match provider.format {
-                ProviderFormat::Jev => false,
+                ProviderFormat::Jev | ProviderFormat::GeminiDecision => false,
                 ProviderFormat::Gemini => {
                     !crate::llm::catalog::is_gemini_decision_model(model)
                         && !model_id.starts_with("gemini-embedding")
@@ -745,6 +762,9 @@ pub struct McpServerConfig {
     /// Reference to `[api_key_pools.<name>]`
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Reference to `[oauth_pools.<name>]` (mutually exclusive with API keys / key pool)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Additional static HTTP headers forwarded upstream
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -887,6 +907,9 @@ pub struct TaskTargetConfig {
     /// Optional API key pool name for standalone target
     #[serde(default)]
     pub api_key_pool: Option<String>,
+    /// Optional OAuth pool name for standalone target
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_pool: Option<String>,
     /// Optional auth header override (defaults to Authorization)
     #[serde(default)]
     pub auth_header: Option<String>,
@@ -1018,8 +1041,271 @@ impl TaskGatewayConfig {
     }
 }
 
+fn default_model_list_ttl_hours() -> u64 {
+    24
+}
+
+fn default_capture_retention_days() -> u32 {
+    7
+}
+
+fn default_capture_max_storage_mb() -> u64 {
+    1024
+}
+
+fn default_capture_max_body_kb() -> usize {
+    256
+}
+
+fn default_capture_queue_size() -> usize {
+    1000
+}
+
+fn default_capture_sample_rate() -> f64 {
+    1.0
+}
+
+fn default_capture_redact_headers() -> Vec<String> {
+    vec![
+        "authorization".to_string(),
+        "x-api-key".to_string(),
+        "api-key".to_string(),
+        "x-goog-api-key".to_string(),
+        "cookie".to_string(),
+    ]
+}
+
+fn default_capture_redact_patterns() -> Vec<String> {
+    vec![
+        "email".to_string(),
+        "phone".to_string(),
+        "card".to_string(),
+    ]
+}
+
+/// Rule matching which requests to capture when `[capture]` is enabled
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRuleConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default = "default_capture_sample_rate")]
+    pub sample_rate: f64,
+    #[serde(default)]
+    pub only_errors: bool,
+    #[serde(default)]
+    pub include_stream_chunks: bool,
+    #[serde(default)]
+    pub include_binary: bool,
+}
+
+impl Default for CaptureRuleConfig {
+    fn default() -> Self {
+        Self {
+            gateway: None,
+            combo: None,
+            virtual_key: None,
+            status: None,
+            sample_rate: 1.0,
+            only_errors: false,
+            include_stream_chunks: false,
+            include_binary: false,
+        }
+    }
+}
+
+/// Opt-in full request/response & upstream attempt capture settings (`[capture]`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_capture_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_capture_max_storage_mb")]
+    pub max_storage_mb: u64,
+    #[serde(default = "default_capture_max_body_kb")]
+    pub max_body_kb: usize,
+    #[serde(default = "default_capture_queue_size")]
+    pub queue_size: usize,
+    #[serde(default = "default_capture_redact_headers")]
+    pub redact_headers: Vec<String>,
+    #[serde(default)]
+    pub redact_json_paths: Vec<String>,
+    #[serde(default = "default_capture_redact_patterns")]
+    pub redact_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<CaptureRuleConfig>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: default_capture_retention_days(),
+            max_storage_mb: default_capture_max_storage_mb(),
+            max_body_kb: default_capture_max_body_kb(),
+            queue_size: default_capture_queue_size(),
+            redact_headers: default_capture_redact_headers(),
+            redact_json_paths: Vec::new(),
+            redact_patterns: default_capture_redact_patterns(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+fn default_oauth_refresh_interval() -> u64 {
+    30
+}
+
+fn default_oauth_inject_header() -> String {
+    "Authorization".to_string()
+}
+
+fn default_oauth_inject_prefix() -> String {
+    "Bearer ".to_string()
+}
+
+/// Global OAuth settings (`[oauth]`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthGlobalConfig {
+    /// External base URL used to construct browser OAuth callback `redirect_uri` (`{public_base_url}{ui.path}/oauth/callback`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    /// Background proactive refresh check interval in seconds (default: 30)
+    #[serde(default = "default_oauth_refresh_interval")]
+    pub refresh_interval_seconds: u64,
+}
+
+impl Default for OAuthGlobalConfig {
+    fn default() -> Self {
+        Self {
+            public_base_url: None,
+            refresh_interval_seconds: default_oauth_refresh_interval(),
+        }
+    }
+}
+
+/// Supported OAuth 2.0 / OAuth 2.1 grant types for `[oauth_pools.<id>]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrantType {
+    #[default]
+    AuthorizationCode,
+    McpDiscovery,
+    ClientCredentials,
+    GoogleServiceAccount,
+    StaticToken,
+}
+
+impl OAuthGrantType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AuthorizationCode => "authorization_code",
+            Self::McpDiscovery => "mcp_discovery",
+            Self::ClientCredentials => "client_credentials",
+            Self::GoogleServiceAccount => "google_service_account",
+            Self::StaticToken => "static_token",
+        }
+    }
+
+    pub fn requires_browser(&self) -> bool {
+        matches!(self, Self::AuthorizationCode | Self::McpDiscovery)
+    }
+}
+
+/// Strategy to select among active connections in an OAuth pool
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthPoolStrategy {
+    #[default]
+    Failover,
+    RoundRobin,
+    LeastUsed,
+}
+
+/// How an OAuth access token is injected into upstream HTTP requests
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthInjectConfig {
+    #[serde(default = "default_oauth_inject_header")]
+    pub header: String,
+    #[serde(default = "default_oauth_inject_prefix")]
+    pub prefix: String,
+}
+
+impl Default for OAuthInjectConfig {
+    fn default() -> Self {
+        Self {
+            header: default_oauth_inject_header(),
+            prefix: default_oauth_inject_prefix(),
+        }
+    }
+}
+
+/// Configuration for a single `[oauth_pools.<id>]` pool.
+/// Secrets like access tokens / refresh tokens / private keys live encrypted in SQLite, never here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthPoolConfig {
+    #[serde(default)]
+    pub grant: OAuthGrantType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub strategy: OAuthPoolStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub inject: OAuthInjectConfig,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for OAuthPoolConfig {
+    fn default() -> Self {
+        Self {
+            grant: OAuthGrantType::default(),
+            preset: None,
+            strategy: OAuthPoolStrategy::default(),
+            client_id: None,
+            client_secret: None,
+            authorize_url: None,
+            token_url: None,
+            revoke_url: None,
+            userinfo_url: None,
+            resource: None,
+            scopes: Vec::new(),
+            inject: OAuthInjectConfig::default(),
+            extra_headers: HashMap::new(),
+            description: None,
+            enabled: true,
+        }
+    }
+}
+
 /// Main gateway configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
     /// Server configuration
     #[serde(default)]
@@ -1048,36 +1334,166 @@ pub struct GatewayConfig {
     /// API key pools
     #[serde(default)]
     pub api_key_pools: HashMap<String, ApiKeyPool>,
-    /// LLM Model Router configuration
+    /// Gateway Groups keyed by group ID (`[gateways.<id>]`)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub gateways: IndexMap<String, GatewayGroupConfig>,
+    /// Model list cache TTL in hours (default: 24)
+    #[serde(default = "default_model_list_ttl_hours")]
+    pub model_list_ttl_hours: u64,
+    /// Non-fatal warnings recorded during legacy config migration
+    #[serde(skip)]
+    pub migration_warnings: Vec<String>,
+    /// LLM Model Router configuration (global settings + legacy fallback)
     #[serde(default)]
     pub llm: LlmConfig,
     /// MCP Gateway module configuration
     #[serde(default)]
     pub mcp: McpGatewayConfig,
-    /// Task-based Gateway module configuration
+    /// Task-based Gateway module configuration (legacy fallback)
     #[serde(default)]
     pub tasks: TaskGatewayConfig,
+    /// Opt-in request/response capture log configuration (`[capture]`)
+    #[serde(default)]
+    pub capture: CaptureConfig,
+    /// Global OAuth settings (`[oauth]`)
+    #[serde(default)]
+    pub oauth: OAuthGlobalConfig,
+    /// OAuth credential pools (`[oauth_pools.<id>]`)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub oauth_pools: IndexMap<String, OAuthPoolConfig>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            metrics: MetricsConfig::default(),
+            health: HealthConfig::default(),
+            admin: AdminConfig::default(),
+            master_access_token: MasterAccessTokenConfig::default(),
+            ui: UiConfig::default(),
+            static_files: Vec::new(),
+            routes: Vec::new(),
+            api_key_pools: HashMap::new(),
+            gateways: IndexMap::new(),
+            model_list_ttl_hours: default_model_list_ttl_hours(),
+            migration_warnings: Vec::new(),
+            llm: LlmConfig::default(),
+            mcp: McpGatewayConfig::default(),
+            tasks: TaskGatewayConfig::default(),
+            capture: CaptureConfig::default(),
+            oauth: OAuthGlobalConfig::default(),
+            oauth_pools: IndexMap::new(),
+        }
+    }
 }
 
 impl GatewayConfig {
     /// Load configuration from a TOML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let contents = fs::read_to_string(path)?;
-        let config: GatewayConfig = toml::from_str(&contents)?;
-        config.validate()?;
-        Ok(config)
+        Self::parse(&contents)
     }
 
     /// Load configuration from a TOML string
     pub fn parse(s: &str) -> anyhow::Result<Self> {
-        let config: GatewayConfig = toml::from_str(s)?;
+        let mut config: GatewayConfig = toml::from_str(s)?;
+        config.normalize_gateways();
+        for w in &config.migration_warnings {
+            tracing::warn!("Config migration: {}", w);
+        }
         config.validate()?;
         Ok(config)
     }
 
+    /// Find the default enabled gateway group for a given kind.
+    pub fn default_gateway_for_kind(&self, kind: GatewayKind) -> Option<(&str, &GatewayGroupConfig)> {
+        self.gateways
+            .iter()
+            .find(|(_, g)| g.enabled && g.kind == kind && g.default)
+            .or_else(|| self.gateways.iter().find(|(_, g)| g.enabled && g.kind == kind))
+            .map(|(id, g)| (id.as_str(), g))
+    }
+
+    /// Validate an `oauth_pool` reference for mutual exclusivity and grant compatibility
+    fn validate_oauth_pool_ref(
+        &self,
+        owner: &str,
+        oauth_pool: Option<&str>,
+        has_api_key: bool,
+        has_api_keys: bool,
+        has_api_key_pool: bool,
+        allow_mcp_discovery: bool,
+    ) -> anyhow::Result<()> {
+        let Some(pool_id) = oauth_pool.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(pool) = self.oauth_pools.get(pool_id) else {
+            anyhow::bail!("{} references unknown OAuth pool '{}'", owner, pool_id);
+        };
+        if has_api_key || has_api_keys || has_api_key_pool {
+            anyhow::bail!(
+                "{} cannot combine 'oauth_pool' with api_key, api_keys, or api_key_pool",
+                owner
+            );
+        }
+        if !allow_mcp_discovery && pool.grant == OAuthGrantType::McpDiscovery {
+            anyhow::bail!(
+                "{} cannot use OAuth pool '{}' with grant 'mcp_discovery' (only MCP servers support mcp_discovery)",
+                owner,
+                pool_id
+            );
+        }
+        Ok(())
+    }
+
     /// Validate the configuration
     pub fn validate(&self) -> anyhow::Result<()> {
-        // Check that all routes reference valid API key pools
+        // Validate [oauth] and [oauth_pools]
+        if let Some(ref base) = self.oauth.public_base_url {
+            let trimmed = base.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                anyhow::bail!(
+                    "oauth.public_base_url must start with http:// or https://, got '{}'",
+                    base
+                );
+            }
+        }
+        for (pool_id, pool) in &self.oauth_pools {
+            if pool_id.trim().is_empty() {
+                anyhow::bail!("OAuth pool id cannot be empty");
+            }
+            if pool.inject.header.trim().is_empty() {
+                anyhow::bail!("OAuth pool '{}' inject.header cannot be empty", pool_id);
+            }
+            for (label, maybe_url) in [
+                ("authorize_url", &pool.authorize_url),
+                ("token_url", &pool.token_url),
+                ("revoke_url", &pool.revoke_url),
+                ("userinfo_url", &pool.userinfo_url),
+                ("resource", &pool.resource),
+            ] {
+                if let Some(raw) = maybe_url {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("http://")
+                        && !trimmed.starts_with("https://")
+                    {
+                        anyhow::bail!(
+                            "OAuth pool '{}' {} must start with http:// or https://, got '{}'",
+                            pool_id,
+                            label,
+                            raw
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check that all routes reference valid API key pools / OAuth pools
         for route in &self.routes {
             for plugin in &route.plugins {
                 plugin.validate().map_err(|err| anyhow::anyhow!("Route '{}': {}", route.path, err))?;
@@ -1091,6 +1507,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("Route '{}'", route.path),
+                route.oauth_pool.as_deref(),
+                false,
+                false,
+                route.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                false,
+            )?;
         }
 
         // Check that all API key pools have at least one enabled key
@@ -1115,6 +1539,34 @@ impl GatewayConfig {
                         .unwrap_or(&format!("{}:{}", self.server.host, self.server.port)),
                     route_ref
                 );
+            }
+        }
+
+        // Validate capture configuration
+        if self.capture.max_body_kb == 0 {
+            anyhow::bail!("capture.max_body_kb must be >= 1");
+        }
+        if self.capture.queue_size == 0 {
+            anyhow::bail!("capture.queue_size must be >= 1");
+        }
+        for (idx, rule) in self.capture.rules.iter().enumerate() {
+            if !rule.sample_rate.is_finite() || !(0.0..=1.0).contains(&rule.sample_rate) {
+                anyhow::bail!(
+                    "capture.rules[{}].sample_rate must be between 0.0 and 1.0, got {}",
+                    idx,
+                    rule.sample_rate
+                );
+            }
+        }
+        for pat in &self.capture.redact_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !matches!(trimmed, "email" | "phone" | "card") {
+                if let Err(e) = regex::Regex::new(trimmed) {
+                    anyhow::bail!("Invalid regex in capture.redact_patterns ('{}'): {}", pat, e);
+                }
             }
         }
 
@@ -1188,6 +1640,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("LLM provider '{}'", name),
+                provider.oauth_pool.as_deref(),
+                provider.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                !provider.api_keys.is_empty(),
+                provider.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                false,
+            )?;
             if !provider.api_keys.is_empty() {
                 for (idx, k) in provider.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
@@ -1248,7 +1708,7 @@ impl GatewayConfig {
 
         if let Some(auto) = &self.llm.auto_routing {
             if !self.llm.providers.get(&auto.decision_provider)
-                .is_some_and(|provider| provider.format == ProviderFormat::Gemini)
+                .is_some_and(|provider| matches!(provider.format, ProviderFormat::Gemini | ProviderFormat::GeminiDecision))
             {
                 anyhow::bail!("LLM auto_routing.decision_provider must name a configured Gemini provider");
             }
@@ -1320,6 +1780,14 @@ impl GatewayConfig {
                     );
                 }
             }
+            self.validate_oauth_pool_ref(
+                &format!("MCP server '{}'", name),
+                server.oauth_pool.as_deref(),
+                server.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                !server.api_keys.is_empty(),
+                server.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                true,
+            )?;
             if !server.api_keys.is_empty() {
                 for (idx, k) in server.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
@@ -1404,6 +1872,14 @@ impl GatewayConfig {
                         );
                     }
                 }
+                self.validate_oauth_pool_ref(
+                    &format!("Task '{}' target[{}]", pipeline.id, idx),
+                    target.oauth_pool.as_deref(),
+                    target.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    !target.api_keys.is_empty(),
+                    target.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    false,
+                )?;
                 for (k_idx, k) in target.api_keys.iter().enumerate() {
                     if k.key.trim().is_empty() {
                         anyhow::bail!(
@@ -1417,6 +1893,252 @@ impl GatewayConfig {
             }
         }
 
+        self.validate_gateways()?;
+
+        Ok(())
+    }
+
+    fn validate_gateways(&self) -> anyhow::Result<()> {
+        let mut used_paths: HashMap<String, String> = HashMap::new();
+        if self.health.enabled {
+            used_paths.insert(self.health.path.trim_end_matches('/').to_string(), "health".into());
+        }
+        if self.metrics.enabled {
+            used_paths.insert(self.metrics.path.trim_end_matches('/').to_string(), "metrics".into());
+        }
+        if self.admin.enabled {
+            used_paths.insert(self.admin.path.trim_end_matches('/').to_string(), "admin".into());
+        }
+        if self.ui.enabled {
+            used_paths.insert(self.ui.base_path(), "ui".into());
+        }
+        if self.mcp.enabled {
+            used_paths.insert(self.mcp.base_path(), "mcp".into());
+        }
+        for r in &self.routes {
+            if r.enabled {
+                let p = r.path.trim_end_matches('/').trim_end_matches("/*").to_string();
+                if !p.is_empty() {
+                    used_paths.insert(p, format!("route:{}", r.path));
+                }
+            }
+        }
+
+        for (group_id, group) in &self.gateways {
+            let trimmed_id = group_id.trim();
+            if trimmed_id.is_empty()
+                || !trimmed_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                anyhow::bail!(
+                    "Gateway group id '{}' must be non-empty and contain only ASCII letters, digits, '-' or '_'",
+                    group_id
+                );
+            }
+
+            let eff_path = group.effective_path(group_id);
+            if !eff_path.starts_with('/') || eff_path == "/" {
+                anyhow::bail!(
+                    "Gateway '{}' path must start with '/' and cannot be root, got '{}'",
+                    group_id,
+                    eff_path
+                );
+            }
+            if group.enabled {
+                if let Some(conflict) = used_paths.insert(eff_path.clone(), format!("gateway:{}", group_id)) {
+                    anyhow::bail!(
+                        "Gateway '{}' path '{}' conflicts with '{}'",
+                        group_id,
+                        eff_path,
+                        conflict
+                    );
+                }
+            }
+
+            if group.kind != GatewayKind::Llm
+                && group.ingress.iter().any(|i| i == "anthropic")
+            {
+                anyhow::bail!(
+                    "Gateway '{}' (kind '{}') cannot enable 'anthropic' ingress (allowed for 'llm' only)",
+                    group_id,
+                    group.kind.as_str()
+                );
+            }
+
+            for (prov_name, prov) in &group.providers {
+                if !prov.format.is_valid_for_kind(group.kind) {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' uses format '{}' which is not valid for kind '{}'",
+                        group_id,
+                        prov_name,
+                        prov.format.as_str(),
+                        group.kind.as_str()
+                    );
+                }
+                if !prov.api_key_limits.validate()
+                    || !prov.api_keys.iter().all(|k| k.limits.validate())
+                {
+                    anyhow::bail!(
+                        "Invalid upstream key quota for gateway '{}' provider '{}'",
+                        group_id,
+                        prov_name
+                    );
+                }
+                let url = prov.base_url.trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' base_url must start with http:// or https://, got '{}'",
+                        group_id,
+                        prov_name,
+                        prov.base_url
+                    );
+                }
+                if let Some(pool_name) = &prov.api_key_pool {
+                    if !self.api_key_pools.contains_key(pool_name) {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' references unknown API key pool '{}'",
+                            group_id,
+                            prov_name,
+                            pool_name
+                        );
+                    }
+                }
+                self.validate_oauth_pool_ref(
+                    &format!("Gateway '{}' provider '{}'", group_id, prov_name),
+                    prov.oauth_pool.as_deref(),
+                    prov.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    !prov.api_keys.is_empty(),
+                    prov.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    false,
+                )?;
+                for (k_idx, k) in prov.api_keys.iter().enumerate() {
+                    if k.key.trim().is_empty() {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' api_keys[{}] key cannot be empty",
+                            group_id,
+                            prov_name,
+                            k_idx
+                        );
+                    }
+                }
+                if prov.enabled && !prov.api_keys.is_empty() && !prov.api_keys.iter().any(|k| k.enabled) {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' has api_keys configured but none are enabled",
+                        group_id,
+                        prov_name
+                    );
+                }
+            }
+
+            let mut seen_names = std::collections::HashSet::new();
+            for combo in &group.combos {
+                let cid = combo.id.trim();
+                if cid.is_empty() {
+                    anyhow::bail!("Gateway '{}' combo id cannot be empty", group_id);
+                }
+                if !seen_names.insert(cid.to_string()) {
+                    anyhow::bail!("Gateway '{}' has duplicate combo id/alias '{}'", group_id, cid);
+                }
+                for alias in &combo.aliases {
+                    let a = alias.trim();
+                    if a.is_empty() {
+                        anyhow::bail!("Gateway '{}' combo '{}' has empty alias", group_id, cid);
+                    }
+                    if !seen_names.insert(a.to_string()) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' alias '{}' conflicts with another combo id or alias",
+                            group_id,
+                            cid,
+                            a
+                        );
+                    }
+                }
+                for target in &combo.targets {
+                    if !group.providers.contains_key(&target.provider) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' target references unknown provider '{}' (must belong to the same group)",
+                            group_id,
+                            combo.id,
+                            target.provider
+                        );
+                    }
+                }
+
+                if combo.strategy == LlmRoutingStrategy::Auto {
+                    if group.kind != GatewayKind::Llm {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' uses strategy 'auto', which is only allowed in 'llm' gateways",
+                            group_id,
+                            combo.id
+                        );
+                    }
+                    let auto = combo.auto.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Gateway '{}' combo '{}' has strategy 'auto' without an [auto] config block",
+                            group_id,
+                            combo.id
+                        )
+                    })?;
+                    if !(0.5..=1.0).contains(&auto.fast_threshold)
+                        || !(1..=10_000).contains(&auto.timeout_ms)
+                    {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto requires fast_threshold in [0.5, 1.0] and timeout_ms in [1, 10000]",
+                            group_id,
+                            combo.id
+                        );
+                    }
+                    let dec_gw = self.gateways.get(&auto.decision_gateway).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Gateway '{}' combo '{}' auto.decision_gateway '{}' does not exist",
+                            group_id,
+                            combo.id,
+                            auto.decision_gateway
+                        )
+                    })?;
+                    if dec_gw.kind != GatewayKind::Decision {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto.decision_gateway '{}' must have kind 'decision'",
+                            group_id,
+                            combo.id,
+                            auto.decision_gateway
+                        );
+                    }
+                    if !dec_gw.combos.iter().any(|c| c.id == auto.decision_combo) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' auto.decision_combo '{}' not found in decision gateway '{}'",
+                            group_id,
+                            combo.id,
+                            auto.decision_combo,
+                            auto.decision_gateway
+                        );
+                    }
+                    for ref_combo in [auto.fast_combo.as_deref(), auto.strong_combo.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .chain(auto.rules.iter().map(|r| r.combo.as_str()))
+                    {
+                        let target_combo = group.combos.iter().find(|c| c.id == ref_combo).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Gateway '{}' combo '{}' auto references unknown combo '{}' in the same group",
+                                group_id,
+                                combo.id,
+                                ref_combo
+                            )
+                        })?;
+                        if target_combo.strategy == LlmRoutingStrategy::Auto {
+                            anyhow::bail!(
+                                "Gateway '{}' combo '{}' auto cannot target another 'auto' combo '{}' (cycle prevention)",
+                                group_id,
+                                combo.id,
+                                ref_combo
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

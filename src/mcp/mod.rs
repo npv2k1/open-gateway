@@ -40,6 +40,8 @@ pub struct ResolvedMcpKey {
     pub header_name: String,
     pub header_prefix: String,
     pub query_param_name: Option<String>,
+    pub oauth_connection_id: Option<String>,
+    pub oauth_extra_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,6 +130,8 @@ impl McpKeyBalancer {
                     header_name: server.auth_header.clone(),
                     header_prefix: server.auth_prefix.clone(),
                     query_param_name: None,
+                    oauth_connection_id: None,
+                    oauth_extra_headers: Vec::new(),
                 }];
             }
 
@@ -163,6 +167,8 @@ impl McpKeyBalancer {
                 header_name: server.auth_header.clone(),
                 header_prefix: server.auth_prefix.clone(),
                 query_param_name: None,
+                oauth_connection_id: None,
+                oauth_extra_headers: Vec::new(),
             };
 
             let mut out: Vec<ResolvedMcpKey> = healthy
@@ -195,6 +201,8 @@ impl McpKeyBalancer {
                                         String::new()
                                     },
                                     query_param_name: sel.query_param_name.clone(),
+                                    oauth_connection_id: None,
+                                    oauth_extra_headers: Vec::new(),
                                 });
                             }
                         }
@@ -218,6 +226,8 @@ impl McpKeyBalancer {
             header_name: server.auth_header.clone(),
             header_prefix: server.auth_prefix.clone(),
             query_param_name: None,
+            oauth_connection_id: None,
+            oauth_extra_headers: Vec::new(),
         }]
     }
 
@@ -399,6 +409,8 @@ pub struct McpServerInspectResult {
     pub resources_count: usize,
     pub prompts_count: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_discovery: Option<crate::oauth::McpOAuthProbeResult>,
 }
 
 /// Direct tool invocation result for the Dashboard tester
@@ -423,6 +435,7 @@ pub struct McpGateway {
     tool_route_cache: RwLock<HashMap<String, (String, String)>>,
     /// Cached upstream `Mcp-Session-Id` per `(server_name, key_label)`
     session_ids: RwLock<HashMap<(String, String), String>>,
+    oauth: Option<Arc<crate::oauth::OAuthManager>>,
 }
 
 impl McpGateway {
@@ -442,7 +455,56 @@ impl McpGateway {
             client,
             tool_route_cache: RwLock::new(HashMap::new()),
             session_ids: RwLock::new(HashMap::new()),
+            oauth: None,
         }
+    }
+
+    pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuthManager>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
+    async fn resolve_keys(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+    ) -> Result<Vec<ResolvedMcpKey>, String> {
+        if let Some(ref pool_id) = server.oauth_pool {
+            let Some(ref oauth) = self.oauth else {
+                return Err(format!("OAuth manager is unavailable for pool '{}'", pool_id));
+            };
+            let tokens = oauth
+                .acquire_pool_candidates(pool_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(tokens
+                .into_iter()
+                .map(|t| {
+                    let suffix: String = t
+                        .connection_id
+                        .chars()
+                        .rev()
+                        .take(6)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    ResolvedMcpKey {
+                        key_index: None,
+                        label: format!("oauth:{}/{}", pool_id, suffix),
+                        secret: Some(t.access_token),
+                        header_name: t.header_name,
+                        header_prefix: t.header_prefix,
+                        query_param_name: None,
+                        oauth_connection_id: Some(t.connection_id),
+                        oauth_extra_headers: t.extra_headers.into_iter().collect(),
+                    }
+                })
+                .collect());
+        }
+        Ok(self
+            .key_balancer
+            .candidate_keys(server_name, server, &self.api_key_selectors))
     }
 
     pub fn key_health_snapshot(&self) -> Vec<McpKeyHealthSnapshot> {
@@ -541,6 +603,10 @@ impl McpGateway {
             }
         }
 
+        for (k, v) in &key.oauth_extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+
         for (k, v) in &server.headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -607,9 +673,7 @@ impl McpGateway {
         method: &str,
         params: Option<Value>,
     ) -> Result<(Value, String), String> {
-        let keys =
-            self.key_balancer
-                .candidate_keys(server_name, server, &self.api_key_selectors);
+        let keys = self.resolve_keys(server_name, server).await?;
         let req_id = uuid::Uuid::new_v4().simple().to_string();
         let mut rpc = json!({
             "jsonrpc": "2.0",
@@ -620,44 +684,70 @@ impl McpGateway {
             rpc["params"] = p;
         }
 
+        let send_with_init_retry = |key: ResolvedMcpKey| {
+            let rpc_clone = rpc.clone();
+            async move {
+                let res = self
+                    .send_single_rpc(server_name, server, &key, &rpc_clone, false)
+                    .await;
+                match res {
+                    Err((Some(400 | 404), _, _)) => {
+                        let init_payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("init-{}", uuid::Uuid::new_v4().simple()),
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": self.config.server_name,
+                                    "version": self.config.server_version
+                                }
+                            }
+                        });
+                        if self
+                            .send_single_rpc(server_name, server, &key, &init_payload, false)
+                            .await
+                            .is_ok()
+                        {
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/initialized"
+                            });
+                            let _ = self
+                                .send_single_rpc(server_name, server, &key, &notif, true)
+                                .await;
+                            self.send_single_rpc(server_name, server, &key, &rpc_clone, false)
+                                .await
+                        } else {
+                            res
+                        }
+                    }
+                    other => other,
+                }
+            }
+        };
+
         let mut last_err = String::from("No MCP server keys available");
         for key in &keys {
-            let res = self.send_single_rpc(server_name, server, key, &rpc, false).await;
-            let final_res = match res {
-                Err((Some(400 | 404), _, _)) => {
-                    // Attempt one MCP `initialize` handshake if upstream requires session ID
-                    let init_payload = json!({
-                        "jsonrpc": "2.0",
-                        "id": format!("init-{}", uuid::Uuid::new_v4().simple()),
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-03-26",
-                            "capabilities": {},
-                            "clientInfo": {
-                                "name": self.config.server_name,
-                                "version": self.config.server_version
-                            }
-                        }
-                    });
-                    if self
-                        .send_single_rpc(server_name, server, key, &init_payload, false)
+            if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
+                oauth.mark_connection_used(cid);
+            }
+            let mut final_res = send_with_init_retry(key.clone()).await;
+
+            // On HTTP 401 with an OAuth connection, force-refresh once and retry before failing over.
+            if let Err((Some(401), _, _)) = &final_res {
+                if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
+                    if let Ok(refreshed) = oauth
+                        .force_refresh_connection(cid, Some("mcp_401"), key.secret.as_deref())
                         .await
-                        .is_ok()
                     {
-                        let notif = json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/initialized"
-                        });
-                        let _ = self
-                            .send_single_rpc(server_name, server, key, &notif, true)
-                            .await;
-                        self.send_single_rpc(server_name, server, key, &rpc, false).await
-                    } else {
-                        res
+                        let mut refreshed_key = key.clone();
+                        refreshed_key.secret = Some(refreshed.access_token);
+                        final_res = send_with_init_retry(refreshed_key).await;
                     }
                 }
-                other => other,
-            };
+            }
 
             match final_res {
                 Ok((parsed, _)) => {
@@ -675,7 +765,8 @@ impl McpGateway {
                 }
                 Err((status_opt, err_msg, retryable)) => {
                     last_err = err_msg.clone();
-                    if retryable {
+                    let should_failover = retryable || key.oauth_connection_id.is_some();
+                    if should_failover {
                         warn!(
                             "MCP server '{}' key '{}' failed ({}), failing over",
                             server_name, key.label, err_msg
@@ -849,6 +940,7 @@ impl McpGateway {
                 resources_count: 0,
                 prompts_count: 0,
                 error: Some(format!("MCP server '{}' not found", server_name)),
+                oauth_discovery: None,
             };
         };
 
@@ -868,6 +960,7 @@ impl McpGateway {
                 resources_count: 0,
                 prompts_count: 0,
                 error: Some("MCP server URL must start with http:// or https://".to_string()),
+                oauth_discovery: None,
             };
         }
 
@@ -912,6 +1005,18 @@ impl McpGateway {
             Err(e) => (false, None, Vec::new(), Some(e)),
         };
 
+        let oauth_discovery = if !ok
+            && srv.oauth_pool.is_none()
+            && error
+                .as_deref()
+                .is_some_and(|m| m.contains("HTTP 401") || m.contains("HTTP 403"))
+        {
+            let probe = crate::oauth::discovery::probe_mcp_oauth(&self.client, &url).await;
+            probe.requires_oauth.then_some(probe)
+        } else {
+            None
+        };
+
         let resources_count = if ok {
             self.call_upstream_rpc(server_name, &srv, "resources/list", Some(json!({})))
                 .await
@@ -947,6 +1052,7 @@ impl McpGateway {
             resources_count,
             prompts_count,
             error,
+            oauth_discovery,
         }
     }
 
@@ -1516,6 +1622,7 @@ mod tests {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             tool_prefix: Some("gh".into()),
             allowed_tools: vec!["repo_*".into(), "search_issues".into()],
@@ -1571,6 +1678,7 @@ mod tests {
                 ],
                 key_strategy: ApiKeyStrategy::RoundRobin,
                 api_key_pool: None,
+                oauth_pool: None,
                 headers: HashMap::new(),
                 tool_prefix: None,
                 allowed_tools: vec![],

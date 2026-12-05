@@ -5,22 +5,36 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Redirect, Response},
-    routing::{get, post, put},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Redirect, Response,
+    },
+    routing::{delete, get, post, put},
     Json, Router,
 };
+use futures::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 
+use crate::capture::{export as capture_export, CreateCaptureSessionRequest};
 use crate::config::{ApiKeyStrategy, GatewayConfig, ProtocolType};
+use crate::live_logs::LiveLogFilter;
+use crate::llm::types::{openai_error_response, AuthenticatedClient, IngressFormat};
 use crate::metrics::DetailedMetrics;
+use crate::storage::captures::CaptureFilter;
 use crate::storage::{
-    compute_combo_slo, resolve_slo_window, usage_logs_to_csv, ComboDef, ComboSloQuery,
-    ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, CreateVirtualKeyRequest,
-    DEFAULT_THRESHOLD_KEY, SLO_METHOD, UpdateVirtualKeyRequest, UsageLogFilter,
-    UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
+    compute_combo_slo, resolve_slo_window, usage_logs_to_csv, CachedProviderModels, ComboDef,
+    ComboSloQuery, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput,
+    CreateVirtualKeyRequest, DEFAULT_THRESHOLD_KEY, ProviderModelMeta, SLO_METHOD,
+    UpdateVirtualKeyRequest, UsageLogFilter, UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
 };
 use crate::AppState;
 
@@ -137,6 +151,43 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     )
     .route(&format!("{}/api/mcp/call", base), post(mcp_call_handler))
     .route(
+        &format!("{}/api/gateways/:gw/health", base),
+        get(gw_health_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/provider-keys/health", base),
+        get(gw_provider_keys_health_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/provider-keys/quota/reset", base),
+        post(gw_upstream_quota_reset_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/cooldown/reset", base),
+        post(gw_cooldown_reset_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/test", base),
+        post(gw_provider_test_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/keys", base),
+        get(gw_provider_probe_keys_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/test-keys", base),
+        post(gw_provider_test_keys_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/discover", base),
+        post(gw_provider_discover_handler),
+    )
+    .route(
+        &format!("{}/api/gateways/:gw/providers/:provider/models", base),
+        get(gw_provider_models_handler),
+    )
+    .route(&format!("{}/api/logs/stream", base), get(logs_stream_handler))
+    .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),
     )
@@ -148,6 +199,75 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/tasks/cooldown/reset", base),
         post(tasks_cooldown_reset_handler),
     )
+    .route(
+        &format!("{}/api/captures", base),
+        get(list_captures_handler).delete(delete_captures_handler),
+    )
+    .route(
+        &format!("{}/api/captures/export", base),
+        get(export_captures_jsonl_handler),
+    )
+    .route(
+        &format!("{}/api/captures/sessions", base),
+        get(list_capture_sessions_handler).post(create_capture_session_handler),
+    )
+    .route(
+        &format!("{}/api/captures/sessions/:id", base),
+        delete(delete_capture_session_handler),
+    )
+    .route(
+        &format!("{}/api/captures/:id", base),
+        get(get_capture_handler).delete(delete_capture_handler),
+    )
+    .route(
+        &format!("{}/api/captures/:id/export", base),
+        get(export_capture_handler),
+    )
+    .route(
+        &format!("{}/api/captures/:id/replay", base),
+        post(replay_capture_handler),
+    )
+    .route(&format!("{}/api/oauth/presets", base), get(oauth_presets_handler))
+    .route(
+        &format!("{}/api/oauth/pools", base),
+        get(list_oauth_pools_handler).post(create_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id", base),
+        get(get_oauth_pool_handler)
+            .put(update_oauth_pool_handler)
+            .delete(delete_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id/connections", base),
+        get(list_oauth_pool_connections_handler).post(create_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id/connect", base),
+        post(connect_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/probe-mcp", base),
+        post(probe_mcp_oauth_handler),
+    )
+    .route(&format!("{}/oauth/callback", base), get(oauth_callback_handler))
+    .route(
+        &format!("{}/api/oauth/connections/:cid/refresh", base),
+        post(refresh_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/connections/:cid/disable", base),
+        post(disable_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/connections/:cid", base),
+        delete(delete_oauth_connection_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/pools/:id/test", base),
+        post(test_oauth_pool_handler),
+    )
+    .route(&format!("{}/api/oauth/audit", base), get(oauth_audit_handler))
     .route(&format!("{}/*path", base), get(asset_or_spa_handler))
 }
 
@@ -178,23 +298,48 @@ pub fn render_index(config: &GatewayConfig) -> String {
     inject_base_script(&raw_html, config)
 }
 
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn inject_base_script(html: &str, config: &GatewayConfig) -> String {
+    let raw_base = config.ui.base_path();
+    let escaped_base = escape_html_attr(&raw_base);
     // JSON string literal, with "</" escaped so it cannot close the <script> tag
-    let base = serde_json::to_string(&config.ui.base_path())
+    let base = serde_json::to_string(&raw_base)
         .unwrap_or_else(|_| "\"\"".to_string())
         .replace("</", "<\\/");
     let script = format!("<script>window.__OPEN_GATEWAY_BASE__ = {};</script>", base);
+    let injected = format!("<base href=\"{}/\">{script}", escaped_base);
 
     if html.contains(BASE_SCRIPT_PLACEHOLDER) {
-        html.replace(BASE_SCRIPT_PLACEHOLDER, &script)
+        html.replace(BASE_SCRIPT_PLACEHOLDER, &injected)
+    } else if let Some(idx) = html.find("<head>") {
+        let insert_at = idx + "<head>".len();
+        let mut out = String::with_capacity(html.len() + injected.len());
+        out.push_str(&html[..insert_at]);
+        out.push_str(&injected);
+        out.push_str(&html[insert_at..]);
+        out
     } else if let Some(idx) = html.find("</head>") {
-        let mut out = String::with_capacity(html.len() + script.len());
+        let mut out = String::with_capacity(html.len() + injected.len());
         out.push_str(&html[..idx]);
-        out.push_str(&script);
+        out.push_str(&injected);
         out.push_str(&html[idx..]);
         out
     } else {
-        format!("{}{}", script, html)
+        format!("{}{}", injected, html)
     }
 }
 
@@ -266,6 +411,25 @@ pub struct UiStatus {
     pub llm: LlmStatusSummary,
     pub mcp: McpStatusSummary,
     pub tasks: TasksStatusSummary,
+    pub gateways: Vec<GatewayGroupStatus>,
+    pub capturing: bool,
+    pub active_capture_sessions: usize,
+    pub oauth_needs_reauth: usize,
+    pub oauth_secret_key_configured: bool,
+    pub oauth_public_base_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GatewayGroupStatus {
+    pub id: String,
+    pub kind: crate::config::GatewayKind,
+    pub path: String,
+    pub enabled: bool,
+    pub default: bool,
+    pub providers_count: usize,
+    pub combos_count: usize,
+    pub requests_24h: u64,
+    pub errors_24h: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -328,6 +492,7 @@ pub struct RouteInfo {
     pub methods: Vec<String>,
     pub strip_prefix: bool,
     pub api_key_pool: Option<String>,
+    pub oauth_pool: Option<String>,
     pub description: Option<String>,
     pub enabled: bool,
     /// Whether the route is actually served by this server
@@ -370,6 +535,7 @@ pub fn build_status(state: &AppState) -> UiStatus {
             methods: r.methods.clone(),
             strip_prefix: r.strip_prefix,
             api_key_pool: r.api_key_pool.clone(),
+            oauth_pool: r.oauth_pool.clone(),
             description: r.description.clone(),
             enabled: r.enabled,
             active: active.iter().any(|a| std::ptr::eq(*a, r)),
@@ -396,6 +562,28 @@ pub fn build_status(state: &AppState) -> UiStatus {
 
     let virtual_keys_count = state.storage.count_virtual_keys().unwrap_or(0);
     let usage_24h = state.storage.get_usage_summary(24).ok();
+    let gw_usage_24h = state
+        .storage
+        .get_gateway_usage_counts(24)
+        .unwrap_or_default();
+    let gateways = config
+        .gateways
+        .iter()
+        .map(|(id, g)| {
+            let (requests_24h, errors_24h) = gw_usage_24h.get(id).copied().unwrap_or((0, 0));
+            GatewayGroupStatus {
+                id: id.clone(),
+                kind: g.kind,
+                path: g.effective_path(id),
+                enabled: g.enabled,
+                default: g.default,
+                providers_count: g.providers.len(),
+                combos_count: g.combos.len(),
+                requests_24h,
+                errors_24h,
+            }
+        })
+        .collect();
 
     UiStatus {
         version: health.version,
@@ -463,6 +651,12 @@ pub fn build_status(state: &AppState) -> UiStatus {
             pipelines_count: config.tasks.pipelines.len(),
             enabled_pipelines_count: config.tasks.pipelines.iter().filter(|p| p.enabled).count(),
         },
+        gateways,
+        capturing: state.capture.is_capturing(),
+        active_capture_sessions: state.capture.active_session_count(),
+        oauth_needs_reauth: state.oauth.count_needs_reauth(),
+        oauth_secret_key_configured: state.oauth.is_secret_key_configured(),
+        oauth_public_base_url: state.oauth.public_base_url(),
     }
 }
 
@@ -526,6 +720,8 @@ async fn llm_cooldown_reset_handler(
 #[derive(Deserialize)]
 struct ProviderTestPayload {
     provider: String,
+    #[serde(default)]
+    provider_config: Option<crate::config::gateways::GatewayProviderConfig>,
 }
 
 async fn llm_provider_test_handler(
@@ -589,6 +785,419 @@ async fn llm_provider_discover_handler(
     Json(res).into_response()
 }
 
+fn gateway_llm_or_404<'a>(
+    state: &'a AppState,
+    gw: &str,
+) -> Result<&'a crate::llm::LlmRouter, Response> {
+    state
+        .gateways
+        .llm_for(gw)
+        .map(|arc| arc.as_ref())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Unknown gateway '{}'", gw)).into_response())
+}
+
+async fn gw_health_handler(State(state): State<AppState>, Path(gw): Path<String>) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    Json(llm.health_snapshot()).into_response()
+}
+
+async fn gw_provider_keys_health_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    Json(llm.provider_key_health_snapshot()).into_response()
+}
+
+async fn gw_upstream_quota_reset_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<UpstreamQuotaResetPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm.reset_provider_key_quota(&payload.quota_id, payload.counter) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "Upstream key quota not found").into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to reset upstream key quota",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_cooldown_reset_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    payload: Option<Json<CooldownResetPayload>>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    if let Some(Json(p)) = payload {
+        llm.reset_cooldown(p.provider.as_deref(), p.model.as_deref());
+    } else {
+        llm.reset_cooldown(None, None);
+    }
+    if let Some(tasks) = state.gateways.tasks_for(&gw) {
+        tasks.reset_cooldown(None);
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn gw_provider_test_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    if let Some(draft_cfg) = payload.provider_config {
+        let llm = state.gateways.llm_for(&gw).unwrap_or(&state.llm);
+        let res = llm
+            .test_provider_config(&payload.provider, &draft_cfg.to_llm_provider())
+            .await;
+        return Json(res).into_response();
+    }
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let res = llm.test_provider(&payload.provider).await;
+    Json(res).into_response()
+}
+
+async fn gw_provider_probe_keys_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Query(payload): Query<ProviderTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm.list_provider_probe_keys(&payload.provider, &state.config.api_key_pools) {
+        Some(keys) => Json(keys).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_provider_test_keys_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderKeyTestPayload>,
+) -> Response {
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    match llm
+        .test_provider_keys(
+            &payload.provider,
+            &state.config.api_key_pools,
+            payload.key_index,
+        )
+        .await
+    {
+        Some(results) => Json(results).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Provider or key is absent from the active configuration",
+        )
+            .into_response(),
+    }
+}
+
+async fn gw_provider_discover_handler(
+    State(state): State<AppState>,
+    Path(gw): Path<String>,
+    Json(payload): Json<ProviderTestPayload>,
+) -> Response {
+    if let Some(draft_cfg) = payload.provider_config {
+        let llm = state.gateways.llm_for(&gw).unwrap_or(&state.llm);
+        let res = llm
+            .discover_provider_models_config(&payload.provider, &draft_cfg.to_llm_provider())
+            .await;
+        return Json(res).into_response();
+    }
+    let llm = match gateway_llm_or_404(&state, &gw) {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let res = llm.discover_provider_models(&payload.provider).await;
+    Json(res).into_response()
+}
+
+fn parse_bool_query<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")))
+}
+
+#[derive(Deserialize)]
+struct ProviderModelsQuery {
+    #[serde(default, deserialize_with = "parse_bool_query")]
+    refresh: Option<bool>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn catalog_meta_for_provider(provider: &str, base_url: &str) -> HashMap<String, ProviderModelMeta> {
+    let mut map = HashMap::new();
+    for entry in crate::llm::catalog::builtin_provider_catalog() {
+        let base_match = !entry.base_url.is_empty()
+            && !base_url.is_empty()
+            && base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(entry.base_url.trim_end_matches('/'));
+        if entry.id == provider || base_match {
+            for m in entry.models {
+                let mut caps = Vec::new();
+                if m.supports_tools {
+                    caps.push("tools".to_string());
+                }
+                if m.supports_vision {
+                    caps.push("vision".to_string());
+                }
+                if m.supports_audio {
+                    caps.push("audio".to_string());
+                }
+                map.insert(
+                    m.id.to_string(),
+                    ProviderModelMeta {
+                        context_window: Some(u64::from(m.context_window)),
+                        max_output_tokens: None,
+                        input_cost_per_million: Some(m.input_cost_per_million),
+                        output_cost_per_million: Some(m.output_cost_per_million),
+                        capabilities: caps,
+                    },
+                );
+            }
+            break;
+        }
+    }
+    map
+}
+
+/// `GET {ui.path}/api/gateways/:gw/providers/:provider/models` — SQLite-cached model list with TTL background refresh.
+async fn gw_provider_models_handler(
+    State(state): State<AppState>,
+    Path((gw, provider)): Path<(String, String)>,
+    Query(q): Query<ProviderModelsQuery>,
+) -> Response {
+    let Some(llm_arc) = state.gateways.llm_for(&gw).cloned() else {
+        return (StatusCode::NOT_FOUND, format!("Unknown gateway '{}'", gw)).into_response();
+    };
+    let Some(prov_cfg) = llm_arc.config().providers.get(&provider) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Provider '{}' not found in gateway '{}'", provider, gw),
+        )
+            .into_response();
+    };
+
+    let base_url = prov_cfg.base_url.clone();
+    let base_url_hash = sha256_hex(base_url.trim());
+    let ttl_secs = (state.config.model_list_ttl_hours.max(1) as i64) * 3600;
+    let now = chrono::Utc::now().timestamp();
+    let force_refresh = q.refresh.unwrap_or(false);
+
+    let cached = state
+        .storage
+        .get_provider_models_cache(&gw, &provider)
+        .ok()
+        .flatten()
+        .filter(|c| c.base_url_hash == base_url_hash);
+
+    if let Some(ref entry) = cached {
+        let stale = now.saturating_sub(entry.fetched_at) >= ttl_secs;
+        if !force_refresh {
+            if stale {
+                let bg_llm = llm_arc.clone();
+                let bg_storage = state.storage.clone();
+                let bg_gw = gw.clone();
+                let bg_prov = provider.clone();
+                let bg_hash = base_url_hash.clone();
+                tokio::spawn(async move {
+                    let ts = chrono::Utc::now().timestamp();
+                    match bg_llm.fetch_provider_models_live(&bg_prov).await {
+                        Ok((models, metadata)) => {
+                            let _ = bg_storage.upsert_provider_models_cache(&CachedProviderModels {
+                                gateway: bg_gw,
+                                provider: bg_prov,
+                                base_url_hash: bg_hash,
+                                models,
+                                metadata,
+                                source: "live".to_string(),
+                                fetched_at: ts,
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            let _ =
+                                bg_storage.set_provider_models_error(&bg_gw, &bg_prov, Some(&err));
+                        }
+                    }
+                });
+            }
+            return Json(serde_json::json!({
+                "gateway": entry.gateway,
+                "provider": entry.provider,
+                "models": entry.models,
+                "metadata": entry.metadata,
+                "source": entry.source,
+                "fetched_at": entry.fetched_at,
+                "stale": stale,
+                "error": entry.error,
+            }))
+            .into_response();
+        }
+    }
+
+    match llm_arc.fetch_provider_models_live(&provider).await {
+        Ok((models, metadata)) => {
+            let entry = CachedProviderModels {
+                gateway: gw.clone(),
+                provider: provider.clone(),
+                base_url_hash,
+                models,
+                metadata,
+                source: "live".to_string(),
+                fetched_at: now,
+                error: None,
+            };
+            let _ = state.storage.upsert_provider_models_cache(&entry);
+            Json(serde_json::json!({
+                "gateway": entry.gateway,
+                "provider": entry.provider,
+                "models": entry.models,
+                "metadata": entry.metadata,
+                "source": entry.source,
+                "fetched_at": entry.fetched_at,
+                "stale": false,
+                "error": entry.error,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            if let Some(old) = cached {
+                let _ = state
+                    .storage
+                    .set_provider_models_error(&gw, &provider, Some(&err));
+                Json(serde_json::json!({
+                    "gateway": old.gateway,
+                    "provider": old.provider,
+                    "models": old.models,
+                    "metadata": old.metadata,
+                    "source": old.source,
+                    "fetched_at": old.fetched_at,
+                    "stale": true,
+                    "error": err,
+                }))
+                .into_response()
+            } else {
+                let models =
+                    crate::llm::catalog::catalog_models_for_provider(&provider, &base_url);
+                let metadata = catalog_meta_for_provider(&provider, &base_url);
+                Json(serde_json::json!({
+                    "gateway": gw,
+                    "provider": provider,
+                    "models": models,
+                    "metadata": metadata,
+                    "source": "catalog",
+                    "fetched_at": 0,
+                    "stale": true,
+                    "error": err,
+                }))
+                .into_response()
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LiveLogsStreamQuery {
+    gateway: Option<String>,
+    combo: Option<String>,
+    provider: Option<String>,
+    status: Option<String>,
+    #[serde(default, deserialize_with = "parse_bool_query")]
+    errors_only: Option<bool>,
+    event: Option<String>,
+}
+
+/// `GET {ui.path}/api/logs/stream` — SSE stream of realtime redacted request lifecycle events.
+async fn logs_stream_handler(
+    State(state): State<AppState>,
+    Query(q): Query<LiveLogsStreamQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let filter = LiveLogFilter {
+        gateway: q.gateway.filter(|s| !s.trim().is_empty()),
+        combo: q.combo.filter(|s| !s.trim().is_empty()),
+        provider: q.provider.filter(|s| !s.trim().is_empty()),
+        status: q.status.filter(|s| !s.trim().is_empty()),
+        errors_only: q.errors_only.unwrap_or(false),
+        event: q.event.filter(|s| !s.trim().is_empty()),
+    };
+    let mut rx = state.live_logs.subscribe();
+    let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if !filter.matches(&ev) {
+                        continue;
+                    }
+                    let ev_name = ev.event_name();
+                    if let Ok(data) = serde_json::to_string(&ev) {
+                        let sse_ev = Event::default().event(ev_name).data(data);
+                        if tx.send(Ok(sse_ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    let payload = serde_json::json!({ "dropped": dropped }).to_string();
+                    let sse_ev = Event::default().event("lagged").data(payload);
+                    if tx.send(Ok(sse_ev)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(stream_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    )
+}
+
 #[derive(Deserialize)]
 struct SummaryQuery {
     hours: Option<u32>,
@@ -624,7 +1233,23 @@ async fn llm_logs_handler(
     }
 }
 
-fn combo_defs(config: &GatewayConfig) -> Vec<ComboDef> {
+fn combo_defs(config: &GatewayConfig, gateway: Option<&str>) -> Vec<ComboDef> {
+    if !config.gateways.is_empty() {
+        return config
+            .gateways
+            .iter()
+            .filter(|(id, _)| gateway.is_none_or(|g| g == id.as_str()))
+            .flat_map(|(_, group)| {
+                group
+                    .combos
+                    .iter()
+                    .map(|c| ComboDef {
+                        id: c.id.clone(),
+                        aliases: c.aliases.clone(),
+                    })
+            })
+            .collect();
+    }
     config
         .llm
         .models
@@ -643,7 +1268,13 @@ async fn llm_slo_handler(
         Ok(window) => window,
         Err(e) => return usage_query_error_response(e),
     };
-    let mut combos = combo_defs(&state.config);
+    let gw_filter = q
+        .gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut combos = combo_defs(&state.config, gw_filter.as_deref());
     if let Some(only) = q.combo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         combos.retain(|c| c.id == only);
         if combos.is_empty() {
@@ -657,7 +1288,12 @@ async fn llm_slo_handler(
     let storage = state.storage.clone();
     let (window_from, window_to) = (from.clone(), to.clone());
     let loaded = tokio::task::spawn_blocking(move || {
-        let samples = storage.combo_slo_samples(&window_from, &window_to, &models)?;
+        let samples = storage.combo_slo_samples(
+            &window_from,
+            &window_to,
+            &models,
+            gw_filter.as_deref(),
+        )?;
         let thresholds = storage.list_combo_slo_thresholds()?;
         Ok::<_, UsageQueryError>((samples, thresholds))
     })
@@ -943,6 +1579,886 @@ async fn tasks_cooldown_reset_handler(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+#[derive(Deserialize)]
+struct CaptureExportQuery {
+    format: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CaptureReplayQuery {
+    target: Option<String>,
+    n: Option<u32>,
+}
+
+fn infer_base_url(headers: &HeaderMap, fallback_port: u16) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http");
+    match host {
+        Some(h) => format!("{}://{}", proto, h),
+        None => format!("http://127.0.0.1:{}", fallback_port),
+    }
+}
+
+async fn list_captures_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<CaptureFilter>,
+) -> Response {
+    match state.storage.list_captures(&filter) {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_captures_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<CaptureFilter>,
+) -> Response {
+    match state.storage.delete_captures_filtered(&filter) {
+        Ok(deleted) => {
+            if let Ok(bytes) = state.storage.capture_storage_bytes() {
+                state.metrics.set_capture_storage_bytes(bytes);
+            }
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn export_captures_jsonl_handler(
+    State(state): State<AppState>,
+    Query(mut filter): Query<CaptureFilter>,
+) -> Response {
+    let limit = filter.limit.unwrap_or(100).clamp(1, 200);
+    filter.limit = Some(limit);
+    let page = match state.storage.list_captures(&filter) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let mut details = Vec::with_capacity(page.items.len());
+    for item in page.items {
+        if let Ok(Some(d)) = state.storage.get_capture(&item.id) {
+            details.push(d);
+        }
+    }
+    let body = capture_export::export_jsonl(&details);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn list_capture_sessions_handler(State(state): State<AppState>) -> Response {
+    Json(serde_json::json!({ "sessions": state.capture.list_sessions() })).into_response()
+}
+
+async fn create_capture_session_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateCaptureSessionRequest>,
+) -> Response {
+    match state.capture.create_session(payload) {
+        Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_capture_session_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if state.capture.delete_session(&id) {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Capture session not found" })),
+        )
+            .into_response()
+    }
+}
+
+async fn get_capture_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.storage.get_capture(&id) {
+        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Capture not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_capture_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.storage.delete_capture(&id) {
+        Ok(true) => {
+            if let Ok(bytes) = state.storage.capture_storage_bytes() {
+                state.metrics.set_capture_storage_bytes(bytes);
+            }
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Capture not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn export_capture_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<CaptureExportQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let detail = match state.storage.get_capture(&id) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Capture not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let base_url = infer_base_url(&headers, state.config.server.port);
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    match fmt.as_str() {
+        "json" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            capture_export::export_json(&detail),
+        )
+            .into_response(),
+        "curl" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            capture_export::export_curl(&detail, &base_url),
+        )
+            .into_response(),
+        "har" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            serde_json::to_string_pretty(&capture_export::export_har(&detail, &base_url))
+                .unwrap_or_else(|_| "{}".to_string()),
+        )
+            .into_response(),
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported export format '{}'; expected json, curl, or har", other)
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn replay_capture_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<CaptureReplayQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let detail = match state.storage.get_capture(&id) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Capture not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let llm = state
+        .gateways
+        .llm_for(&detail.summary.gateway)
+        .unwrap_or(&state.llm);
+    let target = q
+        .target
+        .as_deref()
+        .unwrap_or("combo")
+        .trim()
+        .to_ascii_lowercase();
+
+    if target == "attempt" {
+        let attempt_no = q.n.unwrap_or(1);
+        let Some(part) = detail
+            .parts
+            .iter()
+            .find(|p| p.kind == "attempt_request" && p.attempt_no == attempt_no)
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": format!("attempt_request #{} not found in capture", attempt_no)
+                })),
+            )
+                .into_response();
+        };
+        if part.truncated {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Captured attempt request body was truncated and cannot be replayed directly"
+                })),
+            )
+                .into_response();
+        }
+        let provider = part.provider.as_deref().unwrap_or("");
+        let model = part.model.as_deref().unwrap_or("");
+        let ingress_path = detail
+            .parts
+            .iter()
+            .find(|p| p.kind == "ingress_request")
+            .and_then(|p| p.model.as_deref())
+            .unwrap_or("/v1/chat/completions");
+        match llm
+            .replay_provider_attempt(provider, model, ingress_path, part.body.as_bytes())
+            .await
+        {
+            Ok((status, body, latency_ms)) => {
+                let body_json: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+                return Json(serde_json::json!({
+                    "target": "attempt",
+                    "attempt_no": attempt_no,
+                    "status": status,
+                    "provider": provider,
+                    "model": model,
+                    "latency_ms": latency_ms,
+                    "body": body,
+                    "body_json": body_json,
+                }))
+                .into_response();
+            }
+            Err((status, msg)) => {
+                return (
+                    status,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if target != "combo" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported replay target '{}'; expected combo or attempt", target)
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(ingress_part) = detail.parts.iter().find(|p| p.kind == "ingress_request") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Captured request has no ingress_request part" })),
+        )
+            .into_response();
+    };
+    if ingress_part.truncated {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Captured ingress request body was truncated and cannot be replayed directly"
+            })),
+        )
+            .into_response();
+    }
+    let body_json: serde_json::Value = match serde_json::from_str(&ingress_part.body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Captured ingress body is not valid JSON: {}", e)
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut replay_headers = HeaderMap::new();
+    replay_headers.insert(
+        HeaderName::from_static("x-og-replay"),
+        HeaderValue::from_static("1"),
+    );
+    if headers
+        .get("x-og-capture")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        replay_headers.insert(
+            HeaderName::from_static("x-og-capture"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    if state.master_access_token.enabled {
+        if let Some(tok) = state.master_access_token.tokens.first() {
+            if let Ok(name) =
+                HeaderName::from_bytes(state.master_access_token.header_name.as_bytes())
+            {
+                let val_str = if name == header::AUTHORIZATION
+                    && !tok.to_ascii_lowercase().starts_with("bearer ")
+                {
+                    format!("Bearer {}", tok)
+                } else {
+                    tok.clone()
+                };
+                if let Ok(val) = HeaderValue::from_str(&val_str) {
+                    replay_headers.insert(name, val);
+                }
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let ingress_path = ingress_part.model.as_deref().unwrap_or("");
+    let (resp_status, resp_body) = if ingress_path.contains("/decisions") {
+        match llm
+            .execute_decision_internal_with_path(
+                AuthenticatedClient::Master,
+                body_json,
+                None,
+                None,
+                Some(&replay_headers),
+                Some(ingress_path),
+            )
+            .await
+        {
+            Ok(v) => (
+                200u16,
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+            ),
+            Err((status, err_type, msg, _)) => {
+                let err_resp = openai_error_response(status, err_type, &msg);
+                let st = err_resp.status().as_u16();
+                let bytes = axum::body::to_bytes(err_resp.into_body(), 10 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                (st, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    } else {
+        let mut payload = body_json;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("stream".to_string(), serde_json::json!(false));
+        }
+        let resp = if ingress_path.contains("/embeddings") {
+            llm.execute_embeddings_with_path(
+                Some(ingress_path),
+                &replay_headers,
+                &state.master_access_token,
+                payload,
+            )
+            .await
+        } else if ingress_path.contains("/v1/tasks/")
+            || ingress_path.contains("/audio/transcriptions")
+            || ingress_path.contains("/audio/speech")
+            || ingress_path.contains("/images/generations")
+            || ingress_path.contains("/rerank")
+        {
+            let tasks = state
+                .gateways
+                .tasks_for(&detail.summary.gateway)
+                .unwrap_or(&state.tasks);
+            let body_bytes =
+                axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            if ingress_path.contains("/audio/transcriptions") {
+                crate::tasks::execute_transcription_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else if ingress_path.contains("/audio/speech") {
+                crate::tasks::execute_speech_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else if ingress_path.contains("/images/generations") {
+                crate::tasks::execute_images_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else if ingress_path.contains("/rerank") {
+                crate::tasks::execute_rerank_shorthand_with_path(
+                    tasks,
+                    &state,
+                    Some(ingress_path),
+                    &replay_headers,
+                    body_bytes,
+                )
+                .await
+            } else {
+                tasks
+                    .execute_task_with_path(
+                        &detail.summary.combo,
+                        Some(ingress_path),
+                        &replay_headers,
+                        &state,
+                        payload,
+                        false,
+                    )
+                    .await
+            }
+        } else {
+            llm.execute_chat_with_path(
+                IngressFormat::OpenAi,
+                Some(ingress_path),
+                &replay_headers,
+                &state.master_access_token,
+                payload,
+            )
+            .await
+        };
+        let st = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let body_json_out: Option<serde_json::Value> = serde_json::from_str(&resp_body).ok();
+    Json(serde_json::json!({
+        "target": "combo",
+        "status": resp_status,
+        "gateway": detail.summary.gateway,
+        "combo": detail.summary.combo,
+        "latency_ms": latency_ms,
+        "body": resp_body,
+        "body_json": body_json_out,
+    }))
+    .into_response()
+}
+
+// =========================================================================
+// OAuth Pools & Connections Management APIs
+// =========================================================================
+
+fn sanitize_pool_summary(mut summary: crate::oauth::OAuthPoolSummary) -> crate::oauth::OAuthPoolSummary {
+    if let Some(ref sec) = summary.config.client_secret {
+        if !sec.trim().starts_with('$') {
+            summary.config.client_secret = Some(crate::oauth::mask_token_preview(sec));
+        }
+    }
+    summary
+}
+
+async fn oauth_presets_handler() -> Response {
+    Json(serde_json::json!({
+        "presets": crate::oauth::builtin_oauth_presets(),
+    }))
+    .into_response()
+}
+
+async fn list_oauth_pools_handler(State(state): State<AppState>) -> Response {
+    let pools: Vec<_> = state
+        .oauth
+        .list_pools_summary(&state.config)
+        .into_iter()
+        .map(sanitize_pool_summary)
+        .collect();
+    Json(serde_json::json!({
+        "pools": pools,
+        "secret_key_configured": state.oauth.is_secret_key_configured(),
+        "public_base_url": state.oauth.public_base_url(),
+        "redirect_uri": state.oauth.redirect_uri(),
+    }))
+    .into_response()
+}
+
+async fn get_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let summary = state
+        .oauth
+        .list_pools_summary(&state.config)
+        .into_iter()
+        .find(|p| p.id == id);
+    let Some(summary) = summary else {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    };
+    let connections = state.oauth.list_connections(Some(&id)).unwrap_or_default();
+    let audit = state.oauth.list_audit(Some(&id), 50).unwrap_or_default();
+    Json(serde_json::json!({
+        "pool": sanitize_pool_summary(summary),
+        "connections": connections,
+        "audit": audit,
+        "secret_key_configured": state.oauth.is_secret_key_configured(),
+        "public_base_url": state.oauth.public_base_url(),
+        "redirect_uri": state.oauth.redirect_uri(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertOAuthPoolBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(flatten)]
+    pool: crate::config::OAuthPoolConfig,
+}
+
+async fn create_oauth_pool_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertOAuthPoolBody>,
+) -> Response {
+    let pool_id = body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(pool_id) = pool_id else {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Missing non-empty 'id' for new OAuth pool",
+        );
+    };
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if cfg.oauth_pools.contains_key(&pool_id) {
+        return openai_error_response(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!("OAuth pool '{}' already exists", pool_id),
+        );
+    }
+    cfg.oauth_pools.insert(pool_id.clone(), body.pool);
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn update_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<crate::config::OAuthPoolConfig>,
+) -> Response {
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !cfg.oauth_pools.contains_key(&id) {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    }
+    cfg.oauth_pools.insert(id, body);
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn delete_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let mut cfg = match crate::handlers::load_current_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if cfg.oauth_pools.shift_remove(&id).is_none() {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("OAuth pool '{}' not found", id),
+        );
+    }
+    crate::handlers::persist_and_apply_config(&state, &headers, cfg).await
+}
+
+async fn list_oauth_pool_connections_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.oauth.list_connections(Some(&id)) {
+        Ok(connections) => Json(serde_json::json!({ "connections": connections })).into_response(),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn create_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::oauth::CreateOAuthConnectionRequest>,
+) -> Response {
+    match state.oauth.create_connection(&id, body, "admin").await {
+        Ok(conn) => (StatusCode::CREATED, Json(serde_json::json!({ "connection": conn }))).into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_error", &e.to_string()),
+    }
+}
+
+async fn refresh_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+) -> Response {
+    match state.oauth.force_refresh_connection(&cid, Some("admin"), None).await {
+        Ok(tok) => Json(serde_json::json!({
+            "ok": true,
+            "connection_id": tok.connection_id,
+            "token_preview": tok.token_preview,
+        }))
+        .into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_GATEWAY, "oauth_refresh_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DisableOAuthConnectionBody {
+    #[serde(default)]
+    enabled: bool,
+}
+
+async fn disable_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+    body: Option<Json<DisableOAuthConnectionBody>>,
+) -> Response {
+    let enabled = body.map(|b| b.enabled).unwrap_or(false);
+    match state.oauth.set_connection_enabled(&cid, enabled, "admin") {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "enabled": enabled })).into_response(),
+        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn delete_oauth_connection_handler(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+) -> Response {
+    match state.oauth.delete_connection(&cid, "admin").await {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
+        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+async fn test_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.oauth.test_pool(&id).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => Json(crate::oauth::OAuthPoolTestResult {
+            ok: false,
+            pool_id: id,
+            connection_id: None,
+            token_preview: None,
+            status: None,
+            message: e.to_string(),
+        })
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthAuditQuery {
+    pool_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn oauth_audit_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthAuditQuery>,
+) -> Response {
+    match state
+        .oauth
+        .list_audit(q.pool_id.as_deref(), q.limit.unwrap_or(100))
+    {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectOAuthBody {
+    label: Option<String>,
+}
+
+async fn connect_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ConnectOAuthBody>>,
+) -> Response {
+    let label = body.and_then(|b| b.0.label);
+    match state.oauth.start_connect_flow(&id, "admin", label).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_connect_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProbeMcpBody {
+    url: String,
+}
+
+async fn probe_mcp_oauth_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ProbeMcpBody>,
+) -> Response {
+    let res = state.oauth.probe_mcp(&body.url).await;
+    Json(res).into_response()
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// JSON string literal safe to embed inside an inline `<script>`.
+fn js_string_literal(value: &str) -> String {
+    serde_json::Value::from(value)
+        .to_string()
+        .replace('<', "\\u003c")
+}
+
+async fn oauth_callback_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let render = |status: StatusCode, ok: bool, title: &str, msg: &str, pool_id: Option<&str>| {
+        let safe_title = escape_html_attr(title);
+        let safe_msg = escape_html_attr(msg);
+        let notify_script = if ok {
+            let pool_js = js_string_literal(pool_id.unwrap_or_default());
+            format!(
+                "<script>try{{if(window.opener){{window.opener.postMessage({{type:'og-oauth-connected',poolId:{}}},window.location.origin);}}}}catch(e){{}}</script>",
+                pool_js
+            )
+        } else {
+            String::new()
+        };
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#111827;border:1px solid {};border-radius:12px;padding:24px 28px;max-width:440px;text-align:center}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:13px;color:#94a3b8;margin:0}}</style></head><body><div class=\"card\"><h1>{}</h1><p>{}</p></div>{}</body></html>",
+            safe_title,
+            if ok { "#059669" } else { "#dc2626" },
+            safe_title,
+            safe_msg,
+            notify_script,
+        );
+        (status, axum::response::Html(html)).into_response()
+    };
+
+    if let Some(err) = q.error.filter(|s| !s.trim().is_empty()) {
+        let desc = q.error_description.unwrap_or_else(|| err.clone());
+        return render(
+            StatusCode::BAD_REQUEST,
+            false,
+            "OAuth Authorization Failed",
+            &desc,
+            None,
+        );
+    }
+
+    let code = q.code.as_deref().unwrap_or("");
+    let state_param = q.state.as_deref().unwrap_or("");
+    match state.oauth.complete_callback(code, state_param).await {
+        Ok(res) => render(
+            StatusCode::OK,
+            true,
+            "Connected — có thể đóng tab này",
+            &format!("OAuth account connected to pool \"{}\". You may close this window.", res.pool_id),
+            Some(&res.pool_id),
+        ),
+        Err(e) => render(
+            StatusCode::BAD_REQUEST,
+            false,
+            "OAuth Callback Error",
+            &e.to_string(),
+            None,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,11 +2471,20 @@ mod tests {
     }
 
     #[test]
+    fn js_string_literal_cannot_leave_script_or_string() {
+        let out = js_string_literal("a'\"</script>");
+        assert_eq!(serde_json::from_str::<String>(&out).unwrap(), "a'\"</script>");
+        assert!(!out.contains('<'));
+    }
+
+    #[test]
     fn test_is_ui_asset() {
         let config = ui_config("/_gateway");
         assert!(is_ui_asset(&config, "/_gateway"));
         assert!(is_ui_asset(&config, "/_gateway/"));
         assert!(is_ui_asset(&config, "/_gateway/providers"));
+        assert!(is_ui_asset(&config, "/_gateway/models/x"));
+        assert!(is_ui_asset(&config, "/_gateway/llm/models"));
         assert!(is_ui_asset(&config, "/_gateway/assets/app.js"));
         assert!(!is_ui_asset(&config, "/_gateway/api/status"));
         assert!(!is_ui_asset(&config, "/_gateway/api/llm/keys"));
@@ -974,14 +2499,47 @@ mod tests {
     fn test_inject_base_script() {
         let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head><body></body></html>";
         let html = inject_base_script(tpl, &ui_config("/console/"));
+        assert!(html.contains("<base href=\"/console/\">"));
         assert!(html.contains("window.__OPEN_GATEWAY_BASE__ = \"/console\";"));
         assert!(!html.contains(BASE_SCRIPT_PLACEHOLDER));
     }
 
     #[test]
+    fn test_inject_base_tag_default_and_root() {
+        let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head><body></body></html>";
+        let default_html = inject_base_script(tpl, &ui_config("/_gateway"));
+        assert!(default_html.contains("<base href=\"/_gateway/\">"));
+        assert!(default_html.contains("window.__OPEN_GATEWAY_BASE__ = \"/_gateway\";"));
+
+        let nested_html = inject_base_script(tpl, &ui_config("/custom/ui/"));
+        assert!(nested_html.contains("<base href=\"/custom/ui/\">"));
+        assert!(nested_html.contains("window.__OPEN_GATEWAY_BASE__ = \"/custom/ui\";"));
+
+        let root_html = inject_base_script(tpl, &ui_config("/"));
+        assert!(root_html.contains("<base href=\"/\">"));
+        assert!(root_html.contains("window.__OPEN_GATEWAY_BASE__ = \"\";"));
+    }
+
+    #[test]
+    fn test_inject_base_tag_precedes_relative_assets() {
+        let with_placeholder = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
+        let html1 = inject_base_script(with_placeholder, &ui_config("/_gateway"));
+        let base_pos1 = html1.find("<base href=\"/_gateway/\">").unwrap();
+        let asset_pos1 = html1.find("src=\"./assets/index.js\"").unwrap();
+        assert!(base_pos1 < asset_pos1);
+
+        let without_placeholder = "<html><head><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
+        let html2 = inject_base_script(without_placeholder, &ui_config("/_gateway"));
+        let base_pos2 = html2.find("<base href=\"/_gateway/\">").unwrap();
+        let asset_pos2 = html2.find("src=\"./assets/index.js\"").unwrap();
+        assert!(base_pos2 < asset_pos2);
+    }
+
+    #[test]
     fn test_inject_base_script_escapes_script_close() {
         let tpl = "<html><head><!-- __OPEN_GATEWAY_BASE_SCRIPT__ --></head></html>";
-        let html = inject_base_script(tpl, &ui_config("/x</script><script>alert(1)"));
-        assert!(!html.contains("/x</script>"));
+        let html = inject_base_script(tpl, &ui_config("/x\"</script><script>alert(1)"));
+        assert!(!html.contains("/x\"</script>"));
+        assert!(html.contains("&quot;&lt;/script&gt;&lt;script&gt;alert(1)/\">"));
     }
 }

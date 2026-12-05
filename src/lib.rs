@@ -10,13 +10,17 @@
 //! - Built-in web UI
 
 pub mod api_key;
+pub mod capture;
 pub mod cli;
 pub mod config;
+pub mod gateways;
 pub mod handlers;
 pub mod health;
+pub mod live_logs;
 pub mod llm;
 pub mod mcp;
 pub mod metrics;
+pub mod oauth;
 pub mod plugins;
 pub mod proxy;
 pub mod sandbox;
@@ -47,6 +51,10 @@ pub struct AppState {
     pub llm: Arc<llm::LlmRouter>,
     pub mcp: Arc<mcp::McpGateway>,
     pub tasks: Arc<tasks::TaskGateway>,
+    pub gateways: Arc<gateways::GatewayRegistry>,
+    pub live_logs: Arc<live_logs::LiveLogHub>,
+    pub capture: Arc<capture::CaptureService>,
+    pub oauth: Arc<oauth::OAuthManager>,
     pub live: Option<Arc<server::LiveGateway>>,
 }
 

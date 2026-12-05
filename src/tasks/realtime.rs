@@ -7,10 +7,11 @@
 //! - Server-side VAD utterance pipeline fallback/streaming for `groq_stt`, `gemini_stt`,
 //!   `gcloud_stt`, `openai_stt`, and multi-provider combos like `asr-fallback`.
 
-use super::{AdapterResult, TaskPipelineConfig};
+use super::{compute_task_unit_cost, AdapterResult, TaskGateway, TaskPipelineConfig};
 use crate::config::{TaskAdapter, TaskTargetConfig, TaskType};
 use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::AppState;
+use std::sync::Arc;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -81,7 +82,7 @@ pub async fn task_stream_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade_realtime_stream(state, task_id, query, headers, ws)
+    upgrade_realtime_stream(state.clone(), state.tasks, task_id, query, headers, ws)
 }
 
 /// OpenAI-style realtime ASR shorthand: `GET /v1/audio/stream`
@@ -91,19 +92,27 @@ pub async fn audio_stream_shorthand(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(task_id) = super::find_task_id_by_type_or_model(
-        &state.config.tasks.pipelines,
-        TaskType::AudioToText,
-        query.model.as_deref(),
-    )
-    .map(str::to_string) else {
+    execute_audio_stream_shorthand_with(state.clone(), state.tasks, query, headers, ws)
+}
+
+pub(crate) fn execute_audio_stream_shorthand_with(
+    state: AppState,
+    tasks: Arc<TaskGateway>,
+    query: RealtimeStreamQuery,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::AudioToText, query.model.as_deref())
+        .map(str::to_string)
+    else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "No enabled audio_to_text task pipeline configured",
         );
     };
-    upgrade_realtime_stream(state, task_id, query, headers, ws)
+    upgrade_realtime_stream(state, tasks, task_id, query, headers, ws)
 }
 
 fn build_effective_headers(headers: &HeaderMap, query: &RealtimeStreamQuery) -> HeaderMap {
@@ -129,16 +138,17 @@ fn build_effective_headers(headers: &HeaderMap, query: &RealtimeStreamQuery) -> 
     eff
 }
 
-fn upgrade_realtime_stream(
+pub(crate) fn upgrade_realtime_stream(
     state: AppState,
+    tasks: Arc<TaskGateway>,
     task_id: String,
     query: RealtimeStreamQuery,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let eff_headers = build_effective_headers(&headers, &query);
-    let client = match state
-        .llm
+    let client = match tasks
+        .effective_llm(&state.llm)
         .authenticate(&eff_headers, &state.master_access_token)
     {
         Ok(c) => c,
@@ -147,13 +157,7 @@ fn upgrade_realtime_stream(
         }
     };
 
-    let Some(pipeline) = state
-        .config
-        .tasks
-        .pipelines
-        .iter()
-        .find(|p| p.enabled && p.id == task_id)
-    else {
+    let Some(pipeline) = tasks.find_pipeline(&task_id) else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -173,8 +177,27 @@ fn upgrade_realtime_stream(
     }
 
     if let Some(vk) = client.virtual_key() {
+        if !vk.allowed_gateways.is_empty()
+            && !vk
+                .allowed_gateways
+                .iter()
+                .any(|g| g == "*" || g == tasks.gateway_id())
+        {
+            return openai_error_response(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                &format!(
+                    "Virtual key '{}' is not permitted to access gateway '{}'",
+                    vk.name,
+                    tasks.gateway_id()
+                ),
+            );
+        }
         if !vk.allowed_models.is_empty()
-            && !vk.allowed_models.iter().any(|m| m == "*" || m == &task_id)
+            && !vk
+                .allowed_models
+                .iter()
+                .any(|m| m == "*" || m == &task_id || m == &pipeline.id)
         {
             return openai_error_response(
                 StatusCode::FORBIDDEN,
@@ -187,7 +210,7 @@ fn upgrade_realtime_stream(
         }
     }
 
-    if state.tasks.order_targets(pipeline).is_empty() {
+    if tasks.order_targets(pipeline).is_empty() {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -196,8 +219,10 @@ fn upgrade_realtime_stream(
     }
 
     let opts = RealtimeOptions::from(query);
-    ws.on_upgrade(move |socket| handle_realtime_session(socket, state, task_id, client, opts))
-        .into_response()
+    ws.on_upgrade(move |socket| {
+        handle_realtime_session(socket, state, tasks, task_id, client, opts)
+    })
+    .into_response()
 }
 
 /// Prepend a 44-byte RIFF/WAVE mono 16-bit PCM header to raw little-endian PCM16 samples.
@@ -457,18 +482,12 @@ fn is_native_stream_adapter(adapter: TaskAdapter) -> bool {
 async fn handle_realtime_session(
     mut socket: WebSocket,
     state: AppState,
+    tasks: Arc<TaskGateway>,
     task_id: String,
     client: AuthenticatedClient,
     mut opts: RealtimeOptions,
 ) {
-    let Some(pipeline) = state
-        .config
-        .tasks
-        .pipelines
-        .iter()
-        .find(|p| p.enabled && p.id == task_id)
-        .cloned()
-    else {
+    let Some(pipeline) = tasks.find_pipeline(&task_id).cloned() else {
         let _ = send_ws_json(
             &mut socket,
             &json!({ "type": "error", "message": "Task pipeline unavailable" }),
@@ -477,7 +496,7 @@ async fn handle_realtime_session(
         return;
     };
 
-    let ordered = state.tasks.order_targets(&pipeline);
+    let ordered = tasks.order_targets(&pipeline);
     let mut native_attempted = false;
     let mut has_utterance_fallback = false;
 
@@ -490,6 +509,7 @@ async fn handle_realtime_session(
         match try_native_bridge(
             &mut socket,
             &state,
+            &tasks,
             &pipeline,
             target_idx,
             target,
@@ -520,25 +540,26 @@ async fn handle_realtime_session(
         return;
     }
 
-    run_utterance_pipeline_session(&mut socket, &state, &pipeline, &client, &mut opts).await;
+    run_utterance_pipeline_session(&mut socket, &state, &tasks, &pipeline, &client, &mut opts).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_native_bridge(
     socket: &mut WebSocket,
     state: &AppState,
+    tasks: &TaskGateway,
     pipeline: &TaskPipelineConfig,
     target_idx: usize,
     target: &TaskTargetConfig,
     client: &AuthenticatedClient,
     opts: &RealtimeOptions,
 ) -> Result<(), String> {
-    let (base_url, static_headers, keys, _timeout_override) = state
-        .tasks
+    let (base_url, static_headers, keys, _timeout_override) = tasks
         .resolve_target_base_and_keys(&pipeline.id, target_idx, target, &state.llm)
         .map_err(|e| e.to_string())?;
     let cooldown_secs = pipeline
         .cooldown_seconds
-        .unwrap_or(state.config.tasks.default_cooldown_seconds);
+        .unwrap_or(tasks.config().default_cooldown_seconds);
     let provider_label = target
         .provider
         .clone()
@@ -634,8 +655,9 @@ async fn try_native_bridge(
             Ok(pair) => pair,
             Err(e) => {
                 last_err = format!("WebSocket connect failed: {}", e);
+                let active_llm = tasks.effective_llm(&state.llm);
                 if let Some(ref prov) = target.provider {
-                    state.llm.key_balancer().record_key_failure(
+                    active_llm.key_balancer().record_key_failure(
                         prov,
                         key,
                         Some(502),
@@ -689,9 +711,10 @@ async fn try_native_bridge(
 
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-        state.tasks.record_target_success(&pipeline.id, target_idx, 101);
+        tasks.record_target_success(&pipeline.id, target_idx, 101);
+        let active_llm = tasks.effective_llm(&state.llm);
         if let Some(ref prov) = target.provider {
-            state.llm.key_balancer().record_key_success(prov, key);
+            active_llm.key_balancer().record_key_success(prov, key);
         }
 
         let _ = send_ws_json(
@@ -869,7 +892,14 @@ async fn try_native_bridge(
                 .storage
                 .settle_upstream_key_with_audio(ticket, 0, duration_sec, None);
         }
-        state.tasks.record_usage(
+        let cost_usd = compute_task_unit_cost(
+            pipeline.task_type,
+            tasks.unit_cost(&pipeline.id, target_idx),
+            &Value::Null,
+            &AdapterResult::Json(Value::Null),
+            Some(duration_sec),
+        );
+        tasks.record_usage(
             client,
             &request_id,
             pipeline,
@@ -881,6 +911,7 @@ async fn try_native_bridge(
             0,
             0,
             0,
+            cost_usd,
             started_at.elapsed().as_secs_f64() * 1000.0,
             None,
         );
@@ -891,7 +922,7 @@ async fn try_native_bridge(
         return Ok(());
     }
 
-    state.tasks.record_target_failure(
+    tasks.record_target_failure(
         &pipeline.id,
         target_idx,
         Some(502),
@@ -904,11 +935,12 @@ async fn try_native_bridge(
 async fn run_utterance_pipeline_session(
     socket: &mut WebSocket,
     state: &AppState,
+    tasks: &TaskGateway,
     pipeline: &TaskPipelineConfig,
     client: &AuthenticatedClient,
     opts: &mut RealtimeOptions,
 ) {
-    let ordered = state.tasks.order_targets(pipeline);
+    let ordered = tasks.order_targets(pipeline);
     let primary_provider = ordered
         .first()
         .and_then(|(_, t)| t.provider.clone().or_else(|| t.url.clone()))
@@ -951,7 +983,7 @@ async fn run_utterance_pipeline_session(
                     let completed = segmenter.push(&bytes);
                     for utt in completed {
                         last_partial_len = 0;
-                        emit_utterance_result(socket, state, pipeline, client, opts, &utt, false)
+                        emit_utterance_result(socket, state, tasks, pipeline, client, opts, &utt, false)
                             .await;
                     }
                     if opts.partials {
@@ -964,7 +996,7 @@ async fn run_utterance_pipeline_session(
                                 last_partial_len = speech.len();
                                 let snapshot = speech.to_vec();
                                 emit_utterance_result(
-                                    socket, state, pipeline, client, opts, &snapshot, true,
+                                    socket, state, tasks, pipeline, client, opts, &snapshot, true,
                                 )
                                 .await;
                             }
@@ -982,6 +1014,7 @@ async fn run_utterance_pipeline_session(
                         emit_utterance_result(
                             socket,
                             state,
+                            tasks,
                             pipeline,
                             client,
                             opts,
@@ -1042,7 +1075,7 @@ async fn run_utterance_pipeline_session(
                         last_partial_len = 0;
                         if let Some(utt) = flushed {
                             emit_utterance_result(
-                                socket, state, pipeline, client, opts, &utt, false,
+                                socket, state, tasks, pipeline, client, opts, &utt, false,
                             )
                             .await;
                         }
@@ -1070,8 +1103,7 @@ async fn run_utterance_pipeline_session(
     if let Some(utt) = tail {
         let wav = encode_wav_pcm16_bytes(&utt, opts.sample_rate);
         let input = build_stt_input(&wav, opts);
-        let _ = state
-            .tasks
+        let _ = tasks
             .execute_task_structured(&pipeline.id, client, state, input)
             .await;
     }
@@ -1091,9 +1123,11 @@ fn build_stt_input(wav_bytes: &[u8], opts: &RealtimeOptions) -> Value {
     input
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_utterance_result(
     socket: &mut WebSocket,
     state: &AppState,
+    tasks: &TaskGateway,
     pipeline: &TaskPipelineConfig,
     client: &AuthenticatedClient,
     opts: &RealtimeOptions,
@@ -1105,8 +1139,7 @@ async fn emit_utterance_result(
     }
     let wav = encode_wav_pcm16_bytes(pcm16_bytes, opts.sample_rate);
     let input = build_stt_input(&wav, opts);
-    match state
-        .tasks
+    match tasks
         .execute_task_structured(&pipeline.id, client, state, input)
         .await
     {

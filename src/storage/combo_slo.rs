@@ -162,6 +162,8 @@ pub struct ComboSloQuery {
     pub hours: Option<u32>,
     pub from: Option<String>,
     pub to: Option<String>,
+    /// Limit the report to one gateway group id.
+    pub gateway: Option<String>,
     /// Limit the report to one combo id.
     pub combo: Option<String>,
 }
@@ -301,6 +303,7 @@ impl Storage {
         from: &str,
         to: &str,
         models: &[String],
+        gateway: Option<&str>,
     ) -> Result<Vec<SloSample>, UsageQueryError> {
         if models.is_empty() {
             return Ok(Vec::new());
@@ -320,14 +323,21 @@ impl Storage {
                 format!("?{}", values.len())
             })
             .collect();
+        let gw_clause = if let Some(gw) = gateway.map(str::trim).filter(|s| !s.is_empty()) {
+            values.push(rusqlite::types::Value::Text(gw.to_string()));
+            format!(" AND l.gateway = ?{}", values.len())
+        } else {
+            String::new()
+        };
         // Keep only the latest row per request_id so a request is never sampled twice.
         let sql = format!(
             "SELECT l.requested_model, l.status_code, l.error_message, l.latency_ms, l.fallback_count
              FROM llm_usage_logs l
              WHERE l.timestamp >= ?1 AND l.timestamp < ?2
-               AND l.requested_model IN ({})
+               AND l.requested_model IN ({}){}
                AND l.id = (SELECT MAX(d.id) FROM llm_usage_logs d WHERE d.request_id = l.request_id)",
-            placeholders.join(", ")
+            placeholders.join(", "),
+            gw_clause
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
@@ -500,6 +510,7 @@ mod tests {
         storage
             .insert_usage_log(&crate::storage::NewUsageLog {
                 request_id: request_id.into(),
+                gateway: "llm".into(),
                 virtual_key_id: None,
                 virtual_key_name: None,
                 ingress_format: "openai".into(),
@@ -542,7 +553,7 @@ mod tests {
             .iter()
             .flat_map(|c| std::iter::once(c.id.clone()).chain(c.aliases.iter().cloned()))
             .collect();
-        let samples = storage.combo_slo_samples(&from, &to, &models).unwrap();
+        let samples = storage.combo_slo_samples(&from, &to, &models, None).unwrap();
         compute_combo_slo(&samples, combos, &storage.list_combo_slo_thresholds().unwrap())
     }
 

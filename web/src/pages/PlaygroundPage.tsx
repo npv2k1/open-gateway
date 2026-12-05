@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Bot,
-  Braces,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -12,6 +11,8 @@ import {
   Layers,
   ListTree,
   Mic,
+  Play,
+  Plus,
   Send,
   ShieldCheck,
   Sparkles,
@@ -23,44 +24,53 @@ import {
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
+import {
+  buildSidebarGatewayItems,
+  defaultVirtualGroup,
+  GATEWAY_KIND_META,
+  resolvePlaygroundEndpoint,
+} from '../lib/gatewayMeta';
+import {
+  buildGatewayHref,
+  isModifiedEvent,
+  playModeFromQuery,
+  playModeToQuery,
+  type PlayMode,
+} from '../lib/router';
 import type {
   CatalogProvider,
   GatewayConfig,
-  PlaygroundTarget,
+  GatewayGroupConfig,
   UiStatus,
 } from '../types';
 
 const GEMINI_DECISION_MODEL = 'gemini-decision-1';
 
-function isGeminiDecisionTarget(model: string, config: GatewayConfig | null): boolean {
+function isGeminiDecisionTarget(
+  model: string,
+  group: GatewayGroupConfig,
+): boolean {
   const isDecision = (id: string) => id.replace(/^models\//, '') === GEMINI_DECISION_MODEL;
-  const combo = config?.llm.models.find((item) =>
-    item.enabled && (item.id === model || item.aliases?.includes(model)),
+  const combo = group.combos.find(
+    (item) => item.enabled && (item.id === model || item.aliases?.includes(model)),
   );
   if (combo) {
-    return combo.targets.some((target) =>
-      target.enabled && config?.llm.providers[target.provider]?.format === 'gemini'
-      && isDecision(target.model),
+    return combo.targets.some(
+      (target) =>
+        target.enabled &&
+        group.providers[target.provider]?.format === 'gemini' &&
+        isDecision(target.model),
     );
   }
 
   const separator = model.indexOf('/');
   if (separator < 0) return isDecision(model);
   const provider = model.slice(0, separator);
-  const format = config?.llm.providers[provider]?.format;
-  return (format === 'gemini' || (!format && provider === 'gemini'))
-    && isDecision(model.slice(separator + 1));
-}
-
-function geminiDecisionInput(input: unknown): unknown {
-  const isContent = (value: unknown) =>
-    value !== null && typeof value === 'object' && 'type' in value
-    && ['text', 'image', 'audio', 'video', 'document'].some((type) => value.type === type);
-  if (typeof input === 'string' || isContent(input)
-    || (Array.isArray(input) && input.length > 0 && input.every(isContent))) {
-    return input;
-  }
-  return JSON.stringify(input);
+  const format = group.providers[provider]?.format;
+  return (
+    (format === 'gemini' || (!format && provider === 'gemini')) &&
+    isDecision(model.slice(separator + 1))
+  );
 }
 
 interface ChatMsg {
@@ -115,33 +125,85 @@ export function PlaygroundPage({
   draft,
   status,
   dirty = false,
-  initialTarget = null,
-  onConsumeTarget,
+  query,
+  lockedGatewayId,
+  onUpdateQuery,
+  onNavigateToCombos,
   onToast,
 }: {
   draft: GatewayConfig | null;
   status: UiStatus | null;
   dirty?: boolean;
-  initialTarget?: PlaygroundTarget | null;
-  onConsumeTarget?: () => void;
+  query?: Record<string, string>;
+  lockedGatewayId?: string;
+  onUpdateQuery?: (
+    patch: Record<string, string | null | undefined>,
+    opts?: { replace?: boolean },
+  ) => void;
+  onNavigateToCombos?: (gatewayId: string) => void;
   onToast: (msg: string) => void;
 }) {
+  const sidebarItems = useMemo(() => buildSidebarGatewayItems(draft, status), [draft, status]);
+
+  const defaultSelectedGw = useMemo(() => {
+    if (lockedGatewayId) return lockedGatewayId;
+    if (query?.gateway && sidebarItems.some((s) => s.id === query.gateway)) {
+      return query.gateway;
+    }
+    const ready = sidebarItems.find((s) => s.combosCount > 0);
+    return ready?.id || sidebarItems[0]?.id || 'llm';
+  }, [lockedGatewayId, query?.gateway, sidebarItems]);
+
+  const [selectedGatewayId, setSelectedGatewayId] = useState(defaultSelectedGw);
+  useEffect(() => {
+    if (lockedGatewayId) {
+      setSelectedGatewayId(lockedGatewayId);
+    } else if (query?.gateway && sidebarItems.some((s) => s.id === query.gateway)) {
+      setSelectedGatewayId(query.gateway);
+    } else if (!sidebarItems.some((s) => s.id === selectedGatewayId)) {
+      setSelectedGatewayId(defaultSelectedGw);
+    }
+  }, [lockedGatewayId, query?.gateway, sidebarItems, defaultSelectedGw, selectedGatewayId]);
+
+  const activeGatewayId = lockedGatewayId || selectedGatewayId;
+  const activeSidebarItem = sidebarItems.find((s) => s.id === activeGatewayId);
+  const activeGroup: GatewayGroupConfig = useMemo(() => {
+    if (draft?.gateways?.[activeGatewayId]) return draft.gateways[activeGatewayId];
+    return defaultVirtualGroup(activeSidebarItem?.kind || 'llm');
+  }, [draft?.gateways, activeGatewayId, activeSidebarItem?.kind]);
+
+  const groupKind = activeGroup.kind;
+  const groupKindMeta = GATEWAY_KIND_META[groupKind];
+  const basePath = (activeGroup.path || `/${activeGatewayId}/v1`).replace(/\/+$/, '');
+  const groupEnabled = activeGroup.enabled;
+
+  const combos = useMemo(
+    () => (activeGroup.combos || []).filter((m) => m.enabled),
+    [activeGroup.combos],
+  );
+  const providerEntries = useMemo(
+    () => Object.entries(activeGroup.providers || {}).sort(([a], [b]) => a.localeCompare(b)),
+    [activeGroup.providers],
+  );
+
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
   const [liveModels, setLiveModels] = useState<Record<string, string[]>>({});
   const [fetchingModels, setFetchingModels] = useState(false);
 
-  const combos = draft?.llm.models.filter((m) => m.enabled) || [];
-  const providerEntries = Object.entries(draft?.llm.providers || {}).sort(([a], [b]) =>
-    a.localeCompare(b),
+  const [targetMode, setTargetMode] = useState<'combo' | 'provider'>(() => {
+    if (query?.provider) return 'provider';
+    if (query?.combo) return 'combo';
+    return 'combo';
+  });
+  const [selectedCombo, setSelectedCombo] = useState(
+    () => query?.combo || combos[0]?.id || '',
   );
-
-  const [targetMode, setTargetMode] = useState<'combo' | 'provider'>(
-    combos.length > 0 ? 'combo' : 'provider',
+  const [selectedProvider, setSelectedProvider] = useState(
+    () => query?.provider || providerEntries[0]?.[0] || '',
   );
-  const [selectedCombo, setSelectedCombo] = useState(combos[0]?.id || '');
-  const [selectedProvider, setSelectedProvider] = useState(providerEntries[0]?.[0] || '');
-  const [providerModel, setProviderModel] = useState('');
+  const [providerModel, setProviderModel] = useState(() => query?.model || '');
   const [customModel, setCustomModel] = useState('');
+  const autoVerifyDoneRef = useRef(false);
 
   const [format, setFormat] = useState<'openai' | 'anthropic'>('openai');
   const [stream, setStream] = useState(true);
@@ -154,7 +216,7 @@ export function PlaygroundPage({
   const [sending, setSending] = useState(false);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
 
-  const [playTab, setPlayTab] = useState<'chat' | 'embeddings' | 'jev' | 'compare'>('chat');
+  const [playTab, setPlayTab] = useState<PlayMode>(() => playModeFromQuery(query?.mode));
   const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
   const [pendingAudio, setPendingAudio] = useState<{
     name: string;
@@ -162,7 +224,7 @@ export function PlaygroundPage({
     format: string;
   } | null>(null);
 
-  // Embeddings tester state
+  // Shared non-chat / embedding state
   const [embedLines, setEmbedLines] = useState(
     'Open Gateway supports multimodal vision and audio fallback.\nVector embeddings work across OpenAI and Gemini.',
   );
@@ -177,48 +239,43 @@ export function PlaygroundPage({
     raw: string;
   } | null>(null);
 
-  // Jev System One decision tester state
-  const [jevState, setJevState] = useState(
-    '{\n  "message": "I was charged twice on my card and need help urgently!",\n  "account_tier": "pro"\n}',
+  // Non-LLM kind workspace state (decision / stt / tts / image / rerank)
+  const [kindPrompt, setKindPrompt] = useState('Hello from Open Gateway playground!');
+  const [rerankDocs, setRerankDocs] = useState(
+    'Open Gateway is fast.\nRedis is an in-memory cache.',
   );
-  const [jevQuestions, setJevQuestions] = useState(
-    JSON.stringify(
-      {
-        topic: {
-          type: 'choice',
-          instructions: 'Primary support category',
-          criteria: {
-            billing: 'Double charge, refund, invoice',
-            technical: 'Bug, crash, API failure',
-          },
-        },
-        urgency: {
-          type: 'score',
-          instructions: 'Customer frustration level',
-          criteria: ['calm', 'annoyed', 'furious'],
-        },
-        escalate_human: {
-          type: 'noul',
-          instructions: 'Should this ticket escalate to a human immediately?',
-        },
-      },
-      null,
-      2,
-    ),
-  );
-  const [jevResult, setJevResult] = useState<{
-    ok: boolean;
-    status: number;
-    provider: string | null;
-    model: string | null;
-    latencyMs: number;
-    parsed: Record<string, unknown> | null;
-    raw: string;
+  const [decisionQuestions, setDecisionQuestions] = useState<
+    { key: string; type: 'choice' | 'score' | 'noul'; criteria: string }[]
+  >([
+    {
+      key: 'route',
+      type: 'choice',
+      criteria: '{"billing":"Payments & refunds","tech":"Technical bug"}',
+    },
+    { key: 'risk', type: 'score', criteria: 'Rate risk from 0 to 1' },
+    { key: 'urgent', type: 'noul', criteria: 'Needs immediate attention?' },
+  ]);
+  const [decisionAnswers, setDecisionAnswers] = useState<{
+    provider?: string;
+    provider_model?: string;
+    emulated?: boolean;
+    answers?: Record<string, Record<string, unknown>>;
+    usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
   } | null>(null);
+  const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [kindRunning, setKindRunning] = useState(false);
+  const [kindResultText, setKindResultText] = useState('');
+  const [kindAudioUrl, setKindAudioUrl] = useState<string | null>(null);
+  const [kindImageUrls, setKindImageUrls] = useState<string[]>([]);
+  const [kindMetaHeaders, setKindMetaHeaders] = useState<Record<string, string>>({});
 
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
   const [showRawVerify, setShowRawVerify] = useState(false);
+
+  useEffect(() => {
+    setPlayTab(playModeFromQuery(query?.mode));
+  }, [query?.mode]);
 
   useEffect(() => {
     api
@@ -227,26 +284,78 @@ export function PlaygroundPage({
       .catch(() => {});
   }, []);
 
+  // Reset selected combo/provider when switching gateway group
+  useEffect(() => {
+    setSelectedCombo((prev) =>
+      combos.some((c) => c.id === prev) ? prev : combos[0]?.id || '',
+    );
+    setSelectedProvider((prev) =>
+      providerEntries.some(([id]) => id === prev) ? prev : providerEntries[0]?.[0] || '',
+    );
+    setVerifyResult(null);
+    setEmbedResult(null);
+    setKindResultText('');
+    setDecisionAnswers(null);
+  }, [activeGatewayId, combos, providerEntries]);
+
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('og_playground_handoff');
+      if (!raw) return;
+      const handoff = JSON.parse(raw) as {
+        gateway?: string;
+        combo?: string;
+        body?: unknown;
+      };
+      if (handoff.gateway && handoff.gateway !== activeGatewayId && lockedGatewayId) return;
+      if (!lockedGatewayId && handoff.gateway && sidebarItems.some((s) => s.id === handoff.gateway)) {
+        setSelectedGatewayId(handoff.gateway);
+      }
+      if (handoff.combo) {
+        setTargetMode('combo');
+        setSelectedCombo(handoff.combo);
+      }
+      const b = handoff.body as Record<string, unknown> | null;
+      if (b && typeof b === 'object') {
+        if (Array.isArray(b.messages)) {
+          const lastUser = [...b.messages]
+            .reverse()
+            .find((m) => (m as Record<string, unknown>)?.role === 'user') as
+            | Record<string, unknown>
+            | undefined;
+          if (lastUser && typeof lastUser.content === 'string') {
+            setInput(lastUser.content);
+            setKindPrompt(lastUser.content);
+          }
+        } else if (typeof b.prompt === 'string') {
+          setKindPrompt(b.prompt);
+        } else if (typeof b.text === 'string') {
+          setKindPrompt(b.text);
+        } else if (typeof b.query === 'string') {
+          setKindPrompt(b.query);
+        } else if (typeof b.input === 'string') {
+          setEmbedLines(b.input);
+          setKindPrompt(b.input);
+        } else if (Array.isArray(b.input)) {
+          setEmbedLines(b.input.map(String).join('\n'));
+        }
+      }
+      sessionStorage.removeItem('og_playground_handoff');
+      onToast('Loaded captured payload into Playground.');
+    } catch {
+      // Ignore malformed handoff
+    }
+  }, [activeGatewayId, lockedGatewayId, onToast, sidebarItems]);
+
   const findCatalogForProvider = (providerKey: string): CatalogProvider | undefined => {
-    const cfg = draft?.llm.providers[providerKey];
+    const cfg = activeGroup.providers[providerKey];
     const normUrl = cfg?.base_url.trim().replace(/\/+$/, '');
     return catalog.find(
       (c) => c.id === providerKey || (normUrl && c.base_url.replace(/\/+$/, '') === normUrl),
     );
   };
 
-  // Keep defaults aligned when config loads
-  useEffect(() => {
-    if (!selectedCombo && combos.length > 0) {
-      setSelectedCombo(combos[0].id);
-    }
-    if (!selectedProvider && providerEntries.length > 0) {
-      const enabledFirst = providerEntries.find(([, p]) => p.enabled)?.[0] || providerEntries[0][0];
-      setSelectedProvider(enabledFirst);
-    }
-  }, [combos.length, providerEntries.length]);
-
-  // Auto-fill default model when provider changes (unless explicitly set)
+  // Auto-fill default model when provider changes
   useEffect(() => {
     if (targetMode === 'provider' && selectedProvider && !providerModel) {
       const cat = findCatalogForProvider(selectedProvider);
@@ -256,38 +365,40 @@ export function PlaygroundPage({
     }
   }, [selectedProvider, catalog.length, targetMode]);
 
-  // Consume deep-link target from ProvidersPage / ModelsPage
   useEffect(() => {
-    if (!initialTarget) return;
-    setVerifyResult(null);
-    setCustomModel('');
-    if (initialTarget.mode === 'combo') {
-      setTargetMode('combo');
-      if (initialTarget.comboId) setSelectedCombo(initialTarget.comboId);
-    } else {
+    const qCombo = query?.combo;
+    const qProvider = query?.provider;
+    const qModel = query?.model;
+    if (qProvider) {
+      setVerifyResult(null);
+      setCustomModel('');
       setTargetMode('provider');
-      if (initialTarget.providerId) {
-        setSelectedProvider(initialTarget.providerId);
-        const fallbackModel =
-          initialTarget.providerModel ||
-          findCatalogForProvider(initialTarget.providerId)?.models[0]?.id ||
-          '';
-        setProviderModel(fallbackModel);
-      }
+      setSelectedProvider(qProvider);
+      const fallbackModel =
+        qModel || findCatalogForProvider(qProvider)?.models[0]?.id || '';
+      if (fallbackModel) setProviderModel(fallbackModel);
+    } else if (qCombo) {
+      setVerifyResult(null);
+      setCustomModel('');
+      setTargetMode('combo');
+      setSelectedCombo(qCombo);
     }
-    onConsumeTarget?.();
-    if (initialTarget.autoVerify) {
-      const m =
-        initialTarget.mode === 'combo'
-          ? initialTarget.comboId || ''
-          : initialTarget.providerId && (initialTarget.providerModel || findCatalogForProvider(initialTarget.providerId)?.models[0]?.id)
-            ? `${initialTarget.providerId}/${initialTarget.providerModel || findCatalogForProvider(initialTarget.providerId)?.models[0]?.id}`
-            : '';
-      if (m) {
-        void runVerifyConnection(m);
+
+    if (query?.verify === '1' && !autoVerifyDoneRef.current) {
+      const verifyModel = qCombo
+        ? qCombo
+        : qProvider
+          ? `${qProvider}/${qModel || findCatalogForProvider(qProvider)?.models[0]?.id || ''}`
+          : '';
+      if (verifyModel && !verifyModel.endsWith('/')) {
+        autoVerifyDoneRef.current = true;
+        onUpdateQuery?.({ verify: null }, { replace: true });
+        void runVerifyConnection(verifyModel);
       }
+    } else if (query?.verify !== '1') {
+      autoVerifyDoneRef.current = false;
     }
-  }, [initialTarget]);
+  }, [query?.combo, query?.provider, query?.model, query?.verify, catalog.length]);
 
   const effectiveModel = (() => {
     if (customModel.trim()) return customModel.trim();
@@ -299,8 +410,8 @@ export function PlaygroundPage({
     return p && m ? `${p}/${m}` : '';
   })();
 
-  const isGeminiDecision = isGeminiDecisionTarget(effectiveModel, draft);
-  // The compare tab picks its own targets, so the left-panel target must not force 'jev'.
+  const isGeminiDecision =
+    groupKind === 'llm' && isGeminiDecisionTarget(effectiveModel, activeGroup);
   const activeTab = isGeminiDecision && playTab !== 'compare' ? 'jev' : playTab;
 
   const compareTargetOptions = Array.from(
@@ -311,32 +422,30 @@ export function PlaygroundPage({
   );
 
   const activeComboObj = combos.find((c) => c.id === (selectedCombo || combos[0]?.id));
-  const activeProviderCfg = selectedProvider ? draft?.llm.providers[selectedProvider] : undefined;
+  const activeProviderCfg = selectedProvider ? activeGroup.providers[selectedProvider] : undefined;
   const activeCatalogProvider = selectedProvider ? findCatalogForProvider(selectedProvider) : undefined;
   const presetModels = activeCatalogProvider?.models.map((m) => m.id) || [];
-  const discoveredModels = selectedProvider ? liveModels[selectedProvider] || [] : [];
+  const discoveredModels = selectedProvider ? liveModels[`${activeGatewayId}:${selectedProvider}`] || [] : [];
   const combinedProviderModels = Array.from(new Set([...presetModels, ...discoveredModels]));
-
-  const llmPrefix = (draft?.llm.path_prefix || status?.llm.path_prefix || '/v1').replace(
-    /\/+$/,
-    '',
-  );
-  const llmEnabled = draft?.llm.enabled ?? status?.llm.enabled ?? false;
 
   const fetchProviderModels = async (providerKey: string) => {
     if (!providerKey) return;
     setFetchingModels(true);
     try {
-      const res = await api.discoverModels(providerKey);
-      setLiveModels((prev) => ({ ...prev, [providerKey]: res.models }));
+      const res = await api.discoverGatewayModels(
+        activeGatewayId,
+        providerKey,
+        activeGroup.providers[providerKey],
+      );
+      setLiveModels((prev) => ({ ...prev, [`${activeGatewayId}:${providerKey}`]: res.models }));
       if (!providerModel && res.models[0]) {
         setProviderModel(res.models[0]);
       }
-      onToast(
-        res.source === 'live'
-          ? `Fetched ${res.models.length} live model(s) from ${providerKey}.`
-          : `Loaded ${res.models.length} catalog model(s) for ${providerKey}.`,
-      );
+      if (res.error && res.source === 'catalog') {
+        onToast(`Live fetch failed (${res.error}); showing ${res.models.length} catalog model(s).`);
+      } else {
+        onToast(`Fetched ${res.models.length} ${res.source} model(s) from ${providerKey}.`);
+      }
     } catch (e) {
       onToast('Failed to fetch models: ' + (e as Error).message);
     } finally {
@@ -350,6 +459,11 @@ export function PlaygroundPage({
       ? { Authorization: `Bearer ${virtualKey.trim()}` }
       : getAuthHeaders()),
   });
+
+  const buildAuthOnlyHeaders = () =>
+    virtualKey.trim()
+      ? { Authorization: `Bearer ${virtualKey.trim()}` }
+      : getAuthHeaders();
 
   const buildChatPayload = (
     modelId: string,
@@ -436,7 +550,7 @@ export function PlaygroundPage({
       return;
     }
 
-    const verifyDecision = isGeminiDecisionTarget(targetModel, draft);
+    const verifyDecision = isGeminiDecisionTarget(targetModel, activeGroup);
     const ingress = verifyDecision ? 'gemini_decision' : format;
     setVerifying(true);
     setVerifyResult(null);
@@ -445,13 +559,13 @@ export function PlaygroundPage({
 
     try {
       const url = verifyDecision
-        ? `${llmPrefix}/decisions`
-        : `${llmPrefix}${format === 'openai' ? '/chat/completions' : '/messages'}`;
+        ? `${basePath}/decisions`
+        : resolvePlaygroundEndpoint('llm', basePath, format);
       const payload = verifyDecision
         ? {
             model: targetModel,
             input: 'The customer received a mug with a cracked handle.',
-            questions: { connectivity: { type: 'noul', instructions: 'Did the mug arrive damaged?' } },
+            questions: { connectivity: { type: 'noul', criteria: 'Did the mug arrive damaged?' } },
           }
         : buildChatPayload(
             targetModel,
@@ -487,11 +601,12 @@ export function PlaygroundPage({
             | { total_input_tokens?: number; total_output_tokens?: number; total_tokens?: number }
             | undefined;
           if (u) {
-            const input = u.total_input_tokens ?? 0;
-            const output = u.total_output_tokens ?? 0;
+            const inputTok = u.total_input_tokens ?? 0;
+            const outputTok = u.total_output_tokens ?? 0;
             usage = {
-              prompt_tokens: input, completion_tokens: output,
-              total_tokens: u.total_tokens ?? input + output,
+              prompt_tokens: inputTok,
+              completion_tokens: outputTok,
+              total_tokens: u.total_tokens ?? inputTok + outputTok,
             };
           }
         } else if (format === 'openai') {
@@ -525,7 +640,9 @@ export function PlaygroundPage({
       }
 
       setVerifyResult({
-        ok: res.ok && (!verifyDecision || Boolean((parsed?.answers as Record<string, unknown> | undefined)?.connectivity)),
+        ok:
+          res.ok &&
+          (!verifyDecision || Boolean((parsed?.answers as Record<string, unknown> | undefined)?.connectivity)),
         targetLabel: targetModel,
         ingress,
         status: res.status,
@@ -599,7 +716,7 @@ export function PlaygroundPage({
         input: inputs.length === 1 ? inputs[0] : inputs,
       };
       if (embedDims.trim()) payload.dimensions = Number(embedDims.trim());
-      const res = await fetch(`${llmPrefix}/embeddings`, {
+      const res = await fetch(`${basePath}/embeddings`, {
         method: 'POST',
         headers: buildRequestHeaders(),
         body: JSON.stringify(payload),
@@ -638,60 +755,6 @@ export function PlaygroundPage({
     }
   };
 
-  const runJevTest = async () => {
-    if (!effectiveModel) return onToast('Select a decision model first.');
-    setSending(true);
-    setJevResult(null);
-    const t0 = performance.now();
-    try {
-      let stateVal: unknown = jevState;
-      try {
-        stateVal = JSON.parse(jevState);
-      } catch {
-        stateVal = jevState;
-      }
-      const questionsVal = JSON.parse(jevQuestions);
-      const path = isGeminiDecision ? '/decisions' : '/jev/decide';
-      const res = await fetch(`${llmPrefix}${path}`, {
-        method: 'POST',
-        headers: buildRequestHeaders(),
-        body: JSON.stringify({
-          model: effectiveModel,
-          ...(isGeminiDecision ? { input: geminiDecisionInput(stateVal) } : { state: stateVal }),
-          questions: questionsVal,
-        }),
-      });
-      const raw = await res.text();
-      let parsed: Record<string, unknown> | null = null;
-      try {
-        parsed = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-      setJevResult({
-        ok: res.ok,
-        status: res.status,
-        provider: res.headers.get('x-open-gateway-provider'),
-        model: res.headers.get('x-open-gateway-model'),
-        latencyMs: performance.now() - t0,
-        parsed,
-        raw,
-      });
-    } catch (e) {
-      setJevResult({
-        ok: false,
-        status: 0,
-        provider: null,
-        model: null,
-        latencyMs: performance.now() - t0,
-        parsed: null,
-        raw: (e as Error).message,
-      });
-    } finally {
-      setSending(false);
-    }
-  };
-
   const sendMessage = async () => {
     const prompt = input.trim();
     if ((!prompt && !pendingImageUrl && !pendingAudio) || sending) return;
@@ -699,14 +762,20 @@ export function PlaygroundPage({
       onToast(
         targetMode === 'provider'
           ? 'Select a provider and enter an upstream model ID first.'
-          : 'Select or enter a model ID first.',
+          : 'Select or create a combo first.',
       );
       return;
     }
 
     const userMsg: ChatMsg = {
       role: 'user',
-      content: prompt || (pendingImageUrl && pendingAudio ? 'Analyze image and audio.' : pendingImageUrl ? 'Describe this image.' : 'Transcribe and respond to this audio.'),
+      content:
+        prompt ||
+        (pendingImageUrl && pendingAudio
+          ? 'Analyze image and audio.'
+          : pendingImageUrl
+            ? 'Describe this image.'
+            : 'Transcribe and respond to this audio.'),
       ...(pendingImageUrl ? { imageDataUrl: pendingImageUrl } : {}),
       ...(pendingAudio
         ? {
@@ -728,8 +797,7 @@ export function PlaygroundPage({
     let ttftMs: number | undefined;
 
     try {
-      const url =
-        format === 'openai' ? `${llmPrefix}/chat/completions` : `${llmPrefix}/messages`;
+      const url = resolvePlaygroundEndpoint('llm', basePath, format);
       const body = buildChatPayload(effectiveModel, stream, nextHistory);
 
       const res = await fetch(url, {
@@ -873,6 +941,493 @@ export function PlaygroundPage({
     }
   };
 
+  const runNonLlmRequest = async () => {
+    const modelToUse = selectedCombo || combos[0]?.id || '';
+    if (!modelToUse) return onToast('No combo yet, create one first.');
+    setKindRunning(true);
+    setKindResultText('');
+    setKindImageUrls([]);
+    setDecisionAnswers(null);
+    if (kindAudioUrl) {
+      URL.revokeObjectURL(kindAudioUrl);
+      setKindAudioUrl(null);
+    }
+    setKindMetaHeaders({});
+    try {
+      const origin = window.location.origin;
+      const endpoint = `${origin}${resolvePlaygroundEndpoint(groupKind, basePath)}`;
+      let res: Response;
+      if (groupKind === 'stt') {
+        const fd = new FormData();
+        fd.append('model', modelToUse);
+        if (!audioFile) throw new Error('Select an audio file first.');
+        fd.append('file', audioFile);
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildAuthOnlyHeaders(),
+          body: fd,
+        });
+      } else if (groupKind === 'tts') {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildRequestHeaders(),
+          body: JSON.stringify({ model: modelToUse, input: kindPrompt }),
+        });
+      } else if (groupKind === 'image') {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildRequestHeaders(),
+          body: JSON.stringify({ model: modelToUse, prompt: kindPrompt, n: 1 }),
+        });
+      } else if (groupKind === 'rerank') {
+        const documents = rerankDocs.split('\n').map((s) => s.trim()).filter(Boolean);
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildRequestHeaders(),
+          body: JSON.stringify({ model: modelToUse, query: kindPrompt, documents }),
+        });
+      } else if (groupKind === 'decision') {
+        let parsedInput: unknown = kindPrompt;
+        try {
+          parsedInput = JSON.parse(kindPrompt);
+        } catch {
+          parsedInput = kindPrompt;
+        }
+        const questionsObj: Record<string, unknown> = {};
+        for (const q of decisionQuestions) {
+          const k = q.key.trim();
+          if (!k) continue;
+          let criteriaVal: unknown = q.criteria;
+          try {
+            criteriaVal = JSON.parse(q.criteria);
+          } catch {
+            criteriaVal = q.criteria;
+          }
+          questionsObj[k] = { type: q.type, criteria: criteriaVal };
+        }
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildRequestHeaders(),
+          body: JSON.stringify({
+            model: modelToUse,
+            input: parsedInput,
+            questions: questionsObj,
+          }),
+        });
+      } else {
+        throw new Error(`Unsupported kind: ${groupKind}`);
+      }
+
+      const headersObj: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        if (k.startsWith('x-open-gateway-')) headersObj[k] = v;
+      });
+      setKindMetaHeaders(headersObj);
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok) {
+        const errTxt = await res.text();
+        setKindResultText(`HTTP ${res.status}\n${errTxt}`);
+        return;
+      }
+
+      if (contentType.startsWith('audio/')) {
+        const blob = await res.blob();
+        setKindAudioUrl(URL.createObjectURL(blob));
+        setKindResultText(`Received audio (${blob.size} bytes, ${contentType})`);
+        return;
+      }
+
+      const text = await res.text();
+      setKindResultText(text);
+      try {
+        const json = JSON.parse(text) as {
+          data?: { b64_json?: string; url?: string }[];
+          provider?: string;
+          provider_model?: string;
+          emulated?: boolean;
+          answers?: Record<string, Record<string, unknown>>;
+          usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+        };
+        if (groupKind === 'image' && Array.isArray(json.data)) {
+          const urls = json.data
+            .map((d) => (d.b64_json ? `data:image/png;base64,${d.b64_json}` : d.url || ''))
+            .filter(Boolean);
+          setKindImageUrls(urls);
+        } else if (groupKind === 'decision' && json.answers) {
+          setDecisionAnswers(json);
+        }
+      } catch {
+        // non-JSON response
+      }
+    } catch (e) {
+      setKindResultText((e as Error).message);
+      onToast((e as Error).message);
+    } finally {
+      setKindRunning(false);
+    }
+  };
+
+  const renderMissingComboBanner = () => {
+    const combosHref = buildGatewayHref(activeGatewayId, 'combos');
+    return (
+      <div className="mt-1 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+        <span>No combo yet, create one first</span>
+        <a
+          href={combosHref}
+          onClick={(e) => {
+            if (isModifiedEvent(e)) return;
+            if (onNavigateToCombos) {
+              e.preventDefault();
+              onNavigateToCombos(activeGatewayId);
+            } else {
+              e.preventDefault();
+              window.history.pushState(null, '', combosHref);
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            }
+          }}
+          className="font-semibold text-[#1155CB] dark:text-blue-400 hover:underline shrink-0"
+        >
+          Create combo →
+        </a>
+      </div>
+    );
+  };
+
+  const renderGroupSelector = () => {
+    if (lockedGatewayId) return null;
+    return (
+      <label className="block">
+        <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+          Gateway Group
+        </span>
+        <select
+          value={activeGatewayId}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setSelectedGatewayId(nextId);
+            onUpdateQuery?.(
+              { gateway: nextId, combo: null, provider: null, model: null },
+              { replace: true },
+            );
+          }}
+          className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+        >
+          {sidebarItems.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.id} — {GATEWAY_KIND_META[item.kind].shortLabel} ({item.combosCount} combo
+              {item.combosCount === 1 ? '' : 's'})
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  };
+
+  // Non-LLM & non-Embedding kinds (or Embedding dedicated UI vs LLM Playground Embedding tab)
+  if (groupKind !== 'llm' && groupKind !== 'embedding') {
+    const kindEndpoint = resolvePlaygroundEndpoint(groupKind, basePath);
+    return (
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3 h-fit">
+          {renderGroupSelector()}
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-semibold text-sm">{groupKindMeta.label} Playground</h3>
+              <p className="text-slate-500">
+                Sending live request to <span className="font-mono font-semibold">{activeGatewayId}</span>
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500">POST {kindEndpoint}</span>
+          </div>
+
+          {dirty && (
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                You have unsaved draft changes. Apply changes before testing newly added combos.
+              </span>
+            </div>
+          )}
+
+          <label className="block">
+            <span className="font-medium text-slate-600 dark:text-slate-300">Combo / Model</span>
+            {combos.length === 0 ? (
+              renderMissingComboBanner()
+            ) : (
+              <select
+                value={selectedCombo}
+                onChange={(e) => setSelectedCombo(e.target.value)}
+                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                {combos.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id}
+                  </option>
+                ))}
+              </select>
+            )}
+          </label>
+
+          {groupKind === 'stt' ? (
+            <label className="block">
+              <span className="font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <Mic className="w-3.5 h-3.5" /> Audio File (.wav, .mp3, .webm)
+              </span>
+              <input
+                type="file"
+                accept="audio/*"
+                onChange={(e) => setAudioFile(e.target.files?.[0] || null)}
+                className="mt-1 w-full text-xs"
+              />
+            </label>
+          ) : (
+            <label className="block">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                {groupKind === 'rerank'
+                  ? 'Query'
+                  : groupKind === 'image'
+                    ? 'Image Prompt'
+                    : 'Input / Prompt'}
+              </span>
+              <textarea
+                rows={4}
+                value={kindPrompt}
+                onChange={(e) => setKindPrompt(e.target.value)}
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          )}
+
+          {groupKind === 'rerank' && (
+            <label className="block">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Documents (one per line)
+              </span>
+              <textarea
+                rows={4}
+                value={rerankDocs}
+                onChange={(e) => setRerankDocs(e.target.value)}
+                className="mt-1 w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          )}
+
+          {groupKind === 'decision' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Questions ({decisionQuestions.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDecisionQuestions((qs) => [
+                      ...qs,
+                      {
+                        key: `q${qs.length + 1}`,
+                        type: 'choice',
+                        criteria: '{"a":"Option A","b":"Option B"}',
+                      },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700"
+                >
+                  <Plus className="w-3 h-3" /> Add Question
+                </button>
+              </div>
+              {decisionQuestions.map((q, qi) => (
+                <div
+                  key={qi}
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 space-y-1.5"
+                >
+                  <div className="grid grid-cols-[1fr_100px_28px] gap-1.5 items-center">
+                    <input
+                      value={q.key}
+                      placeholder="question key"
+                      onChange={(e) =>
+                        setDecisionQuestions((qs) =>
+                          qs.map((item, idx) => (idx === qi ? { ...item, key: e.target.value } : item)),
+                        )
+                      }
+                      className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <select
+                      value={q.type}
+                      onChange={(e) =>
+                        setDecisionQuestions((qs) =>
+                          qs.map((item, idx) =>
+                            idx === qi
+                              ? { ...item, type: e.target.value as 'choice' | 'score' | 'noul' }
+                              : item,
+                          ),
+                        )
+                      }
+                      className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    >
+                      <option value="choice">choice</option>
+                      <option value="score">score</option>
+                      <option value="noul">noul</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDecisionQuestions((qs) => qs.filter((_, idx) => idx !== qi))
+                      }
+                      className="p-1 text-red-500"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <input
+                    value={q.criteria}
+                    placeholder="criteria JSON or prompt"
+                    onChange={(e) =>
+                      setDecisionQuestions((qs) =>
+                        qs.map((item, idx) =>
+                          idx === qi ? { ...item, criteria: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          <label className="block">
+            <span className="font-medium text-slate-600 dark:text-slate-300">
+              Virtual Key Override (optional)
+            </span>
+            <input
+              type="password"
+              value={virtualKey}
+              onChange={(e) => setVirtualKey(e.target.value)}
+              placeholder="sk-og-… (uses Master Token if blank)"
+              className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+          </label>
+
+          <button
+            onClick={runNonLlmRequest}
+            disabled={kindRunning || combos.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white disabled:opacity-50"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {kindRunning ? 'Running…' : 'Send Request'}
+          </button>
+        </div>
+
+        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="font-semibold text-sm">Response</div>
+          {Object.keys(kindMetaHeaders).length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(kindMetaHeaders).map(([k, v]) => (
+                <Badge key={k} tone="cyan">
+                  {k.replace('x-open-gateway-', '')}: {v}
+                </Badge>
+              ))}
+            </div>
+          )}
+          {kindAudioUrl && <audio controls src={kindAudioUrl} className="w-full" />}
+          {kindImageUrls.length > 0 && (
+            <div className="grid grid-cols-2 gap-2">
+              {kindImageUrls.map((u, i) => (
+                <img
+                  key={i}
+                  src={u}
+                  alt={`Generated ${i + 1}`}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700"
+                />
+              ))}
+            </div>
+          )}
+          {decisionAnswers?.answers && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {decisionAnswers.provider && (
+                  <Badge tone="emerald">
+                    answered by: {decisionAnswers.provider}
+                    {decisionAnswers.provider_model ? `/${decisionAnswers.provider_model}` : ''}
+                  </Badge>
+                )}
+                {decisionAnswers.emulated && <Badge tone="amber">LLM emulated</Badge>}
+                {decisionAnswers.usage?.total_tokens != null && (
+                  <Badge tone="neutral">{decisionAnswers.usage.total_tokens} tok</Badge>
+                )}
+              </div>
+              <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500">
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">Question</th>
+                      <th className="px-2.5 py-1.5 font-medium">Type</th>
+                      <th className="px-2.5 py-1.5 font-medium">Answer / Probabilities</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {Object.entries(decisionAnswers.answers).map(([qKey, ans]) => {
+                      const probs = ans.probabilities as Record<string, number> | number[] | undefined;
+                      return (
+                        <tr key={qKey}>
+                          <td className="px-2.5 py-1.5 font-mono font-semibold">{qKey}</td>
+                          <td className="px-2.5 py-1.5 font-mono text-slate-500">
+                            {String(ans.type || '—')}
+                          </td>
+                          <td className="px-2.5 py-1.5 space-y-1">
+                            <div className="font-mono">
+                              {ans.choice != null && <Badge tone="blue">{String(ans.choice)}</Badge>}
+                              {ans.score != null && <Badge tone="purple">score: {String(ans.score)}</Badge>}
+                              {ans.noul != null && (
+                                <span>
+                                  noul:{' '}
+                                  {typeof ans.noul === 'number'
+                                    ? (ans.noul * 100).toFixed(1) + '%'
+                                    : String(ans.noul)}
+                                </span>
+                              )}
+                            </div>
+                            {probs && !Array.isArray(probs) && typeof probs === 'object' && (
+                              <div className="space-y-1 pt-0.5">
+                                {Object.entries(probs).map(([lbl, p]) => (
+                                  <div key={lbl} className="flex items-center gap-2">
+                                    <span className="w-20 truncate font-mono text-[11px]">{lbl}</span>
+                                    <div className="flex-1 h-1.5 rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                                      <div
+                                        className="h-full bg-[#1155CB]"
+                                        style={{
+                                          width: `${Math.max(0, Math.min(100, Number(p) * 100))}%`,
+                                        }}
+                                      />
+                                    </div>
+                                    <span className="w-10 text-right font-mono text-[11px] tabular-nums">
+                                      {(Number(p) * 100).toFixed(0)}%
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+          <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] overflow-auto max-h-96 whitespace-pre-wrap">
+            {kindResultText || 'Run a test request to inspect the response.'}
+          </pre>
+        </div>
+      </div>
+    );
+  }
+
+  // LLM and Embedding groups render the full interactive Playground
+  const effectivePlayTab = groupKind === 'embedding' ? 'embeddings' : activeTab;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       {/* Left Configuration Panel */}
@@ -882,15 +1437,24 @@ export function PlaygroundPage({
             <Sparkles className="w-4 h-4 text-[#1155CB]" />
             Target &amp; Connection Test
           </h2>
-          {!llmEnabled && <Badge tone="amber">LLM disabled</Badge>}
+          {!groupEnabled && <Badge tone="amber">Group disabled</Badge>}
+        </div>
+
+        {renderGroupSelector()}
+
+        <div className="text-[11px] font-mono text-slate-500 flex items-center justify-between px-2.5 py-1 rounded bg-slate-50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800">
+          <span>
+            {activeGatewayId} ({groupKindMeta.shortLabel})
+          </span>
+          <span>{basePath}</span>
         </div>
 
         {dirty && (
           <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span>
-              You have unsaved config edits. Click <b>Review changes</b> below so live
-              requests use your latest provider/combo changes.
+              You have unsaved config edits. Click <b>Review changes</b> so live requests use your
+              latest provider/combo changes.
             </span>
           </div>
         )}
@@ -902,6 +1466,12 @@ export function PlaygroundPage({
             onClick={() => {
               setTargetMode('combo');
               setVerifyResult(null);
+              const nextCombo = selectedCombo || combos[0]?.id || '';
+              if (nextCombo) setSelectedCombo(nextCombo);
+              onUpdateQuery?.(
+                { combo: nextCombo || null, provider: null, model: null },
+                { replace: true },
+              );
             }}
             className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
               targetMode === 'combo'
@@ -917,6 +1487,20 @@ export function PlaygroundPage({
             onClick={() => {
               setTargetMode('provider');
               setVerifyResult(null);
+              const nextP = selectedProvider || providerEntries[0]?.[0] || '';
+              const nextM =
+                providerModel ||
+                (nextP
+                  ? findCatalogForProvider(nextP)?.models[0]?.id ||
+                    liveModels[`${activeGatewayId}:${nextP}`]?.[0] ||
+                    ''
+                  : '');
+              if (nextP) setSelectedProvider(nextP);
+              if (nextM && !providerModel) setProviderModel(nextM);
+              onUpdateQuery?.(
+                { combo: null, provider: nextP || null, model: nextM || null },
+                { replace: true },
+              );
             }}
             className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
               targetMode === 'provider'
@@ -935,21 +1519,28 @@ export function PlaygroundPage({
               <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 Virtual Model / Fallback Combo
               </span>
-              <select
-                value={selectedCombo}
-                onChange={(e) => {
-                  setSelectedCombo(e.target.value);
-                  setVerifyResult(null);
-                }}
-                className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                {combos.length === 0 && <option value="">(no configured combos)</option>}
-                {combos.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.id} ({m.targets.length} tier{m.targets.length === 1 ? '' : 's'})
-                  </option>
-                ))}
-              </select>
+              {combos.length === 0 ? (
+                renderMissingComboBanner()
+              ) : (
+                <select
+                  value={selectedCombo}
+                  onChange={(e) => {
+                    setSelectedCombo(e.target.value);
+                    setVerifyResult(null);
+                    onUpdateQuery?.(
+                      { combo: e.target.value || null, provider: null, model: null },
+                      { replace: true },
+                    );
+                  }}
+                  className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {combos.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id} ({m.targets.length} tier{m.targets.length === 1 ? '' : 's'})
+                    </option>
+                  ))}
+                </select>
+              )}
             </label>
 
             {activeComboObj && (
@@ -962,7 +1553,10 @@ export function PlaygroundPage({
                   {[...activeComboObj.targets]
                     .sort((a, b) => a.priority - b.priority)
                     .map((t, i) => (
-                      <div key={i} className="flex items-center gap-1.5 font-mono text-slate-700 dark:text-slate-300">
+                      <div
+                        key={i}
+                        className="flex items-center gap-1.5 font-mono text-slate-700 dark:text-slate-300"
+                      >
                         <span className="text-[10px] px-1 rounded bg-slate-200 dark:bg-slate-800">
                           T{t.priority}
                         </span>
@@ -989,11 +1583,21 @@ export function PlaygroundPage({
                   setSelectedProvider(nextP);
                   setVerifyResult(null);
                   const cat = findCatalogForProvider(nextP);
-                  setProviderModel(cat?.models[0]?.id || liveModels[nextP]?.[0] || '');
+                  const nextM =
+                    cat?.models[0]?.id ||
+                    liveModels[`${activeGatewayId}:${nextP}`]?.[0] ||
+                    '';
+                  setProviderModel(nextM);
+                  onUpdateQuery?.(
+                    { combo: null, provider: nextP || null, model: nextM || null },
+                    { replace: true },
+                  );
                 }}
                 className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
-                {providerEntries.length === 0 && <option value="">(no configured providers)</option>}
+                {providerEntries.length === 0 && (
+                  <option value="">(no configured providers in {activeGatewayId})</option>
+                )}
                 {providerEntries.map(([id, p]) => (
                   <option key={id} value={id}>
                     {id} ({p.format}){!p.enabled ? ' [disabled]' : ''}
@@ -1006,8 +1610,8 @@ export function PlaygroundPage({
               <div className="flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
                 <div className="flex items-center gap-1.5 truncate">
                   <FormatBadge format={activeProviderCfg.format} />
-                  {activeProviderCfg.api_keys?.length > 0 && (
-                    <Badge tone="blue">{activeProviderCfg.api_keys.length} keys LB</Badge>
+                  {(activeProviderCfg.api_keys?.length ?? 0) > 0 && (
+                    <Badge tone="blue">{activeProviderCfg.api_keys?.length} keys LB</Badge>
                   )}
                 </div>
                 <Badge tone={activeProviderCfg.enabled ? 'emerald' : 'red'}>
@@ -1045,7 +1649,13 @@ export function PlaygroundPage({
                 <select
                   value={combinedProviderModels.includes(providerModel) ? providerModel : ''}
                   onChange={(e) => {
-                    if (e.target.value) setProviderModel(e.target.value);
+                    if (e.target.value) {
+                      setProviderModel(e.target.value);
+                      onUpdateQuery?.(
+                        { combo: null, provider: selectedProvider || null, model: e.target.value },
+                        { replace: true },
+                      );
+                    }
                   }}
                   className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 >
@@ -1060,8 +1670,18 @@ export function PlaygroundPage({
 
               <input
                 value={providerModel}
-                onChange={(e) => setProviderModel(e.target.value)}
-                placeholder="gpt-4o / claude-sonnet-4-20250514 / qwen2.5-coder:7b"
+                onChange={(e) => {
+                  setProviderModel(e.target.value);
+                  onUpdateQuery?.(
+                    {
+                      combo: null,
+                      provider: selectedProvider || null,
+                      model: e.target.value.trim() || null,
+                    },
+                    { replace: true },
+                  );
+                }}
+                placeholder="gpt-4o / claude-sonnet-4-20250514 / gemini-2.5-flash"
                 className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
             </div>
@@ -1080,42 +1700,45 @@ export function PlaygroundPage({
           />
         </label>
 
-        {!isGeminiDecision && <div className="grid grid-cols-2 gap-2.5">
-          <label className="block">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Ingress API
-            </span>
-            <select
-              value={format}
-              onChange={(e) => setFormat(e.target.value as 'openai' | 'anthropic')}
-              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              <option value="openai">OpenAI (/chat/completions)</option>
-              <option value="anthropic">Anthropic (/messages)</option>
-            </select>
-          </label>
-          <label className="flex items-end pb-2 gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={stream}
-              onChange={(e) => setStream(e.target.checked)}
-            />
-            <span>SSE Streaming</span>
-          </label>
-        </div>}
+        {groupKind === 'llm' && !isGeminiDecision && (
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                Ingress API
+              </span>
+              <select
+                value={format}
+                onChange={(e) => setFormat(e.target.value as 'openai' | 'anthropic')}
+                className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="openai">OpenAI (/chat/completions)</option>
+                <option value="anthropic">Anthropic (/messages)</option>
+              </select>
+            </label>
+            <label className="flex items-end pb-2 gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={stream}
+                onChange={(e) => setStream(e.target.checked)}
+              />
+              <span>SSE Streaming</span>
+            </label>
+          </div>
+        )}
 
-        {/* 1-Click Connection Verification Button */}
-        <button
-          type="button"
-          onClick={() => runVerifyConnection()}
-          disabled={verifying || !effectiveModel}
-          className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#00B887] hover:bg-[#009E73] text-white shadow-xs disabled:opacity-50 transition-colors"
-        >
-          <ShieldCheck className="w-4 h-4" />
-          {verifying
-            ? 'Verifying Connection…'
-            : `Verify Connection (${effectiveModel || 'select target'})`}
-        </button>
+        {groupKind === 'llm' && (
+          <button
+            type="button"
+            onClick={() => runVerifyConnection()}
+            disabled={verifying || !effectiveModel}
+            className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#00B887] hover:bg-[#009E73] text-white shadow-xs disabled:opacity-50 transition-colors"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            {verifying
+              ? 'Verifying Connection…'
+              : `Verify Connection (${effectiveModel || 'select target'})`}
+          </button>
+        )}
 
         <label className="block">
           <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -1130,77 +1753,81 @@ export function PlaygroundPage({
           />
         </label>
 
-        {!isGeminiDecision && <>
-        <div className="grid grid-cols-2 gap-2.5">
-          <label className="block">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Temperature ({temperature})
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={2}
-              step={0.1}
-              value={temperature}
-              onChange={(e) => setTemperature(Number(e.target.value))}
-              className="mt-2 w-full"
-            />
-          </label>
-          <label className="block">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Max Tokens
-            </span>
-            <input
-              type="number"
-              min={1}
-              value={maxTokens}
-              onChange={(e) => setMaxTokens(Number(e.target.value) || 256)}
-              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
-        </div>
+        {groupKind === 'llm' && !isGeminiDecision && (
+          <>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Temperature ({temperature})
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  value={temperature}
+                  onChange={(e) => setTemperature(Number(e.target.value))}
+                  className="mt-2 w-full"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Max Tokens
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(Number(e.target.value) || 256)}
+                  className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
 
-        <label className="block">
-          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-            System Prompt
-          </span>
-          <textarea
-            rows={2}
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
-            className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-          />
-        </label>
-        </>}
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                System Prompt
+              </span>
+              <textarea
+                rows={2}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          </>
+        )}
       </div>
 
       {/* Right Interactive Workspace Column */}
       <div className="lg:col-span-8 space-y-4">
-        {/* Mode Switcher: Chat Multimodal / Embeddings / Jev */}
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1 gap-1 text-xs">
-          {(
-            [
-              ['chat', 'Chat & Multimodal (Image/Audio)'],
-              ['embeddings', 'Embeddings'],
-              ['jev', isGeminiDecision ? 'Gemini Decisions' : 'Structured Decision'],
-              ['compare', 'Compare Models'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setPlayTab(id)}
-              disabled={isGeminiDecision && id !== 'jev' && id !== 'compare'}
-              className={`px-3 py-1.5 rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                activeTab === id
-                  ? 'bg-[#1155CB] text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {groupKind === 'llm' && (
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1 gap-1 text-xs">
+            {(
+              [
+                ['chat', 'Chat & Multimodal (Image/Audio)'],
+                ['embeddings', 'Embeddings'],
+                ['compare', 'Compare Models'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setPlayTab(id);
+                  onUpdateQuery?.({ mode: playModeToQuery(id) }, { replace: false });
+                }}
+                className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
+                  effectivePlayTab === id
+                    ? 'bg-[#1155CB] text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {verifyResult && (
           <div
@@ -1281,9 +1908,9 @@ export function PlaygroundPage({
           </div>
         )}
 
-        {activeTab === 'compare' && (
+        {effectivePlayTab === 'compare' && (
           <ModelComparePanel
-            llmPrefix={llmPrefix}
+            llmPrefix={basePath}
             format={format}
             temperature={temperature}
             maxTokens={maxTokens}
@@ -1295,11 +1922,11 @@ export function PlaygroundPage({
           />
         )}
 
-        {activeTab === 'embeddings' && (
+        {effectivePlayTab === 'embeddings' && (
           <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-semibold">
-                POST {llmPrefix}/embeddings — Batch Vectors &amp; Dimensions
+                POST {basePath}/embeddings — Batch Vectors &amp; Dimensions
               </span>
               {effectiveModel && <Badge tone="blue">{effectiveModel}</Badge>}
             </div>
@@ -1321,7 +1948,7 @@ export function PlaygroundPage({
               <button
                 type="button"
                 onClick={runEmbeddingsTest}
-                disabled={sending}
+                disabled={sending || !effectiveModel}
                 className="px-4 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium disabled:opacity-50"
               >
                 {sending ? 'Embedding…' : 'Generate Embeddings'}
@@ -1359,249 +1986,183 @@ export function PlaygroundPage({
           </div>
         )}
 
-        {activeTab === 'jev' && (
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold flex items-center gap-1.5">
-                <Braces className="w-4 h-4 text-[#1155CB]" />
-                POST {llmPrefix}{isGeminiDecision ? '/decisions — Gemini Decisions' : '/jev/decide — Jev System One'}
-              </span>
-              {effectiveModel && <Badge tone="cyan">{effectiveModel}</Badge>}
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="font-medium text-slate-500">
-                  {isGeminiDecision ? 'Input (Text or JSON)' : 'State (Text or JSON)'}
+        {effectivePlayTab === 'chat' && (
+          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 flex flex-col min-h-[500px] max-h-[72vh]">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
+                <span>
+                  Endpoint:{' '}
+                  <code className="font-mono text-slate-800 dark:text-slate-200">
+                    POST {resolvePlaygroundEndpoint('llm', basePath, format)}
+                  </code>
                 </span>
-                <textarea
-                  rows={8}
-                  value={jevState}
-                  onChange={(e) => setJevState(e.target.value)}
-                  className="mt-1 w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-              <label className="block">
-                <span className="font-medium text-slate-500">Questions (choice / score / noul)</span>
-                <textarea
-                  rows={8}
-                  value={jevQuestions}
-                  onChange={(e) => setJevQuestions(e.target.value)}
-                  className="mt-1 w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
+                {effectiveModel && <Badge tone="blue">model: {effectiveModel}</Badge>}
+              </div>
+              <button
+                onClick={() => {
+                  setMessages([]);
+                  setTelemetry(null);
+                  setVerifyResult(null);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-red-600"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={runJevTest}
-              disabled={sending}
-              className="px-4 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium disabled:opacity-50"
-            >
-              {sending ? 'Deciding…' : isGeminiDecision ? 'Evaluate Gemini Decision' : 'Evaluate Jev Decision'}
-            </button>
-            {jevResult && (
-              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Badge tone={jevResult.ok ? 'emerald' : 'red'}>HTTP {jevResult.status}</Badge>
-                  {jevResult.provider && (
-                    <Badge tone="blue">
-                      {jevResult.provider}/{jevResult.model}
-                    </Badge>
-                  )}
-                  {Boolean(jevResult.parsed?.emulated) && (
-                    <Badge tone="amber">LLM fallback emulated</Badge>
-                  )}
-                  <Badge tone="neutral">{jevResult.latencyMs.toFixed(0)} ms</Badge>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {messages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-xs text-slate-400 text-center px-6">
+                  Click <b>Verify Connection</b> to run a quick health prompt against the selected{' '}
+                  {targetMode === 'provider' ? 'provider/model' : 'combo'}, or send a message below to
+                  test streaming &amp; multi-turn chat.
                 </div>
-                <pre className="p-2.5 rounded bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-64">
-                  {jevResult.parsed ? JSON.stringify(jevResult.parsed, null, 2) : jevResult.raw}
-                </pre>
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'chat' && (
-        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 flex flex-col min-h-[500px] max-h-[72vh]">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
-              <span>
-                Endpoint:{' '}
-                <code className="font-mono text-slate-800 dark:text-slate-200">
-                  POST {llmPrefix}
-                  {format === 'openai' ? '/chat/completions' : '/messages'}
-                </code>
-              </span>
-              {effectiveModel && (
-                <Badge tone="blue">model: {effectiveModel}</Badge>
-              )}
-            </div>
-            <button
-              onClick={() => {
-                setMessages([]);
-                setTelemetry(null);
-                setVerifyResult(null);
-              }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-red-600"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> Clear
-            </button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {messages.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-xs text-slate-400 text-center px-6">
-                Click <b>Verify Connection</b> to run a quick health prompt against the selected{' '}
-                {targetMode === 'provider' ? 'provider/model' : 'combo'}, or send a message below to
-                test streaming &amp; multi-turn chat.
-              </div>
-            ) : (
-              messages.map((m, i) => (
-                <div
-                  key={i}
-                  className={`flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
-                  {m.role === 'assistant' && (
-                    <div className="w-7 h-7 rounded-lg bg-[#1155CB]/10 text-[#1155CB] dark:text-blue-400 flex items-center justify-center shrink-0">
-                      <Bot className="w-4 h-4" />
-                    </div>
-                  )}
+              ) : (
+                messages.map((m, i) => (
                   <div
-                    className={`max-w-[82%] px-3.5 py-2.5 rounded-xl text-xs whitespace-pre-wrap leading-relaxed ${
-                      m.role === 'user'
-                        ? 'bg-[#1155CB] text-white'
-                        : 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-slate-100'
-                    }`}
+                    key={i}
+                    className={`flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
                   >
-                    {m.imageDataUrl && (
-                      <img
-                        src={m.imageDataUrl}
-                        alt="Attached"
-                        className="mb-2 max-h-40 rounded-lg border border-white/20 object-contain"
-                      />
-                    )}
-                    {m.audioName && (
-                      <div className="mb-1.5 text-[11px] opacity-90 flex items-center gap-1 font-mono">
-                        <Mic className="w-3 h-3" /> {m.audioName} ({m.audioFormat})
+                    {m.role === 'assistant' && (
+                      <div className="w-7 h-7 rounded-lg bg-[#1155CB]/10 text-[#1155CB] dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <Bot className="w-4 h-4" />
                       </div>
                     )}
-                    {m.content || (sending && i === messages.length - 1 ? 'Thinking…' : '')}
-                  </div>
-                  {m.role === 'user' && (
-                    <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
-                      <User className="w-4 h-4" />
+                    <div
+                      className={`max-w-[82%] px-3.5 py-2.5 rounded-xl text-xs whitespace-pre-wrap leading-relaxed ${
+                        m.role === 'user'
+                          ? 'bg-[#1155CB] text-white'
+                          : 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {m.imageDataUrl && (
+                        <img
+                          src={m.imageDataUrl}
+                          alt="Attached"
+                          className="mb-2 max-h-40 rounded-lg border border-white/20 object-contain"
+                        />
+                      )}
+                      {m.audioName && (
+                        <div className="mb-1.5 text-[11px] opacity-90 flex items-center gap-1 font-mono">
+                          <Mic className="w-3 h-3" /> {m.audioName} ({m.audioFormat})
+                        </div>
+                      )}
+                      {m.content || (sending && i === messages.length - 1 ? 'Thinking…' : '')}
                     </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
+                    {m.role === 'user' && (
+                      <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
+                        <User className="w-4 h-4" />
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
 
-          {telemetry && (
-            <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-              <Badge tone={telemetry.status < 400 ? 'emerald' : 'red'}>
-                HTTP {telemetry.status}
-              </Badge>
-              {telemetry.provider && (
-                <Badge tone="blue">
-                  {telemetry.provider}/{telemetry.model}
+            {telemetry && (
+              <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                <Badge tone={telemetry.status < 400 ? 'emerald' : 'red'}>
+                  HTTP {telemetry.status}
                 </Badge>
-              )}
-              {telemetry.keyLabel && <Badge tone="purple">key: {telemetry.keyLabel}</Badge>}
-              {telemetry.fallbacks && Number(telemetry.fallbacks) > 0 && (
-                <Badge tone="amber">fallbacks: {telemetry.fallbacks}</Badge>
-              )}
-              {telemetry.bridge && (
-                <Badge tone="cyan">bridge: {telemetry.bridge}</Badge>
-              )}
-              {telemetry.autoRouting && <Badge tone="cyan">Routing: {telemetry.autoRouting}</Badge>}
-              <span>Latency: {telemetry.latencyMs.toFixed(0)} ms</span>
-              {telemetry.ttftMs !== undefined && <span>TTFT: {telemetry.ttftMs.toFixed(0)} ms</span>}
-              {telemetry.usage?.total_tokens !== undefined && (
-                <span>
-                  Tokens: {telemetry.usage.total_tokens} ({telemetry.usage.prompt_tokens || 0} in /{' '}
-                  {telemetry.usage.completion_tokens || 0} out)
-                </span>
-              )}
-            </div>
-          )}
+                {telemetry.provider && (
+                  <Badge tone="blue">
+                    {telemetry.provider}/{telemetry.model}
+                  </Badge>
+                )}
+                {telemetry.keyLabel && <Badge tone="purple">key: {telemetry.keyLabel}</Badge>}
+                {telemetry.fallbacks && Number(telemetry.fallbacks) > 0 && (
+                  <Badge tone="amber">fallbacks: {telemetry.fallbacks}</Badge>
+                )}
+                {telemetry.bridge && <Badge tone="cyan">bridge: {telemetry.bridge}</Badge>}
+                {telemetry.autoRouting && <Badge tone="cyan">Routing: {telemetry.autoRouting}</Badge>}
+                <span>Latency: {telemetry.latencyMs.toFixed(0)} ms</span>
+                {telemetry.ttftMs !== undefined && <span>TTFT: {telemetry.ttftMs.toFixed(0)} ms</span>}
+                {telemetry.usage?.total_tokens !== undefined && (
+                  <span>
+                    Tokens: {telemetry.usage.total_tokens} ({telemetry.usage.prompt_tokens || 0} in /{' '}
+                    {telemetry.usage.completion_tokens || 0} out)
+                  </span>
+                )}
+              </div>
+            )}
 
-          {(pendingImageUrl || pendingAudio) && (
-            <div className="px-3 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-3 flex-wrap text-xs">
-              {pendingImageUrl && (
-                <div className="relative inline-flex items-center gap-1.5 p-1 rounded border border-slate-200 dark:border-slate-700">
-                  <img src={pendingImageUrl} alt="Preview" className="h-10 w-10 object-cover rounded" />
-                  <button
-                    type="button"
-                    onClick={() => setPendingImageUrl(null)}
-                    className="text-slate-400 hover:text-red-500"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-              {pendingAudio && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/40 border border-cyan-200 dark:border-cyan-800 text-cyan-800 dark:text-cyan-200">
-                  <Mic className="w-3.5 h-3.5" />
-                  <span className="font-mono text-[11px]">{pendingAudio.name}</span>
-                  <button
-                    type="button"
-                    onClick={() => setPendingAudio(null)}
-                    className="hover:text-red-500"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+            {(pendingImageUrl || pendingAudio) && (
+              <div className="px-3 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-3 flex-wrap text-xs">
+                {pendingImageUrl && (
+                  <div className="relative inline-flex items-center gap-1.5 p-1 rounded border border-slate-200 dark:border-slate-700">
+                    <img src={pendingImageUrl} alt="Preview" className="h-10 w-10 object-cover rounded" />
+                    <button
+                      type="button"
+                      onClick={() => setPendingImageUrl(null)}
+                      className="text-slate-400 hover:text-red-500"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+                {pendingAudio && (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/40 border border-cyan-200 dark:border-cyan-800 text-cyan-800 dark:text-cyan-200">
+                    <Mic className="w-3.5 h-3.5" />
+                    <span className="font-mono text-[11px]">{pendingAudio.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPendingAudio(null)}
+                      className="hover:text-red-500"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
-          <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex gap-2 items-center">
-            <label
-              title="Attach image"
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
-            >
-              <ImagePlus className="w-4 h-4" />
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex gap-2 items-center">
+              <label
+                title="Attach image"
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
+              >
+                <ImagePlus className="w-4 h-4" />
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => onPickImage(e.target.files?.[0])}
+                />
+              </label>
+              <label
+                title="Attach audio"
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
+              >
+                <Mic className="w-4 h-4" />
+                <input
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={(e) => onPickAudio(e.target.files?.[0])}
+                />
+              </label>
               <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => onPickImage(e.target.files?.[0])}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendMessage();
+                  }
+                }}
+                placeholder={`Send text, image, or audio to ${effectiveModel || 'selected target'}…`}
+                className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
-            </label>
-            <label
-              title="Attach audio"
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
-            >
-              <Mic className="w-4 h-4" />
-              <input
-                type="file"
-                accept="audio/*"
-                className="hidden"
-                onChange={(e) => onPickAudio(e.target.files?.[0])}
-              />
-            </label>
-            <input
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  sendMessage();
-                }
-              }}
-              placeholder={`Send text, image, or audio to ${effectiveModel || 'selected target'}…`}
-              className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-            <button
-              onClick={sendMessage}
-              disabled={sending}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white disabled:opacity-50"
-            >
-              <Send className="w-3.5 h-3.5" />
-              {sending ? 'Sending…' : 'Send'}
-            </button>
+              <button
+                onClick={sendMessage}
+                disabled={sending}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {sending ? 'Sending…' : 'Send'}
+              </button>
+            </div>
           </div>
-        </div>
         )}
       </div>
     </div>

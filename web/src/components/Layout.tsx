@@ -1,94 +1,108 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
   Bot,
   Boxes,
   Box,
+  Camera,
   ChevronLeft,
   ChevronRight,
   Code2,
-  Cpu,
   Gauge,
   GitFork,
   KeyRound,
-  Layers,
   Lock,
   Menu,
   Moon,
   Network,
   Play,
   Plug,
+  Plus,
   Puzzle,
   Route,
   RotateCcw,
   Save,
+  Search,
+  Server,
   Settings,
-  Split,
   ShieldAlert,
   Sun,
   Terminal,
-  Workflow,
   X,
 } from 'lucide-react';
-import type { UiStatus } from '../types';
+import {
+  buildGatewayHref,
+  buildHref,
+  GATEWAY_TABS,
+  isModifiedEvent,
+  type GatewayTab,
+  type NavTab,
+} from '../lib/router';
+import {
+  buildSidebarGatewayItems,
+  gatewayIcon,
+} from '../lib/gatewayMeta';
+import type { GatewayConfig, UiStatus } from '../types';
+import { QuickJumpModal, type QuickJumpItem } from './QuickJumpModal';
 
-export type NavTab =
-  | 'overview'
-  | 'providers'
-  | 'models'
-  | 'auto-routing'
-  | 'virtual-keys'
-  | 'simulator'
-  | 'route-preview'
-  | 'playground'
-  | 'sandboxes'
-  | 'sandbox-playground'
-  | 'sandbox-providers'
-  | 'mcp'
-  | 'tasks'
-  | 'usage'
-  | 'flow-graph'
-  | 'combo-slo'
-  | 'plugins'
-  | 'routes'
-  | 'key-pools'
-  | 'settings'
-  | 'raw';
+export type { NavTab };
+
+interface NavItem {
+  id: NavTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  keywords?: string[];
+}
 
 interface NavGroup {
   label: string;
-  items: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[];
+  items: NavItem[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
+const NAV_GROUPS_TOP: NavGroup[] = [
   {
     label: 'OVERVIEW',
-    items: [{ id: 'overview', label: 'Workspace Dashboard', icon: Activity }],
+    items: [
+      { id: 'overview', label: 'Dashboard', icon: Activity, keywords: ['home', 'overview'] },
+    ],
+  },
+];
+
+const NAV_GROUPS_BOTTOM: NavGroup[] = [
+  {
+    label: 'ACCESS',
+    items: [
+      { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
+      { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
+      { id: 'oauth-pools', label: 'OAuth Pools', icon: Lock, keywords: ['oauth', 'pkce', 'mcp', 'refresh'] },
+    ],
   },
   {
-    label: 'AI GATEWAY',
+    label: 'TEST',
     items: [
-      { id: 'providers', label: 'LLM Providers', icon: Cpu },
-      { id: 'models', label: 'Models & Combos', icon: Layers },
-      { id: 'auto-routing', label: 'Auto Routing', icon: Split },
-      { id: 'virtual-keys', label: 'Virtual API Keys', icon: KeyRound },
-      { id: 'playground', label: 'Playground', icon: Play },
-      { id: 'simulator', label: 'Request Simulator', icon: Activity },
-      { id: 'route-preview', label: 'Routing Preview', icon: Route },
-      { id: 'mcp', label: 'MCP Gateway', icon: Plug },
-      { id: 'tasks', label: 'Task Pipelines', icon: Workflow },
-      { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
-      { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
-      { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
+      { id: 'playground', label: 'Playground', icon: Play, keywords: ['chat', 'simulator', 'route preview'] },
     ],
+  },
+  {
+    label: 'OBSERVE',
+    items: [
+      { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'captures', label: 'Captures', icon: Camera, keywords: ['capture', 'debug', 'trace'] },
+      { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
+      { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
+    ],
+  },
+  {
+    label: 'MCP',
+    items: [{ id: 'mcp', label: 'MCP Gateway', icon: Plug }],
   },
   {
     label: 'SANDBOX',
     items: [
-      { id: 'sandbox-providers', label: 'Providers', icon: KeyRound },
-      { id: 'sandboxes', label: 'Sandboxes', icon: Box },
-      { id: 'sandbox-playground', label: 'Sandbox Playground', icon: Terminal },
+      { id: 'sandbox-providers', label: 'Providers', icon: Server, keywords: ['sandbox'] },
+      { id: 'sandboxes', label: 'Instances', icon: Box, keywords: ['sandbox'] },
+      { id: 'sandbox-playground', label: 'Playground', icon: Terminal, keywords: ['sandbox'] },
     ],
   },
   {
@@ -96,17 +110,18 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'routes', label: 'Gateway Routes', icon: Network },
       { id: 'plugins', label: 'Plugins', icon: Puzzle },
-      { id: 'key-pools', label: 'API Key Pools', icon: Boxes },
     ],
   },
   {
-    label: 'CONFIGURATION',
+    label: 'CONFIG',
     items: [
       { id: 'settings', label: 'Gateway Settings', icon: Settings },
       { id: 'raw', label: 'Declarative Config', icon: Code2 },
     ],
   },
 ];
+
+const ALL_STATIC_GROUPS = [...NAV_GROUPS_TOP, ...NAV_GROUPS_BOTTOM];
 
 function fmtUptime(s: number) {
   const d = Math.floor(s / 86400);
@@ -117,7 +132,11 @@ function fmtUptime(s: number) {
 
 export function Layout({
   activeTab,
+  activeGatewayId,
+  activeGatewayTab,
   onNavigate,
+  onOpenAddGateway,
+  draft,
   status,
   authError,
   dirty,
@@ -132,7 +151,15 @@ export function Layout({
   children,
 }: {
   activeTab: NavTab;
-  onNavigate: (tab: NavTab) => void;
+  activeGatewayId?: string;
+  activeGatewayTab?: GatewayTab;
+  onNavigate: (
+    tab: NavTab,
+    query?: Record<string, string>,
+    opts?: { gatewayId?: string; gatewayTab?: GatewayTab; captureId?: string },
+  ) => void;
+  onOpenAddGateway?: () => void;
+  draft: GatewayConfig | null;
   status: UiStatus | null;
   authError: boolean;
   dirty: boolean;
@@ -148,11 +175,86 @@ export function Layout({
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   // The drawer always shows full labels; collapse only applies to the desktop rail.
   const compact = collapsed && !mobileOpen;
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickJumpOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const adminEnabled = status?.endpoints.admin.enabled !== false;
+  const gatewayList = useMemo(
+    () => buildSidebarGatewayItems(draft, status).filter((g) => adminEnabled || g.configured),
+    [draft, status, adminEnabled],
+  );
+  const addGateway = adminEnabled ? onOpenAddGateway : undefined;
+  const defaultGateway = gatewayList.find((g) => g.configured && g.default) || gatewayList.find((g) => g.configured);
+
+  const quickJumpItems: QuickJumpItem[] = useMemo(
+    () => [
+      ...ALL_STATIC_GROUPS.flatMap((g) =>
+        g.items.map((item) => ({
+          id: item.id,
+          label: item.label,
+          group: g.label,
+          href: buildHref(item.id),
+          tab: item.id,
+          icon: item.icon,
+          keywords: item.keywords,
+        })),
+      ),
+      ...gatewayList.flatMap((gw) => {
+        const Icon = gatewayIcon(gw.kind);
+        const tabs = gw.configured ? GATEWAY_TABS : (['providers', 'combos', 'overview'] as GatewayTab[]);
+        return tabs.map((gtab) => ({
+          id: `gw:${gw.id}:${gtab}`,
+          label: `${gw.id} · ${gtab}`,
+          group: `GATEWAY (${gw.kind})`,
+          href: buildGatewayHref(gw.id, gtab),
+          tab: 'gateway' as NavTab,
+          gatewayId: gw.id,
+          gatewayTab: gtab,
+          icon: Icon,
+          keywords: [gw.id, gw.kind, gtab, 'gateway', 'provider', 'combo'],
+        }));
+      }),
+      {
+        id: 'playground-simulate',
+        label: 'Request Simulator',
+        group: 'TEST',
+        href: buildHref('playground', { tab: 'simulate' }),
+        tab: 'playground' as NavTab,
+        query: { tab: 'simulate' },
+        icon: Activity,
+        keywords: ['simulate', 'trace', 'invoice'],
+      },
+      {
+        id: 'playground-route-preview',
+        label: 'Routing Preview',
+        group: 'TEST',
+        href: buildHref('playground', { tab: 'route-preview' }),
+        tab: 'playground' as NavTab,
+        query: { tab: 'route-preview' },
+        icon: Route,
+        keywords: ['route', 'preview', 'dry run'],
+      },
+    ],
+    [gatewayList],
+  );
+
   const currentLabel =
-    NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || 'Dashboard';
+    activeTab === 'gateway' && activeGatewayId
+      ? `${activeGatewayId} / ${activeGatewayTab || 'overview'}`
+      : ALL_STATIC_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label ||
+        'Dashboard';
 
   const healthText = authError ? 'unauthorized' : status ? status.health : 'connecting';
   const healthColor =
@@ -180,7 +282,16 @@ export function Layout({
         } lg:translate-x-0 fixed lg:sticky inset-y-0 left-0 z-50 lg:z-auto shrink-0 bg-[#0B172D] text-slate-300 flex flex-col border-r border-slate-800/80 transition-all duration-200 top-0 h-screen select-none`}
       >
         <div className="h-14 px-4 flex items-center justify-between border-b border-white/10">
-          <div className="flex items-center gap-2.5 overflow-hidden">
+          <a
+            href={buildHref('overview')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('overview');
+              setMobileOpen(false);
+            }}
+            className="flex items-center gap-2.5 overflow-hidden"
+          >
             <div className="w-8 h-8 rounded-lg bg-[#1155CB] flex items-center justify-center shrink-0 shadow-sm">
               <Bot className="w-4.5 h-4.5 text-white" />
             </div>
@@ -192,7 +303,7 @@ export function Layout({
                 </div>
               </div>
             )}
-          </div>
+          </a>
           <button
             onClick={() => setCollapsed((v) => !v)}
             className="hidden lg:block p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white"
@@ -210,7 +321,7 @@ export function Layout({
         </div>
 
         <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5">
-          {NAV_GROUPS.map((group) => (
+          {NAV_GROUPS_TOP.map((group) => (
             <div key={group.label}>
               {!compact && (
                 <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
@@ -222,14 +333,18 @@ export function Layout({
                   const Icon = item.icon;
                   const active = activeTab === item.id;
                   return (
-                    <button
+                    <a
                       key={item.id}
-                      onClick={() => {
+                      href={buildHref(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={(e) => {
+                        if (isModifiedEvent(e)) return;
+                        e.preventDefault();
                         onNavigate(item.id);
                         setMobileOpen(false);
                       }}
                       title={compact ? item.label : undefined}
-                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
                         active
                           ? 'bg-[#1155CB] text-white shadow-sm'
                           : 'text-slate-300 hover:bg-[#142544] hover:text-white'
@@ -237,7 +352,153 @@ export function Layout({
                     >
                       <Icon className="w-4 h-4 shrink-0" />
                       {!compact && <span className="truncate">{item.label}</span>}
-                    </button>
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+
+          <div>
+            {!compact && (
+              <div className="px-2.5 mb-1.5 flex items-center justify-between text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
+                <span>GATEWAYS</span>
+                {addGateway && (
+                  <button
+                    type="button"
+                    onClick={addGateway}
+                    title="Add another gateway group"
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-blue-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-white/10"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {gatewayList.map((gw) => {
+                const Icon = gatewayIcon(gw.kind);
+                const active = activeTab === 'gateway' && activeGatewayId === gw.id;
+                const targetTab: GatewayTab = gw.configured ? 'overview' : 'providers';
+                const href = buildGatewayHref(gw.id, targetTab);
+                const dotColor =
+                  gw.statusDot === 'ready'
+                    ? 'bg-emerald-400'
+                    : gw.statusDot === 'empty'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-500';
+                const dotTitle =
+                  gw.statusDot === 'ready'
+                    ? `${gw.combosCount} combo(s) ready`
+                    : gw.statusDot === 'empty'
+                      ? 'Configured, no combos yet'
+                      : 'Not set up yet';
+                return (
+                  <a
+                    key={gw.id}
+                    href={href}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={(e) => {
+                      if (isModifiedEvent(e)) return;
+                      e.preventDefault();
+                      onNavigate('gateway', undefined, { gatewayId: gw.id, gatewayTab: targetTab });
+                      setMobileOpen(false);
+                    }}
+                    title={compact ? `${gw.id} (${gw.kind}) — ${dotTitle}` : dotTitle}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
+                      active
+                        ? 'bg-[#1155CB] text-white shadow-sm'
+                        : 'text-slate-300 hover:bg-[#142544] hover:text-white'
+                    } ${!gw.enabled || !gw.configured ? 'opacity-65' : ''}`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!compact && <span className="truncate">{gw.id}</span>}
+                    </span>
+                    {!compact && (
+                      <span className="flex items-center gap-1 shrink-0">
+                        {gw.configured ? (
+                          <>
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                active ? 'bg-white/20 text-white' : 'bg-white/10 text-slate-300'
+                              }`}
+                            >
+                              {gw.combosCount}
+                            </span>
+                            {gw.id !== gw.kind && (
+                              <span className="text-[9px] font-mono uppercase text-slate-400">
+                                {gw.kind}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400">
+                            Not set up
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </a>
+                );
+              })}
+              {compact && addGateway && (
+                <button
+                  type="button"
+                  onClick={addGateway}
+                  title="Add another gateway"
+                  className="w-full flex items-center justify-center px-2.5 py-2 rounded-lg text-slate-300 hover:bg-[#142544] hover:text-white"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              )}
+              {!compact && addGateway && (
+                <button
+                  type="button"
+                  onClick={addGateway}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-[#142544] transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add another gateway</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {NAV_GROUPS_BOTTOM.map((group) => (
+            <div key={group.label}>
+              {!compact && (
+                <div className="px-2.5 mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400/80 uppercase">
+                  {group.label}
+                </div>
+              )}
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <a
+                      key={item.id}
+                      href={buildHref(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={(e) => {
+                        if (isModifiedEvent(e)) return;
+                        e.preventDefault();
+                        onNavigate(item.id);
+                        setMobileOpen(false);
+                      }}
+                      title={compact ? item.label : undefined}
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 ${
+                        active
+                          ? 'bg-[#1155CB] text-white shadow-sm'
+                          : 'text-slate-300 hover:bg-[#142544] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!compact && <span className="truncate">{item.label}</span>}
+                    </a>
                   );
                 })}
               </div>
@@ -258,10 +519,23 @@ export function Layout({
               <span className="text-slate-200">{fmtUptime(status.uptime_seconds)}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>LLM Router</span>
-              <span className={status.llm.enabled ? 'text-emerald-400' : 'text-slate-500'}>
-                {status.llm.enabled ? status.llm.path_prefix : 'disabled'}
-              </span>
+              <span>Gateway groups</span>
+              {defaultGateway ? (
+                <a
+                  href={buildGatewayHref(defaultGateway.id, 'overview')}
+                  onClick={(e) => {
+                    if (isModifiedEvent(e)) return;
+                    e.preventDefault();
+                    onNavigate('gateway', undefined, { gatewayId: defaultGateway.id, gatewayTab: 'overview' });
+                    setMobileOpen(false);
+                  }}
+                  className="text-emerald-400 hover:underline font-mono"
+                >
+                  {gatewayList.filter((g) => g.configured).length} · {defaultGateway.id}
+                </a>
+              ) : (
+                <span className="text-slate-500">none</span>
+              )}
             </div>
           </div>
         )}
@@ -293,6 +567,55 @@ export function Layout({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setQuickJumpOpen(true)}
+              title="Quick Jump (Ctrl+K)"
+              className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-lg text-xs text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:border-[#1155CB] transition-colors"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Jump</span>
+              <kbd className="text-[10px] font-mono px-1 py-0.2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                Ctrl+K
+              </kbd>
+            </button>
+
+            {status?.capturing && (
+              <a
+                href={buildHref('captures')}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('captures');
+                }}
+                title={
+                  status.active_capture_sessions
+                    ? `Capturing (${status.active_capture_sessions} active session${status.active_capture_sessions > 1 ? 's' : ''})`
+                    : 'Request capture is active'
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800 hover:border-rose-400 transition-colors"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                <span>Capturing</span>
+              </a>
+            )}
+
+            {(status?.oauth_needs_reauth ?? 0) > 0 && (
+              <a
+                href={buildHref('oauth-pools')}
+                onClick={(e) => {
+                  if (isModifiedEvent(e)) return;
+                  e.preventDefault();
+                  onNavigate('oauth-pools');
+                }}
+                title="OAuth connections require re-authentication"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/60 dark:text-red-300 dark:border-red-800 hover:border-red-400 transition-colors"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>{status?.oauth_needs_reauth} OAuth needs reauth</span>
+              </a>
+            )}
+
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${healthColor}`}
             >
@@ -402,6 +725,16 @@ export function Layout({
           </button>
         </div>
       )}
+
+      <QuickJumpModal
+        open={quickJumpOpen}
+        items={quickJumpItems}
+        onClose={() => setQuickJumpOpen(false)}
+        onSelect={(tab, query, opts) => {
+          onNavigate(tab, query, opts);
+          setMobileOpen(false);
+        }}
+      />
     </div>
   );
 }

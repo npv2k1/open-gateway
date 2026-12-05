@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Edit2, Plus, RotateCcw, Terminal, Trash2 } from 'lucide-react';
+import { Camera, Check, Copy, Edit2, Plus, RotateCcw, Terminal, Trash2 } from 'lucide-react';
 import { Badge } from '../components/Badges';
 import { Drawer, Modal } from '../components/Drawer';
 import { api } from '../lib/api';
 import { parseBulkNames } from '../lib/parseBulkKeys';
-import type { GatewayConfig, VirtualKeyRecord } from '../types';
+import type { CapturePolicy, GatewayConfig, VirtualKeyRecord } from '../types';
 
 export function VirtualKeysPage({
   draft,
@@ -24,6 +24,8 @@ export function VirtualKeysPage({
   const [name, setName] = useState('');
   const [batchNames, setBatchNames] = useState('');
   const [allowedModels, setAllowedModels] = useState('');
+  const [allowedGateways, setAllowedGateways] = useState<string[]>([]);
+  const [capturePolicy, setCapturePolicy] = useState<CapturePolicy>('allow');
   const [maxBudget, setMaxBudget] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
   const [tpmLimit, setTpmLimit] = useState('');
@@ -50,6 +52,8 @@ export function VirtualKeysPage({
     setName('');
     setBatchNames('');
     setAllowedModels('');
+    setAllowedGateways([]);
+    setCapturePolicy('allow');
     setMaxBudget('');
     setRpmLimit('');
     setTpmLimit('');
@@ -63,6 +67,8 @@ export function VirtualKeysPage({
     setName(k.name);
     setBatchNames('');
     setAllowedModels(k.allowed_models.join(', '));
+    setAllowedGateways(k.allowed_gateways || []);
+    setCapturePolicy(k.capture || 'allow');
     setMaxBudget(k.max_budget_usd != null ? String(k.max_budget_usd) : '');
     setRpmLimit(k.rpm_limit != null ? String(k.rpm_limit) : '');
     setTpmLimit(k.tpm_limit != null ? String(k.tpm_limit) : '');
@@ -87,6 +93,8 @@ export function VirtualKeysPage({
         await api.updateVirtualKey(editing.id, {
           name: name.trim(),
           allowed_models: models,
+          allowed_gateways: allowedGateways,
+          capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -100,6 +108,8 @@ export function VirtualKeysPage({
           const res = await api.createVirtualKey({
             name: n,
             allowed_models: models,
+            allowed_gateways: allowedGateways,
+            capture: capturePolicy,
             max_budget_usd: budget,
             rpm_limit: rpm,
             tpm_limit: tpm,
@@ -113,6 +123,8 @@ export function VirtualKeysPage({
         const res = await api.createVirtualKey({
           name: name.trim(),
           allowed_models: models,
+          allowed_gateways: allowedGateways,
+          capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
           tpm_limit: tpm,
@@ -133,9 +145,24 @@ export function VirtualKeysPage({
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1800);
   };
 
-  const llmPrefix = draft?.llm.path_prefix.replace(/\/+$/, '') || '/v1';
+  const gatewayEntries = Object.entries(draft?.gateways || {});
+  const [quickGwId, setQuickGwId] = useState<string>(() => gatewayEntries[0]?.[0] || 'llm');
+  const resolvedQuickGwId =
+    draft?.gateways?.[quickGwId] ? quickGwId : gatewayEntries[0]?.[0] || 'llm';
+  const quickGroup = draft?.gateways?.[resolvedQuickGwId];
+  const quickBasePath = (
+    quickGroup?.path || `/${resolvedQuickGwId}/v1`
+  ).replace(/\/+$/, '');
+  const anthropicBasePath = quickBasePath.replace(/\/v1$/, '');
+  const quickCombos = quickGroup?.combos?.filter((c) => c.enabled) || [];
+  const [quickModelOverride, setQuickModelOverride] = useState('');
+  const sampleModel =
+    (quickModelOverride && quickCombos.some((c) => c.id === quickModelOverride)
+      ? quickModelOverride
+      : quickCombos[0]?.id) ||
+    draft?.llm.models[0]?.id ||
+    'my-combo';
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
-  const sampleModel = draft?.llm.models[0]?.id || 'smart-coding';
 
   return (
     <div className="space-y-4">
@@ -166,9 +193,11 @@ export function VirtualKeysPage({
                 <tr>
                   <th className="text-left px-4 py-3 font-medium">Consumer / Name</th>
                   <th className="text-left px-4 py-3 font-medium">Key Prefix</th>
+                  <th className="text-left px-4 py-3 font-medium">Allowed Gateways</th>
                   <th className="text-left px-4 py-3 font-medium">Allowed Models</th>
                   <th className="text-left px-4 py-3 font-medium">Spend / Budget</th>
                   <th className="text-left px-4 py-3 font-medium">Limits</th>
+                  <th className="text-left px-4 py-3 font-medium">Capture</th>
                   <th className="text-left px-4 py-3 font-medium">Status</th>
                   <th className="text-right px-4 py-3 font-medium">Actions</th>
                 </tr>
@@ -191,6 +220,19 @@ export function VirtualKeysPage({
                       </td>
                       <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">
                         {k.key_prefix}
+                      </td>
+                      <td className="px-4 py-3">
+                        {k.allowed_gateways?.length ? (
+                          <div className="flex flex-wrap gap-1">
+                            {k.allowed_gateways.map((g) => (
+                              <Badge key={g} tone="purple">
+                                {g}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">All gateways (*)</span>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {k.allowed_models.length ? (
@@ -226,6 +268,19 @@ export function VirtualKeysPage({
                       <td className="px-4 py-3 text-slate-500 font-mono">
                         {k.rpm_limit ? `${k.rpm_limit} rpm` : '∞ rpm'} ·{' '}
                         {k.tpm_limit ? `${k.tpm_limit.toLocaleString()} tpm` : '∞ tpm'}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge
+                          tone={
+                            k.capture === 'never'
+                              ? 'red'
+                              : k.capture === 'always'
+                                ? 'purple'
+                                : 'neutral'
+                          }
+                        >
+                          <Camera className="w-2.5 h-2.5" /> {k.capture || 'allow'}
+                        </Badge>
                       </td>
                       <td className="px-4 py-3">
                         {k.enabled ? (
@@ -279,21 +334,58 @@ export function VirtualKeysPage({
 
       {/* Quick Connect Client Snippets */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Terminal className="w-4 h-4 text-[#1155CB]" />
-          Quick Connect (OpenAI SDK &amp; Claude Code / Coding Agents)
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Terminal className="w-4 h-4 text-[#1155CB]" />
+            Quick Connect (OpenAI SDK &amp; Claude Code / Coding Agents)
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={resolvedQuickGwId}
+              onChange={(e) => {
+                setQuickGwId(e.target.value);
+                setQuickModelOverride('');
+              }}
+              aria-label="Gateway Group for Quick Connect"
+              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+            >
+              {gatewayEntries.length === 0 ? (
+                <option value="llm">llm (/llm/v1)</option>
+              ) : (
+                gatewayEntries.map(([id, g]) => (
+                  <option key={id} value={id}>
+                    {id} ({g.kind} · {g.path || `/${id}/v1`})
+                  </option>
+                ))
+              )}
+            </select>
+            {quickCombos.length > 0 && (
+              <select
+                value={sampleModel}
+                onChange={(e) => setQuickModelOverride(e.target.value)}
+                aria-label="Combo for Quick Connect"
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+              >
+                {quickCombos.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
           <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-{`# OpenAI / LiteLLM / Cursor / Cline
-curl ${origin}${llmPrefix}/chat/completions \\
+{`# OpenAI / LiteLLM / Cursor / Cline (${quickBasePath})
+curl ${origin}${quickBasePath}/chat/completions \\
   -H "Authorization: Bearer sk-og-YOUR_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${sampleModel}","messages":[{"role":"user","content":"Hello"}]}'`}
           </pre>
           <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-{`# Claude Code / Anthropic SDK (/v1/messages)
-export ANTHROPIC_BASE_URL="${origin}"
+{`# Claude Code / Anthropic SDK (${quickBasePath}/messages)
+export ANTHROPIC_BASE_URL="${origin}${anthropicBasePath}"
 export ANTHROPIC_AUTH_TOKEN="sk-og-YOUR_KEY"
 export ANTHROPIC_MODEL="${sampleModel}"`}
           </pre>
@@ -390,12 +482,44 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
 
         <label className="block">
           <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Allowed Gateways (none checked = all gateways)
+          </span>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {Object.keys(draft?.gateways || {}).map((gwId) => {
+              const checked = allowedGateways.includes(gwId);
+              return (
+                <button
+                  key={gwId}
+                  type="button"
+                  onClick={() =>
+                    setAllowedGateways((prev) =>
+                      prev.includes(gwId) ? prev.filter((x) => x !== gwId) : [...prev, gwId],
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
+                    checked
+                      ? 'bg-[#1155CB] text-white border-[#1155CB]'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {gwId}
+                </button>
+              );
+            })}
+            {!Object.keys(draft?.gateways || {}).length && (
+              <span className="text-[11px] text-slate-400">All gateways allowed (*)</span>
+            )}
+          </div>
+        </label>
+
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
             Allowed Models (comma-separated, blank = all models)
           </span>
           <input
             value={allowedModels}
             onChange={(e) => setAllowedModels(e.target.value)}
-            placeholder="smart-coding, gpt-4o"
+            placeholder="my-combo, gpt-4o"
             className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
           />
         </label>
@@ -442,6 +566,21 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
             />
           </label>
         </div>
+
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Capture Policy
+          </span>
+          <select
+            value={capturePolicy}
+            onChange={(e) => setCapturePolicy(e.target.value as CapturePolicy)}
+            className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          >
+            <option value="allow">allow (follow rules, sessions &amp; debug header)</option>
+            <option value="never">never (privacy opt-out: never capture this key)</option>
+            <option value="always">always (capture every request with this key)</option>
+          </select>
+        </label>
 
         <label className="inline-flex items-center gap-2 text-xs">
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />

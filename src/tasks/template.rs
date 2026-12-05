@@ -317,6 +317,7 @@ mod tests {
             api_keys: vec![],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             auth_header: None,
             auth_prefix: None,
             adapter: TaskAdapter::Template,

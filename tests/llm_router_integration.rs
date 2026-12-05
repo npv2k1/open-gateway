@@ -79,6 +79,12 @@ fn build_test_router_with_config(
         storage.clone(),
         metrics.clone(),
     ));
+    let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
+        &cfg,
+        &HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let (reload_tx, _) = watch::channel(false);
     let proxy = Arc::new(ProxyService::new(
         ProxyService::routes_from_config(&[], &HashMap::new()),
@@ -86,6 +92,18 @@ fn build_test_router_with_config(
         std::time::Duration::from_secs(10),
     ));
 
+    let capture = open_gateway::capture::CaptureService::new(
+        cfg.capture.clone(),
+        storage.clone(),
+        metrics.clone(),
+    );
+    let live_logs = Arc::new(open_gateway::live_logs::LiveLogHub::new());
+    let oauth = open_gateway::oauth::OAuthManager::new(
+        &cfg,
+        storage.clone(),
+        metrics.clone(),
+        live_logs.clone(),
+    );
     let state = AppState {
         proxy,
         metrics,
@@ -98,6 +116,10 @@ fn build_test_router_with_config(
         llm,
         mcp,
         tasks,
+        gateways,
+        live_logs,
+        capture,
+        oauth,
         live: None,
     };
 
@@ -212,6 +234,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -228,6 +251,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -244,6 +268,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -260,6 +285,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -316,6 +342,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: None,
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             },
@@ -341,6 +368,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: None,
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             },
@@ -366,6 +394,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 audio_bridge_prompt: None,
                 cooldown_seconds: None,
                 max_retries: None,
+                auto: None,
                 description: None,
                 enabled: true,
             },
@@ -734,6 +763,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
             ],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -775,6 +805,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
             audio_bridge_prompt: None,
             cooldown_seconds: None,
             max_retries: None,
+            auto: None,
             description: None,
             enabled: true,
         }],
@@ -918,6 +949,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             }],
             key_strategy: ApiKeyStrategy::RoundRobin,
             api_key_pool: None,
+            oauth_pool: None,
             headers: HashMap::new(),
             timeout_seconds: Some(5),
             description: None,
@@ -961,6 +993,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             audio_bridge_prompt: None,
             cooldown_seconds: None,
             max_retries: None,
+            auto: None,
             description: None,
             enabled: true,
         }],
@@ -1019,6 +1052,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
         audio_bridge_prompt: None,
         cooldown_seconds: None,
         max_retries: None,
+        auto: None,
         description: None,
         enabled: true,
     });
@@ -1560,12 +1594,8 @@ api_key = "studio-provider-key"
 id = "support-decision"
 [[llm.models.targets]]
 provider = "studio"
-model = "gemini-3.8-flash"
-priority = 1
-[[llm.models.targets]]
-provider = "studio"
 model = "models/gemini-decision-1"
-priority = 2
+priority = 1
 input_cost_per_million = 0.1
 "#)).unwrap();
     let master = MasterAccessTokenConfig {
@@ -1588,33 +1618,40 @@ input_cost_per_million = 0.1
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     let wrong_endpoint = send("/v1/models/studio%2Fgemini-decision-1:generateContent", Some("test-master"), json!({"contents":[]})).await.unwrap();
     assert_eq!(wrong_endpoint.status(), StatusCode::NOT_FOUND);
-    let old_playground_route = app.clone().oneshot(
+    let unified_alias = app.clone().oneshot(
         Request::post("/v1/jev/decide")
-            .header("authorization", "Bearer test-master")
+            .header("x-goog-api-key", "test-master")
             .header("content-type", "application/json")
             .body(Body::from(json!({
                 "model": "studio/gemini-decision-1",
-                "state": "A customer received a cracked mug.",
-                "questions": {"damaged": {"type":"noul","instructions":"Is it damaged?"}}
+                "state": [{"type":"text","text":"A customer received a cracked mug."}],
+                "questions": {
+                    "damaged": {"type":"noul","instructions":"Is the item damaged?"},
+                    "queue": {"type":"choice","instructions":"Choose the support queue",
+                              "criteria":{"replacement":"Product is damaged","general":"Other"}},
+                    "impact": {"type":"score","instructions":"Score the impact","levels":["low","high"]}
+                }
             }).to_string())).unwrap(),
     ).await.unwrap();
-    assert_eq!(old_playground_route.status(), StatusCode::BAD_REQUEST);
-    let error: Value = serde_json::from_slice(
-        &old_playground_route.into_body().collect().await.unwrap().to_bytes()
-    ).unwrap();
-    assert_eq!(error["error"]["message"], "Use /decisions for Gemini Decision 1");
-
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(unified_alias.status(), StatusCode::OK);
+    let alias_body: Value = serde_json::from_slice(&unified_alias.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(alias_body["answers"], expected["answers"]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let response = send("/v1/decisions", Some("test-master"), request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-open-gateway-provider"], "studio");
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body, expected);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(body["id"].as_str().unwrap_or("").starts_with("dec_"));
+    assert_eq!(body["model"], "support-decision");
+    assert_eq!(body["provider"], "studio");
+    assert_eq!(body["provider_model"], "models/gemini-decision-1");
+    assert_eq!(body["answers"], expected["answers"]);
+    assert_eq!(body["usage"]["total_tokens"], 123);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     let logs = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
-    assert_eq!(logs.rows.len(), 1);
-    assert_eq!(logs.rows[0].ingress_format, "gemini_decision");
+    assert_eq!(logs.rows.len(), 2);
+    assert_eq!(logs.rows[0].ingress_format, "decision");
     assert_eq!(logs.rows[0].prompt_tokens, 123);
     assert_eq!(logs.rows[0].completion_tokens, 0);
     assert!((logs.rows[0].cost_usd - 0.0000123).abs() < 1e-12);

@@ -1,4 +1,4 @@
-use crate::config::{preview, GatewayConfig};
+use crate::config::{preview, GatewayConfig, GatewayKind, LlmConfig};
 use crate::server::ReloadOutcome;
 use crate::AppState;
 use axum::{
@@ -68,9 +68,10 @@ pub async fn preview_config_handler(
     headers: HeaderMap,
     candidate: Result<Json<GatewayConfig>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Ok(Json(candidate)) = candidate else {
+    let Ok(Json(mut candidate)) = candidate else {
         return (StatusCode::BAD_REQUEST, "Invalid configuration JSON or field type").into_response();
     };
+    candidate.normalize_gateways();
     if let Err(e) = candidate.validate() {
         // Validation messages for upstream URLs can contain embedded credentials.
         let message = e.to_string();
@@ -119,7 +120,8 @@ pub async fn route_preview_handler(
         (RoutePreviewSource::Draft, None) => {
             return (StatusCode::BAD_REQUEST, "A draft preview needs a config").into_response()
         }
-        (RoutePreviewSource::Draft, Some(config)) => {
+        (RoutePreviewSource::Draft, Some(mut config)) => {
+            config.normalize_gateways();
             if let Err(e) = config.validate() {
                 let message = e.to_string();
                 let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
@@ -128,16 +130,90 @@ pub async fn route_preview_handler(
             Some(config)
         }
     };
-    let (source, llm) = match &draft {
-        Some(config) => ("draft", &config.llm),
-        None => ("active", state.llm.config()),
+    let requested_gw = body
+        .request
+        .gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (source, scoped_llm, selector) = match &draft {
+        Some(config) => {
+            if let Some(gw_id) = requested_gw {
+                let Some(grp) = config.gateways.get(gw_id) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown gateway group '{}'", gw_id),
+                    )
+                        .into_response();
+                };
+                (
+                    "draft",
+                    Some(LlmConfig::from_gateway_group(gw_id, grp, &config.llm)),
+                    None,
+                )
+            } else if !config.gateways.is_empty() {
+                if let Some((gw_id, grp)) = config.default_gateway_for_kind(GatewayKind::Llm) {
+                    (
+                        "draft",
+                        Some(LlmConfig::from_gateway_group(gw_id, grp, &config.llm)),
+                        None,
+                    )
+                } else {
+                    ("draft", None, None)
+                }
+            } else {
+                ("draft", None, None)
+            }
+        }
+        None => {
+            if let Some(gw_id) = requested_gw {
+                let Some(rt) = state.gateways.get(gw_id) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown gateway group '{}'", gw_id),
+                    )
+                        .into_response();
+                };
+                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+            } else if let Some(rt) = state.gateways.default_for_kind(GatewayKind::Llm) {
+                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+            } else {
+                ("active", None, Some(state.llm.selector()))
+            }
+        }
     };
-    let selector = state.llm.selector();
+    let llm = match (&scoped_llm, &draft) {
+        (Some(cfg), _) => cfg,
+        (None, Some(config)) => &config.llm,
+        (None, None) => state.llm.config(),
+    };
+    let selector = selector.unwrap_or_else(|| state.llm.selector());
     let cooling = |provider: &str, model: &str| selector.is_target_cooling_down(provider, model);
     match crate::llm::route_preview::preview(llm, source, &body.request, &cooling) {
         Ok(result) => Json(result).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
     }
+}
+
+/// Backup existing config file into `<parent>/backups/<name>.<UTC_TS>.bak` before overwriting.
+fn backup_config_if_exists(path: &str) -> std::io::Result<()> {
+    let src = std::path::Path::new(path);
+    if !src.exists() {
+        return Ok(());
+    }
+    let backup_dir = match src.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join("backups"),
+        _ => std::path::PathBuf::from("backups"),
+    };
+    std::fs::create_dir_all(&backup_dir)?;
+    let fname = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let dest = backup_dir.join(format!("{}.{}.bak", fname, ts));
+    std::fs::copy(src, dest)?;
+    Ok(())
 }
 
 /// Atomically write config file via temp file + rename in the same directory
@@ -163,13 +239,16 @@ fn atomic_write_file(path: &str, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Update configuration with zero-downtime in-place router hot-swap
-pub async fn update_config_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(new_config): Json<GatewayConfig>,
-) -> impl IntoResponse {
-    // Validate new config
+pub(crate) fn load_current_config(state: &AppState) -> Result<GatewayConfig, Response> {
+    current_config(state)
+}
+
+pub(crate) async fn persist_and_apply_config(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut new_config: GatewayConfig,
+) -> Response {
+    new_config.normalize_gateways();
     if let Err(e) = new_config.validate() {
         return (
             StatusCode::BAD_REQUEST,
@@ -178,8 +257,8 @@ pub async fn update_config_handler(
             .into_response();
     }
 
-    // Serialize to TOML
-    let toml_string = match toml::to_string_pretty(&new_config) {
+    let disk_config = new_config.to_canonical_for_save();
+    let toml_string = match toml::to_string_pretty(&disk_config) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -192,16 +271,17 @@ pub async fn update_config_handler(
 
     let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     if headers.contains_key(header::IF_MATCH) {
-        let current = match current_config(&state) {
+        let current = match current_config(state) {
             Ok(config) => config,
             Err(response) => return response,
         };
-        if let Err(response) = check_revision(&headers, &current) {
+        if let Err(response) = check_revision(headers, &current) {
             return response;
         }
     }
     if let Some(ref live) = state.live {
         match live.apply_config_locked(new_config, Some(&toml_string), || {
+            backup_config_if_exists(&state.config_path)?;
             atomic_write_file(&state.config_path, &toml_string)
         }) {
             Ok(ReloadOutcome::HotSwapped) => {
@@ -238,7 +318,9 @@ pub async fn update_config_handler(
         }
     }
 
-    if let Err(e) = atomic_write_file(&state.config_path, &toml_string) {
+    if let Err(e) = backup_config_if_exists(&state.config_path)
+        .and_then(|()| atomic_write_file(&state.config_path, &toml_string))
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to write configuration file: {}", e),
@@ -246,6 +328,7 @@ pub async fn update_config_handler(
             .into_response();
     }
 
+    state.oauth.update_config(&new_config);
     info!("Configuration updated via API, triggering reload...");
     let _ = state.reload_tx.send(true);
 
@@ -258,6 +341,15 @@ pub async fn update_config_handler(
         })),
     )
         .into_response()
+}
+
+/// Update configuration with zero-downtime in-place router hot-swap
+pub async fn update_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(new_config): Json<GatewayConfig>,
+) -> impl IntoResponse {
+    persist_and_apply_config(&state, &headers, new_config).await
 }
 
 /// Proxy handler - forwards requests to target services
@@ -284,6 +376,7 @@ pub async fn master_access_token_guard(
         || (req.method() == axum::http::Method::GET
             && crate::ui::is_ui_asset(&state.config, path))
         || crate::llm::is_llm_path(&state.config, path)
+        || crate::gateways::is_gateway_path(&state.config, path)
         || crate::mcp::is_mcp_path(&state.config, path)
         || crate::tasks::is_task_path(&state.config, path)
     {

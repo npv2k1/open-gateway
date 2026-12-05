@@ -1,32 +1,34 @@
 import { SandboxProvidersPage } from './pages/SandboxProvidersPage';
 import { SandboxPlayground } from './components/SandboxPlayground';
 import { SandboxesPage } from './pages/SandboxesPage';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AddGatewayModal } from './components/AddGatewayModal';
 import { Modal } from './components/Drawer';
-import { Layout, type NavTab } from './components/Layout';
+import { PageErrorBoundary } from './components/ErrorBoundary';
+import { Layout } from './components/Layout';
+import { useLiveLogs } from './hooks/useLiveLogs';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
-import { AutoRoutingPage } from './pages/AutoRoutingPage';
+import { useRouter } from './lib/router';
 import { ComboSloPage } from './pages/ComboSloPage';
 import { FlowGraphPage } from './pages/FlowGraphPage';
+import { GatewayGroupPage } from './pages/GatewayGroupPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
 import { McpGatewayPage } from './pages/McpGatewayPage';
-import { ModelsPage } from './pages/ModelsPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { PlaygroundPage } from './pages/PlaygroundPage';
-import { ProvidersPage } from './pages/ProvidersPage';
+import { CapturesPage } from './pages/CapturesPage';
+import { CaptureDetailPage } from './pages/CaptureDetailPage';
 import { RawConfigPage } from './pages/RawConfigPage';
-import { RequestSimulatorPage } from './pages/RequestSimulatorPage';
-import { RoutePreviewPage } from './pages/RoutePreviewPage';
+import { OAuthPoolsPage } from './pages/OAuthPoolsPage';
+import { OAuthPoolDetailPage } from './pages/OAuthPoolDetailPage';
+import { TestHubPage } from './pages/TestHubPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { RoutesPage } from './pages/RoutesPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { TasksPage } from './pages/TasksPage';
 import { UsageLogsPage } from './pages/UsageLogsPage';
 import { VirtualKeysPage } from './pages/VirtualKeysPage';
 import type {
   ConfigPreview,
   GatewayConfig,
-  PlaygroundTarget,
   TargetHealthSnapshot,
   UiStatus,
 } from './types';
@@ -36,8 +38,9 @@ function clone<T>(v: T): T {
 }
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>('overview');
-  const [playgroundTarget, setPlaygroundTarget] = useState<PlaygroundTarget | null>(null);
+  const { route, navigate, navigateGateway, updateQuery, openEdit, closeEdit } = useRouter();
+  const tab = route.tab;
+  const [addGatewayOpen, setAddGatewayOpen] = useState(false);
   const [status, setStatus] = useState<UiStatus | null>(null);
   const [config, setConfig] = useState<GatewayConfig | null>(null);
   const [revision, setRevision] = useState<string | null>(null);
@@ -62,11 +65,28 @@ export function App() {
 
   const samplesRef = useRef<{ t: number; total: number }[]>([]);
   const [rpsSeries, setRpsSeries] = useState<number[]>([]);
+  const liveOverviewStream = useLiveLogs(
+    { event: 'request_finished' },
+    !!status && !authError && tab === 'overview',
+  );
+  const liveConnectedRef = useRef(false);
+  liveConnectedRef.current = liveOverviewStream.connected;
+  const getLiveRpsRef = useRef(liveOverviewStream.getCurrentRps);
+  getLiveRpsRef.current = liveOverviewStream.getCurrentRps;
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'overview' || !liveOverviewStream.connected) return;
+    const t = window.setInterval(() => {
+      const rps = getLiveRpsRef.current();
+      setRpsSeries((prev) => [...prev, rps].slice(-40));
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [tab, liveOverviewStream.connected]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -83,12 +103,14 @@ export function App() {
       const samples = samplesRef.current;
       samples.push({ t: Date.now(), total: st.metrics.total_requests });
       if (samples.length > 40) samples.shift();
-      const rates: number[] = [];
-      for (let i = 1; i < samples.length; i++) {
-        const dt = (samples[i].t - samples[i - 1].t) / 1000;
-        rates.push(dt > 0 ? Math.max(0, (samples[i].total - samples[i - 1].total) / dt) : 0);
+      if (!liveConnectedRef.current) {
+        const rates: number[] = [];
+        for (let i = 1; i < samples.length; i++) {
+          const dt = (samples[i].t - samples[i - 1].t) / 1000;
+          rates.push(dt > 0 ? Math.max(0, (samples[i].total - samples[i - 1].total) / dt) : 0);
+        }
+        setRpsSeries(rates);
       }
-      setRpsSeries(rates);
 
       if (loadCfg && st.endpoints.admin.enabled) {
         const { config: cfg, revision } = await api.getConfig(st.endpoints.admin.path);
@@ -111,6 +133,16 @@ export function App() {
 
   const dirty = !!(draft && config && JSON.stringify(draft) !== JSON.stringify(config));
 
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
   const updateDraft = (updater: (d: GatewayConfig) => void) => {
     setDraft((prev) => {
       if (!prev) return prev;
@@ -120,9 +152,12 @@ export function App() {
     });
   };
 
-  const openInPlayground = (target: PlaygroundTarget) => {
-    setPlaygroundTarget(target);
-    setTab('playground');
+  const handleEditIdChange = (id: string | null) => {
+    if (id) {
+      openEdit(id);
+    } else {
+      closeEdit();
+    }
   };
 
   const reportReviewError = (err: unknown) => {
@@ -209,7 +244,11 @@ export function App() {
   return (
     <Layout
       activeTab={tab}
-      onNavigate={setTab}
+      activeGatewayId={route.gatewayId}
+      activeGatewayTab={route.gatewayTab}
+      onNavigate={navigate}
+      onOpenAddGateway={() => setAddGatewayOpen(true)}
+      draft={draft}
       status={status}
       authError={authError}
       dirty={dirty}
@@ -222,70 +261,81 @@ export function App() {
       toastMessage={toast}
       onClearToast={() => setToast(null)}
     >
+      <PageErrorBoundary resetKey={`${tab}:${route.gatewayId || ''}:${route.captureId || ''}`}>
       {tab === 'overview' && (
         <OverviewPage
           status={status}
+          draft={draft}
+          authError={authError}
+          onOpenToken={() => setTokenOpen(true)}
           healthSnapshots={healthSnapshots}
           rpsSeries={rpsSeries}
-          onNavigate={setTab}
+          onNavigate={navigate}
           onResetAllCooldowns={() => handleResetCooldown()}
         />
       )}
-      {tab === 'providers' && (
-        <ProvidersPage
+      {tab === 'gateway' && (
+        <GatewayGroupPage
+          gatewayId={route.gatewayId}
+          activeTab={route.gatewayTab || 'overview'}
           draft={draft}
-          onChangeDraft={updateDraft}
-          onToast={showToast}
-          onTestInPlayground={openInPlayground}
-        />
-      )}
-      {tab === 'models' && (
-        <ModelsPage
-          draft={draft}
+          status={status}
+          dirty={dirty}
+          query={route.query}
           healthSnapshots={healthSnapshots}
+          onSelectGateway={(id, gTab) => navigateGateway(id, gTab || 'overview', undefined, { replace: !route.gatewayId })}
+          onSelectTab={(gTab) => route.gatewayId && navigateGateway(route.gatewayId, gTab)}
+          onEditIdChange={handleEditIdChange}
           onChangeDraft={updateDraft}
-          onResetCooldown={handleResetCooldown}
-          onTestInPlayground={openInPlayground}
-        />
-      )}
-      {tab === 'auto-routing' && (
-        <AutoRoutingPage
-          draft={draft}
-          activeConfig={config}
-          onChangeDraft={updateDraft}
-          onOpenModels={() => setTab('models')}
-          onTest={() => openInPlayground({ mode: 'combo', comboId: 'auto' })}
+          onOpenAutoLogs={() => navigate('usage', { tab: 'live', event: 'auto_decision' })}
+          onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
+          onToast={showToast}
         />
       )}
       {tab === 'virtual-keys' && <VirtualKeysPage draft={draft} onToast={showToast} />}
-      {tab === 'simulator' && <RequestSimulatorPage />}
-      {tab === 'route-preview' && (
-        <RoutePreviewPage
-          adminPath={status?.endpoints.admin.enabled ? status.endpoints.admin.path : null}
-          draft={draft}
-          dirty={dirty}
-        />
-      )}
       {tab === 'sandbox-providers' && <SandboxProvidersPage />}
       {tab === 'sandboxes' && <SandboxesPage />}
       {tab === 'sandbox-playground' && <SandboxPlayground />}
       {tab === 'playground' && (
-        <PlaygroundPage
+        <TestHubPage
           draft={draft}
           status={status}
           dirty={dirty}
-          initialTarget={playgroundTarget}
-          onConsumeTarget={() => setPlaygroundTarget(null)}
+          query={route.query}
+          onUpdateQuery={updateQuery}
           onToast={showToast}
         />
       )}
       {tab === 'mcp' && (
-        <McpGatewayPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
+        <McpGatewayPage
+          draft={draft}
+          onChangeDraft={updateDraft}
+          onOpenOAuthPool={(poolId) => navigate('oauth-pools', undefined, { oauthPoolId: poolId })}
+          onToast={showToast}
+        />
       )}
-      {tab === 'tasks' && (
-        <TasksPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
+      {tab === 'usage' && (
+        <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
       )}
-      {tab === 'usage' && <UsageLogsPage onToast={showToast} />}
+      {tab === 'captures' &&
+        (route.captureId ? (
+          <CaptureDetailPage
+            captureId={route.captureId}
+            onBack={() => navigate('captures')}
+            onOpenPlayground={(gw) =>
+              draft?.gateways?.[gw] ? navigateGateway(gw, 'playground') : navigate('playground')
+            }
+            onAuthError={() => setAuthError(true)}
+            onToast={showToast}
+          />
+        ) : (
+          <CapturesPage
+            draft={draft}
+            onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
+            onAuthError={() => setAuthError(true)}
+            onToast={showToast}
+          />
+        ))}
       {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
       {tab === 'flow-graph' && (
         <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />
@@ -297,10 +347,33 @@ export function App() {
       {tab === 'key-pools' && (
         <KeyPoolsPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
-      {tab === 'settings' && <SettingsPage draft={draft} onChangeDraft={updateDraft} />}
+      {tab === 'oauth-pools' &&
+        (route.oauthPoolId ? (
+          <OAuthPoolDetailPage
+            poolId={route.oauthPoolId}
+            draft={draft}
+            status={status}
+            dirty={dirty}
+            onChangeDraft={updateDraft}
+            onBack={() => navigate('oauth-pools')}
+            onNavigate={navigate}
+            onToast={showToast}
+          />
+        ) : (
+          <OAuthPoolsPage
+            draft={draft}
+            status={status}
+            onChangeDraft={updateDraft}
+            onOpenPool={(poolId) => navigate('oauth-pools', undefined, { oauthPoolId: poolId })}
+            onOpenSettings={() => navigate('settings')}
+            onToast={showToast}
+          />
+        ))}
+      {tab === 'settings' && <SettingsPage draft={draft} status={status} onChangeDraft={updateDraft} />}
       {tab === 'raw' && (
         <RawConfigPage draft={draft} onReplaceDraft={(next) => setDraft(next)} onToast={showToast} />
       )}
+      </PageErrorBoundary>
 
       <Modal
         open={reviewOpen}
@@ -350,6 +423,25 @@ export function App() {
           )}
         </div>
       </Modal>
+
+      <AddGatewayModal
+        open={addGatewayOpen}
+        draft={draft}
+        onClose={() => setAddGatewayOpen(false)}
+        onCreate={(id, group) => {
+          updateDraft((d) => {
+            if (!d.gateways) d.gateways = {};
+            if (group.default) {
+              for (const g of Object.values(d.gateways)) {
+                if (g.kind === group.kind) g.default = false;
+              }
+            }
+            d.gateways[id] = group;
+          });
+          navigateGateway(id, 'overview');
+          showToast(`Created gateway group "${id}" (${group.kind}) in draft.`);
+        }}
+      />
 
       <Modal
         open={tokenOpen}

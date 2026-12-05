@@ -1,21 +1,37 @@
 import type {
+  CachedProviderModelsResponse,
+  CaptureDetail,
+  CaptureListPage,
+  CapturePolicy,
+  CaptureReplayResponse,
+  CaptureSession,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
   ComboSloThresholdInput,
   ConfigPreview,
+  ConnectFlowResponse,
+  CreateCaptureSessionRequest,
   CreatedVirtualKey,
   DiscoverModelsResult,
   GatewayConfig,
+  GatewayProviderConfig,
   McpKeyHealthSnapshot,
+  McpOAuthProbeResult,
   McpServerConfig,
   McpServerInspectResult,
   McpToolCallResult,
   McpToolsSnapshot,
+  OAuthAuditEntry,
+  OAuthConnectionSummary,
+  OAuthPoolSummary,
+  OAuthPoolTestResult,
+  OAuthPresetInfo,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
   ProviderKeyProbeResult,
   ProviderProbeKey,
+  ProviderTestResult,
   RoutePreview,
   RouteSampleRequest,
   TargetHealthSnapshot,
@@ -39,7 +55,7 @@ export const LS_TOKEN = 'open-gateway.token';
 export const LS_HEADER = 'open-gateway.header';
 
 export function getBasePath(): string {
-  if (typeof window !== 'undefined' && window.__OPEN_GATEWAY_BASE__) {
+  if (typeof window !== 'undefined' && typeof window.__OPEN_GATEWAY_BASE__ === 'string') {
     return window.__OPEN_GATEWAY_BASE__.replace(/\/+$/, '');
   }
   return '/_gateway';
@@ -153,7 +169,7 @@ export const api = {
   getUsageSummary: (hours = 24) =>
     requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`),
   getUsageTimeSeries: (
-    params: { hours?: number; account_id?: string; provider?: string; key_label?: string },
+    params: { hours?: number; gateway?: string; account_id?: string; provider?: string; key_label?: string },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams();
@@ -191,6 +207,8 @@ export const api = {
   createVirtualKey: (payload: {
     name: string;
     allowed_models: string[];
+    allowed_gateways?: string[];
+    capture?: CapturePolicy;
     max_budget_usd: number | null;
     rpm_limit: number | null;
     tpm_limit: number | null;
@@ -206,6 +224,8 @@ export const api = {
     payload: {
       name?: string;
       allowed_models?: string[];
+      allowed_gateways?: string[];
+      capture?: CapturePolicy;
       max_budget_usd?: number | null;
       rpm_limit?: number | null;
       tpm_limit?: number | null;
@@ -223,7 +243,7 @@ export const api = {
       { method: 'POST' },
     ),
   getComboSlo: (
-    params: { hours?: number; from?: string; to?: string; combo?: string },
+    params: { hours?: number; from?: string; to?: string; combo?: string; gateway?: string },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams();
@@ -276,6 +296,103 @@ export const api = {
         config: opts?.config || null,
       }),
     }),
+  getGatewayHealth: (gw: string) =>
+    requestJson<TargetHealthSnapshot[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/health`,
+    ),
+  getGatewayProviderKeysHealth: (gw: string) =>
+    requestJson<ProviderKeyHealthSnapshot[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`,
+    ),
+  resetGatewayUpstreamQuota: (gw: string, quotaId: string, counter: UpstreamCounter) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/quota/reset`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quota_id: quotaId, counter }),
+      },
+    ),
+  resetGatewayCooldown: (gw: string, provider?: string, model?: string) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/cooldown/reset`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: provider || null, model: model || null }),
+      },
+    ),
+  listGatewayProviderProbeKeys: (gw: string, provider: string, signal?: AbortSignal) =>
+    requestJson<ProviderProbeKey[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/keys?${new URLSearchParams({ provider })}`,
+      { signal },
+    ),
+  testGatewayProviderKeys: (
+    gw: string,
+    provider: string,
+    keyIndex?: number,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<ProviderKeyProbeResult[]>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test-keys`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, key_index: keyIndex }),
+        signal,
+      },
+    ),
+  testGatewayProvider: (
+    gw: string,
+    provider: string,
+    providerConfig?: GatewayProviderConfig,
+  ) =>
+    requestJson<ProviderTestResult>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+        ),
+      },
+    ),
+  discoverGatewayModels: (
+    gw: string,
+    provider: string,
+    providerConfig?: GatewayProviderConfig,
+  ) =>
+    requestJson<DiscoverModelsResult>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/discover`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+        ),
+      },
+    ),
+  getGatewayProviderModels: (gw: string, provider: string, refresh = false) =>
+    requestJson<CachedProviderModelsResponse>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=1' : ''}`,
+    ),
+  buildLogsStreamUrl: (params: {
+    gateway?: string;
+    combo?: string;
+    provider?: string;
+    status?: string;
+    errors_only?: boolean;
+    event?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '' && v !== false) {
+        qs.set(k, String(v));
+      }
+    }
+    const query = qs.toString();
+    return `${getBasePath()}/api/logs/stream${query ? `?${query}` : ''}`;
+  },
   getTaskPresets: () =>
     requestJson<TaskPreset[]>(`${getBasePath()}/api/tasks/presets`),
   getTaskHealth: () =>
@@ -285,5 +402,207 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ task_id: taskId || null }),
+    }),
+  listCaptures: (
+    params: {
+      gateway?: string;
+      combo?: string;
+      vk?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      q?: string;
+      limit?: number;
+      cursor?: string;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    return requestJson<CaptureListPage>(
+      `${getBasePath()}/api/captures${query ? `?${query}` : ''}`,
+      { signal },
+    );
+  },
+  getCapture: (id: string, signal?: AbortSignal) =>
+    requestJson<CaptureDetail>(`${getBasePath()}/api/captures/${encodeURIComponent(id)}`, {
+      signal,
+    }),
+  deleteCapture: (id: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/captures/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  deleteCaptures: (params: {
+    gateway?: string;
+    combo?: string;
+    vk?: string;
+    status?: string;
+    from?: string;
+    to?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    return requestJson<{ ok: boolean; deleted: number }>(
+      `${getBasePath()}/api/captures${query ? `?${query}` : ''}`,
+      { method: 'DELETE' },
+    );
+  },
+  getCaptureExportUrl: (id: string, format: 'json' | 'curl' | 'har') =>
+    `${getBasePath()}/api/captures/${encodeURIComponent(id)}/export?format=${format}`,
+  exportCaptureText: async (id: string, format: 'json' | 'curl' | 'har') => {
+    const res = await request(
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}/export?format=${format}`,
+    );
+    return res.text();
+  },
+  exportCapturesJsonl: async (params: {
+    gateway?: string;
+    combo?: string;
+    vk?: string;
+    status?: string;
+    from?: string;
+    to?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    const query = qs.toString();
+    const res = await request(`${getBasePath()}/api/captures/export${query ? `?${query}` : ''}`);
+    return res.text();
+  },
+  replayCapture: (
+    id: string,
+    opts?: { target?: 'combo' | 'attempt'; n?: number; capture?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set('target', opts?.target || 'combo');
+    if (opts?.target === 'attempt' && opts.n !== undefined) qs.set('n', String(opts.n));
+    return requestJson<CaptureReplayResponse>(
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}/replay?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: opts?.capture ? { 'x-og-capture': '1' } : undefined,
+      },
+    );
+  },
+  listCaptureSessions: (signal?: AbortSignal) =>
+    requestJson<{ sessions: CaptureSession[] }>(`${getBasePath()}/api/captures/sessions`, {
+      signal,
+    }),
+  createCaptureSession: (payload: CreateCaptureSessionRequest) =>
+    requestJson<CaptureSession>(`${getBasePath()}/api/captures/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteCaptureSession: (id: string) =>
+    requestJson<{ ok: boolean }>(
+      `${getBasePath()}/api/captures/${encodeURIComponent(id)}`.replace('/api/captures/', '/api/captures/sessions/'),
+      { method: 'DELETE' },
+    ),
+  getOAuthPresets: (signal?: AbortSignal) =>
+    requestJson<{ presets: OAuthPresetInfo[] }>(`${getBasePath()}/api/oauth/presets`, { signal }),
+  listOAuthPools: (signal?: AbortSignal) =>
+    requestJson<{
+      pools: OAuthPoolSummary[];
+      secret_key_configured: boolean;
+      public_base_url: string | null;
+      redirect_uri: string | null;
+    }>(`${getBasePath()}/api/oauth/pools`, { signal }),
+  getOAuthPool: (id: string, signal?: AbortSignal) =>
+    requestJson<{
+      pool: OAuthPoolSummary;
+      connections: OAuthConnectionSummary[];
+      audit: OAuthAuditEntry[];
+      secret_key_configured: boolean;
+      public_base_url: string | null;
+      redirect_uri: string | null;
+    }>(`${getBasePath()}/api/oauth/pools/${encodeURIComponent(id)}`, { signal }),
+  listOAuthPoolConnections: (id: string, signal?: AbortSignal) =>
+    requestJson<{ connections: OAuthConnectionSummary[] }>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(id)}/connections`,
+      { signal },
+    ),
+  createOAuthConnection: (
+    poolId: string,
+    payload: {
+      label?: string;
+      owner?: string;
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      expires_at?: number;
+      service_account_json?: string;
+      scopes?: string[];
+      client_id?: string;
+      client_secret?: string;
+      token_url?: string;
+    },
+  ) =>
+    requestJson<{ connection: OAuthConnectionSummary }>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/connections`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  startOAuthConnect: (poolId: string, label?: string) =>
+    requestJson<ConnectFlowResponse>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/connect`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(label ? { label } : {}),
+      },
+    ),
+  refreshOAuthConnection: (cid: string) =>
+    requestJson<{ connection: OAuthConnectionSummary }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}/refresh`,
+      { method: 'POST' },
+    ),
+  setOAuthConnectionEnabled: (cid: string, enabled: boolean) =>
+    requestJson<{ ok: boolean; enabled: boolean }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}/disable`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      },
+    ),
+  deleteOAuthConnection: (cid: string) =>
+    requestJson<{ ok: boolean; deleted: boolean }>(
+      `${getBasePath()}/api/oauth/connections/${encodeURIComponent(cid)}`,
+      { method: 'DELETE' },
+    ),
+  testOAuthPool: (poolId: string) =>
+    requestJson<OAuthPoolTestResult>(
+      `${getBasePath()}/api/oauth/pools/${encodeURIComponent(poolId)}/test`,
+      { method: 'POST' },
+    ),
+  listOAuthAudit: (poolId?: string, limit = 50, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (poolId) qs.set('pool_id', poolId);
+    qs.set('limit', String(limit));
+    return requestJson<{ entries: OAuthAuditEntry[] }>(
+      `${getBasePath()}/api/oauth/audit?${qs.toString()}`,
+      { signal },
+    );
+  },
+  probeMcpOAuth: (url: string) =>
+    requestJson<McpOAuthProbeResult>(`${getBasePath()}/api/oauth/probe-mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
     }),
 };

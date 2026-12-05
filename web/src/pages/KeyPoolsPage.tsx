@@ -97,10 +97,15 @@ export function KeyPoolsPage({
           const usedRoutes = draft.routes
             .filter((r) => r.api_key_pool === name)
             .map((r) => `route:${r.name || r.path}`);
-          const usedProviders = Object.entries(draft.llm.providers)
-            .filter(([, p]) => p.api_key_pool === name)
+          const usedGroupProviders = Object.entries(draft.gateways || {}).flatMap(([gwId, gw]) =>
+            Object.entries(gw.providers || {})
+              .filter(([, p]) => p.api_key_pool === name)
+              .map(([pName]) => `${gwId}:${pName}`),
+          );
+          const usedLegacyProviders = Object.entries(draft.llm.providers)
+            .filter(([pName, p]) => p.api_key_pool === name && !usedGroupProviders.includes(`llm:${pName}`))
             .map(([pName]) => `llm:${pName}`);
-          const usedBy = [...usedRoutes, ...usedProviders];
+          const usedBy = [...usedRoutes, ...usedGroupProviders, ...usedLegacyProviders];
           const mode = pool.query_param_name ? 'query' : 'header';
           const isMulti = !!multiMode[name];
           const parsedBulk = parseBulkKeys(bulkVal[name] || '', newKeyWeight[name] ?? 1);

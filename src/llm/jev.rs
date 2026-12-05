@@ -7,6 +7,147 @@
 use crate::llm::types::UsageInfo;
 use serde_json::{json, Map, Value};
 
+/// Normalize legacy decision request shapes (`state` -> `input`, `options` -> `questions.decision`).
+pub fn normalize_decision_input(req: &Value) -> Value {
+    let mut normalized = req.clone();
+    let Some(obj) = normalized.as_object_mut() else {
+        return normalized;
+    };
+
+    if !obj.contains_key("input") {
+        if let Some(state) = obj.get("state").cloned() {
+            obj.insert("input".to_string(), state);
+        }
+    }
+
+    if !obj.contains_key("questions") {
+        if let Some(options) = obj.get("options").cloned() {
+            let criteria = match options {
+                Value::Array(items) => {
+                    let mut map = Map::new();
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                map.insert(trimmed.to_string(), Value::String(trimmed.to_string()));
+                            }
+                        } else if let Some(pair) = item.as_object() {
+                            if let Some(k) = pair.get("id").or_else(|| pair.get("label")).and_then(Value::as_str) {
+                                let desc = pair
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(k);
+                                map.insert(k.to_string(), Value::String(desc.to_string()));
+                            }
+                        }
+                    }
+                    Value::Object(map)
+                }
+                Value::Object(map) => Value::Object(map),
+                other => other,
+            };
+            obj.insert(
+                "questions".to_string(),
+                json!({
+                    "decision": {
+                        "type": "choice",
+                        "criteria": criteria,
+                    }
+                }),
+            );
+        }
+    }
+
+    normalized
+}
+
+/// Unified validation for `POST /decisions` and legacy decision aliases.
+/// Accepts `input` or `state`, `questions` (1..=1000) or legacy `options`, with types `choice | score | noul`.
+pub fn validate_decision_request(req: &Value) -> anyhow::Result<Value> {
+    let normalized = normalize_decision_input(req);
+    let obj = normalized
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Expected a JSON object decision request"))?;
+
+    let model = obj.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    if model.is_empty() {
+        anyhow::bail!("Missing required field 'model'");
+    }
+
+    let valid_input = obj
+        .get("input")
+        .is_some_and(|v| v.is_string() || v.is_object() || v.is_array());
+    if !valid_input {
+        anyhow::bail!("Missing or invalid required field 'input' (or 'state')");
+    }
+
+    let questions = obj
+        .get("questions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("Missing required object 'questions'"))?;
+    if !(1..=1000).contains(&questions.len()) {
+        anyhow::bail!("Expected a map of 1 to 1,000 questions");
+    }
+
+    for (q_name, q_spec) in questions {
+        let q_type = q_spec.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(q_type, "choice" | "score" | "noul") {
+            anyhow::bail!(
+                "Question '{}' has invalid type '{}' (expected 'choice', 'score', or 'noul')",
+                q_name,
+                q_type
+            );
+        }
+        if q_type == "choice" {
+            let has_criteria = q_spec.get("criteria").or_else(|| q_spec.get("options")).is_some_and(
+                |c| match c {
+                    Value::Object(m) => !m.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    _ => false,
+                },
+            );
+            if !has_criteria {
+                anyhow::bail!(
+                    "Question '{}' has type 'choice' and requires non-empty 'criteria' or 'options'",
+                    q_name
+                );
+            }
+        }
+    }
+
+    Ok(normalized)
+}
+
+/// Build canonical `/decisions` response payload.
+pub fn build_canonical_decision_response(
+    id: &str,
+    model: &str,
+    provider: &str,
+    provider_model: &str,
+    answers: Value,
+    usage: UsageInfo,
+    emulated: bool,
+) -> Value {
+    let mut out = json!({
+        "id": id,
+        "model": model,
+        "provider": provider,
+        "provider_model": provider_model,
+        "answers": answers,
+        "usage": {
+            "input_tokens": usage.prompt_tokens,
+            "output_tokens": usage.completion_tokens,
+            "total_tokens": usage.total_tokens,
+        }
+    });
+    if emulated {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("emulated".to_string(), Value::Bool(true));
+        }
+    }
+    out
+}
+
 /// Validate that a Jev decision request has `model`, `state`, and valid `questions`
 pub fn validate_jev_request(req: &Value) -> anyhow::Result<()> {
     let model = req.get("model").and_then(Value::as_str).unwrap_or("").trim();
@@ -99,31 +240,35 @@ pub fn normalize_jev_response(raw: &Value, requested_model: &str) -> (Value, Usa
     (out, usage)
 }
 
-/// Convert a Jev structured decision request into an OpenAI-format JSON-mode chat request
-/// so generative LLMs can emulate/fallback for Jev decisions cleanly.
-pub fn jev_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
-    let state_json = serde_json::to_string_pretty(req.get("state").unwrap_or(&Value::Null))
-        .unwrap_or_else(|_| "null".into());
+/// Convert a canonical decision request (`input` or `state`) into an OpenAI-format JSON-mode chat request
+/// so generative LLMs can act as decision providers cleanly.
+pub fn decision_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
+    let input_val = req
+        .get("input")
+        .or_else(|| req.get("state"))
+        .unwrap_or(&Value::Null);
+    let state_json = serde_json::to_string_pretty(input_val).unwrap_or_else(|_| "null".into());
     let questions_json =
         serde_json::to_string_pretty(req.get("questions").unwrap_or(&Value::Null))
             .unwrap_or_else(|_| "{}".into());
 
     let sys = concat!(
-        "You are emulating a TypeSafe AI Jev System One structured decision model. ",
-        "Given STATE and QUESTIONS, output ONLY a single valid JSON object (no prose, no markdown fences) ",
+        "You are a structured decision & classifier engine. ",
+        "Given INPUT and QUESTIONS, output ONLY a single valid JSON object (no prose, no markdown fences) ",
         "mapping each question key to its typed answer:\n",
         "- For type=\"choice\": {\"type\":\"choice\",\"choice\":\"<label>\",\"probabilities\":{<label>:<0..1>},\"confidence\":<0..1>}\n",
-        "- For type=\"score\": {\"type\":\"score\",\"score\":\"<selected_criteria_level>\",\"legend\":<criteria_array>,\"confidence\":<0..1>}\n",
+        "- For type=\"score\": {\"type\":\"score\",\"score\":<number or level>,\"legend\":<optional criteria>,\"confidence\":<0..1>}\n",
         "- For type=\"noul\": {\"type\":\"noul\",\"noul\":<0..1 probability of true>}\n",
         "All probabilities for choice must sum to 1.0."
     );
 
-    let user = format!("STATE:\n{}\n\nQUESTIONS:\n{}", state_json, questions_json);
+    let user = format!("INPUT:\n{}\n\nQUESTIONS:\n{}", state_json, questions_json);
 
     json!({
         "model": target_model,
         "temperature": 0.0,
         "stream": false,
+        "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": sys },
             { "role": "user", "content": user }
@@ -131,13 +276,13 @@ pub fn jev_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
     })
 }
 
-/// Parse an emulated LLM JSON text reply back into a structured Jev response
-pub fn llm_chat_text_to_jev_response(
-    text: &str,
-    req: &Value,
-    requested_model: &str,
-    usage: UsageInfo,
-) -> anyhow::Result<Value> {
+/// Convert a Jev structured decision request into an OpenAI-format JSON-mode chat request
+pub fn jev_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
+    decision_request_to_llm_chat(req, target_model)
+}
+
+/// Parse an emulated LLM JSON text reply back into normalized decision `answers` map.
+pub fn llm_chat_text_to_decision_answers(text: &str, req: &Value) -> anyhow::Result<Value> {
     let trimmed = text.trim();
     let stripped = trimmed
         .strip_prefix("```json")
@@ -147,14 +292,16 @@ pub fn llm_chat_text_to_jev_response(
 
     let parsed: Value = serde_json::from_str(stripped)
         .or_else(|_| {
-            // Fallback: extract outermost JSON object braces if wrapped in commentary
             if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
                 serde_json::from_str(&stripped[start..=end])
             } else {
                 Err(serde_json::from_str::<Value>("").unwrap_err())
             }
         })
-        .map_err(|e| anyhow::anyhow!("Failed to parse emulated Jev JSON decision: {}", e))?;
+        .map_err(|_| {
+            let preview = crate::capture::redact::redact_text_preview(text, 100);
+            anyhow::anyhow!("Model did not return valid JSON (preview: {:?})", preview)
+        })?;
 
     let raw_answers = parsed
         .get("answers")
@@ -176,10 +323,22 @@ pub fn llm_chat_text_to_jev_response(
         }
     }
 
+    Ok(Value::Object(normalized_answers))
+}
+
+/// Parse an emulated LLM JSON text reply back into a structured Jev response
+pub fn llm_chat_text_to_jev_response(
+    text: &str,
+    req: &Value,
+    requested_model: &str,
+    usage: UsageInfo,
+) -> anyhow::Result<Value> {
+    let answers = llm_chat_text_to_decision_answers(text, req)?;
+
     Ok(json!({
         "model": requested_model,
         "emulated": true,
-        "answers": Value::Object(normalized_answers),
+        "answers": answers,
         "usage": {
             "input_tokens": usage.prompt_tokens,
             "output_tokens": usage.completion_tokens,
@@ -255,5 +414,47 @@ mod tests {
         assert_eq!(out["answers"]["severity"]["score"], "high");
         assert_eq!(out["answers"]["outage"]["type"], "noul");
         assert_eq!(out["usage"]["total_tokens"], 130);
+    }
+
+    #[test]
+    fn test_unified_decision_validator_and_legacy_conversions() {
+        // state -> input
+        let state_req = json!({
+            "model": "clf",
+            "state": { "text": "Refund please" },
+            "questions": {
+                "route": { "type": "choice", "criteria": { "billing": "Billing", "tech": "Tech" } },
+                "risk": { "type": "score", "criteria": "0..1" },
+                "urgent": { "type": "noul" }
+            }
+        });
+        let norm = validate_decision_request(&state_req).unwrap();
+        assert_eq!(norm["input"]["text"], "Refund please");
+
+        // legacy options -> questions.decision
+        let options_req = json!({
+            "model": "clf",
+            "input": "Hello",
+            "options": ["fast", "strong"]
+        });
+        let norm_opt = validate_decision_request(&options_req).unwrap();
+        assert_eq!(norm_opt["questions"]["decision"]["type"], "choice");
+        assert_eq!(norm_opt["questions"]["decision"]["criteria"]["fast"], "fast");
+
+        // choice without criteria/options must fail
+        let bad_choice = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "q1": { "type": "choice" } }
+        });
+        assert!(validate_decision_request(&bad_choice).is_err());
+
+        // invalid question type must fail
+        let bad_type = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "q1": { "type": "boolean" } }
+        });
+        assert!(validate_decision_request(&bad_type).is_err());
     }
 }

@@ -9,9 +9,11 @@ pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
+use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::config::{
-    ApiKeyStrategy, GatewayConfig, LlmConfig, LlmRoutingStrategy, ProviderApiKeyConfig,
-    TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
+    ApiKeyStrategy, GatewayConfig, GatewayGroupConfig, LlmConfig, LlmRoutingStrategy,
+    ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
+    TaskTargetConfig, TaskType,
 };
 use crate::llm::jev::normalize_jev_response;
 use crate::llm::key_balancer::{QuotaKey, ResolvedProviderKey};
@@ -529,8 +531,15 @@ pub(crate) struct TaskExecutionSuccess {
 
 /// Core Unified Task Gateway service
 pub struct TaskGateway {
+    gateway_id: String,
     config: TaskGatewayConfig,
     llm_config: LlmConfig,
+    llm: Option<std::sync::Arc<LlmRouter>>,
+    live_logs: std::sync::Arc<LiveLogHub>,
+    capture: std::sync::Arc<crate::capture::CaptureService>,
+    oauth: Option<std::sync::Arc<crate::oauth::OAuthManager>>,
+    unit_costs: HashMap<(String, usize), f64>,
+    combo_aliases: HashMap<String, String>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     storage: std::sync::Arc<Storage>,
     metrics: std::sync::Arc<GatewayMetrics>,
@@ -548,6 +557,88 @@ impl TaskGateway {
         storage: std::sync::Arc<Storage>,
         metrics: std::sync::Arc<GatewayMetrics>,
     ) -> Self {
+        Self::new_internal(
+            "tasks".to_string(),
+            config,
+            llm_config,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            api_key_selectors,
+            storage,
+            metrics,
+        )
+    }
+
+    pub fn new_for_gateway(
+        gateway_id: String,
+        group: &GatewayGroupConfig,
+        config: TaskGatewayConfig,
+        llm: std::sync::Arc<LlmRouter>,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: std::sync::Arc<Storage>,
+        metrics: std::sync::Arc<GatewayMetrics>,
+    ) -> Self {
+        let mut unit_costs = HashMap::new();
+        let mut combo_aliases = HashMap::new();
+        for combo in &group.combos {
+            for alias in &combo.aliases {
+                combo_aliases.insert(alias.clone(), combo.id.clone());
+            }
+            for (idx, t) in combo.targets.iter().enumerate() {
+                if let Some(cost) = t.unit_cost {
+                    unit_costs.insert((combo.id.clone(), idx), cost);
+                }
+            }
+        }
+        let llm_config = llm.config().clone();
+        let live_logs = llm.live_logs().clone();
+        let capture = llm.capture().clone();
+        let oauth = llm.oauth().cloned();
+        let mut gw = Self::new_internal(
+            gateway_id,
+            config,
+            llm_config,
+            Some(llm),
+            unit_costs,
+            combo_aliases,
+            api_key_selectors,
+            storage,
+            metrics,
+        );
+        gw.live_logs = live_logs;
+        gw.capture = capture;
+        gw.oauth = oauth;
+        gw
+    }
+
+    pub fn with_live_logs(mut self, hub: std::sync::Arc<LiveLogHub>) -> Self {
+        self.live_logs = hub;
+        self
+    }
+
+    pub fn with_capture(mut self, capture: std::sync::Arc<crate::capture::CaptureService>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    pub fn with_oauth(mut self, oauth: std::sync::Arc<crate::oauth::OAuthManager>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_internal(
+        gateway_id: String,
+        config: TaskGatewayConfig,
+        llm_config: LlmConfig,
+        llm: Option<std::sync::Arc<LlmRouter>>,
+        unit_costs: HashMap<(String, usize), f64>,
+        combo_aliases: HashMap<String, String>,
+        api_key_selectors: HashMap<String, SharedApiKeySelector>,
+        storage: std::sync::Arc<Storage>,
+        metrics: std::sync::Arc<GatewayMetrics>,
+    ) -> Self {
         let mut rr_counters = HashMap::new();
         for p in &config.pipelines {
             rr_counters.insert(p.id.clone(), AtomicUsize::new(0));
@@ -558,8 +649,19 @@ impl TaskGateway {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
+            gateway_id,
             config,
             llm_config,
+            llm,
+            live_logs: std::sync::Arc::new(LiveLogHub::new()),
+            capture: crate::capture::CaptureService::new(
+                crate::config::CaptureConfig::default(),
+                storage.clone(),
+                metrics.clone(),
+            ),
+            oauth: None,
+            unit_costs,
+            combo_aliases,
             api_key_selectors,
             storage,
             metrics,
@@ -568,6 +670,65 @@ impl TaskGateway {
             standalone_key_rr: RwLock::new(HashMap::new()),
             target_states: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn gateway_id(&self) -> &str {
+        &self.gateway_id
+    }
+
+    pub fn config(&self) -> &TaskGatewayConfig {
+        &self.config
+    }
+
+    pub(crate) fn effective_llm<'a>(&'a self, fallback: &'a LlmRouter) -> &'a LlmRouter {
+        self.llm.as_deref().unwrap_or(fallback)
+    }
+
+    pub(crate) fn no_pipeline_message(&self, fallback: &str) -> String {
+        if !self.config.pipelines.iter().any(|p| p.enabled) {
+            format!("Gateway '{}' has no combos configured", self.gateway_id)
+        } else {
+            fallback.to_string()
+        }
+    }
+
+    pub(crate) fn find_pipeline(&self, task_id: &str) -> Option<&TaskPipelineConfig> {
+        let canonical = self
+            .combo_aliases
+            .get(task_id)
+            .map(String::as_str)
+            .unwrap_or(task_id);
+        self.config
+            .pipelines
+            .iter()
+            .find(|p| p.enabled && p.id == canonical)
+    }
+
+    pub(crate) fn find_pipeline_for_shorthand(
+        &self,
+        task_type: TaskType,
+        hint: Option<&str>,
+    ) -> Option<&str> {
+        if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical = self.combo_aliases.get(h).map(String::as_str).unwrap_or(h);
+            if let Some(found) = self
+                .config
+                .pipelines
+                .iter()
+                .find(|p| p.enabled && p.id == canonical)
+            {
+                return Some(found.id.as_str());
+            }
+        }
+        self.config
+            .pipelines
+            .iter()
+            .find(|p| p.enabled && p.task_type == task_type)
+            .map(|p| p.id.as_str())
+    }
+
+    pub(crate) fn unit_cost(&self, pipeline_id: &str, target_idx: usize) -> Option<f64> {
+        self.unit_costs.get(&(pipeline_id.to_string(), target_idx)).copied()
     }
 
     pub fn health_snapshot(&self) -> Vec<TaskTargetHealthSnapshot> {
@@ -688,7 +849,7 @@ impl TaskGateway {
         }
 
         match pipeline.strategy {
-            LlmRoutingStrategy::Priority => healthy.sort_by_key(|(_, t)| t.priority),
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|(_, t)| t.priority),
             LlmRoutingStrategy::RoundRobin => {
                 if !healthy.is_empty() {
                     let offset = self
@@ -724,12 +885,17 @@ impl TaskGateway {
         llm: &LlmRouter,
     ) -> anyhow::Result<ResolvedTargetConn> {
         if let Some(ref prov_name) = target.provider {
-            let prov = self
-                .llm_config
+            let active_llm = self.effective_llm(llm);
+            let prov = active_llm
+                .config()
                 .providers
                 .get(prov_name)
+                .or_else(|| self.llm_config.providers.get(prov_name))
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider '{}'", prov_name))?;
-            let keys = if !target.api_keys.is_empty() || target.api_key.is_some() || target.api_key_pool.is_some() {
+            let keys = if !target.api_keys.is_empty()
+                || target.api_key.is_some()
+                || target.api_key_pool.is_some()
+            {
                 self.candidate_keys_for_standalone(
                     &format!("task:{}:{}", task_id, target_idx),
                     target.api_key.as_deref(),
@@ -738,10 +904,10 @@ impl TaskGateway {
                     target.api_key_pool.as_deref(),
                 )
             } else {
-                llm.key_balancer().candidate_keys(
+                active_llm.key_balancer().candidate_keys(
                     prov_name,
                     prov,
-                    llm.api_key_selectors(),
+                    active_llm.api_key_selectors(),
                 )
             };
             let base = target
@@ -765,6 +931,47 @@ impl TaskGateway {
             target.api_key_pool.as_deref(),
         );
         Ok((base, target.headers.clone(), keys, target.timeout_seconds))
+    }
+
+    async fn resolve_target_conn_async(
+        &self,
+        task_id: &str,
+        target_idx: usize,
+        target: &TaskTargetConfig,
+        state: &AppState,
+    ) -> anyhow::Result<ResolvedTargetConn> {
+        let mut conn = self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)?;
+        let oauth_pool = if let Some(ref p) = target.oauth_pool {
+            Some(p.clone())
+        } else if target.api_keys.is_empty()
+            && target.api_key.is_none()
+            && target.api_key_pool.is_none()
+        {
+            if let Some(ref prov_name) = target.provider {
+                let active_llm = self.effective_llm(&state.llm);
+                active_llm
+                    .config()
+                    .providers
+                    .get(prov_name)
+                    .or_else(|| self.llm_config.providers.get(prov_name))
+                    .and_then(|p| p.oauth_pool.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pool_id) = oauth_pool {
+            let oauth_mgr = self
+                .oauth
+                .as_ref()
+                .or_else(|| state.llm.oauth())
+                .unwrap_or(&state.oauth);
+            let tokens = oauth_mgr.acquire_pool_candidates(&pool_id).await?;
+            conn.2 = tokens.iter().map(ResolvedProviderKey::from_oauth).collect();
+        }
+        Ok(conn)
     }
 
     fn candidate_keys_for_standalone(
@@ -839,6 +1046,9 @@ impl TaskGateway {
                         secret: Some(sec),
                         header_name: None,
                         query_param_name: None,
+                        oauth_connection_id: None,
+                        oauth_header_prefix: None,
+                        oauth_extra_headers: HashMap::new(),
                     })
                     .collect();
             }
@@ -862,6 +1072,9 @@ impl TaskGateway {
                                 secret: Some(sec),
                                 header_name: Some(sel.header_name.clone()),
                                 query_param_name: sel.query_param_name.clone(),
+                                oauth_connection_id: None,
+                                oauth_header_prefix: None,
+                                oauth_extra_headers: HashMap::new(),
                             });
                         }
                     }
@@ -885,6 +1098,9 @@ impl TaskGateway {
             secret: sec,
             header_name: None,
             query_param_name: None,
+            oauth_connection_id: None,
+            oauth_header_prefix: None,
+            oauth_extra_headers: HashMap::new(),
         }]
     }
 
@@ -897,31 +1113,54 @@ impl TaskGateway {
         input: Value,
         want_raw_binary: bool,
     ) -> Response {
-        let client = match state
-            .llm
+        self.execute_task_with_path(task_id, None, headers, state, input, want_raw_binary)
+            .await
+    }
+
+    pub async fn execute_task_with_path(
+        &self,
+        task_id: &str,
+        ingress_path: Option<&str>,
+        headers: &HeaderMap,
+        state: &AppState,
+        input: Value,
+        want_raw_binary: bool,
+    ) -> Response {
+        let client = match self
+            .effective_llm(&state.llm)
             .authenticate(headers, &state.master_access_token)
         {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+                self.emit_early_rejection(&early_id, task_id, status, &msg, 0.0);
                 return openai_error_response(status, err_type, &msg);
             }
         };
 
-        let Some(pipeline) = self
-            .config
-            .pipelines
-            .iter()
-            .find(|p| p.enabled && p.id == task_id)
-        else {
+        let Some(pipeline) = self.find_pipeline(task_id) else {
+            let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+            let msg = self.no_pipeline_message(&format!(
+                "Unknown or disabled task pipeline '{}'",
+                task_id
+            ));
+            self.emit_early_rejection(&early_id, task_id, StatusCode::NOT_FOUND, &msg, 0.0);
             return openai_error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                &format!("Unknown or disabled task pipeline '{}'", task_id),
+                &msg,
             );
         };
 
         match self
-            .execute_task_structured(task_id, &client, state, input)
+            .execute_task_structured_with_context(
+                task_id,
+                ingress_path,
+                Some(headers),
+                &client,
+                state,
+                input,
+            )
             .await
         {
             Ok(ok) => {
@@ -932,6 +1171,7 @@ impl TaskGateway {
                     api_keys: vec![],
                     key_strategy: ApiKeyStrategy::RoundRobin,
                     api_key_pool: None,
+                    oauth_pool: None,
                     auth_header: None,
                     auth_prefix: None,
                     adapter: TaskAdapter::Template,
@@ -971,35 +1211,131 @@ impl TaskGateway {
         state: &AppState,
         input: Value,
     ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
+        self.execute_task_structured_with_headers(task_id, None, client, state, input)
+            .await
+    }
+
+    pub(crate) async fn execute_task_structured_with_headers(
+        &self,
+        task_id: &str,
+        ingress_headers: Option<&HeaderMap>,
+        client: &AuthenticatedClient,
+        state: &AppState,
+        input: Value,
+    ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
+        self.execute_task_structured_with_context(
+            task_id,
+            None,
+            ingress_headers,
+            client,
+            state,
+            input,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_task_structured_with_context(
+        &self,
+        task_id: &str,
+        ingress_path: Option<&str>,
+        ingress_headers: Option<&HeaderMap>,
+        client: &AuthenticatedClient,
+        state: &AppState,
+        input: Value,
+    ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
-        let Some(pipeline) = self
-            .config
-            .pipelines
-            .iter()
-            .find(|p| p.enabled && p.id == task_id)
-        else {
+        let Some(pipeline) = self.find_pipeline(task_id) else {
+            let msg = self.no_pipeline_message(&format!(
+                "Unknown or disabled task pipeline '{}'",
+                task_id
+            ));
+            self.emit_early_rejection(
+                &request_id,
+                task_id,
+                StatusCode::NOT_FOUND,
+                &msg,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
             return Err((
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                format!("Unknown or disabled task pipeline '{}'", task_id),
+                msg,
             ));
         };
 
         if let Some(vk) = client.virtual_key() {
+            if !vk.allowed_gateways.is_empty()
+                && !vk
+                    .allowed_gateways
+                    .iter()
+                    .any(|g| g == "*" || g == &self.gateway_id)
+            {
+                let msg = format!(
+                    "Virtual key '{}' is not permitted to access gateway '{}'",
+                    vk.name, self.gateway_id
+                );
+                self.emit_early_rejection(
+                    &request_id,
+                    &pipeline.id,
+                    StatusCode::FORBIDDEN,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    msg,
+                ));
+            }
             if !vk.allowed_models.is_empty()
                 && !vk
                     .allowed_models
                     .iter()
-                    .any(|m| m == "*" || m == task_id)
+                    .any(|m| m == "*" || m == task_id || m == &pipeline.id)
             {
+                let msg = format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id);
+                self.emit_early_rejection(
+                    &request_id,
+                    &pipeline.id,
+                    StatusCode::FORBIDDEN,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
                 return Err((
                     StatusCode::FORBIDDEN,
                     "permission_error",
-                    format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id),
+                    msg,
                 ));
             }
+        }
+
+        let empty_headers = HeaderMap::new();
+        let req_headers = ingress_headers.unwrap_or(&empty_headers);
+        let mut collector = self.capture.begin_request(
+            &request_id,
+            &self.gateway_id,
+            &pipeline.id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            req_headers,
+        );
+        let input_bytes = if collector.is_active() {
+            serde_json::to_vec(&input).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if collector.is_active() {
+            let fallback_path = format!("/v1/tasks/{}", task_id);
+            let path = ingress_path.unwrap_or(&fallback_path);
+            collector.record_ingress_request(
+                "POST",
+                path,
+                req_headers,
+                &input_bytes,
+                "application/json",
+            );
         }
 
         let ordered = self.order_targets(pipeline);
@@ -1019,16 +1355,34 @@ impl TaskGateway {
             .unwrap_or(self.config.default_max_retries) as usize;
         let max_attempts = (1 + max_retries).min(ordered.len());
 
+        self.live_logs.emit(LiveLogEvent::RequestStarted {
+            request_id: request_id.clone(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: pipeline.id.clone(),
+            client: client
+                .virtual_key()
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| "master".to_string()),
+            ingress: format!("{:?}", pipeline.task_type),
+        });
+
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No task targets succeeded");
+        let mut ordinal: u32 = 0;
 
         for (attempt_idx, (target_idx, target)) in
             ordered.into_iter().take(max_attempts).enumerate()
         {
-            let Ok((base_url, static_headers, keys, timeout_override)) =
-                self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)
-            else {
-                continue;
+            let (base_url, static_headers, keys, timeout_override) = match self
+                .resolve_target_conn_async(task_id, target_idx, target, state)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    last_error = e.to_string();
+                    continue;
+                }
             };
 
             let provider_label = target
@@ -1044,6 +1398,8 @@ impl TaskGateway {
             let mut target_had_failure = false;
 
             for key in &keys {
+                ordinal += 1;
+                let attempt_started = Instant::now();
                 let quota_ticket = if let Some(quota) = &key.quota {
                     match self.storage.admit_upstream_key(
                         &quota.id,
@@ -1066,24 +1422,96 @@ impl TaskGateway {
                     None
                 };
 
-                match self
+                if collector.is_active() {
+                    let req_url = format!(
+                        "{}{}",
+                        base_url.trim_end_matches('/'),
+                        target.endpoint_path.as_deref().unwrap_or("")
+                    );
+                    let hdr_json = serde_json::to_string(&crate::capture::redact::redact_headers(
+                        static_headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                        collector.redact_headers_config(),
+                    ))
+                    .unwrap_or_else(|_| "{}".to_string());
+                    collector.record_attempt_request(
+                        ordinal,
+                        &provider_label,
+                        &target.model,
+                        &req_url,
+                        hdr_json,
+                        &input_bytes,
+                        "application/json",
+                    );
+                }
+
+                let oauth_mgr = self
+                    .oauth
+                    .as_ref()
+                    .or_else(|| state.llm.oauth())
+                    .unwrap_or(&state.oauth);
+                if let Some(ref cid) = key.oauth_connection_id {
+                    oauth_mgr.mark_connection_used(cid);
+                }
+
+                let mut active_key = key.clone();
+                let mut invoke_res = self
                     .invoke_adapter(
                         target,
                         &base_url,
                         &static_headers,
-                        key,
+                        &active_key,
                         &input,
                         timeout,
                     )
-                    .await
-                {
+                    .await;
+                if let Err((Some(401), _, _)) = &invoke_res {
+                    if let Some(ref cid) = key.oauth_connection_id {
+                        if let Ok(refreshed) = oauth_mgr
+                            .force_refresh_connection(
+                                cid,
+                                Some("runtime_401"),
+                                key.secret.as_deref(),
+                            )
+                            .await
+                        {
+                            active_key = ResolvedProviderKey::from_oauth(&refreshed);
+                            invoke_res = self
+                                .invoke_adapter(
+                                    target,
+                                    &base_url,
+                                    &static_headers,
+                                    &active_key,
+                                    &input,
+                                    timeout,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                let key = &active_key;
+
+                match invoke_res {
                     Ok((status_code, adapter_res)) => {
-                        self.record_target_success(task_id, target_idx, status_code);
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: mask_key_label(Some(&key.label)),
+                            status: Some(status_code),
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: "success".to_string(),
+                            reason: None,
+                        });
+                        self.record_target_success(&pipeline.id, target_idx, status_code);
+                        let active_llm = self.effective_llm(&state.llm);
                         if let Some(ref prov) = target.provider {
-                            state
-                                .llm
-                                .key_balancer()
-                                .record_key_success(prov, key);
+                            active_llm.key_balancer().record_key_success(prov, key);
                         }
 
                         let (prompt_tokens, completion_tokens, total_tokens, audio_seconds) =
@@ -1107,7 +1535,66 @@ impl TaskGateway {
                             );
                         }
 
-                        self.record_usage(
+                        let cost_usd = compute_task_unit_cost(
+                            pipeline.task_type,
+                            self.unit_cost(&pipeline.id, target_idx),
+                            &input,
+                            &adapter_res,
+                            None,
+                        );
+                        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                        let capture_id = if collector.is_active() {
+                            match &adapter_res {
+                                AdapterResult::Json(val) => {
+                                    let raw = serde_json::to_vec(val).unwrap_or_default();
+                                    collector.record_attempt_response(
+                                        ordinal,
+                                        &provider_label,
+                                        &target.model,
+                                        Some(status_code),
+                                        "{}".to_string(),
+                                        &raw,
+                                        "application/json",
+                                    );
+                                    collector.record_ingress_response(
+                                        status_code,
+                                        &HeaderMap::new(),
+                                        &raw,
+                                        "application/json",
+                                    );
+                                }
+                                AdapterResult::Binary {
+                                    bytes,
+                                    content_type,
+                                    ..
+                                } => {
+                                    collector.record_attempt_response(
+                                        ordinal,
+                                        &provider_label,
+                                        &target.model,
+                                        Some(status_code),
+                                        "{}".to_string(),
+                                        bytes,
+                                        content_type.as_str(),
+                                    );
+                                    collector.record_ingress_response(
+                                        status_code,
+                                        &HeaderMap::new(),
+                                        bytes,
+                                        content_type.as_str(),
+                                    );
+                                }
+                            }
+                            collector.finish(
+                                &self.capture,
+                                status_code,
+                                latency_ms,
+                                attempt_idx as u32,
+                            )
+                        } else {
+                            None
+                        };
+                        self.record_usage_with_capture(
                             client,
                             &request_id,
                             pipeline,
@@ -1119,8 +1606,10 @@ impl TaskGateway {
                             prompt_tokens,
                             completion_tokens,
                             total_tokens,
-                            started_at.elapsed().as_secs_f64() * 1000.0,
+                            cost_usd,
+                            latency_ms,
                             None,
+                            capture_id,
                         );
 
                         return Ok(TaskExecutionSuccess {
@@ -1137,6 +1626,36 @@ impl TaskGateway {
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &provider_label,
+                                &target.model,
+                                status_opt,
+                                "{}".to_string(),
+                                err_msg.as_bytes(),
+                                "text/plain",
+                            );
+                        }
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: mask_key_label(Some(&key.label)),
+                            status: status_opt,
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: match failure_kind {
+                                AdapterFailureKind::RetryKeyAndTarget => "retry_error",
+                                AdapterFailureKind::FallbackNextTarget => "fallback_error",
+                                AdapterFailureKind::ClientInvalid => "client_invalid",
+                            }
+                            .to_string(),
+                            reason: Some(err_msg.clone()),
+                        });
 
                         match failure_kind {
                             AdapterFailureKind::RetryKeyAndTarget => {
@@ -1149,8 +1668,9 @@ impl TaskGateway {
                                     key.label,
                                     err_msg
                                 );
+                                let active_llm = self.effective_llm(&state.llm);
                                 if let Some(ref prov) = target.provider {
-                                    state.llm.key_balancer().record_key_failure(
+                                    active_llm.key_balancer().record_key_failure(
                                         prov,
                                         key,
                                         status_opt,
@@ -1175,7 +1695,31 @@ impl TaskGateway {
                                 break;
                             }
                             AdapterFailureKind::ClientInvalid => {
-                                self.record_usage(
+                                let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                                let capture_id = if collector.is_active() {
+                                    let err_json = serde_json::to_vec(&json!({
+                                        "error": {
+                                            "type": "invalid_request_error",
+                                            "message": &last_error
+                                        }
+                                    }))
+                                    .unwrap_or_default();
+                                    collector.record_ingress_response(
+                                        last_status.as_u16(),
+                                        &HeaderMap::new(),
+                                        &err_json,
+                                        "application/json",
+                                    );
+                                    collector.finish(
+                                        &self.capture,
+                                        last_status.as_u16(),
+                                        latency_ms,
+                                        attempt_idx as u32,
+                                    )
+                                } else {
+                                    None
+                                };
+                                self.record_usage_with_capture(
                                     client,
                                     &request_id,
                                     pipeline,
@@ -1187,8 +1731,10 @@ impl TaskGateway {
                                     0,
                                     0,
                                     0,
-                                    started_at.elapsed().as_secs_f64() * 1000.0,
+                                    0.0,
+                                    latency_ms,
                                     Some(last_error.clone()),
+                                    capture_id,
                                 );
                                 return Err((last_status, "invalid_request_error", last_error));
                             }
@@ -1199,7 +1745,7 @@ impl TaskGateway {
 
             if target_had_failure {
                 self.record_target_failure(
-                    task_id,
+                    &pipeline.id,
                     target_idx,
                     Some(last_status.as_u16()),
                     last_error.clone(),
@@ -1208,7 +1754,31 @@ impl TaskGateway {
             }
         }
 
-        self.record_usage(
+        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+        let capture_id = if collector.is_active() {
+            let err_json = serde_json::to_vec(&json!({
+                "error": {
+                    "type": "upstream_error",
+                    "message": &last_error
+                }
+            }))
+            .unwrap_or_default();
+            collector.record_ingress_response(
+                last_status.as_u16(),
+                &HeaderMap::new(),
+                &err_json,
+                "application/json",
+            );
+            collector.finish(
+                &self.capture,
+                last_status.as_u16(),
+                latency_ms,
+                max_attempts.saturating_sub(1) as u32,
+            )
+        } else {
+            None
+        };
+        self.record_usage_with_capture(
             client,
             &request_id,
             pipeline,
@@ -1220,8 +1790,10 @@ impl TaskGateway {
             0,
             0,
             0,
-            started_at.elapsed().as_secs_f64() * 1000.0,
+            0.0,
+            latency_ms,
             Some(last_error.clone()),
+            capture_id,
         );
         Err((last_status, "upstream_error", last_error))
     }
@@ -1310,6 +1882,33 @@ impl TaskGateway {
         resp
     }
 
+    fn emit_early_rejection(
+        &self,
+        request_id: &str,
+        combo: &str,
+        status: StatusCode,
+        reason: &str,
+        latency_ms: f64,
+    ) {
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: request_id.to_string(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: combo.to_string(),
+            provider: String::new(),
+            model: String::new(),
+            status: status.as_u16(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms,
+            error: Some(reason.to_string()),
+            captured: false,
+            capture_id: None,
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_usage(
         &self,
@@ -1324,10 +1923,53 @@ impl TaskGateway {
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
+        cost_usd: f64,
         latency_ms: f64,
         error_message: Option<String>,
     ) {
-        let model_label = format!("task:{}", pipeline.id);
+        self.record_usage_with_capture(
+            client,
+            request_id,
+            pipeline,
+            provider,
+            model,
+            upstream_key_label,
+            fallback_count,
+            status_code,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            latency_ms,
+            error_message,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage_with_capture(
+        &self,
+        client: &AuthenticatedClient,
+        request_id: &str,
+        pipeline: &TaskPipelineConfig,
+        provider: &str,
+        model: &str,
+        upstream_key_label: Option<String>,
+        fallback_count: u32,
+        status_code: u16,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        cost_usd: f64,
+        latency_ms: f64,
+        error_message: Option<String>,
+        capture_id: Option<String>,
+    ) {
+        let model_label = if self.llm.is_some() {
+            pipeline.id.clone()
+        } else {
+            format!("task:{}", pipeline.id)
+        };
         let ingress = format!(
             "task_{}",
             serde_json::to_string(&pipeline.task_type)
@@ -1342,8 +1984,26 @@ impl TaskGateway {
             completion_tokens,
             fallback_count > 0,
         );
+        self.live_logs.emit(LiveLogEvent::RequestFinished {
+            request_id: request_id.to_string(),
+            timestamp: now_iso(),
+            gateway: self.gateway_id.clone(),
+            combo: model_label.clone(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            status: status_code,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            latency_ms,
+            error: error_message.clone(),
+            captured: capture_id.is_some(),
+            capture_id,
+        });
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),
+            gateway: self.gateway_id.clone(),
             virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
             virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
             ingress_format: ingress,
@@ -1357,7 +2017,7 @@ impl TaskGateway {
             prompt_tokens,
             completion_tokens,
             total_tokens,
-            cost_usd: 0.0,
+            cost_usd,
             prompt_cache: None,
             latency_ms,
             ttft_ms: None,
@@ -1391,7 +2051,11 @@ impl TaskGateway {
                 .as_deref()
                 .or(key.header_name.as_deref())
                 .unwrap_or(def_hdr);
-            let prefix = target.auth_prefix.as_deref().unwrap_or(def_prefix);
+            let prefix = target
+                .auth_prefix
+                .as_deref()
+                .or(key.oauth_header_prefix.as_deref())
+                .unwrap_or(def_prefix);
             let val = if prefix.is_empty()
                 || sec
                     .to_ascii_lowercase()
@@ -1417,6 +2081,9 @@ impl TaskGateway {
 
         let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
             for (k, v) in static_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in &key.oauth_extra_headers {
                 req = req.header(k.as_str(), v.as_str());
             }
             req.timeout(timeout)
@@ -1859,10 +2526,11 @@ impl TaskGateway {
                     )
                 };
 
-                let use_bearer = key.secret.as_deref().is_some_and(|s| {
-                    s.starts_with("ya29.")
-                        || (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer "))
-                });
+                let use_bearer = key.oauth_connection_id.is_some()
+                    || key.secret.as_deref().is_some_and(|s| {
+                        s.starts_with("ya29.")
+                            || (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer "))
+                    });
                 let req = self.client.post(&url);
                 let req = if use_bearer {
                     default_auth(req, "Authorization", "Bearer ")
@@ -2364,38 +3032,45 @@ fn truncate_err(s: &str) -> String {
     }
 }
 
-/// Mount unified Task Gateway endpoints + OpenAI-compatible shorthands when `config.tasks.enabled`
+/// Mount unified Task Gateway endpoints + legacy shorthands when `config.gateways` is empty
 pub fn add_task_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<AppState> {
     if !config.tasks.enabled {
         return app;
     }
     let base = config.tasks.base_path();
-    let llm_prefix = config.llm.base_path();
     info!("  Task Gateway endpoints at {}/*", base);
 
-    app.route(&base, get(list_tasks_handler))
+    let mut router = app
+        .route(&base, get(list_tasks_handler))
         .route(&format!("{}/:task_id", base), post(run_task_handler))
         .route(
             &format!("{}/:task_id/stream", base),
             get(realtime::task_stream_handler),
-        )
-        .route(
-            &format!("{}/audio/speech", llm_prefix),
-            post(openai_speech_shorthand),
-        )
-        .route(
-            &format!("{}/audio/transcriptions", llm_prefix),
-            post(openai_transcription_shorthand),
-        )
-        .route(
-            &format!("{}/audio/stream", llm_prefix),
-            get(realtime::audio_stream_shorthand),
-        )
-        .route(
-            &format!("{}/images/generations", llm_prefix),
-            post(openai_images_shorthand),
-        )
-        .route(&format!("{}/rerank", llm_prefix), post(rerank_shorthand))
+        );
+
+    if config.gateways.is_empty() {
+        let llm_prefix = config.llm.base_path();
+        router = router
+            .route(
+                &format!("{}/audio/speech", llm_prefix),
+                post(openai_speech_shorthand),
+            )
+            .route(
+                &format!("{}/audio/transcriptions", llm_prefix),
+                post(openai_transcription_shorthand),
+            )
+            .route(
+                &format!("{}/audio/stream", llm_prefix),
+                get(realtime::audio_stream_shorthand),
+            )
+            .route(
+                &format!("{}/images/generations", llm_prefix),
+                post(openai_images_shorthand),
+            )
+            .route(&format!("{}/rerank", llm_prefix), post(rerank_shorthand));
+    }
+
+    router
 }
 
 /// Whether an incoming path targets the Task Gateway endpoints
@@ -2404,14 +3079,18 @@ pub fn is_task_path(config: &GatewayConfig, path: &str) -> bool {
         return false;
     }
     let base = config.tasks.base_path();
-    let llm_prefix = config.llm.base_path();
-    path == base
-        || path.starts_with(&format!("{}/", base))
-        || path == format!("{}/audio/speech", llm_prefix)
-        || path == format!("{}/audio/transcriptions", llm_prefix)
-        || path == format!("{}/audio/stream", llm_prefix)
-        || path == format!("{}/images/generations", llm_prefix)
-        || path == format!("{}/rerank", llm_prefix)
+    if path == base || path.starts_with(&format!("{}/", base)) {
+        return true;
+    }
+    if config.gateways.is_empty() {
+        let llm_prefix = config.llm.base_path();
+        return path == format!("{}/audio/speech", llm_prefix)
+            || path == format!("{}/audio/transcriptions", llm_prefix)
+            || path == format!("{}/audio/stream", llm_prefix)
+            || path == format!("{}/images/generations", llm_prefix)
+            || path == format!("{}/rerank", llm_prefix);
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -2450,6 +3129,7 @@ async fn list_tasks_handler(State(state): State<AppState>, headers: HeaderMap) -
 
 async fn run_task_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     Path(task_id): Path<String>,
     Query(q): Query<TaskQuery>,
     headers: HeaderMap,
@@ -2471,31 +3151,70 @@ async fn run_task_handler(
         .map(|a| a.contains("audio/") || a.contains("image/") || a.contains("octet-stream"))
         .unwrap_or(false);
     let want_raw = q.raw.unwrap_or(false) || accept_raw;
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
     state
         .tasks
-        .execute_task(&task_id, &headers, &state, parsed, want_raw)
+        .execute_task_with_path(&task_id, Some(path), &headers, &state, parsed, want_raw)
         .await
 }
 
-pub(crate) fn find_task_id_by_type_or_model<'a>(
-    pipelines: &'a [TaskPipelineConfig],
+pub(crate) fn compute_task_unit_cost(
     task_type: TaskType,
-    hint: Option<&str>,
-) -> Option<&'a str> {
-    if let Some(h) = hint.filter(|s| !s.is_empty()) {
-        if let Some(found) = pipelines.iter().find(|p| p.enabled && p.id == h) {
-            return Some(found.id.as_str());
+    unit_cost: Option<f64>,
+    input: &Value,
+    adapter_res: &AdapterResult,
+    override_audio_secs: Option<f64>,
+) -> f64 {
+    let Some(uc) = unit_cost.filter(|c| *c > 0.0) else {
+        return 0.0;
+    };
+    let units = match task_type {
+        TaskType::AudioToText => {
+            if let Some(secs) = override_audio_secs {
+                secs
+            } else if let AdapterResult::Json(val) = adapter_res {
+                val.get("duration_seconds")
+                    .and_then(Value::as_f64)
+                    .or_else(|| val.get("duration").and_then(Value::as_f64))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
         }
-    }
-    pipelines
-        .iter()
-        .find(|p| p.enabled && p.task_type == task_type)
-        .map(|p| p.id.as_str())
+        TaskType::TextToAudio => input
+            .get("text")
+            .or_else(|| input.get("input"))
+            .and_then(Value::as_str)
+            .map(|s| s.chars().count() as f64)
+            .unwrap_or(0.0),
+        TaskType::TextToImage => {
+            if let AdapterResult::Json(val) = adapter_res {
+                val.get("data")
+                    .or_else(|| val.get("images"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.len() as f64)
+                    .unwrap_or_else(|| input.get("n").and_then(Value::as_u64).unwrap_or(1) as f64)
+            } else {
+                input.get("n").and_then(Value::as_u64).unwrap_or(1) as f64
+            }
+        }
+        TaskType::Rerank => input
+            .get("documents")
+            .and_then(Value::as_array)
+            .map(|arr| arr.len() as f64)
+            .unwrap_or(1.0),
+        TaskType::Embedding | TaskType::JevDecision | TaskType::ImageToText | TaskType::Custom => {
+            1.0
+        }
+    };
+    units.max(0.0) * uc
 }
 
-async fn openai_speech_shorthand(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+pub(crate) async fn execute_speech_shorthand_with_path(
+    tasks: &TaskGateway,
+    state: &AppState,
+    ingress_path: Option<&str>,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = match serde_json::from_slice(&body) {
@@ -2509,14 +3228,14 @@ async fn openai_speech_shorthand(
         }
     };
     let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) =
-        find_task_id_by_type_or_model(&state.config.tasks.pipelines, TaskType::TextToAudio, model_hint)
-            .map(str::to_string)
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::TextToAudio, model_hint)
+        .map(str::to_string)
     else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled text_to_audio task pipeline configured",
+            &tasks.no_pipeline_message("No enabled text_to_audio task pipeline configured"),
         );
     };
 
@@ -2531,15 +3250,26 @@ async fn openai_speech_shorthand(
             canonical["format"] = rf;
         }
     }
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, canonical, true)
+    tasks
+        .execute_task_with_path(&task_id, ingress_path, headers, state, canonical, true)
         .await
 }
 
-async fn openai_transcription_shorthand(
+async fn openai_speech_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_speech_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
+}
+
+pub(crate) async fn execute_transcription_shorthand_with_path(
+    tasks: &TaskGateway,
+    state: &AppState,
+    ingress_path: Option<&str>,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let ct = headers
@@ -2594,28 +3324,81 @@ async fn openai_transcription_shorthand(
     };
 
     let model_hint = canonical.get("model").and_then(Value::as_str);
-    let Some(task_id) = find_task_id_by_type_or_model(
-        &state.config.tasks.pipelines,
-        TaskType::AudioToText,
-        model_hint,
-    )
-    .map(str::to_string) else {
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::AudioToText, model_hint)
+        .map(str::to_string)
+    else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled audio_to_text task pipeline configured",
+            &tasks.no_pipeline_message("No enabled audio_to_text task pipeline configured"),
         );
     };
 
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, canonical, false)
+    tasks
+        .execute_task_with_path(&task_id, ingress_path, headers, state, canonical, false)
+        .await
+}
+
+async fn openai_transcription_shorthand(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_transcription_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body)
+        .await
+}
+
+pub(crate) async fn execute_images_shorthand_with_path(
+    tasks: &TaskGateway,
+    state: &AppState,
+    ingress_path: Option<&str>,
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Invalid JSON: {}", e),
+            );
+        }
+    };
+    let model_hint = parsed.get("model").and_then(Value::as_str);
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::TextToImage, model_hint)
+        .map(str::to_string)
+    else {
+        return openai_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &tasks.no_pipeline_message("No enabled text_to_image task pipeline configured"),
+        );
+    };
+    tasks
+        .execute_task_with_path(&task_id, ingress_path, headers, state, parsed, false)
         .await
 }
 
 async fn openai_images_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_images_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
+}
+
+pub(crate) async fn execute_rerank_shorthand_with_path(
+    tasks: &TaskGateway,
+    state: &AppState,
+    ingress_path: Option<&str>,
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = match serde_json::from_slice(&body) {
@@ -2629,52 +3412,27 @@ async fn openai_images_shorthand(
         }
     };
     let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) = find_task_id_by_type_or_model(
-        &state.config.tasks.pipelines,
-        TaskType::TextToImage,
-        model_hint,
-    )
-    .map(str::to_string) else {
+    let Some(task_id) = tasks
+        .find_pipeline_for_shorthand(TaskType::Rerank, model_hint)
+        .map(str::to_string)
+    else {
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "No enabled text_to_image task pipeline configured",
+            &tasks.no_pipeline_message("No enabled rerank task pipeline configured"),
         );
     };
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, parsed, false)
+    tasks
+        .execute_task_with_path(&task_id, ingress_path, headers, state, parsed, false)
         .await
 }
 
 async fn rerank_shorthand(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("Invalid JSON: {}", e),
-            );
-        }
-    };
-    let model_hint = parsed.get("model").and_then(Value::as_str);
-    let Some(task_id) =
-        find_task_id_by_type_or_model(&state.config.tasks.pipelines, TaskType::Rerank, model_hint)
-            .map(str::to_string)
-    else {
-        return openai_error_response(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "No enabled rerank task pipeline configured",
-        );
-    };
-    state
-        .tasks
-        .execute_task(&task_id, &headers, &state, parsed, false)
-        .await
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    execute_rerank_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }
