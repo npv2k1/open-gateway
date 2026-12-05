@@ -243,6 +243,15 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         get(list_oauth_pool_connections_handler).post(create_oauth_connection_handler),
     )
     .route(
+        &format!("{}/api/oauth/pools/:id/connect", base),
+        post(connect_oauth_pool_handler),
+    )
+    .route(
+        &format!("{}/api/oauth/probe-mcp", base),
+        post(probe_mcp_oauth_handler),
+    )
+    .route(&format!("{}/oauth/callback", base), get(oauth_callback_handler))
+    .route(
         &format!("{}/api/oauth/connections/:cid/refresh", base),
         post(refresh_oauth_connection_handler),
     )
@@ -2344,6 +2353,102 @@ async fn oauth_audit_handler(
     {
         Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
         Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectOAuthBody {
+    label: Option<String>,
+}
+
+async fn connect_oauth_pool_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ConnectOAuthBody>>,
+) -> Response {
+    let label = body.and_then(|b| b.0.label);
+    match state.oauth.start_connect_flow(&id, "admin", label).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_connect_error", &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProbeMcpBody {
+    url: String,
+}
+
+async fn probe_mcp_oauth_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ProbeMcpBody>,
+) -> Response {
+    let res = state.oauth.probe_mcp(&body.url).await;
+    Json(res).into_response()
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn oauth_callback_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let render = |status: StatusCode, ok: bool, title: &str, msg: &str, pool_id: Option<&str>| {
+        let safe_title = escape_html_attr(title);
+        let safe_msg = escape_html_attr(msg);
+        let notify_script = if ok {
+            let safe_pool = pool_id.map(escape_html_attr).unwrap_or_default();
+            format!(
+                "<script>try{{if(window.opener){{window.opener.postMessage({{type:'og-oauth-connected',poolId:'{}'}},window.location.origin);}}}}catch(e){{}}</script>",
+                safe_pool
+            )
+        } else {
+            String::new()
+        };
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#111827;border:1px solid {};border-radius:12px;padding:24px 28px;max-width:440px;text-align:center}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:13px;color:#94a3b8;margin:0}}</style></head><body><div class=\"card\"><h1>{}</h1><p>{}</p></div>{}</body></html>",
+            safe_title,
+            if ok { "#059669" } else { "#dc2626" },
+            safe_title,
+            safe_msg,
+            notify_script,
+        );
+        (status, axum::response::Html(html)).into_response()
+    };
+
+    if let Some(err) = q.error.filter(|s| !s.trim().is_empty()) {
+        let desc = q.error_description.unwrap_or_else(|| err.clone());
+        return render(
+            StatusCode::BAD_REQUEST,
+            false,
+            "OAuth Authorization Failed",
+            &desc,
+            None,
+        );
+    }
+
+    let code = q.code.as_deref().unwrap_or("");
+    let state_param = q.state.as_deref().unwrap_or("");
+    match state.oauth.complete_callback(code, state_param).await {
+        Ok(res) => render(
+            StatusCode::OK,
+            true,
+            "Connected — có thể đóng tab này",
+            &format!("OAuth account connected to pool \"{}\". You may close this window.", res.pool_id),
+            Some(&res.pool_id),
+        ),
+        Err(e) => render(
+            StatusCode::BAD_REQUEST,
+            false,
+            "OAuth Callback Error",
+            &e.to_string(),
+            None,
+        ),
     }
 }
 
