@@ -260,6 +260,12 @@ pub(super) fn spawn_sse_stream(
     Body::from_stream(ReceiverStream::new(rx))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnthropicBlockKind {
+    Text,
+    ToolUse { openai_index: usize, id: String },
+}
+
 struct StreamState {
     provider_reported_error: bool,
     stream_id: String,
@@ -267,10 +273,15 @@ struct StreamState {
     usage: UsageInfo,
     ttft_ms: Option<f64>,
     sent_anthropic_start: bool,
-    anthropic_block_open: bool,
-    anthropic_block_index: usize,
+    anthropic_block_kind: Option<AnthropicBlockKind>,
+    anthropic_active_block_index: usize,
+    anthropic_next_block_index: usize,
+    anthropic_stop_reason: Option<String>,
     anthropic_finished: bool,
     openai_sent_done: bool,
+    openai_sent_role: bool,
+    openai_sent_finish: bool,
+    saw_tool_calls: bool,
     current_event: Option<String>,
     gemini_data: String,
     tool_call_index: usize,
@@ -289,10 +300,15 @@ impl StreamState {
             usage: UsageInfo::default(),
             ttft_ms: None,
             sent_anthropic_start: false,
-            anthropic_block_open: false,
-            anthropic_block_index: 0,
+            anthropic_block_kind: None,
+            anthropic_active_block_index: 0,
+            anthropic_next_block_index: 0,
+            anthropic_stop_reason: None,
             anthropic_finished: false,
             openai_sent_done: false,
+            openai_sent_role: false,
+            openai_sent_finish: false,
+            saw_tool_calls: false,
             current_event: None,
             gemini_data: String::new(),
             tool_call_index: 0,
@@ -431,6 +447,12 @@ async fn process_sse_line(
             // Passthrough blank separator for same-format streams
             return send_sse(tx, "\n".to_string()).await;
         }
+        if provider_fmt == ProviderFormat::Gemini && !state.gemini_data.trim().is_empty() {
+            let buffered = std::mem::take(&mut state.gemini_data);
+            if let Ok(v) = serde_json::from_str::<Value>(buffered.trim()) {
+                return handle_gemini_translated_event(&v, ctx, state, tx).await;
+            }
+        }
         return Ok(());
     }
 
@@ -503,12 +525,18 @@ async fn process_sse_line(
         }
 
         // 4. OpenAI ingress <- Gemini upstream
-        (IngressFormat::OpenAi, ProviderFormat::Gemini) => {
-            let Ok(v) = parsed else {
-                return Ok(());
-            };
-            if let Some(chunk_json) = gemini_event_to_openai_chunk(&v, ctx.started_at, state) {
-                return send_sse(tx, format!("data: {}\n\n", chunk_json)).await;
+        // 6. Anthropic ingress <- Gemini upstream (via OpenAI chunk IR)
+        (IngressFormat::OpenAi | IngressFormat::Anthropic, ProviderFormat::Gemini) => {
+            if state.gemini_data.is_empty() {
+                if let Ok(v) = parsed {
+                    return handle_gemini_translated_event(&v, ctx, state, tx).await;
+                }
+            }
+            state.gemini_data.push_str(data);
+            state.gemini_data.push('\n');
+            if let Ok(v) = serde_json::from_str::<Value>(state.gemini_data.trim()) {
+                state.gemini_data.clear();
+                return handle_gemini_translated_event(&v, ctx, state, tx).await;
             }
             Ok(())
         }
@@ -525,20 +553,35 @@ async fn process_sse_line(
             emit_openai_chunk_as_anthropic(&v, state, tx).await
         }
 
-        // 6. Anthropic ingress <- Gemini upstream (via OpenAI chunk IR)
-        (IngressFormat::Anthropic, ProviderFormat::Gemini) => {
-            let Ok(v) = parsed else {
-                return Ok(());
-            };
-            if let Some(oa_chunk) = gemini_event_to_openai_chunk(&v, ctx.started_at, state) {
-                emit_openai_chunk_as_anthropic(&oa_chunk, state, tx).await?;
-            }
-            Ok(())
-        }
-
         (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
         | (_, ProviderFormat::Jev | ProviderFormat::GeminiDecision) => Ok(()),
     }
+}
+
+async fn handle_gemini_translated_event(
+    v: &Value,
+    ctx: &StreamLogContext,
+    state: &mut StreamState,
+    tx: &StreamOutput,
+) -> Result<(), String> {
+    if v.get("error").is_some_and(|e| !e.is_null()) {
+        state.provider_reported_error = true;
+    }
+    let chunks = gemini_event_to_openai_chunks(v, ctx.started_at, state, Some(&ctx.storage));
+    match ctx.ingress_format {
+        IngressFormat::OpenAi => {
+            for chunk_json in chunks {
+                send_sse(tx, format!("data: {}\n\n", chunk_json)).await?;
+            }
+        }
+        IngressFormat::Anthropic => {
+            for oa_chunk in chunks {
+                emit_openai_chunk_as_anthropic(&oa_chunk, state, tx).await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn finalize_stream(
@@ -547,12 +590,43 @@ async fn finalize_stream(
     state: &mut StreamState,
     tx: &StreamOutput,
 ) -> Result<(), String> {
+    if provider_fmt == ProviderFormat::Gemini
+        && matches!(
+            ctx.ingress_format,
+            IngressFormat::OpenAi | IngressFormat::Anthropic
+        )
+        && !state.gemini_data.trim().is_empty()
+    {
+        let buffered = std::mem::take(&mut state.gemini_data);
+        if let Ok(v) = serde_json::from_str::<Value>(buffered.trim()) {
+            handle_gemini_translated_event(&v, ctx, state, tx).await?;
+        }
+    }
+
     match (ctx.ingress_format, provider_fmt) {
         (IngressFormat::Gemini, ProviderFormat::Gemini) => {
             emit_gemini_event(ctx, state, tx).await?;
         }
         (IngressFormat::OpenAi, ProviderFormat::Anthropic | ProviderFormat::Gemini) => {
             if !state.openai_sent_done {
+                if provider_fmt == ProviderFormat::Gemini
+                    && state.saw_tool_calls
+                    && !state.openai_sent_finish
+                {
+                    state.openai_sent_finish = true;
+                    let finish_chunk = json!({
+                        "id": state.stream_id,
+                        "object": "chat.completion.chunk",
+                        "created": chrono::Utc::now().timestamp(),
+                        "model": state.requested_model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls"
+                        }]
+                    });
+                    send_sse(tx, format!("data: {}\n\n", finish_chunk)).await?;
+                }
                 let usage = state.usage.normalize();
                 if usage.total_tokens > 0 {
                     let usage_chunk = json!({
@@ -750,62 +824,160 @@ fn anthropic_event_to_openai_chunk(v: &Value, state: &mut StreamState) -> Option
     }
 }
 
-fn gemini_event_to_openai_chunk(
+fn gemini_event_to_openai_chunks(
     v: &Value,
     started_at: Instant,
     state: &mut StreamState,
-) -> Option<Value> {
+    storage: Option<&Storage>,
+) -> Vec<Value> {
     state.usage = gemini_usage(v, state.usage);
 
-    let cand = v
+    let Some(cand) = v
         .get("candidates")
         .and_then(Value::as_array)
-        .and_then(|c| c.first())?;
+        .and_then(|c| c.first())
+    else {
+        return Vec::new();
+    };
 
     let mut delta = serde_json::Map::new();
+    let mut tool_calls_out: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    let mut text_sig: Option<String> = None;
+
     if let Some(parts) = cand
         .get("content")
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array)
     {
-        let mut text = String::new();
         for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
-                text.push_str(t);
+                if !t.is_empty() {
+                    text.push_str(t);
+                }
+                if let Some(sig) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    text_sig = Some(sig.to_string());
+                }
+            }
+            if let Some(fc) = part.get("functionCall") {
+                let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                let idx = state.tool_call_index;
+                state.tool_call_index += 1;
+                state.saw_tool_calls = true;
+                state.mark_ttft(started_at);
+
+                let mut tc = json!({
+                    "index": idx,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into())
+                    }
+                });
+                if let Some(sig) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(st) = storage {
+                        let _ = st.put_thought_signature(&call_id, sig);
+                    }
+                    tc.as_object_mut().unwrap().insert(
+                        "extra_content".to_string(),
+                        json!({ "google": { "thought_signature": sig } }),
+                    );
+                }
+                tool_calls_out.push(tc);
             }
         }
-        if !text.is_empty() {
-            state.mark_ttft(started_at);
-            delta.insert("content".to_string(), json!(text));
-        }
+    }
+
+    if !text.is_empty() {
+        state.mark_ttft(started_at);
+        delta.insert("content".to_string(), json!(text));
+    }
+    if let Some(sig) = text_sig {
+        delta.insert(
+            "extra_content".to_string(),
+            json!({ "google": { "thought_signature": sig } }),
+        );
+    }
+    if !tool_calls_out.is_empty() {
+        delta.insert("tool_calls".to_string(), Value::Array(tool_calls_out));
+    }
+
+    if !delta.is_empty() && !state.openai_sent_role {
+        state.openai_sent_role = true;
+        delta.insert("role".to_string(), json!("assistant"));
     }
 
     let finish_reason = match cand.get("finishReason").and_then(Value::as_str) {
-        Some("STOP") => json!("stop"),
+        None | Some("") | Some("FINISH_REASON_UNSPECIFIED") => Value::Null,
         Some("MAX_TOKENS") => json!("length"),
-        Some("SAFETY") => json!("content_filter"),
-        _ => Value::Null,
+        Some("SAFETY") | Some("RECITATION") => json!("content_filter"),
+        Some(_) if state.saw_tool_calls => json!("tool_calls"),
+        Some(_) => json!("stop"),
     };
 
     if delta.is_empty() && finish_reason.is_null() {
-        return None;
+        return Vec::new();
     }
 
-    Some(json!({
-        "id": state.stream_id,
-        "object": "chat.completion.chunk",
-        "created": chrono::Utc::now().timestamp(),
-        "model": state.requested_model,
-        "choices": [{
-            "index": 0,
-            "delta": Value::Object(delta),
-            "finish_reason": finish_reason
-        }]
-    }))
+    let created = chrono::Utc::now().timestamp();
+    let mut out = Vec::new();
+
+    if !delta.is_empty() && !finish_reason.is_null() {
+        out.push(json!({
+            "id": state.stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": state.requested_model,
+            "choices": [{
+                "index": 0,
+                "delta": Value::Object(delta),
+                "finish_reason": Value::Null
+            }]
+        }));
+        state.openai_sent_finish = true;
+        out.push(json!({
+            "id": state.stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": state.requested_model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }]
+        }));
+    } else {
+        if !finish_reason.is_null() {
+            state.openai_sent_finish = true;
+        }
+        out.push(json!({
+            "id": state.stream_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": state.requested_model,
+            "choices": [{
+                "index": 0,
+                "delta": Value::Object(delta),
+                "finish_reason": finish_reason
+            }]
+        }));
+    }
+
+    out
 }
 
-async fn emit_openai_chunk_as_anthropic(
-    v: &Value,
+async fn ensure_anthropic_message_start(
     state: &mut StreamState,
     tx: &StreamOutput,
 ) -> Result<(), String> {
@@ -826,35 +998,133 @@ async fn emit_openai_chunk_as_anthropic(
         });
         send_sse(tx, format!("event: message_start\ndata: {}\n\n", start)).await?;
     }
+    Ok(())
+}
 
-    if let Some(choice) = v
+async fn close_anthropic_block_if_open(
+    state: &mut StreamState,
+    tx: &StreamOutput,
+) -> Result<(), String> {
+    if state.anthropic_block_kind.take().is_some() {
+        let stop = json!({
+            "type": "content_block_stop",
+            "index": state.anthropic_active_block_index
+        });
+        send_sse(tx, format!("event: content_block_stop\ndata: {}\n\n", stop)).await?;
+        state.anthropic_next_block_index += 1;
+    }
+    Ok(())
+}
+
+async fn emit_openai_chunk_as_anthropic(
+    v: &Value,
+    state: &mut StreamState,
+    tx: &StreamOutput,
+) -> Result<(), String> {
+    ensure_anthropic_message_start(state, tx).await?;
+
+    let Some(choice) = v
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-    {
-        if let Some(text) = choice
-            .get("delta")
-            .and_then(|d| d.get("content"))
-            .and_then(Value::as_str)
-        {
+    else {
+        return Ok(());
+    };
+
+    if let Some(delta) = choice.get("delta") {
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
             if !text.is_empty() {
-                if !state.anthropic_block_open {
-                    state.anthropic_block_open = true;
+                if !matches!(state.anthropic_block_kind, Some(AnthropicBlockKind::Text)) {
+                    close_anthropic_block_if_open(state, tx).await?;
+                    let block_idx = state.anthropic_next_block_index;
+                    state.anthropic_active_block_index = block_idx;
+                    state.anthropic_block_kind = Some(AnthropicBlockKind::Text);
                     let bs = json!({
                         "type": "content_block_start",
-                        "index": state.anthropic_block_index,
+                        "index": block_idx,
                         "content_block": { "type": "text", "text": "" }
                     });
                     send_sse(tx, format!("event: content_block_start\ndata: {}\n\n", bs)).await?;
                 }
                 let bd = json!({
                     "type": "content_block_delta",
-                    "index": state.anthropic_block_index,
+                    "index": state.anthropic_active_block_index,
                     "delta": { "type": "text_delta", "text": text }
                 });
                 send_sse(tx, format!("event: content_block_delta\ndata: {}\n\n", bd)).await?;
             }
         }
+
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tool_calls {
+                state.saw_tool_calls = true;
+                let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let tc_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let tc_name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+
+                let same_active_tool = matches!(
+                    &state.anthropic_block_kind,
+                    Some(AnthropicBlockKind::ToolUse { openai_index, id })
+                        if *openai_index == tc_idx && tc_id.is_none_or(|incoming| incoming == id)
+                );
+
+                if !same_active_tool {
+                    close_anthropic_block_if_open(state, tx).await?;
+                    let block_idx = state.anthropic_next_block_index;
+                    let resolved_id = tc_id
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()));
+                    let resolved_name = tc_name.unwrap_or("");
+                    state.anthropic_active_block_index = block_idx;
+                    state.anthropic_block_kind = Some(AnthropicBlockKind::ToolUse {
+                        openai_index: tc_idx,
+                        id: resolved_id.clone(),
+                    });
+                    let bs = json!({
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": resolved_id,
+                            "name": resolved_name,
+                            "input": {}
+                        }
+                    });
+                    send_sse(tx, format!("event: content_block_start\ndata: {}\n\n", bs)).await?;
+                }
+
+                if let Some(args) = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    if !args.is_empty() {
+                        let bd = json!({
+                            "type": "content_block_delta",
+                            "index": state.anthropic_active_block_index,
+                            "delta": { "type": "input_json_delta", "partial_json": args }
+                        });
+                        send_sse(tx, format!("event: content_block_delta\ndata: {}\n\n", bd)).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+        let mapped = match fr {
+            "tool_calls" => "tool_use",
+            "length" => "max_tokens",
+            _ => "end_turn",
+        };
+        state.anthropic_stop_reason = Some(mapped.to_string());
     }
 
     Ok(())
@@ -869,36 +1139,21 @@ async fn emit_anthropic_end(
     }
     state.anthropic_finished = true;
 
-    if !state.sent_anthropic_start {
-        state.sent_anthropic_start = true;
-        let start = json!({
-            "type": "message_start",
-            "message": {
-                "id": format!("msg_{}", state.stream_id),
-                "type": "message",
-                "role": "assistant",
-                "model": state.requested_model,
-                "content": [],
-                "stop_reason": Value::Null,
-                "stop_sequence": Value::Null,
-                "usage": { "input_tokens": state.usage.prompt_tokens, "output_tokens": 0 }
-            }
-        });
-        send_sse(tx, format!("event: message_start\ndata: {}\n\n", start)).await?;
-    }
+    ensure_anthropic_message_start(state, tx).await?;
+    close_anthropic_block_if_open(state, tx).await?;
 
-    if state.anthropic_block_open {
-        state.anthropic_block_open = false;
-        let stop = json!({
-            "type": "content_block_stop",
-            "index": state.anthropic_block_index
+    let stop_reason = state
+        .anthropic_stop_reason
+        .as_deref()
+        .unwrap_or(if state.saw_tool_calls {
+            "tool_use"
+        } else {
+            "end_turn"
         });
-        send_sse(tx, format!("event: content_block_stop\ndata: {}\n\n", stop)).await?;
-    }
 
     let md = json!({
         "type": "message_delta",
-        "delta": { "stop_reason": "end_turn", "stop_sequence": Value::Null },
+        "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
         "usage": { "output_tokens": state.usage.completion_tokens }
     });
     send_sse(tx, format!("event: message_delta\ndata: {}\n\n", md)).await?;
@@ -908,4 +1163,99 @@ async fn emit_anthropic_end(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_gemini_streaming_tool_calls_openai_and_anthropic() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut state = StreamState::new("gemini-3-flash".to_string());
+        let started = Instant::now();
+
+        // Chunk 1: text + first functionCall with thoughtSignature
+        let ev1 = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Let me check. " },
+                        {
+                            "functionCall": { "name": "read_file", "args": {"path": "a.rs"} },
+                            "thoughtSignature": "sig_stream_1"
+                        }
+                    ]
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5}
+        });
+        let chunks1 = gemini_event_to_openai_chunks(&ev1, started, &mut state, Some(&storage));
+        assert_eq!(chunks1.len(), 1);
+        assert_eq!(chunks1[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(chunks1[0]["choices"][0]["delta"]["content"], "Let me check. ");
+        let tc0 = &chunks1[0]["choices"][0]["delta"]["tool_calls"][0];
+        let call_id_0 = tc0["id"].as_str().unwrap().to_string();
+        assert!(call_id_0.starts_with("call_"));
+        assert_eq!(tc0["index"], 0);
+        assert_eq!(tc0["function"]["name"], "read_file");
+        assert_eq!(tc0["extra_content"]["google"]["thought_signature"], "sig_stream_1");
+        assert_eq!(
+            storage.get_thought_signature(&call_id_0).unwrap().as_deref(),
+            Some("sig_stream_1")
+        );
+
+        // Chunk 2: parallel functionCall + finishReason STOP in the same chunk -> splits delta and finish_reason
+        let ev2 = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "functionCall": { "name": "list_dir", "args": {"path": "src"} } }
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 12}
+        });
+        let chunks2 = gemini_event_to_openai_chunks(&ev2, started, &mut state, Some(&storage));
+        assert_eq!(chunks2.len(), 2);
+        let tc1 = &chunks2[0]["choices"][0]["delta"]["tool_calls"][0];
+        let call_id_1 = tc1["id"].as_str().unwrap();
+        assert_ne!(call_id_0, call_id_1);
+        assert_eq!(tc1["index"], 1);
+        assert!(chunks2[0]["choices"][0]["finish_reason"].is_null());
+        assert_eq!(chunks2[1]["choices"][0]["finish_reason"], "tool_calls");
+
+        // Now convert those OpenAI chunks into Anthropic SSE events
+        let (tx_raw, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let out = StreamOutput {
+            sender: tx_raw,
+            drain_for_usage: false,
+            tee: None,
+        };
+        let mut ant_state = StreamState::new("claude-sonnet".to_string());
+        ant_state.usage = state.usage;
+        for c in chunks1.iter().chain(chunks2.iter()) {
+            emit_openai_chunk_as_anthropic(c, &mut ant_state, &out)
+                .await
+                .unwrap();
+        }
+        emit_anthropic_end(&mut ant_state, &out).await.unwrap();
+        drop(out);
+
+        let mut sse = String::new();
+        while let Some(item) = rx.recv().await {
+            sse.push_str(&String::from_utf8_lossy(&item.unwrap()));
+        }
+        assert!(sse.contains("event: message_start"));
+        assert!(sse.contains(r#""type":"text""#));
+        assert!(sse.contains(r#""type":"tool_use""#));
+        assert!(sse.contains(r#""name":"read_file""#));
+        assert!(sse.contains(r#""name":"list_dir""#));
+        assert!(sse.contains(r#""type":"input_json_delta""#));
+        assert!(sse.contains(r#""stop_reason":"tool_use""#));
+        assert!(sse.contains("event: message_stop"));
+    }
 }

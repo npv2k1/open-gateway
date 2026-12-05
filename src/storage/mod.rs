@@ -3,6 +3,7 @@
 pub mod captures;
 mod combo_slo;
 pub mod oauth;
+mod thought_signatures;
 mod upstream_quota;
 pub use combo_slo::{
     compute_combo_slo, nearest_rank_percentile, resolve_slo_window, ComboDef, ComboSloQuery,
@@ -742,6 +743,13 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_oauth_audit_ts ON oauth_audit(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_oauth_audit_pool ON oauth_audit(pool_id);
+
+            CREATE TABLE IF NOT EXISTS gemini_thought_signatures (
+                call_id TEXT PRIMARY KEY,
+                signature TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gemini_thought_sig_created ON gemini_thought_signatures(created_at);
             ",
         )?;
 

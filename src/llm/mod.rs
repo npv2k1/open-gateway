@@ -55,6 +55,7 @@ use tracing::{info, warn};
 use translate::{
     gemini_embedding_to_openai, maybe_encode_openai_embeddings_base64,
     openai_embedding_to_gemini_payload, translate_chat_request, translate_chat_response,
+    translate_chat_response_with_storage,
 };
 use types::{
     estimate_cost_usd, format_error_response, openai_error_response, AuthenticatedClient,
@@ -1708,11 +1709,12 @@ impl LlmRouter {
                         }
                     };
 
-                    let (translated, usage) = translate_chat_response(
+                    let (translated, usage) = translate_chat_response_with_storage(
                         ingress,
                         provider_cfg.format,
                         &parsed,
                         &requested_model,
+                        Some(&self.storage),
                     );
                     attempt.finish("success");
                     let usage = usage.normalize();
@@ -1726,6 +1728,11 @@ impl LlmRouter {
                     );
 
                     if let Some(h) = &shop_hold { h.finish(usage,false).await; }
+                    let capture_body_bytes = if collector.is_active() {
+                        serde_json::to_vec(&translated).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let mut resp = (StatusCode::OK, Json(translated)).into_response();
                     attach_gateway_headers(
                         resp.headers_mut(),
@@ -1746,27 +1753,10 @@ impl LlmRouter {
                     }
                     let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
                     let capture_id = if collector.is_active() {
-                        let resp_bytes = resp
-                            .headers()
-                            .get("content-type")
-                            .map(|_| serde_json::to_vec(&parsed).unwrap_or_default())
-                            .unwrap_or_default();
-                        let _ = resp_bytes;
-                        // Record translated ingress body directly from serialized translated JSON
-                        let body_bytes = serde_json::to_vec(
-                            &translate_chat_response(
-                                ingress,
-                                provider_cfg.format,
-                                &parsed,
-                                &requested_model,
-                            )
-                            .0,
-                        )
-                        .unwrap_or_default();
                         collector.record_ingress_response(
                             StatusCode::OK.as_u16(),
                             resp.headers(),
-                            &body_bytes,
+                            &capture_body_bytes,
                             "application/json",
                         );
                         collector.finish(&self.capture, StatusCode::OK.as_u16(), latency_ms, fallback_count)

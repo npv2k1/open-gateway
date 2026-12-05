@@ -2,6 +2,7 @@
 
 use crate::config::ProviderFormat;
 use crate::llm::types::{IngressFormat, PromptCacheUsage, UsageInfo};
+use crate::storage::Storage;
 use base64::Engine;
 use serde_json::{json, Map, Value};
 
@@ -851,6 +852,16 @@ pub fn openai_req_to_gemini(req: &Value) -> anyhow::Result<Value> {
 
 /// Convert a Gemini `generateContent` JSON response into an OpenAI Chat Completions response
 pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, UsageInfo) {
+    gemini_resp_to_openai_with_store(resp, requested_model, None)
+}
+
+/// Convert a Gemini `generateContent` JSON response into an OpenAI Chat Completions response,
+/// generating unique `call_<uuid>` tool call IDs and persisting any `thoughtSignature` tokens.
+pub fn gemini_resp_to_openai_with_store(
+    resp: &Value,
+    requested_model: &str,
+    storage: Option<&Storage>,
+) -> (Value, UsageInfo) {
     let cand = resp
         .get("candidates")
         .and_then(Value::as_array)
@@ -858,6 +869,7 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
         .unwrap_or(&Value::Null);
 
     let mut text_parts: Vec<String> = Vec::new();
+    let mut text_thought_sig: Option<String> = None;
     let mut tool_calls: Vec<Value> = Vec::new();
 
     if let Some(parts) = cand
@@ -865,21 +877,43 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array)
     {
-        for (idx, part) in parts.iter().enumerate() {
+        for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 text_parts.push(t.to_string());
+                if let Some(sig) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    text_thought_sig = Some(sig.to_string());
+                }
             }
             if let Some(fc) = part.get("functionCall") {
                 let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                tool_calls.push(json!({
-                    "id": format!("call_gemini_{}", idx),
+                let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                let mut tc = json!({
+                    "id": call_id,
                     "type": "function",
                     "function": {
                         "name": name,
                         "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into())
                     }
-                }));
+                });
+                if let Some(sig) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(st) = storage {
+                        let _ = st.put_thought_signature(&call_id, sig);
+                    }
+                    tc.as_object_mut().unwrap().insert(
+                        "extra_content".to_string(),
+                        json!({ "google": { "thought_signature": sig } }),
+                    );
+                }
+                tool_calls.push(tc);
             }
         }
     }
@@ -898,10 +932,17 @@ pub fn gemini_resp_to_openai(resp: &Value, requested_model: &str) -> (Value, Usa
 
     let mut message = Map::new();
     message.insert("role".to_string(), json!("assistant"));
+    let joined_text = text_parts.join("");
     if text_parts.is_empty() && !tool_calls.is_empty() {
         message.insert("content".to_string(), Value::Null);
     } else {
-        message.insert("content".to_string(), json!(text_parts.join("")));
+        message.insert("content".to_string(), json!(joined_text));
+    }
+    if let Some(sig) = text_thought_sig {
+        message.insert(
+            "extra_content".to_string(),
+            json!({ "google": { "thought_signature": sig } }),
+        );
     }
     if !tool_calls.is_empty() {
         message.insert("tool_calls".to_string(), Value::Array(tool_calls));
@@ -1138,6 +1179,18 @@ pub fn translate_chat_response(
     resp: &Value,
     requested_model: &str,
 ) -> (Value, UsageInfo) {
+    translate_chat_response_with_storage(ingress, provider_fmt, resp, requested_model, None)
+}
+
+/// Translate a non-streaming upstream chat response back into the caller's ingress format,
+/// optionally persisting Gemini `thoughtSignature` tokens in `storage`.
+pub fn translate_chat_response_with_storage(
+    ingress: IngressFormat,
+    provider_fmt: ProviderFormat,
+    resp: &Value,
+    requested_model: &str,
+    storage: Option<&Storage>,
+) -> (Value, UsageInfo) {
     match (ingress, provider_fmt) {
         (IngressFormat::GeminiDecision, _) => {
             (resp.clone(), gemini_decision_usage(resp))
@@ -1155,7 +1208,7 @@ pub fn translate_chat_response(
             anthropic_resp_to_openai(resp, requested_model)
         }
         (IngressFormat::OpenAi, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
-            gemini_resp_to_openai(resp, requested_model)
+            gemini_resp_to_openai_with_store(resp, requested_model, storage)
         }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut out = resp.clone();
@@ -1169,7 +1222,8 @@ pub fn translate_chat_response(
             openai_resp_to_anthropic(resp, requested_model)
         }
         (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
-            let (openai_ir, usage) = gemini_resp_to_openai(resp, requested_model);
+            let (openai_ir, usage) =
+                gemini_resp_to_openai_with_store(resp, requested_model, storage);
             let (translated, _) = openai_resp_to_anthropic(&openai_ir, requested_model);
             (translated, usage)
         }
