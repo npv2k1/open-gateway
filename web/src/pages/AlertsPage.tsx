@@ -21,6 +21,15 @@ const DEFAULT_ALERTS: AlertsConfig = {
   rules: [],
 };
 
+function normalizeAlerts(cfg: Partial<AlertsConfig> | null | undefined): AlertsConfig {
+  return {
+    ...DEFAULT_ALERTS,
+    ...(cfg ?? {}),
+    channels: cfg?.channels ?? [],
+    rules: (cfg?.rules ?? []).map((r) => ({ ...r, channels: r.channels ?? [] })),
+  };
+}
+
 const ALL_RULE_KINDS: { kind: AlertRuleKind; label: string; help: string }[] = [
   {
     kind: 'combo_slo_breach',
@@ -58,7 +67,9 @@ export function AlertsPage({
   onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
-  const alerts: AlertsConfig = draft?.alerts ?? DEFAULT_ALERTS;
+  // The server omits empty `channels` / `rules`, and configs without an [alerts] block send a partial
+  // object, so normalize before reading `.length`.
+  const alerts: AlertsConfig = normalizeAlerts(draft?.alerts);
   const [firing, setFiring] = useState<ActiveAlertState[]>([]);
   const [runtimeEnabled, setRuntimeEnabled] = useState<boolean>(false);
   const [events, setEvents] = useState<AlertEventRow[]>([]);
@@ -88,9 +99,7 @@ export function AlertsPage({
 
   const patchAlerts = (fn: (cfg: AlertsConfig) => void) => {
     onChangeDraft((d) => {
-      if (!d.alerts) {
-        d.alerts = JSON.parse(JSON.stringify(DEFAULT_ALERTS)) as AlertsConfig;
-      }
+      d.alerts = normalizeAlerts(d.alerts);
       fn(d.alerts);
     });
   };
