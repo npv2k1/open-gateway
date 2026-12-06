@@ -16,6 +16,7 @@ pub mod config;
 pub mod gateways;
 pub mod handlers;
 pub mod health;
+pub mod live;
 pub mod live_logs;
 pub mod llm;
 pub mod mcp;

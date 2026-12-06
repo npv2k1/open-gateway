@@ -26,9 +26,11 @@ fn is_embedding_model_ref(provider_fmt: Option<ProviderFormat>, model_id: &str) 
 }
 
 fn is_decision_target(provider_fmt: Option<ProviderFormat>, model_id: &str) -> bool {
-    provider_fmt == Some(ProviderFormat::Jev)
-        || (provider_fmt == Some(ProviderFormat::Gemini)
-            && catalog::is_gemini_decision_model(model_id))
+    matches!(
+        provider_fmt,
+        Some(ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef)
+    ) || (provider_fmt == Some(ProviderFormat::Gemini)
+        && catalog::is_gemini_decision_model(model_id))
 }
 
 fn is_embedding_only_model(model: &LlmModelConfig, providers: &HashMap<String, LlmProviderConfig>) -> (bool, bool) {
@@ -81,12 +83,21 @@ fn credential_fingerprint(p: &GatewayProviderConfig) -> String {
     let keys_part: Vec<String> = p
         .api_keys
         .iter()
-        .map(|k| format!("{}:{}:{}", k.label.as_deref().unwrap_or(""), k.key, k.weight))
+        .map(|k| {
+            format!(
+                "{}:{}:{}:{}",
+                k.label.as_deref().unwrap_or(""),
+                k.key,
+                k.account_id.as_deref().unwrap_or(""),
+                k.weight
+            )
+        })
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         p.format.as_str(),
         p.base_url.trim().trim_end_matches('/'),
+        p.account_id.as_deref().unwrap_or(""),
         p.api_key.as_deref().unwrap_or(""),
         p.api_key_pool.as_deref().unwrap_or(""),
         p.oauth_pool.as_deref().unwrap_or(""),
@@ -141,6 +152,7 @@ fn kind_sort_rank(kind: GatewayKind) -> u8 {
         GatewayKind::Tts => 4,
         GatewayKind::Image => 5,
         GatewayKind::Rerank => 6,
+        GatewayKind::Live => 7,
     }
 }
 
@@ -159,6 +171,13 @@ fn classify_unreferenced_provider(
             GatewayKind::Decision,
             "decision",
             Some(GatewayProviderFormat::GeminiDecision),
+        ));
+    }
+    if p.format == ProviderFormat::CloudflareClef {
+        return Some((
+            GatewayKind::Decision,
+            "decision",
+            Some(GatewayProviderFormat::CloudflareClef),
         ));
     }
 
@@ -344,6 +363,7 @@ fn resolve_task_target_provider(
         let gp = GatewayProviderConfig {
             format: fmt,
             base_url,
+            account_id: None,
             api_key: target.api_key.clone(),
             api_key_limits: Default::default(),
             api_keys: target.api_keys.clone(),
@@ -438,6 +458,13 @@ fn migrate_pipeline_to_group(
             response_map: t.response_map.clone(),
             output_mode: t.output_mode,
             timeout_seconds: t.timeout_seconds,
+            max_concurrent_sessions: None,
+            audio_input_cost_per_million: None,
+            audio_output_cost_per_million: None,
+            video_input_cost_per_million: None,
+            default_voice: None,
+            context_compression: None,
+            transparent_resume: None,
             enabled: t.enabled,
         });
     }
@@ -462,9 +489,19 @@ fn migrate_pipeline_to_group(
 }
 
 impl GatewayConfig {
-    /// Populate `self.gateways` from legacy `[llm]` and `[tasks]` if `[gateways]` is empty.
+    /// Populate `self.gateways` from legacy `[llm]` and `[tasks]` if `[gateways]` is empty,
+    /// and ensure a default `[gateways.live]` group exists when missing.
     pub fn normalize_gateways(&mut self) {
         if !self.gateways.is_empty() {
+            let any_enabled = self.gateways.values().any(|g| g.enabled);
+            if ensure_default_live_gateway(&mut self.gateways, &self.llm.providers, any_enabled) {
+                self.gateways.sort_by(|id_a, g_a, id_b, g_b| {
+                    kind_sort_rank(g_a.kind)
+                        .cmp(&kind_sort_rank(g_b.kind))
+                        .then_with(|| g_b.default.cmp(&g_a.default))
+                        .then_with(|| id_a.cmp(id_b))
+                });
+            }
             return;
         }
         let has_legacy_llm = self.llm.enabled
@@ -622,6 +659,13 @@ impl GatewayConfig {
                             response_map: HashMap::new(),
                             output_mode: Default::default(),
                             timeout_seconds: None,
+                            max_concurrent_sessions: None,
+                            audio_input_cost_per_million: None,
+                            audio_output_cost_per_million: None,
+                            video_input_cost_per_million: None,
+                            default_voice: None,
+                            context_compression: None,
+                            transparent_resume: None,
                             enabled: true,
                         }],
                         auto: None,
@@ -857,6 +901,9 @@ impl GatewayConfig {
             }
         }
 
+        // Default `[gateways.live]` group with Gemini Live combo (reusing Gemini key/pool if configured)
+        ensure_default_live_gateway(&mut gateways, &self.llm.providers, self.llm.enabled);
+
         gateways.sort_by(|id_a, g_a, id_b, g_b| {
             kind_sort_rank(g_a.kind)
                 .cmp(&kind_sort_rank(g_b.kind))
@@ -880,4 +927,178 @@ impl GatewayConfig {
         out.tasks.enabled = false;
         out
     }
+}
+
+fn find_gemini_provider_for_live(
+    gateways: &IndexMap<String, GatewayGroupConfig>,
+    legacy_llm_providers: &HashMap<String, LlmProviderConfig>,
+) -> GatewayProviderConfig {
+    let is_gemini_candidate = |name: &str, fmt: GatewayProviderFormat, base_url: &str| -> bool {
+        matches!(
+            fmt,
+            GatewayProviderFormat::Gemini | GatewayProviderFormat::GeminiDecision
+        ) && !name.contains("gcloud")
+            && !base_url.contains("speech.googleapis.com")
+    };
+
+    // 1. Prefer existing `[gateways.*]` providers (llm first, then decision, then any)
+    let mut ordered_groups: Vec<&GatewayGroupConfig> = gateways
+        .iter()
+        .filter(|(id, g)| *id == "llm" || g.kind == GatewayKind::Llm)
+        .map(|(_, g)| g)
+        .collect();
+    for (id, g) in gateways {
+        if id != "llm" && g.kind != GatewayKind::Llm {
+            ordered_groups.push(g);
+        }
+    }
+    let from_gateways = ordered_groups.iter().find_map(|g| {
+        g.providers
+            .get("gemini")
+            .filter(|p| is_gemini_candidate("gemini", p.format, &p.base_url))
+            .or_else(|| {
+                g.providers
+                    .iter()
+                    .find(|(k, p)| is_gemini_candidate(k, p.format, &p.base_url))
+                    .map(|(_, p)| p)
+            })
+            .cloned()
+    });
+
+    let mut gp = if let Some(found) = from_gateways {
+        found
+    } else if let Some(legacy_src) = legacy_llm_providers.get("gemini").or_else(|| {
+        legacy_llm_providers.iter().find_map(|(k, p)| {
+            if p.format == ProviderFormat::Gemini
+                && !k.contains("gcloud")
+                && !p.base_url.contains("speech.googleapis.com")
+            {
+                Some(p)
+            } else {
+                None
+            }
+        })
+    }) {
+        GatewayProviderConfig::from(legacy_src)
+    } else {
+        GatewayProviderConfig {
+            format: GatewayProviderFormat::Gemini,
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            account_id: None,
+            api_key: Some("$GEMINI_API_KEY".to_string()),
+            api_key_limits: Default::default(),
+            api_keys: Vec::new(),
+            key_strategy: Default::default(),
+            api_key_pool: None,
+            oauth_pool: None,
+            auth_header: None,
+            auth_prefix: None,
+            headers: HashMap::new(),
+            timeout_seconds: None,
+            description: Some("Google Gemini Live API".to_string()),
+            enabled: true,
+        }
+    };
+
+    gp.format = GatewayProviderFormat::Gemini;
+    let trimmed_base = gp.base_url.trim();
+    if trimmed_base.is_empty() || trimmed_base.contains("generativelanguage.googleapis.com") {
+        gp.base_url = "https://generativelanguage.googleapis.com".to_string();
+    }
+    gp
+}
+
+fn ensure_default_live_gateway(
+    gateways: &mut IndexMap<String, GatewayGroupConfig>,
+    legacy_llm_providers: &HashMap<String, LlmProviderConfig>,
+    enabled_default: bool,
+) -> bool {
+    if gateways.values().any(|g| g.kind == GatewayKind::Live)
+        || gateways.contains_key("live")
+        || gateways.iter().any(|(id, g)| g.effective_path(id) == "/live/v1")
+    {
+        return false;
+    }
+
+    let live_provider = find_gemini_provider_for_live(gateways, legacy_llm_providers);
+    let live_group = ensure_group(gateways, "live", GatewayKind::Live, enabled_default, true);
+    live_group.description = Some("Realtime Gemini Live gateway".to_string());
+    live_group.providers.insert("gemini".to_string(), live_provider);
+    live_group.combos.push(GatewayComboConfig {
+        id: "gemini-live".to_string(),
+        aliases: Vec::new(),
+        strategy: LlmRoutingStrategy::Priority,
+        targets: vec![
+            GatewayTargetConfig {
+                provider: "gemini".to_string(),
+                model: "gemini-4-live".to_string(),
+                priority: 1,
+                weight: 1,
+                input_cost_per_million: 0.0,
+                output_cost_per_million: 0.0,
+                unit_cost: None,
+                supports_vision: true,
+                supports_audio: true,
+                supports_tools: true,
+                adapter: None,
+                method: None,
+                endpoint_path: None,
+                headers: HashMap::new(),
+                static_params: HashMap::new(),
+                param_value_map: HashMap::new(),
+                request_template: None,
+                response_map: HashMap::new(),
+                output_mode: Default::default(),
+                timeout_seconds: None,
+                max_concurrent_sessions: None,
+                audio_input_cost_per_million: None,
+                audio_output_cost_per_million: None,
+                video_input_cost_per_million: None,
+                default_voice: None,
+                context_compression: None,
+                transparent_resume: None,
+                enabled: true,
+            },
+            GatewayTargetConfig {
+                provider: "gemini".to_string(),
+                model: "gemini-3.8-live".to_string(),
+                priority: 2,
+                weight: 1,
+                input_cost_per_million: 0.0,
+                output_cost_per_million: 0.0,
+                unit_cost: None,
+                supports_vision: true,
+                supports_audio: true,
+                supports_tools: true,
+                adapter: None,
+                method: None,
+                endpoint_path: None,
+                headers: HashMap::new(),
+                static_params: HashMap::new(),
+                param_value_map: HashMap::new(),
+                request_template: None,
+                response_map: HashMap::new(),
+                output_mode: Default::default(),
+                timeout_seconds: None,
+                max_concurrent_sessions: None,
+                audio_input_cost_per_million: None,
+                audio_output_cost_per_million: None,
+                video_input_cost_per_million: None,
+                default_voice: None,
+                context_compression: None,
+                transparent_resume: None,
+                enabled: true,
+            },
+        ],
+        auto: None,
+        vision_fallback_model: None,
+        audio_fallback_model: None,
+        vision_bridge_prompt: None,
+        audio_bridge_prompt: None,
+        cooldown_seconds: None,
+        max_retries: None,
+        description: Some("Gemini 4 Live with Gemini 3.8 Live fallback".to_string()),
+        enabled: true,
+    });
+    true
 }

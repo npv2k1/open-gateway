@@ -189,6 +189,50 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 chat_model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 1_048_576, 0.10, 0.40, true, true, true),
                 chat_model("gemini-2.0-flash", "Gemini 2.0 Flash", 1_048_576, 0.1, 0.4, true, true, true),
                 typed_model("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio (Live)", 131_072, 0.0, 0.0, "audio"),
+                CatalogModel {
+                    id: "gemini-4-live",
+                    name: "Gemini 4 Live",
+                    context_window: 128_000,
+                    input_cost_per_million: 0.0,
+                    output_cost_per_million: 0.0,
+                    supports_tools: true,
+                    supports_vision: true,
+                    supports_audio: true,
+                    model_type: "live",
+                },
+                CatalogModel {
+                    id: "gemini-4-live-translate",
+                    name: "Gemini 4 Live Translate",
+                    context_window: 128_000,
+                    input_cost_per_million: 0.0,
+                    output_cost_per_million: 0.0,
+                    supports_tools: false,
+                    supports_vision: false,
+                    supports_audio: true,
+                    model_type: "live",
+                },
+                CatalogModel {
+                    id: "gemini-3.8-live",
+                    name: "Gemini 3.8 Live",
+                    context_window: 128_000,
+                    input_cost_per_million: 0.0,
+                    output_cost_per_million: 0.0,
+                    supports_tools: true,
+                    supports_vision: true,
+                    supports_audio: true,
+                    model_type: "live",
+                },
+                CatalogModel {
+                    id: "gemini-3.8-live-extended-thinking",
+                    name: "Gemini 3.8 Live Extended Thinking",
+                    context_window: 128_000,
+                    input_cost_per_million: 0.0,
+                    output_cost_per_million: 0.0,
+                    supports_tools: true,
+                    supports_vision: true,
+                    supports_audio: true,
+                    model_type: "live",
+                },
                 typed_model(GEMINI_DECISION_MODEL, "Gemini Decision 1", 262_144, 0.10, 0.0, "decision"),
                 embed_model(GEMINI_EMBEDDING_MODEL, "Gemini Embedding 2", 8_192, 0.20),
                 embed_model("gemini-embedding-001", "Gemini Embedding 001", 2_048, 0.0),
@@ -232,6 +276,44 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 typed_model("jev-latest", "Jev Latest", 32_768, 0.1, 0.2, "jev"),
                 typed_model("typesafe/jev-1.13", "Jev 1.13", 32_768, 0.1, 0.2, "jev"),
                 typed_model("jev-1.13-mini", "Jev 1.13 Mini", 16_384, 0.04, 0.08, "jev"),
+            ],
+        },
+        CatalogProvider {
+            id: "cloudflare-clef",
+            name: "Cloudflare Workers AI (Clef)",
+            category: "aggregator_fast",
+            format: ProviderFormat::CloudflareClef,
+            base_url: "https://api.cloudflare.com/client/v4",
+            description: "Cloudflare Clef & Clef-flash Jev-compatible decision models (requires Cloudflare account_id & API token)",
+            requires_api_key: true,
+            api_key_hint: "Cloudflare API token",
+            env_var: Some("CLOUDFLARE_API_TOKEN"),
+            docs_url: "https://developers.cloudflare.com/workers-ai/models/clef/",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![
+                CatalogModel {
+                    id: "clef",
+                    name: "Cloudflare Clef (27B)",
+                    context_window: 65_536,
+                    input_cost_per_million: 0.24,
+                    output_cost_per_million: 0.0,
+                    supports_tools: false,
+                    supports_vision: true,
+                    supports_audio: false,
+                    model_type: "decision",
+                },
+                CatalogModel {
+                    id: "clef-flash",
+                    name: "Cloudflare Clef Flash (9B)",
+                    context_window: 24_576,
+                    input_cost_per_million: 0.038,
+                    output_cost_per_million: 0.0,
+                    supports_tools: false,
+                    supports_vision: true,
+                    supports_audio: false,
+                    model_type: "decision",
+                },
             ],
         },
         CatalogProvider {
@@ -698,8 +780,8 @@ pub(crate) fn lookup_decision_model_for_provider(
             ));
         }
     }
-    if format == ProviderFormat::Jev {
-        if let Some(p) = catalog.iter().find(|p| p.format == ProviderFormat::Jev) {
+    if matches!(format, ProviderFormat::Jev | ProviderFormat::CloudflareClef) {
+        if let Some(p) = catalog.iter().find(|p| p.format == format) {
             if let Some(m) = p.models.iter().find(|m| matches_type(m)) {
                 return Some((
                     m.id.to_string(),
@@ -772,7 +854,7 @@ mod tests {
     #[test]
     fn test_catalog_integrity() {
         let providers = builtin_provider_catalog();
-        assert_eq!(providers.len(), 24);
+        assert_eq!(providers.len(), 25);
 
         let mut ids = HashSet::new();
         for p in &providers {

@@ -300,3 +300,40 @@ model = "gemini-2.5-flash"
 priority = 2
 weight = 1
 enabled = true
+
+# Optional Cloudflare Workers AI Clef multi-account decision provider & combo example:
+# [gateways.decision]
+# kind = "decision"
+# path = "/decision/v1"
+# default = true
+# enabled = true
+#
+# [gateways.decision.providers.cloudflare]
+# format = "cloudflare_clef"
+# base_url = "https://api.cloudflare.com/client/v4"
+# account_id = "$CLOUDFLARE_ACCOUNT_ID"
+# key_strategy = "round_robin"
+#
+# [[gateways.decision.providers.cloudflare.api_keys]]
+# label = "cf-personal"
+# key = "$CF_TOKEN_PERSONAL"
+# account_id = "$CF_ACCOUNT_PERSONAL"
+#
+# [[gateways.decision.providers.cloudflare.api_keys]]
+# label = "cf-work"
+# key = "$CF_TOKEN_WORK"
+# account_id = "$CF_ACCOUNT_WORK"
+#
+# [[gateways.decision.combos]]
+# id = "clef-fast"
+# strategy = "priority"
+# [[gateways.decision.combos.targets]]
+# provider = "cloudflare"
+# model = "clef-flash"
+# priority = 1
+# input_cost_per_million = 0.038
+# [[gateways.decision.combos.targets]]
+# provider = "gemini-free"
+# model = "gemini-decision-1"
+# priority = 2
+# input_cost_per_million = 0.10

@@ -554,7 +554,7 @@ async fn process_sse_line(
         }
 
         (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
-        | (_, ProviderFormat::Jev | ProviderFormat::GeminiDecision) => Ok(()),
+        | (_, ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef) => Ok(()),
     }
 }
 

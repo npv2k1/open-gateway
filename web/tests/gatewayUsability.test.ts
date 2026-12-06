@@ -49,9 +49,10 @@ function emptyConfig(): GatewayConfig {
 }
 
 describe('U1 gateway sidebar and lazy auto-create', () => {
-  test('buildSidebarGatewayItems shows all 7 kinds in fixed order even on empty config', () => {
+  test('buildSidebarGatewayItems shows all 8 kinds in fixed order even on empty config', () => {
     const items = buildSidebarGatewayItems(emptyConfig(), null);
     expect(items.map((i) => i.kind)).toEqual(ALL_GATEWAY_KINDS);
+    expect(items.length).toBe(8);
     expect(items.every((i) => !i.configured && i.statusDot === 'unset')).toBe(true);
   });
 
@@ -76,7 +77,7 @@ describe('U1 gateway sidebar and lazy auto-create', () => {
       },
     };
     const items = buildSidebarGatewayItems(cfg, null);
-    expect(items.length).toBe(8);
+    expect(items.length).toBe(9);
     expect(items[0].id).toBe('llm');
     expect(items[0].statusDot).toBe('ready');
     expect(items[0].combosCount).toBe(1);
@@ -89,6 +90,7 @@ describe('U1 gateway sidebar and lazy auto-create', () => {
       'tts',
       'image',
       'rerank',
+      'live',
     ]);
     expect(items.slice(2).every((i) => !i.configured && i.statusDot === 'unset')).toBe(true);
   });
@@ -182,6 +184,7 @@ describe('U3 presets, target reorder, and playground endpoints', () => {
     expect(resolvePlaygroundEndpoint('stt', '/stt/v1')).toBe('/stt/v1/audio/transcriptions');
     expect(resolvePlaygroundEndpoint('decision', '/decision/v1')).toBe('/decision/v1/decisions');
     expect(resolvePlaygroundEndpoint('rerank', '/rerank/v1')).toBe('/rerank/v1/rerank');
+    expect(resolvePlaygroundEndpoint('live', '/live/v1')).toBe('/live/v1/realtime');
     expect(unitCostLabelForKind('stt')).toBe('Cost $/minute');
     expect(unitCostLabelForKind('image')).toBe('Cost $/image');
   });
@@ -217,5 +220,61 @@ describe('kind-aware catalog, presets and capability flags', () => {
     const target = { model: 'm', supports_vision: true, supports_tools: true, supports_audio: false };
     expect(normalizeTargetForKind(target, 'stt')).toEqual({ model: 'm', supports_audio: true } as typeof target);
     expect(normalizeTargetForKind(target, 'llm')).toBe(target);
+  });
+
+  test('cloudflare-clef appears in decision presets only and suggests clef models by format', () => {
+    const decisionCatalog = [
+      ...catalog,
+      {
+        id: 'cloudflare-clef',
+        format: 'cloudflare_clef',
+        base_url: 'https://api.cloudflare.com/client/v4',
+        models: [
+          { id: 'clef', model_type: 'decision' },
+          { id: 'clef-flash', model_type: 'decision' },
+        ],
+      },
+    ];
+    expect(filterCatalogForKind(decisionCatalog, 'llm').some((p) => p.id === 'cloudflare-clef')).toBe(false);
+    expect(filterCatalogForKind(decisionCatalog, 'decision').some((p) => p.id === 'cloudflare-clef')).toBe(true);
+    expect(
+      suggestModelsForKind(decisionCatalog, 'decision', 'cloudflare', '', [], 'cloudflare_clef').ids,
+    ).toEqual(['clef', 'clef-flash']);
+  });
+
+  test('live kind presets, endpoint, and target normalization preserve live fields', () => {
+    const liveCatalog = [
+      ...catalog,
+      {
+        id: 'gemini',
+        format: 'gemini',
+        base_url: 'https://generativelanguage.googleapis.com',
+        models: [
+          { id: 'gemini-4-live', model_type: 'live' },
+          { id: 'gemini-3.8-live', model_type: 'live' },
+          { id: 'gemini-2.5-flash', model_type: 'chat' },
+        ],
+      },
+    ];
+    const presets = getPresetsForKind(liveCatalog, 'live');
+    expect(presets.map((p) => p.id)).toEqual(['gemini']);
+    expect(suggestModelsForKind(liveCatalog, 'live', 'gemini', '', []).ids).toEqual([
+      'gemini-4-live',
+      'gemini-3.8-live',
+    ]);
+    const liveTarget = {
+      model: 'gemini-4-live',
+      supports_vision: true,
+      supports_audio: true,
+      supports_tools: true,
+      max_concurrent_sessions: 16,
+      default_voice: 'Aoede',
+      context_compression: 'auto' as const,
+      transparent_resume: true,
+      audio_input_cost_per_million: 10.0,
+      audio_output_cost_per_million: 20.0,
+      video_input_cost_per_million: 5.0,
+    };
+    expect(normalizeTargetForKind(liveTarget, 'live')).toEqual(liveTarget);
   });
 });

@@ -326,6 +326,40 @@ ingress = ["openai"]
 default = true
 enabled = true
 description = "Document relevance reranking gateway"
+
+[gateways.live]
+kind = "live"
+path = "/live/v1"
+ingress = ["gemini_live"]
+default = true
+enabled = true
+description = "Realtime bidirectional audio/video live gateway"
+
+[gateways.live.providers.gemini]
+format = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key = "$GEMINI_API_KEY"
+enabled = true
+
+[[gateways.live.combos]]
+id = "gemini-live"
+strategy = "priority"
+description = "Gemini 4 Live with Gemini 3.8 Live fallback"
+enabled = true
+
+[[gateways.live.combos.targets]]
+provider = "gemini"
+model = "gemini-4-live"
+priority = 1
+weight = 1
+enabled = true
+
+[[gateways.live.combos.targets]]
+provider = "gemini"
+model = "gemini-3.8-live"
+priority = 2
+weight = 1
+enabled = true
 "#;
 
     std::fs::write(output_path, sample_config)?;

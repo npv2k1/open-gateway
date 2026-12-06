@@ -1,7 +1,9 @@
 //! Gateway Groups runtime registry and per-kind HTTP/WebSocket routing.
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LlmConfig, TaskGatewayConfig};
+use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LiveGatewayConfig, LlmConfig, TaskGatewayConfig};
+use crate::live::routes::{dispatch_live_ws, LiveWsQuery};
+use crate::live::LiveSessionTracker;
 use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
 use crate::llm::{
@@ -46,6 +48,7 @@ pub struct GatewayRuntime {
 pub struct GatewayRegistry {
     groups: Arc<IndexMap<String, Arc<GatewayRuntime>>>,
     defaults: Arc<HashMap<GatewayKind, String>>,
+    live_tracker: Arc<LiveSessionTracker>,
 }
 
 impl GatewayRegistry {
@@ -53,6 +56,7 @@ impl GatewayRegistry {
         Self {
             groups: Arc::new(IndexMap::new()),
             defaults: Arc::new(HashMap::new()),
+            live_tracker: Arc::new(LiveSessionTracker::new(LiveGatewayConfig::default())),
         }
     }
 
@@ -156,7 +160,7 @@ impl GatewayRegistry {
                     }
                     Some(Arc::new(tg))
                 }
-                GatewayKind::Llm | GatewayKind::Embedding | GatewayKind::Decision => None,
+                GatewayKind::Llm | GatewayKind::Embedding | GatewayKind::Decision | GatewayKind::Live => None,
             };
             groups.insert(
                 id.clone(),
@@ -178,6 +182,7 @@ impl GatewayRegistry {
             GatewayKind::Tts,
             GatewayKind::Image,
             GatewayKind::Rerank,
+            GatewayKind::Live,
         ] {
             if let Some((def_id, _)) = config.default_gateway_for_kind(kind) {
                 defaults.insert(kind, def_id.to_string());
@@ -193,7 +198,12 @@ impl GatewayRegistry {
         Self {
             groups,
             defaults: Arc::new(defaults),
+            live_tracker: Arc::new(LiveSessionTracker::new(config.live.clone())),
         }
+    }
+
+    pub fn live_tracker(&self) -> &Arc<LiveSessionTracker> {
+        &self.live_tracker
     }
 
     pub fn get(&self, id: &str) -> Option<&Arc<GatewayRuntime>> {
@@ -535,6 +545,7 @@ fn canonical_successor_for_group(id: &str, group: &GatewayGroupConfig) -> String
         GatewayKind::Tts => join_prefix(&prefix, "/audio/speech"),
         GatewayKind::Image => join_prefix(&prefix, "/images/generations"),
         GatewayKind::Rerank => join_prefix(&prefix, "/rerank"),
+        GatewayKind::Live => join_prefix(&prefix, "/realtime"),
     }
 }
 
@@ -920,6 +931,41 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     );
                 }
             }
+            GatewayKind::Live => {
+                let bidi_path = join_prefix(
+                    &prefix,
+                    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+                );
+                if registered.insert(bidi_path.clone()) {
+                    let gid = id.clone();
+                    app = app.route(
+                        &bidi_path,
+                        get(
+                            move |State(state): State<AppState>,
+                                  Query(query): Query<LiveWsQuery>,
+                                  headers: HeaderMap,
+                                  ws: WebSocketUpgrade| async move {
+                                dispatch_live_ws(state, Some(gid.clone()), query, headers, ws).await
+                            },
+                        ),
+                    );
+                }
+                let rt_path = join_prefix(&prefix, "/realtime");
+                if registered.insert(rt_path.clone()) {
+                    let gid = id.clone();
+                    app = app.route(
+                        &rt_path,
+                        get(
+                            move |State(state): State<AppState>,
+                                  Query(query): Query<LiveWsQuery>,
+                                  headers: HeaderMap,
+                                  ws: WebSocketUpgrade| async move {
+                                dispatch_live_ws(state, Some(gid.clone()), query, headers, ws).await
+                            },
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -1077,6 +1123,21 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         );
     }
 
+    let v1_live = join_prefix(&v1, "/live");
+    if registered.insert(v1_live.clone()) {
+        app = app.route(
+            &v1_live,
+            get(
+                |State(state): State<AppState>,
+                 Query(query): Query<LiveWsQuery>,
+                 headers: HeaderMap,
+                 ws: WebSocketUpgrade| async move {
+                    dispatch_live_ws(state, None, query, headers, ws).await
+                },
+            ),
+        );
+    }
+
     // Legacy `/v1/tasks` aliases kept after canonical `[gateways.*]` migration
     let tasks_base = config.tasks.base_path();
     let tasks_item = format!("{}/:task_id", tasks_base);
@@ -1169,6 +1230,12 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
             GatewayKind::Tts => path == join_prefix(&prefix, "/audio/speech"),
             GatewayKind::Image => path == join_prefix(&prefix, "/images/generations"),
             GatewayKind::Rerank => path == join_prefix(&prefix, "/rerank"),
+            GatewayKind::Live => {
+                path == join_prefix(
+                    &prefix,
+                    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+                ) || path == join_prefix(&prefix, "/realtime")
+            }
         };
         if matched {
             return true;
@@ -1193,5 +1260,6 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         || path == join_prefix(&v1, "/audio/speech")
         || path == join_prefix(&v1, "/images/generations")
         || path == join_prefix(&v1, "/rerank")
+        || path == join_prefix(&v1, "/live")
         || matches_gemini_action(&v1, path)
 }

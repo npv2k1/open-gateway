@@ -1,4 +1,4 @@
-import { ArrowUpDown, Cpu, Image, Layers, Mic, Split, Volume2 } from 'lucide-react';
+import { ArrowUpDown, Cpu, Image, Layers, Mic, Radio, Split, Volume2 } from 'lucide-react';
 import type { ComponentType } from 'react';
 import type { GatewayConfig, GatewayGroupConfig, GatewayKind, GatewayProviderFormat, UiStatus } from '../types';
 import type { GatewayTab } from './router';
@@ -36,8 +36,8 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     kind: 'decision',
     label: 'Decision & Classifier',
     shortLabel: 'Decision',
-    description: 'Unified Decision endpoint (/decisions) across Gemini Decision, Jev, and LLM providers',
-    validFormats: ['gemini_decision', 'jev', 'jev_systemone', 'openai', 'anthropic', 'gemini', 'template'],
+    description: 'Unified Decision endpoint (/decisions) across Cloudflare Clef, Gemini Decision, Jev, and LLM providers',
+    validFormats: ['gemini_decision', 'cloudflare_clef', 'jev', 'jev_systemone', 'openai', 'anthropic', 'gemini', 'template'],
     endpoints: ['POST /decisions', 'GET /models'],
     icon: Split,
   },
@@ -88,6 +88,19 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     endpoints: ['POST /rerank', 'GET /models'],
     icon: ArrowUpDown,
   },
+  live: {
+    kind: 'live',
+    label: 'Live Realtime (WebSocket)',
+    shortLabel: 'Live',
+    description: 'Bidirectional Gemini Live WebSocket passthrough (audio/video/text/tools)',
+    validFormats: ['gemini'],
+    endpoints: [
+      'WS /realtime',
+      'WS /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+      'GET /models',
+    ],
+    icon: Radio,
+  },
 };
 
 export const ALL_GATEWAY_KINDS: GatewayKind[] = [
@@ -98,6 +111,7 @@ export const ALL_GATEWAY_KINDS: GatewayKind[] = [
   'tts',
   'image',
   'rerank',
+  'live',
 ];
 
 export function sortGatewayGroups<T extends { id: string; kind: GatewayKind; default?: boolean }>(
@@ -144,7 +158,9 @@ export function defaultVirtualGroup(kind: GatewayKind, hasExistingDefault = fals
         ? ['openai', 'anthropic']
         : kind === 'decision'
           ? ['openai', 'gemini_decision']
-          : ['openai'],
+          : kind === 'live'
+            ? ['gemini_live']
+            : ['openai'],
     enabled: true,
     default: !hasExistingDefault,
     providers: {},
@@ -330,6 +346,8 @@ export function isCatalogModelForKind(m: CatalogModelRef, kind: GatewayKind, pro
       return mod === 'image';
     case 'rerank':
       return mod === 'rerank';
+    case 'live':
+      return mod === 'live';
   }
 }
 
@@ -342,12 +360,14 @@ export function suggestModelsForKind<
   provider: string,
   baseUrl: string | undefined,
   knownIds: string[],
+  providerFormat?: string,
 ): { ids: string[]; providers: T[] } {
   const norm = (u?: string) => (u || '').trim().replace(/\/+$/, '');
   const url = norm(baseUrl);
   const byId = catalog.filter((c) => c.id === provider);
   const byUrl = url ? catalog.filter((c) => norm(c.base_url) === url) : [];
-  const matched = byId.length ? byId : byUrl;
+  const byFormat = providerFormat ? catalog.filter((c) => c.format === providerFormat) : [];
+  const matched = byId.length ? byId : byUrl.length ? byUrl : byFormat;
   const providers = matched.length ? matched : getPresetsForKind(catalog, kind);
   const fromCatalog = providers.flatMap((p) =>
     p.models.filter((m) => isCatalogModelForKind(m, kind, p.format)).map((m) => m.id),
@@ -399,15 +419,16 @@ export type CapabilityFlags = {
   supports_tools?: boolean;
 };
 
-/** Capability flags only mean something for LLM targets; STT/TTS are audio by definition. */
+/** Capability flags only mean something for LLM/Live targets; STT/TTS are audio by definition. */
 export function defaultCapabilityFlags(kind: GatewayKind): CapabilityFlags {
   if (kind === 'llm') return { supports_vision: true, supports_audio: false, supports_tools: true };
+  if (kind === 'live') return { supports_vision: true, supports_audio: true, supports_tools: true };
   if (kind === 'stt' || kind === 'tts') return { supports_audio: true };
   return {};
 }
 
 export function normalizeTargetForKind<T extends CapabilityFlags>(target: T, kind: GatewayKind): T {
-  if (kind === 'llm') return target;
+  if (kind === 'llm' || kind === 'live') return target;
   const { supports_vision, supports_audio, supports_tools, ...rest } = target;
   return { ...rest, ...defaultCapabilityFlags(kind) } as T;
 }
@@ -421,6 +442,7 @@ export function aliasPlaceholderForKind(kind: GatewayKind): string {
     tts: 'tts-1, default-tts',
     image: 'gpt-image-1, default-image',
     rerank: 'rerank-v3.5, default-rerank',
+    live: 'gemini-live, voice-assistant',
   };
   return examples[kind];
 }
@@ -446,14 +468,14 @@ export function filterCatalogForKind<
     const mods = new Set(p.models.map(catalogModality));
     switch (kind) {
       case 'llm':
-        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'typesafe') return false;
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'typesafe' || id === 'cloudflare-clef' || fmt === 'cloudflare_clef') return false;
         if (id === 'jina' || id === 'voyage') return false;
         if (!validFormats.includes(fmt)) return false;
         return mods.has('chat') || p.models.length === 0;
       case 'embedding':
         return validFormats.includes(fmt) && mods.has('embedding');
       case 'decision':
-        if (id === 'typesafe' || id === 'gemini') return true;
+        if (id === 'cloudflare-clef' || fmt === 'cloudflare_clef' || id === 'typesafe' || id === 'gemini') return true;
         if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'jina' || id === 'voyage') return false;
         return validFormats.includes(fmt) && mods.has('chat');
       case 'stt':
@@ -466,11 +488,14 @@ export function filterCatalogForKind<
         return id === 'openai' || id === 'openrouter' || id === 'together' || id === 'xai' || id === 'gemini';
       case 'rerank':
         return id === 'cohere' || id === 'jina' || id === 'together' || mods.has('rerank');
+      case 'live':
+        return id === 'gemini' || mods.has('live');
     }
   });
   if (kind === 'decision') {
     return [...byKind].sort((a, b) => {
-      const score = (x: T) => (x.id === 'typesafe' ? 0 : x.id === 'gemini' ? 1 : 2);
+      const score = (x: T) =>
+        x.id === 'cloudflare-clef' ? 0 : x.id === 'typesafe' ? 1 : x.id === 'gemini' ? 2 : 3;
       return score(a) - score(b);
     });
   }
@@ -552,6 +577,7 @@ const EXTRA_KIND_PRESETS: Record<GatewayKind, {
   tts: [],
   image: [],
   rerank: [],
+  live: [],
 };
 
 export function getPresetsForKind<
@@ -601,6 +627,8 @@ export function resolvePlaygroundEndpoint(
       return `${clean}/rerank`;
     case 'decision':
       return `${clean}/decisions`;
+    case 'live':
+      return `${clean}/realtime`;
     case 'llm':
     default:
       return `${clean}${chatFormat === 'anthropic' ? '/messages' : '/chat/completions'}`;

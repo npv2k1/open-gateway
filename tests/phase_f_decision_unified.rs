@@ -255,7 +255,7 @@ targets = [
                         "model": "mixed-fallback",
                         "input": "Should we escalate?",
                         "questions": {
-                            "route": { "type": "choice", "criteria": { "fast": "Easy", "strong": "Hard" } }
+                            "route": { "type": "choice", "instructions": "Choose tier", "criteria": { "fast": "Easy", "strong": "Hard" } }
                         }
                     })
                     .to_string(),
@@ -288,7 +288,7 @@ targets = [
                         "model": "llm-only",
                         "input": "Charged twice!",
                         "questions": {
-                            "route": { "type": "choice", "criteria": { "billing": "Payments", "tech": "Bug" } }
+                            "route": { "type": "choice", "instructions": "Which team?", "criteria": { "billing": "Payments", "tech": "Bug" } }
                         }
                     })
                     .to_string(),
@@ -319,7 +319,7 @@ targets = [
                         "model": "mixed-fallback",
                         "state": { "text": "Hello" },
                         "questions": {
-                            "route": { "type": "choice", "criteria": { "fast": "Easy", "strong": "Hard" } }
+                            "route": { "type": "choice", "instructions": "Choose tier", "criteria": { "fast": "Easy", "strong": "Hard" } }
                         }
                     })
                     .to_string(),
@@ -448,7 +448,7 @@ targets = [
                         "model": "gem-emulated",
                         "input": "Hello",
                         "questions": {
-                            "route": { "type": "choice", "criteria": { "a": "Option A", "b": "Option B" } }
+                            "route": { "type": "choice", "instructions": "Pick one", "criteria": { "a": "Option A", "b": "Option B" } }
                         }
                     })
                     .to_string(),

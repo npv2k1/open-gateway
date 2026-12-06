@@ -10,6 +10,7 @@
 
 mod auto_routing;
 pub mod catalog;
+pub mod clef;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
@@ -161,7 +162,7 @@ fn record_spend(
     }
 }
 
-pub(super) struct UpstreamQuotaCharge {
+pub(crate) struct UpstreamQuotaCharge {
     ticket: UpstreamQuotaTicket,
     pricing: Option<PromptCachePricing>,
     input_price: f64,
@@ -169,7 +170,7 @@ pub(super) struct UpstreamQuotaCharge {
 }
 
 impl UpstreamQuotaCharge {
-    fn finish(self, storage: &Storage, usage: UsageInfo) {
+    pub(crate) fn finish(self, storage: &Storage, usage: UsageInfo) {
         let input = usage.prompt_cache.map(|cache| {
             cache.uncached_input_tokens.saturating_add(cache.cache_read_input_tokens)
                 .saturating_add(cache.cache_write_input_tokens)
@@ -291,7 +292,7 @@ impl LlmRouter {
         self.oauth.as_ref()
     }
 
-    async fn resolve_candidate_keys(
+    pub(crate) async fn resolve_candidate_keys(
         &self,
         provider_name: &str,
         provider: &LlmProviderConfig,
@@ -402,11 +403,12 @@ impl LlmRouter {
             let built = req_builder.build()?;
             let hdrs_json =
                 header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
+            let masked_url = clef::mask_cloudflare_url_account_id(built.url().as_str());
             collector.record_attempt_request(
                 attempt_no,
                 provider,
                 model,
-                built.url().as_str(),
+                &masked_url,
                 hdrs_json,
                 payload_bytes,
                 "application/json",
@@ -490,7 +492,7 @@ impl LlmRouter {
         &self.selector
     }
 
-    fn resolve_targets_or_empty_gateway_msg(
+    pub(crate) fn resolve_targets_or_empty_gateway_msg(
         &self,
         requested_model: &str,
     ) -> Result<crate::llm::selector::ResolvedRoute, String> {
@@ -538,7 +540,7 @@ impl LlmRouter {
         Ok(exists)
     }
 
-    fn admit_upstream(
+    pub(crate) fn admit_upstream(
         &self,
         key: &ResolvedProviderKey,
         target: &ResolvedTarget,
@@ -682,8 +684,14 @@ impl LlmRouter {
             (ProviderFormat::Jev, _) => {
                 anyhow::bail!("Jev provider only supports /decisions")
             }
-            (_, UpstreamEndpoint::Jev) => {
-                anyhow::bail!("Internal Jev endpoint requires chat fallback translation")
+            (ProviderFormat::CloudflareClef, UpstreamEndpoint::CloudflareClef) => {
+                clef::build_clef_upstream_url(base, key.account_id.as_deref(), upstream_model)?
+            }
+            (ProviderFormat::CloudflareClef, _) => {
+                anyhow::bail!("Cloudflare Clef provider only supports /decisions")
+            }
+            (_, UpstreamEndpoint::Jev | UpstreamEndpoint::CloudflareClef) => {
+                anyhow::bail!("Internal decision endpoint requires chat fallback translation")
             }
         };
 
@@ -713,7 +721,7 @@ impl LlmRouter {
                     req = req.header(header_name, val);
                 } else {
                     match provider.format {
-                        ProviderFormat::Openai | ProviderFormat::Jev => {
+                        ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef => {
                             let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
                             let val = if header_name.eq_ignore_ascii_case("authorization")
                                 && !key_val.to_ascii_lowercase().starts_with("bearer ")
@@ -902,7 +910,7 @@ impl LlmRouter {
         Ok(())
     }
 
-    fn check_model_acl(
+    pub(crate) fn check_model_acl(
         &self,
         client: &AuthenticatedClient,
         requested_model: &str,
@@ -1288,7 +1296,10 @@ impl LlmRouter {
             let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
                 continue;
             };
-            if provider_cfg.format == ProviderFormat::Jev {
+            if matches!(
+                provider_cfg.format,
+                ProviderFormat::Jev | ProviderFormat::CloudflareClef
+            ) {
                 continue;
             }
 
@@ -1461,6 +1472,22 @@ impl LlmRouter {
             let mut target_attempted = false;
 
             for key in &candidate_keys {
+                if provider_cfg.format == ProviderFormat::CloudflareClef
+                    && key.account_id.is_none()
+                    && !provider_cfg.base_url.contains("/accounts/")
+                {
+                    warn!(
+                        provider = %target.provider,
+                        key_label = %key.label,
+                        "Skipping Cloudflare Clef key without account_id"
+                    );
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = format!(
+                        "Cloudflare Clef key '{}' is missing 'account_id'",
+                        key.label
+                    );
+                    continue;
+                }
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -2132,7 +2159,10 @@ impl LlmRouter {
             };
             if matches!(
                 provider_cfg.format,
-                ProviderFormat::Anthropic | ProviderFormat::Jev | ProviderFormat::GeminiDecision
+                ProviderFormat::Anthropic
+                    | ProviderFormat::Jev
+                    | ProviderFormat::GeminiDecision
+                    | ProviderFormat::CloudflareClef
             ) {
                 continue;
             }
@@ -2176,7 +2206,10 @@ impl LlmRouter {
                         }
                     }
                 }
-                ProviderFormat::Anthropic | ProviderFormat::Jev | ProviderFormat::GeminiDecision => continue,
+                ProviderFormat::Anthropic
+                | ProviderFormat::Jev
+                | ProviderFormat::GeminiDecision
+                | ProviderFormat::CloudflareClef => continue,
             };
 
             let candidate_keys = match self
@@ -2194,6 +2227,22 @@ impl LlmRouter {
             let mut target_attempted = false;
 
             for key in &candidate_keys {
+                if provider_cfg.format == ProviderFormat::CloudflareClef
+                    && key.account_id.is_none()
+                    && !provider_cfg.base_url.contains("/accounts/")
+                {
+                    warn!(
+                        provider = %target.provider,
+                        key_label = %key.label,
+                        "Skipping Cloudflare Clef key without account_id"
+                    );
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = format!(
+                        "Cloudflare Clef key '{}' is missing 'account_id'",
+                        key.label
+                    );
+                    continue;
+                }
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -2666,6 +2715,19 @@ impl LlmRouter {
                 || (provider_cfg.format == ProviderFormat::Gemini
                     && catalog::is_gemini_decision_model(&target.model));
 
+            if provider_cfg.format != ProviderFormat::CloudflareClef
+                && canonical
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .is_some_and(|imgs| !imgs.is_empty())
+            {
+                warn!(
+                    provider = %target.provider,
+                    format = ?provider_cfg.format,
+                    "Decision request includes 'images', which is ignored for non-Clef provider"
+                );
+            }
+
             let (endpoint, payload, adapter_kind) = if is_gem_decision {
                 let mut p = serde_json::Map::new();
                 p.insert(
@@ -2678,7 +2740,9 @@ impl LlmRouter {
                 );
                 p.insert(
                     "questions".to_string(),
-                    canonical.get("questions").cloned().unwrap_or(json!({})),
+                    jev::prepare_gemini_decision_questions(
+                        canonical.get("questions").unwrap_or(&json!({})),
+                    ),
                 );
                 (UpstreamEndpoint::Decisions, Value::Object(p), 0u8)
             } else if provider_cfg.format == ProviderFormat::Jev {
@@ -2696,6 +2760,15 @@ impl LlmRouter {
                     p.insert("metadata".to_string(), meta.clone());
                 }
                 (UpstreamEndpoint::Jev, Value::Object(p), 1u8)
+            } else if provider_cfg.format == ProviderFormat::CloudflareClef {
+                match clef::prepare_clef_payload(&canonical, &target.model) {
+                    Ok(p) => (UpstreamEndpoint::CloudflareClef, p, 3u8),
+                    Err(e) => {
+                        last_status = StatusCode::BAD_REQUEST;
+                        last_error = e.to_string();
+                        continue;
+                    }
+                }
             } else {
                 let chat_ir = decision_request_to_llm_chat(&canonical, &target.model);
                 match translate_chat_request(
@@ -2727,6 +2800,22 @@ impl LlmRouter {
             let mut target_attempted = false;
 
             for key in &candidate_keys {
+                if provider_cfg.format == ProviderFormat::CloudflareClef
+                    && key.account_id.is_none()
+                    && !provider_cfg.base_url.contains("/accounts/")
+                {
+                    warn!(
+                        provider = %target.provider,
+                        key_label = %key.label,
+                        "Skipping Cloudflare Clef key without account_id"
+                    );
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = format!(
+                        "Cloudflare Clef key '{}' is missing 'account_id'",
+                        key.label
+                    );
+                    continue;
+                }
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
@@ -2843,6 +2932,32 @@ impl LlmRouter {
                                     false,
                                 )
                             }
+                            3 => match clef::parse_clef_response(&parsed, &requested_model) {
+                                Ok((ans, u)) => (ans, u, false),
+                                Err(err) if err.retryable => {
+                                    attempt.finish("retryable_upstream_error");
+                                    last_error = err.message.clone();
+                                    let sc = if err.code == Some(429) { 429 } else { 503 };
+                                    self.key_balancer.record_key_failure(
+                                        &target.provider,
+                                        key,
+                                        Some(sc),
+                                        err.message,
+                                        route.cooldown_seconds,
+                                    );
+                                    provider_had_retryable_failure = true;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    attempt.finish("upstream_error");
+                                    return Err((
+                                        StatusCode::BAD_REQUEST,
+                                        "upstream_error",
+                                        err.to_string(),
+                                        None,
+                                    ));
+                                }
+                            },
                             _ => {
                                 let (oa_resp, u) = translate_chat_response(
                                     IngressFormat::OpenAi,
@@ -3276,6 +3391,17 @@ impl LlmRouter {
         provider_name: &str,
         provider_cfg: &LlmProviderConfig,
     ) -> DiscoverModelsResult {
+        if provider_cfg.format == ProviderFormat::CloudflareClef {
+            return DiscoverModelsResult {
+                provider: provider_name.to_string(),
+                source: "catalog".to_string(),
+                models: clef::CLEF_STATIC_MODELS
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect(),
+                error: None,
+            };
+        }
         let catalog_models =
             catalog::catalog_models_for_provider(provider_name, &provider_cfg.base_url);
 
@@ -3413,6 +3539,31 @@ impl LlmRouter {
     ) -> (ProviderProbeOutcome, ProviderTestResult) {
         use ProviderProbeOutcome::*;
 
+        if config.format == ProviderFormat::CloudflareClef {
+            let has_acct = key.account_id.is_some() || config.base_url.contains("/accounts/");
+            let has_key = key.secret.is_some();
+            let (outcome, message) = if !has_key {
+                (MissingCredential, "Cloudflare API token is missing or unresolved")
+            } else if !has_acct {
+                (RequestError, "Cloudflare account_id is missing for this key")
+            } else {
+                (
+                    Connected,
+                    "Cloudflare Clef account_id and API token configured (models endpoint skipped)",
+                )
+            };
+            return (
+                outcome,
+                ProviderTestResult {
+                    provider: provider.to_string(),
+                    ok: matches!(outcome, Connected),
+                    status_code: None,
+                    latency_ms: 0.0,
+                    message: message.into(),
+                },
+            );
+        }
+
         let started = Instant::now();
         let result = self
             .build_upstream_request(config, key, UpstreamEndpoint::Models, "test", false)
@@ -3469,6 +3620,19 @@ impl LlmRouter {
                 message: message.into(),
             },
         )
+    }
+
+    pub(crate) fn record_live_session_usage(
+        &self,
+        client: &AuthenticatedClient,
+        quota: Option<UpstreamQuotaCharge>,
+        entry: NewUsageLog,
+        usage: UsageInfo,
+    ) {
+        if let Some(q) = quota {
+            q.finish(&self.storage, usage.normalize());
+        }
+        self.record_completed_usage(client, None, entry);
     }
 
     fn record_completed_usage(
@@ -3567,6 +3731,7 @@ enum UpstreamEndpoint {
     Embeddings,
     EmbeddingsBatch,
     Jev,
+    CloudflareClef,
     Models,
 }
 

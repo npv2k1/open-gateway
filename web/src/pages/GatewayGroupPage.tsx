@@ -431,11 +431,23 @@ function TargetModelInput({
 
   const suggestions = useMemo(
     () =>
-      suggestModelsForKind(catalog, kind, provider, providerConfig?.base_url, [
-        ...discoveredModels,
-        ...cachedModels,
-      ]),
-    [catalog, kind, provider, providerConfig?.base_url, discoveredModels, cachedModels],
+      suggestModelsForKind(
+        catalog,
+        kind,
+        provider,
+        providerConfig?.base_url,
+        [...discoveredModels, ...cachedModels],
+        providerConfig?.format,
+      ),
+    [
+      catalog,
+      kind,
+      provider,
+      providerConfig?.base_url,
+      providerConfig?.format,
+      discoveredModels,
+      cachedModels,
+    ],
   );
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -634,6 +646,8 @@ function GroupOverviewTab({
   const meta = GATEWAY_KIND_META[group.kind];
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
   const fullBase = `${origin}${basePath}`;
+  const wsBase = fullBase.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+  const displayBase = group.kind === 'live' ? `${wsBase}/realtime` : fullBase;
   const realCombo = group.combos.find((c) => c.enabled)?.id || group.combos[0]?.id || null;
   const sampleCombo = realCombo || '';
   const hasProvider = Object.keys(group.providers || {}).length > 0;
@@ -653,7 +667,7 @@ function GroupOverviewTab({
       case 'embedding':
         return `curl ${fullBase}/embeddings \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","input":"Hello Open Gateway"}'`;
       case 'decision':
-        return `curl ${fullBase}/decisions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","input":"Customer asks for a refund on order #42","questions":{"route":{"type":"choice","criteria":{"billing":"Payments & refunds","tech":"Technical issue"}},"urgent":{"type":"noul","criteria":"Needs immediate attention"}}}'`;
+        return `curl ${fullBase}/decisions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","input":"Customer asks for a refund on order #42","questions":{"route":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Payments","tech":"Technical"}},"risk":{"type":"score","instructions":"Rate churn risk","criteria":["low","medium","high"]},"urgent":{"type":"noul","instructions":"Needs immediate attention?"}}}'`;
       case 'stt':
         return `curl ${fullBase}/audio/transcriptions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -F "model=${sampleCombo}" -F "file=@sample.wav"`;
       case 'tts':
@@ -662,26 +676,35 @@ function GroupOverviewTab({
         return `curl ${fullBase}/images/generations \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","prompt":"A serene lake at dawn","n":1}'`;
       case 'rerank':
         return `curl ${fullBase}/rerank \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","query":"fast gateway","documents":["doc A","doc B"]}'`;
+      case 'live':
+        return `wscat -c "${wsBase}/realtime?key=YOUR_KEY" -x '{"setup":{"model":"models/${sampleCombo}"}}'\n# Or Gemini SDK BidiGenerateContent path:\n# ${wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=YOUR_KEY`;
     }
-  }, [group.kind, fullBase, sampleCombo]);
+  }, [group.kind, fullBase, wsBase, sampleCombo]);
 
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
         <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 md:col-span-2">
-          <div className="text-xs text-slate-500">Group Base URL</div>
+          <div className="text-xs text-slate-500">
+            {group.kind === 'live' ? 'Group WebSocket Base URL' : 'Group Base URL'}
+          </div>
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <code className="text-xs font-mono font-semibold text-slate-900 dark:text-white truncate">
-              {fullBase}
+              {displayBase}
             </code>
             <button
-              onClick={() => copy('base', fullBase)}
+              onClick={() => copy('base', displayBase)}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs hover:border-[#1155CB]"
             >
               {copiedKey === 'base' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
               Copy
             </button>
           </div>
+          {group.kind === 'live' && (
+            <div className="mt-1 text-[11px] font-mono text-slate-500 truncate">
+              BidiGenerateContent: {wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent
+            </div>
+          )}
           <div className="mt-2 flex flex-wrap gap-1.5">
             {meta.endpoints.map((ep) => (
               <Badge key={ep} tone="neutral">
@@ -950,13 +973,15 @@ function GroupProvidersTab({
   const applyPresetToForm = (preset: CatalogProvider) => {
     const fmt = preset.format as GatewayProviderFormat;
     if (!editingKey && !nameInput.trim()) {
-      setNameInput(preset.id);
+      setNameInput(preset.id === 'cloudflare-clef' ? 'cloudflare' : preset.id);
     }
     setCredMode('single');
     setForm((f) => ({
       ...f,
       base_url: preset.base_url,
       format: validFormats.includes(fmt) ? fmt : validFormats[0],
+      account_id:
+        fmt === 'cloudflare_clef' ? f.account_id || '${CLOUDFLARE_ACCOUNT_ID}' : f.account_id || null,
       description: f.description || preset.description,
       api_key: f.api_key || (preset.env_var ? `\${${preset.env_var}}` : f.api_key || null),
     }));
@@ -968,11 +993,12 @@ function GroupProvidersTab({
     setEditingKey(null);
     const p = emptyProvider(group.kind);
     if (preset) {
-      setNameInput(preset.id);
+      setNameInput(preset.id === 'cloudflare-clef' ? 'cloudflare' : preset.id);
       p.base_url = preset.base_url;
       const fmt = preset.format as GatewayProviderFormat;
       p.format = validFormats.includes(fmt) ? fmt : validFormats[0];
       p.description = preset.description;
+      if (fmt === 'cloudflare_clef') p.account_id = '${CLOUDFLARE_ACCOUNT_ID}';
       if (preset.env_var) p.api_key = `\${${preset.env_var}}`;
     } else {
       setNameInput('');
@@ -1011,17 +1037,33 @@ function GroupProvidersTab({
     setDrawerOpen(true);
   };
 
-  const buildDraftPayload = (): GatewayProviderConfig => ({
-    ...form,
-    base_url: form.base_url.trim(),
-    api_key: credMode === 'single' ? form.api_key || null : null,
-    api_keys: credMode === 'multi' ? (form.api_keys || []) : [],
-    api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
-    oauth_pool: credMode === 'oauth' ? form.oauth_pool || null : null,
-  });
+  const buildDraftPayload = (): GatewayProviderConfig => {
+    const cleanAccountId = form.account_id?.trim() || null;
+    const cleanApiKeys =
+      credMode === 'multi'
+        ? (form.api_keys || []).map((entry) => {
+            const acct = entry.account_id?.trim();
+            return acct ? { ...entry, account_id: acct } : { ...entry, account_id: undefined };
+          })
+        : [];
+    return {
+      ...form,
+      base_url:
+        form.base_url.trim() ||
+        (form.format === 'cloudflare_clef' ? 'https://api.cloudflare.com/client/v4' : ''),
+      account_id: cleanAccountId,
+      api_key: credMode === 'single' ? form.api_key || null : null,
+      api_keys: cleanApiKeys,
+      api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
+      oauth_pool: credMode === 'oauth' ? form.oauth_pool || null : null,
+    };
+  };
+
+  const hasValidEndpoint = () =>
+    !!form.base_url.trim() || form.format === 'cloudflare_clef';
 
   const runDraftTest = async () => {
-    if (!form.base_url.trim()) {
+    if (!hasValidEndpoint()) {
       setFormErr('Enter a Base URL before testing.');
       return;
     }
@@ -1049,7 +1091,7 @@ function GroupProvidersTab({
   };
 
   const runDraftDiscover = async () => {
-    if (!form.base_url.trim()) {
+    if (!hasValidEndpoint()) {
       setFormErr('Enter a Base URL before fetching models.');
       return;
     }
@@ -1081,7 +1123,7 @@ function GroupProvidersTab({
   const saveProvider = () => {
     const cleanName = nameInput.trim();
     if (!cleanName) return setFormErr('Provider name is required.');
-    if (!form.base_url.trim()) return setFormErr('Base URL is required.');
+    if (!hasValidEndpoint()) return setFormErr('Base URL is required.');
     if (!editingKey && group.providers[cleanName]) {
       return setFormErr(`Provider "${cleanName}" already exists in "${gatewayId}".`);
     }
@@ -1147,14 +1189,43 @@ function GroupProvidersTab({
           {providers.map(([name, p]) => {
             const pHealth = keyHealth.filter((h) => h.provider === name);
             const cooling = pHealth.filter((h) => !h.healthy).length;
+            const clefAccountCount = (() => {
+              if (p.format !== 'cloudflare_clef') return 0;
+              const fallback = p.account_id?.trim() || '';
+              if (p.api_keys?.length) {
+                const distinct = new Set(
+                  p.api_keys
+                    .filter((k) => k.enabled)
+                    .map((k) => k.account_id?.trim() || fallback)
+                    .filter(Boolean),
+                );
+                return distinct.size;
+              }
+              if (p.api_key_pool && draft.api_key_pools?.[p.api_key_pool]) {
+                const distinct = new Set(
+                  draft.api_key_pools[p.api_key_pool].keys
+                    .filter((k) => k.enabled)
+                    .map((k) => k.account_id?.trim() || fallback)
+                    .filter(Boolean),
+                );
+                return distinct.size;
+              }
+              return fallback ? 1 : 0;
+            })();
             const credDesc = p.oauth_pool
               ? `oauth:${p.oauth_pool}`
               : p.api_key_pool
-                ? `pool:${p.api_key_pool}`
+                ? p.format === 'cloudflare_clef'
+                  ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, pool:${p.api_key_pool}`
+                  : `pool:${p.api_key_pool}`
                 : p.api_keys?.length
-                  ? `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
+                  ? p.format === 'cloudflare_clef'
+                    ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, ${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys enabled`
+                    : `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
                   : p.api_key
-                    ? '1 inline key'
+                    ? p.format === 'cloudflare_clef'
+                      ? `${clefAccountCount || 1} account, 1 inline key`
+                      : '1 inline key'
                     : 'no key';
             return (
               <div
@@ -1308,9 +1379,17 @@ function GroupProvidersTab({
               <span className="font-medium text-slate-600 dark:text-slate-300">Format / Adapter</span>
               <select
                 value={form.format}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, format: e.target.value as GatewayProviderFormat }))
-                }
+                onChange={(e) => {
+                  const nextFmt = e.target.value as GatewayProviderFormat;
+                  setForm((f) => ({
+                    ...f,
+                    format: nextFmt,
+                    base_url:
+                      nextFmt === 'cloudflare_clef' && !f.base_url.trim()
+                        ? 'https://api.cloudflare.com/client/v4'
+                        : f.base_url,
+                  }));
+                }}
                 className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 {validFormats.map((fmt) => (
@@ -1327,10 +1406,30 @@ function GroupProvidersTab({
             <input
               value={form.base_url}
               onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
-              placeholder="https://api.openai.com/v1"
+              placeholder={
+                form.format === 'cloudflare_clef'
+                  ? 'https://api.cloudflare.com/client/v4'
+                  : 'https://api.openai.com/v1'
+              }
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+
+          {form.format === 'cloudflare_clef' && (
+            <label className="block">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Default Account ID (fallback when key has no account_id)
+              </span>
+              <input
+                value={form.account_id || ''}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, account_id: e.target.value || null }))
+                }
+                placeholder="${CLOUDFLARE_ACCOUNT_ID}"
+                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          )}
 
           <div>
             <span className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
@@ -1428,6 +1527,18 @@ function GroupProvidersTab({
                       placeholder="label"
                       className="w-24 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     />
+                    {form.format === 'cloudflare_clef' && (
+                      <input
+                        value={k.account_id || ''}
+                        onChange={(e) => {
+                          const arr = [...(form.api_keys || [])];
+                          arr[idx] = { ...k, account_id: e.target.value || undefined };
+                          setForm((f) => ({ ...f, api_keys: arr }));
+                        }}
+                        placeholder="account_id (or default)"
+                        className="w-36 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    )}
                     <input
                       type={showMultiKeys[idx] ? 'text' : 'password'}
                       value={k.key}
@@ -1475,7 +1586,7 @@ function GroupProvidersTab({
                     }
                     className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700"
                   >
-                    + Add Key
+                    {form.format === 'cloudflare_clef' ? '+ Add account' : '+ Add Key'}
                   </button>
                   <select
                     value={form.key_strategy || 'round_robin'}
@@ -2026,6 +2137,7 @@ function GroupCombosTab({
                             <span>
                               {t.provider}/{t.model}
                             </span>
+                            {!t.enabled && <span className="text-[10px] text-amber-600">off</span>}
                             {t.unit_cost != null && (
                               <span className="text-[10px] text-slate-400">${t.unit_cost}/u</span>
                             )}
@@ -2658,6 +2770,22 @@ function GroupCombosTab({
 
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="inline-flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={t.enabled}
+                      onChange={(e) =>
+                        setForm((f) => {
+                          const arr = [...f.targets];
+                          arr[idx] = { ...t, enabled: e.target.checked };
+                          return { ...f, targets: arr };
+                        })
+                      }
+                    />
+                    <span className={t.enabled ? 'text-slate-500' : 'text-amber-600 font-medium'}>
+                      {t.enabled ? 'Enabled' : 'Disabled'}
+                    </span>
+                  </label>
+                  <label className="inline-flex items-center gap-1">
                     <span className="text-slate-500">Priority</span>
                     <input
                       type="number"
@@ -2847,6 +2975,149 @@ function GroupCombosTab({
                     </button>
                   </div>
                 </div>
+
+                {group.kind === 'live' && (
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Max Concurrent Sessions</span>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="unlimited"
+                        value={t.max_concurrent_sessions ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              max_concurrent_sessions: e.target.value ? Number(e.target.value) : null,
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Default Voice</span>
+                      <input
+                        type="text"
+                        placeholder="e.g. Aoede, Puck"
+                        value={t.default_voice ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              default_voice: e.target.value.trim() ? e.target.value : null,
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Context Compression</span>
+                      <select
+                        value={t.context_compression ?? 'auto'}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              context_compression: e.target.value as 'auto' | 'off',
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      >
+                        <option value="auto">auto</option>
+                        <option value="off">off</option>
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Audio In $/1M</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        placeholder="default"
+                        value={t.audio_input_cost_per_million ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              audio_input_cost_per_million: e.target.value !== '' ? Number(e.target.value) : null,
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Audio Out $/1M</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        placeholder="default"
+                        value={t.audio_output_cost_per_million ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              audio_output_cost_per_million: e.target.value !== '' ? Number(e.target.value) : null,
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-500">Video In $/1M</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        placeholder="default"
+                        value={t.video_input_cost_per_million ?? ''}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = {
+                              ...arr[idx],
+                              video_input_cost_per_million: e.target.value !== '' ? Number(e.target.value) : null,
+                            };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 col-span-2 sm:col-span-3 pt-1">
+                      <input
+                        type="checkbox"
+                        checked={t.transparent_resume ?? true}
+                        onChange={(e) =>
+                          setForm((f) => {
+                            const arr = [...f.targets];
+                            arr[idx] = { ...arr[idx], transparent_resume: e.target.checked };
+                            return { ...f, targets: arr };
+                          })
+                        }
+                      />
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Transparent Resume (inject sessionResumption defaults)
+                      </span>
+                    </label>
+                  </div>
+                )}
               </div>
             ))}
           </div>
