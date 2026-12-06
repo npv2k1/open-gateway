@@ -348,8 +348,8 @@ impl RealtimeSegmenter {
     fn frame_rms(frame: &[u8]) -> f32 {
         let mut sum = 0.0f64;
         let mut count = 0usize;
-        for chunk in frame.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        for chunk in frame.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk) as f64 / 32768.0;
             sum += sample * sample;
             count += 1;
         }
@@ -662,16 +662,14 @@ async fn try_native_bridge(
             }
 
             // Wait briefly for Gemini Live `setupComplete` before emitting client `ready`.
-            if let Ok(Some(Ok(first_msg))) =
+            if let Ok(Some(Ok(UpstreamWsMsg::Close(frame)))) =
                 tokio::time::timeout(Duration::from_secs(5), upstream_ws.next()).await
             {
-                if let UpstreamWsMsg::Close(frame) = first_msg {
-                    last_err = format!(
-                        "Gemini Live rejected setup: {}",
-                        frame.map(|f| f.reason.to_string()).unwrap_or_default()
-                    );
-                    continue;
-                }
+                last_err = format!(
+                    "Gemini Live rejected setup: {}",
+                    frame.map(|f| f.reason.to_string()).unwrap_or_default()
+                );
+                continue;
             }
         }
 

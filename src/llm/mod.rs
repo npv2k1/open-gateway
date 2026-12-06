@@ -4087,10 +4087,8 @@ fn parse_per_token_price(v: Option<&Value>) -> Option<f64> {
     let raw = v?;
     let per_tok = if let Some(n) = raw.as_f64() {
         n
-    } else if let Some(s) = raw.as_str() {
-        s.parse::<f64>().ok()?
     } else {
-        return None;
+        raw.as_str()?.parse::<f64>().ok()?
     };
     if per_tok >= 0.0 {
         Some(per_tok * 1_000_000.0)

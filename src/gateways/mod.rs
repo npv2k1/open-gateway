@@ -261,11 +261,7 @@ fn resolve_llm<'a>(state: &'a AppState, gw_id: Option<&str>, kind: GatewayKind) 
     state.llm.as_ref()
 }
 
-fn resolve_tasks<'a>(
-    state: &'a AppState,
-    gw_id: Option<&str>,
-    kind: GatewayKind,
-) -> Arc<TaskGateway> {
+fn resolve_tasks(state: &AppState, gw_id: Option<&str>, kind: GatewayKind) -> Arc<TaskGateway> {
     if let Some(id) = gw_id {
         if let Some(tasks) = state.gateways.tasks_for(id) {
             return tasks.clone();
