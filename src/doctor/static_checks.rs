@@ -157,7 +157,12 @@ fn check_provider_static(
         }
     }
 
-    if !has_single_key && enabled_inline_keys == 0 && !has_pool_keys && !has_oauth {
+    if !has_single_key
+        && enabled_inline_keys == 0
+        && !has_pool_keys
+        && !has_oauth
+        && pcfg.format != crate::config::GatewayProviderFormat::EdgeTts
+    {
         findings.push(DoctorFinding {
             id: format!("no_keys:{}", subj),
             severity: DoctorSeverity::Error,

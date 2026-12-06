@@ -390,6 +390,7 @@ fn resolve_task_target_provider(
             decision_gateway: None,
             decision_rerank: None,
             native_tools: Vec::new(),
+            chromium_version: None,
             enabled: target.enabled,
         };
         Some((format!("{}-{}", pipeline_id, target_idx + 1), gp))
@@ -1019,6 +1020,7 @@ fn find_gemini_provider_for_live(
             decision_gateway: None,
             decision_rerank: None,
             native_tools: Vec::new(),
+            chromium_version: None,
             enabled: true,
         }
     };

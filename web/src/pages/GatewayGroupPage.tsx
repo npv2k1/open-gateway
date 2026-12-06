@@ -1121,8 +1121,14 @@ function GroupProvidersTab({
           ? 'https://api.cloudflare.com/client/v4'
           : form.format === 'gemini_cli'
             ? GEMINI_CLI_BASE_URL
-            : ''),
+            : form.format === 'edge_tts'
+              ? 'https://speech.platform.bing.com'
+              : form.format === 'google_tts'
+                ? 'https://texttospeech.googleapis.com'
+                : ''),
       account_id: cleanAccountId,
+      chromium_version:
+        form.format === 'edge_tts' ? form.chromium_version?.trim() || null : null,
       api_key: credMode === 'single' ? form.api_key || null : null,
       api_keys: cleanApiKeys,
       api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
@@ -1136,6 +1142,8 @@ function GroupProvidersTab({
     !!form.base_url.trim() ||
     form.format === 'cloudflare_clef' ||
     form.format === 'gemini_cli' ||
+    form.format === 'edge_tts' ||
+    form.format === 'google_tts' ||
     form.format === 'decision';
 
   const runDraftTest = async () => {
@@ -1470,7 +1478,11 @@ function GroupProvidersTab({
                         ? 'https://api.cloudflare.com/client/v4'
                         : nextFmt === 'gemini_cli' && !f.base_url.trim()
                           ? GEMINI_CLI_BASE_URL
-                          : f.base_url,
+                          : nextFmt === 'edge_tts' && !f.base_url.trim()
+                            ? 'https://speech.platform.bing.com'
+                            : nextFmt === 'google_tts' && !f.base_url.trim()
+                              ? 'https://texttospeech.googleapis.com'
+                              : f.base_url,
                     decision_gateway:
                       nextFmt === 'decision'
                         ? f.decision_gateway ?? decisionGateways[0]?.[0] ?? null
@@ -1688,11 +1700,36 @@ function GroupProvidersTab({
               placeholder={
                 form.format === 'cloudflare_clef'
                   ? 'https://api.cloudflare.com/client/v4'
-                  : 'https://api.openai.com/v1'
+                  : form.format === 'edge_tts'
+                    ? 'https://speech.platform.bing.com'
+                    : form.format === 'google_tts'
+                      ? 'https://texttospeech.googleapis.com'
+                      : 'https://api.openai.com/v1'
               }
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+
+          {form.format === 'edge_tts' && (
+            <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 space-y-2">
+              <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                Microsoft Edge Read Aloud WebSocket — no API key required (unofficial / no SLA, MP3 output).
+              </div>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Chromium Version (Sec-MS-GEC-Version, optional)
+                </span>
+                <input
+                  value={form.chromium_version || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, chromium_version: e.target.value || null }))
+                  }
+                  placeholder="130.0.2849.68"
+                  className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
 
           {form.format === 'cloudflare_clef' && (
             <label className="block">

@@ -50,6 +50,7 @@ import type {
   CatalogProvider,
   GatewayConfig,
   GatewayGroupConfig,
+  TtsVoiceItem,
   UiStatus,
 } from '../types';
 
@@ -292,6 +293,11 @@ export function PlaygroundPage({
     usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
   } | null>(null);
   const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [ttsVoices, setTtsVoices] = useState<TtsVoiceItem[]>([]);
+  const [ttsVoicesLoading, setTtsVoicesLoading] = useState(false);
+  const [ttsVoice, setTtsVoice] = useState('');
+  const [ttsFormat, setTtsFormat] = useState('mp3');
+  const [ttsSpeed, setTtsSpeed] = useState('1.0');
   const [kindRunning, setKindRunning] = useState(false);
   const [kindResultText, setKindResultText] = useState('');
   const [kindAudioUrl, setKindAudioUrl] = useState<string | null>(null);
@@ -328,7 +334,27 @@ export function PlaygroundPage({
     setDecisionAnswers(null);
     setDecisionImages([]);
     setDecisionError(null);
+    setTtsVoices([]);
   }, [activeGatewayId, combos, providerEntries]);
+
+  const loadTtsVoices = (refresh = false) => {
+    if (groupKind !== 'tts') return;
+    setTtsVoicesLoading(true);
+    api
+      .getGatewayVoices(activeGatewayId, {
+        combo: selectedCombo || undefined,
+        refresh,
+      })
+      .then((res) => setTtsVoices(res.voices || []))
+      .catch(() => setTtsVoices([]))
+      .finally(() => setTtsVoicesLoading(false));
+  };
+
+  useEffect(() => {
+    if (groupKind === 'tts') {
+      loadTtsVoices(false);
+    }
+  }, [activeGatewayId, groupKind, selectedCombo]);
 
   useEffect(() => {
     try {
@@ -1013,10 +1039,18 @@ export function PlaygroundPage({
           body: fd,
         });
       } else if (groupKind === 'tts') {
+        const parsedSpeed = ttsSpeed.trim() ? Number(ttsSpeed.trim()) : NaN;
+        const bodyObj: Record<string, unknown> = {
+          model: modelToUse,
+          input: kindPrompt,
+          response_format: ttsFormat || 'mp3',
+        };
+        if (ttsVoice.trim()) bodyObj.voice = ttsVoice.trim();
+        if (Number.isFinite(parsedSpeed) && parsedSpeed > 0) bodyObj.speed = parsedSpeed;
         res = await fetch(endpoint, {
           method: 'POST',
           headers: buildRequestHeaders(),
-          body: JSON.stringify({ model: modelToUse, input: kindPrompt }),
+          body: JSON.stringify(bodyObj),
         });
       } else if (groupKind === 'image') {
         res = await fetch(endpoint, {
@@ -1271,6 +1305,67 @@ export function PlaygroundPage({
                 className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
             </label>
+          )}
+
+          {groupKind === 'tts' && (
+            <div className="grid sm:grid-cols-3 gap-2">
+              <label className="block sm:col-span-2">
+                <span className="flex items-center justify-between font-medium text-slate-600 dark:text-slate-300">
+                  <span>Voice {ttsVoices.length > 0 ? `(${ttsVoices.length})` : ''}</span>
+                  <button
+                    type="button"
+                    onClick={() => loadTtsVoices(true)}
+                    disabled={ttsVoicesLoading}
+                    className="text-[11px] font-normal text-[#1155CB] dark:text-sky-400 hover:underline disabled:opacity-50"
+                  >
+                    {ttsVoicesLoading ? 'Refreshing…' : 'Refresh voices'}
+                  </button>
+                </span>
+                <input
+                  list="tts-voices-list"
+                  value={ttsVoice}
+                  onChange={(e) => setTtsVoice(e.target.value)}
+                  placeholder="alloy, vi-VN-HoaiMyNeural, en-US-Neural2-C…"
+                  className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+                <datalist id="tts-voices-list">
+                  {ttsVoices.map((v) => (
+                    <option
+                      key={`${v.provider}:${v.id}`}
+                      value={v.id}
+                    >
+                      {`${v.language} · ${v.name}${v.gender ? ` (${v.gender})` : ''} [${v.provider}]`}
+                    </option>
+                  ))}
+                </datalist>
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">Format</span>
+                  <select
+                    value={ttsFormat}
+                    onChange={(e) => setTtsFormat(e.target.value)}
+                    className="mt-1 w-full px-2 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  >
+                    <option value="mp3">mp3</option>
+                    <option value="opus">opus</option>
+                    <option value="wav">wav</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">Speed</span>
+                  <input
+                    type="number"
+                    min={0.25}
+                    max={4.0}
+                    step={0.05}
+                    value={ttsSpeed}
+                    onChange={(e) => setTtsSpeed(e.target.value)}
+                    className="mt-1 w-full px-2 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+            </div>
           )}
 
           {groupKind === 'rerank' && (
