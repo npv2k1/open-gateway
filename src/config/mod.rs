@@ -893,6 +893,7 @@ pub enum TaskAdapter {
     GeminiEmbedding,
     CohereRerank,
     JinaRerank,
+    DecisionRerank,
     JevSystemone,
     #[default]
     Template,
@@ -2139,6 +2140,7 @@ impl GatewayConfig {
                 }
                 let url = prov.base_url.trim();
                 let allow_empty_url = (prov.format == GatewayProviderFormat::CloudflareClef
+                    || prov.format == GatewayProviderFormat::Decision
                     || group.kind == GatewayKind::Live)
                     && url.is_empty();
                 let valid_scheme = url.starts_with("http://")
@@ -2282,6 +2284,103 @@ impl GatewayConfig {
                         );
                     }
                 }
+                if prov.format == GatewayProviderFormat::Decision {
+                    // Cycle safety: GatewayKind::Decision only calls upstream LLM/Decision providers
+                    // and never routes back to GatewayKind::Rerank, so no loop is possible.
+                    let resolved_dec = match prov
+                        .decision_gateway
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(dec_id) => {
+                            let Some(dec_gw) = self.gateways.get(dec_id) else {
+                                anyhow::bail!(
+                                    "Gateway '{}' provider '{}' references unknown decision_gateway '{}'",
+                                    group_id,
+                                    prov_name,
+                                    dec_id
+                                );
+                            };
+                            if dec_gw.kind != GatewayKind::Decision {
+                                anyhow::bail!(
+                                    "Gateway '{}' provider '{}' decision_gateway '{}' must have kind 'decision', got '{}'",
+                                    group_id,
+                                    prov_name,
+                                    dec_id,
+                                    dec_gw.kind.as_str()
+                                );
+                            }
+                            dec_gw
+                        }
+                        None => self
+                            .default_gateway_for_kind(GatewayKind::Decision)
+                            .map(|(_, g)| g)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Gateway '{}' provider '{}' requires a default 'decision' gateway (or set decision_gateway)",
+                                    group_id,
+                                    prov_name
+                                )
+                            })?,
+                    };
+                    let _ = resolved_dec;
+
+                    if let Some(ref cfg) = prov.decision_rerank {
+                        if cfg.concurrency == 0 {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.concurrency must be >= 1",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if cfg.max_documents == 0 {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.max_documents must be >= 1",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if cfg.max_doc_chars == 0 {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.max_doc_chars must be >= 1",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if !(1..=1000).contains(&cfg.batch_max_questions) {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.batch_max_questions must be in 1..=1000",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if cfg.batch_max_chars == 0 {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.batch_max_chars must be >= 1",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if cfg.instructions.trim().is_empty() {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.instructions cannot be empty",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                        if cfg.mode == DecisionRerankMode::Graded
+                            && (cfg.levels.len() < 2
+                                || cfg.levels.iter().any(|l| l.trim().is_empty()))
+                        {
+                            anyhow::bail!(
+                                "Gateway '{}' provider '{}' decision_rerank.levels must have at least 2 non-empty entries when mode = 'graded'",
+                                group_id,
+                                prov_name
+                            );
+                        }
+                    }
+                }
                 if prov.enabled
                     && !prov.api_keys.is_empty()
                     && !prov.api_keys.iter().any(|k| k.enabled)
@@ -2355,6 +2454,36 @@ impl GatewayConfig {
                                 target.provider,
                                 target.model
                             );
+                        }
+                    }
+                    if let Some(prov) = group.providers.get(&target.provider) {
+                        if prov.format == GatewayProviderFormat::Decision {
+                            let target_model = target.model.trim();
+                            let dec_gw = prov
+                                .decision_gateway
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|id| self.gateways.get(id))
+                                .or_else(|| {
+                                    self.default_gateway_for_kind(GatewayKind::Decision)
+                                        .map(|(_, g)| g)
+                                });
+                            let found_combo = dec_gw.is_some_and(|dg| {
+                                dg.combos.iter().any(|c| {
+                                    c.id == target_model
+                                        || c.aliases.iter().any(|a| a == target_model)
+                                })
+                            });
+                            if target_model.is_empty() || !found_combo {
+                                anyhow::bail!(
+                                    "Gateway '{}' combo '{}' target '{}/{}' must match a combo or alias in the target decision gateway",
+                                    group_id,
+                                    combo.id,
+                                    target.provider,
+                                    target.model
+                                );
+                            }
                         }
                     }
                 }

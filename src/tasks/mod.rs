@@ -5,14 +5,15 @@
 //! `/v1/images/generations`, `/v1/rerank`) while the gateway maps parameters,
 //! rotates keys, fails over between heterogeneous providers, and normalizes responses.
 
+pub mod decision_rerank;
 pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{
-    ApiKeyStrategy, GatewayConfig, GatewayGroupConfig, LlmConfig, LlmRoutingStrategy,
-    ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
-    TaskTargetConfig, TaskType,
+    ApiKeyStrategy, DecisionRerankConfig, GatewayConfig, GatewayGroupConfig, GatewayProviderFormat,
+    LlmConfig, LlmRoutingStrategy, ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig,
+    TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
 };
 use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::llm::jev::normalize_jev_response;
@@ -480,7 +481,7 @@ pub(crate) enum AdapterResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdapterFailureKind {
+pub(crate) enum AdapterFailureKind {
     /// Client input validation error before any upstream call (do not retry/fallback)
     ClientInvalid,
     /// Key/provider transient or account/org/quota error — cool down key, try next key, then fallback to next target
@@ -529,6 +530,7 @@ pub(crate) struct TaskExecutionSuccess {
     pub model: String,
     pub key_label: Option<String>,
     pub fallbacks: u32,
+    pub decision_calls: Option<u32>,
 }
 
 /// Core Unified Task Gateway service
@@ -542,6 +544,7 @@ pub struct TaskGateway {
     oauth: Option<std::sync::Arc<crate::oauth::OAuthManager>>,
     unit_costs: HashMap<(String, usize), f64>,
     combo_aliases: HashMap<String, String>,
+    decision_providers: HashMap<String, (Option<String>, DecisionRerankConfig, Option<u64>)>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     storage: std::sync::Arc<Storage>,
     metrics: std::sync::Arc<GatewayMetrics>,
@@ -564,6 +567,7 @@ impl TaskGateway {
             config,
             llm_config,
             None,
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             api_key_selectors,
@@ -593,6 +597,19 @@ impl TaskGateway {
                 }
             }
         }
+        let mut decision_providers = HashMap::new();
+        for (pname, prov) in &group.providers {
+            if prov.format == GatewayProviderFormat::Decision {
+                decision_providers.insert(
+                    pname.clone(),
+                    (
+                        prov.decision_gateway.clone(),
+                        prov.decision_rerank.clone().unwrap_or_default(),
+                        prov.timeout_seconds,
+                    ),
+                );
+            }
+        }
         let llm_config = llm.config().clone();
         let live_logs = llm.live_logs().clone();
         let capture = llm.capture().clone();
@@ -604,6 +621,7 @@ impl TaskGateway {
             Some(llm),
             unit_costs,
             combo_aliases,
+            decision_providers,
             api_key_selectors,
             storage,
             metrics,
@@ -637,6 +655,7 @@ impl TaskGateway {
         llm: Option<std::sync::Arc<LlmRouter>>,
         unit_costs: HashMap<(String, usize), f64>,
         combo_aliases: HashMap<String, String>,
+        decision_providers: HashMap<String, (Option<String>, DecisionRerankConfig, Option<u64>)>,
         api_key_selectors: HashMap<String, SharedApiKeySelector>,
         storage: std::sync::Arc<Storage>,
         metrics: std::sync::Arc<GatewayMetrics>,
@@ -664,6 +683,7 @@ impl TaskGateway {
             oauth: None,
             unit_costs,
             combo_aliases,
+            decision_providers,
             api_key_selectors,
             storage,
             metrics,
@@ -1203,6 +1223,7 @@ impl TaskGateway {
                     &ok.provider_label,
                     ok.fallbacks,
                     ok.key_label.as_deref(),
+                    ok.decision_calls,
                 )
             }
             Err((status, err_type, msg)) => openai_error_response(status, err_type, &msg),
@@ -1371,6 +1392,163 @@ impl TaskGateway {
         for (attempt_idx, (target_idx, target)) in
             ordered.into_iter().take(max_attempts).enumerate()
         {
+            if target.adapter == TaskAdapter::DecisionRerank {
+                ordinal += 1;
+                let attempt_started = Instant::now();
+                let provider_label = target
+                    .provider
+                    .clone()
+                    .unwrap_or_else(|| "decision".to_string());
+                let (explicit_dec_gw, dec_cfg, prov_timeout) = target
+                    .provider
+                    .as_deref()
+                    .and_then(|p| self.decision_providers.get(p))
+                    .cloned()
+                    .unwrap_or_else(|| (None, DecisionRerankConfig::default(), None));
+                let timeout = Duration::from_secs(
+                    target
+                        .timeout_seconds
+                        .or(prov_timeout)
+                        .unwrap_or(self.config.default_timeout_seconds)
+                        .max(1),
+                );
+                match decision_rerank::execute_decision_rerank(
+                    state,
+                    &request_id,
+                    &pipeline.id,
+                    &target.model,
+                    explicit_dec_gw.as_deref(),
+                    &dec_cfg,
+                    &input,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(dec_out) => {
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: None,
+                            status: Some(200),
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: "success".to_string(),
+                            reason: None,
+                            decision_calls: Some(dec_out.decision_calls),
+                            mode: Some(dec_out.mode.as_str().to_string()),
+                        });
+                        self.record_target_success(&pipeline.id, target_idx, 200);
+                        let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                        let capture_id = if collector.is_active() {
+                            let raw = serde_json::to_vec(&dec_out.body).unwrap_or_default();
+                            collector.record_attempt_response(
+                                ordinal,
+                                &provider_label,
+                                &target.model,
+                                Some(200),
+                                "{}".to_string(),
+                                &raw,
+                                "application/json",
+                            );
+                            collector.record_ingress_response(
+                                200,
+                                &HeaderMap::new(),
+                                &raw,
+                                "application/json",
+                            );
+                            collector.finish(&self.capture, 200, latency_ms, attempt_idx as u32)
+                        } else {
+                            None
+                        };
+                        self.record_usage_with_capture(
+                            client,
+                            &request_id,
+                            pipeline,
+                            &provider_label,
+                            &target.model,
+                            None,
+                            attempt_idx as u32,
+                            200,
+                            dec_out.prompt_tokens,
+                            dec_out.completion_tokens,
+                            dec_out.total_tokens,
+                            dec_out.cost_usd,
+                            latency_ms,
+                            None,
+                            capture_id,
+                        );
+                        return Ok(TaskExecutionSuccess {
+                            adapter_res: AdapterResult::Json(dec_out.body),
+                            request_id,
+                            provider_label,
+                            model: target.model.clone(),
+                            key_label: None,
+                            fallbacks: attempt_idx as u32,
+                            decision_calls: Some(dec_out.decision_calls),
+                        });
+                    }
+                    Err((status_opt, err_msg, failure_kind)) => {
+                        last_error = err_msg.clone();
+                        last_status = status_opt
+                            .and_then(|c| StatusCode::from_u16(c).ok())
+                            .unwrap_or(StatusCode::BAD_GATEWAY);
+                        self.live_logs.emit(LiveLogEvent::Attempt {
+                            request_id: request_id.clone(),
+                            timestamp: now_iso(),
+                            gateway: self.gateway_id.clone(),
+                            combo: pipeline.id.clone(),
+                            ordinal,
+                            provider: provider_label.clone(),
+                            model: target.model.clone(),
+                            key_label: None,
+                            status: status_opt,
+                            latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                            outcome: match failure_kind {
+                                AdapterFailureKind::ClientInvalid => "client_invalid",
+                                _ => "fallback_error",
+                            }
+                            .to_string(),
+                            reason: Some(err_msg),
+                            decision_calls: None,
+                            mode: Some(dec_cfg.mode.as_str().to_string()),
+                        });
+                        if matches!(failure_kind, AdapterFailureKind::ClientInvalid) {
+                            let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                            self.record_usage_with_capture(
+                                client,
+                                &request_id,
+                                pipeline,
+                                &provider_label,
+                                &target.model,
+                                None,
+                                attempt_idx as u32,
+                                last_status.as_u16(),
+                                0,
+                                0,
+                                0,
+                                0.0,
+                                latency_ms,
+                                Some(last_error.clone()),
+                                None,
+                            );
+                            return Err((last_status, "invalid_request_error", last_error));
+                        }
+                        self.record_target_failure(
+                            &pipeline.id,
+                            target_idx,
+                            status_opt,
+                            last_error.clone(),
+                            cooldown_secs,
+                        );
+                        continue;
+                    }
+                }
+            }
+
             let (base_url, static_headers, keys, timeout_override) = match self
                 .resolve_target_conn_async(task_id, target_idx, target, state)
                 .await
@@ -1499,6 +1677,8 @@ impl TaskGateway {
                             latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
                             outcome: "success".to_string(),
                             reason: None,
+                            decision_calls: None,
+                            mode: None,
                         });
                         self.record_target_success(&pipeline.id, target_idx, status_code);
                         let active_llm = self.effective_llm(&state.llm);
@@ -1611,6 +1791,7 @@ impl TaskGateway {
                             model: target.model.clone(),
                             key_label: key.key_index.map(|_| key.label.clone()),
                             fallbacks: attempt_idx as u32,
+                            decision_calls: None,
                         });
                     }
                     Err((status_opt, err_msg, failure_kind)) => {
@@ -1647,6 +1828,8 @@ impl TaskGateway {
                             }
                             .to_string(),
                             reason: Some(err_msg.clone()),
+                            decision_calls: None,
+                            mode: None,
                         });
 
                         match failure_kind {
@@ -1801,6 +1984,7 @@ impl TaskGateway {
         provider_label: &str,
         fallbacks: u32,
         key_label: Option<&str>,
+        decision_calls: Option<u32>,
     ) -> Response {
         let raw_pref = want_raw_binary || target.output_mode == TaskOutputMode::BinaryRaw;
         let mut resp = match adapter_res {
@@ -1868,6 +2052,11 @@ impl TaskGateway {
         if let Some(kl) = key_label {
             if let Ok(v) = HeaderValue::from_str(kl) {
                 hdrs.insert(HeaderName::from_static("x-open-gateway-key-label"), v);
+            }
+        }
+        if let Some(calls) = decision_calls {
+            if let Ok(v) = HeaderValue::from_str(&calls.to_string()) {
+                hdrs.insert(HeaderName::from_static("x-open-gateway-decision-calls"), v);
             }
         }
         resp
@@ -1992,6 +2181,11 @@ impl TaskGateway {
             captured: capture_id.is_some(),
             capture_id,
         });
+        if let Some(vk) = client.virtual_key() {
+            if cost_usd > 0.0 {
+                let _ = self.storage.record_virtual_key_spend(&vk.id, cost_usd);
+            }
+        }
         let _ = self.storage.insert_usage_log(&NewUsageLog {
             request_id: request_id.to_string(),
             gateway: self.gateway_id.clone(),
@@ -2866,6 +3060,13 @@ impl TaskGateway {
                     .unwrap_or_else(|| json!([]));
                 Ok((sc, AdapterResult::Json(json!({ "results": results }))))
             }
+
+            TaskAdapter::DecisionRerank => Err((
+                Some(500),
+                "DecisionRerank adapter is dispatched inside execute_task_structured_with_context"
+                    .to_string(),
+                AdapterFailureKind::FallbackNextTarget,
+            )),
 
             TaskAdapter::JevSystemone => {
                 let mut payload = input.clone();

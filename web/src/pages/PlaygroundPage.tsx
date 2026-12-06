@@ -251,6 +251,11 @@ export function PlaygroundPage({
   const [rerankDocs, setRerankDocs] = useState(
     'Open Gateway is fast.\nRedis is an in-memory cache.',
   );
+  const [rerankTopN, setRerankTopN] = useState<string>('');
+  const [rerankResults, setRerankResults] = useState<{
+    results: { index: number; relevance_score: number; document?: unknown }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  } | null>(null);
   const [decisionQuestions, setDecisionQuestions] = useState<DecisionQuestionDraft[]>(
     DEFAULT_DECISION_QUESTIONS,
   );
@@ -296,6 +301,7 @@ export function PlaygroundPage({
     setVerifyResult(null);
     setEmbedResult(null);
     setKindResultText('');
+    setRerankResults(null);
     setDecisionAnswers(null);
     setDecisionImages([]);
     setDecisionError(null);
@@ -985,10 +991,17 @@ export function PlaygroundPage({
         });
       } else if (groupKind === 'rerank') {
         const documents = rerankDocs.split('\n').map((s) => s.trim()).filter(Boolean);
+        const topNNum = rerankTopN.trim() ? Number(rerankTopN.trim()) : undefined;
         res = await fetch(endpoint, {
           method: 'POST',
           headers: buildRequestHeaders(),
-          body: JSON.stringify({ model: modelToUse, query: kindPrompt, documents }),
+          body: JSON.stringify({
+            model: modelToUse,
+            query: kindPrompt,
+            documents,
+            return_documents: true,
+            ...(topNNum && Number.isFinite(topNNum) ? { top_n: topNNum } : {}),
+          }),
         });
       } else if (groupKind === 'decision') {
         let parsedInput: unknown = kindPrompt;
@@ -1055,6 +1068,12 @@ export function PlaygroundPage({
             .map((d) => (d.b64_json ? `data:image/png;base64,${d.b64_json}` : d.url || ''))
             .filter(Boolean);
           setKindImageUrls(urls);
+        } else if (groupKind === 'rerank' && Array.isArray((json as { results?: unknown[] }).results)) {
+          const rJson = json as {
+            results: { index: number; relevance_score: number; document?: unknown }[];
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+          };
+          setRerankResults({ results: rJson.results, usage: rJson.usage });
         } else if (groupKind === 'decision' && json.answers) {
           setDecisionAnswers(json);
         }
@@ -1229,17 +1248,32 @@ export function PlaygroundPage({
           )}
 
           {groupKind === 'rerank' && (
-            <label className="block">
-              <span className="font-medium text-slate-600 dark:text-slate-300">
-                Documents (one per line)
-              </span>
-              <textarea
-                rows={4}
-                value={rerankDocs}
-                onChange={(e) => setRerankDocs(e.target.value)}
-                className="mt-1 w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-            </label>
+            <div className="space-y-2">
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Documents (one per line)
+                </span>
+                <textarea
+                  rows={4}
+                  value={rerankDocs}
+                  onChange={(e) => setRerankDocs(e.target.value)}
+                  className="mt-1 w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Top N (optional)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="all documents"
+                  value={rerankTopN}
+                  onChange={(e) => setRerankTopN(e.target.value)}
+                  className="mt-1 w-32 px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
           )}
 
           {groupKind === 'decision' && (
@@ -1554,6 +1588,57 @@ export function PlaygroundPage({
                               </div>
                             )}
                           </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+          {groupKind === 'rerank' && rerankResults?.results && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {kindMetaHeaders['x-open-gateway-decision-calls'] && (
+                  <Badge tone="purple">
+                    decision calls: {kindMetaHeaders['x-open-gateway-decision-calls']}
+                  </Badge>
+                )}
+                {rerankResults.usage?.total_tokens != null && (
+                  <Badge tone="neutral">{rerankResults.usage.total_tokens} tok</Badge>
+                )}
+              </div>
+              <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-500">
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">Rank</th>
+                      <th className="px-2.5 py-1.5 font-medium">Doc #</th>
+                      <th className="px-2.5 py-1.5 font-medium">Score</th>
+                      <th className="px-2.5 py-1.5 font-medium">Document</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {rerankResults.results.map((r, rankIdx) => {
+                      const limit = rerankTopN.trim() ? Number(rerankTopN.trim()) : null;
+                      const isTop = limit == null || rankIdx < limit;
+                      const docTxt =
+                        typeof r.document === 'string'
+                          ? r.document
+                          : r.document != null
+                            ? JSON.stringify(r.document)
+                            : '—';
+                      return (
+                        <tr
+                          key={`${r.index}-${rankIdx}`}
+                          className={isTop ? 'bg-emerald-50/40 dark:bg-emerald-950/20' : ''}
+                        >
+                          <td className="px-2.5 py-1.5 font-mono">#{rankIdx + 1}</td>
+                          <td className="px-2.5 py-1.5 font-mono">{r.index}</td>
+                          <td className="px-2.5 py-1.5 font-mono font-semibold tabular-nums">
+                            {Number(r.relevance_score).toFixed(4)}
+                          </td>
+                          <td className="px-2.5 py-1.5 truncate max-w-xs">{docTxt}</td>
                         </tr>
                       );
                     })}

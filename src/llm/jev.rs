@@ -237,6 +237,23 @@ fn validate_decision_image(idx: usize, item: &Value) -> anyhow::Result<()> {
     }
 }
 
+/// Prepare canonical `input` for Gemini Decision upstream: it accepts a string or an array of
+/// typed parts (`{"type": "text", ...}`) and rejects untyped JSON objects, so those are sent as
+/// pretty-printed JSON text.
+pub fn prepare_gemini_decision_input(input: &Value) -> Value {
+    let is_typed_parts = input.as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|p| p.get("type").and_then(Value::as_str).is_some())
+    });
+    match input {
+        Value::String(_) | Value::Null => input.clone(),
+        _ if is_typed_parts => input.clone(),
+        other => Value::String(serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
 /// Prepare canonical `questions` for Gemini Decision upstream (`noul` rejects `criteria` keys like `true`/`false`).
 pub fn prepare_gemini_decision_questions(questions: &Value) -> Value {
     let mut out = questions.clone();
@@ -661,6 +678,18 @@ mod tests {
             "questions": { "q1": { "type": "boolean", "instructions": "Yes or no?" } }
         });
         assert!(validate_decision_request(&bad_type).is_err());
+    }
+
+    #[test]
+    fn gemini_decision_input_stringifies_untyped_json() {
+        assert_eq!(prepare_gemini_decision_input(&json!("hi")), json!("hi"));
+        let typed = json!([{ "type": "text", "text": "hi" }]);
+        assert_eq!(prepare_gemini_decision_input(&typed), typed);
+        let obj = prepare_gemini_decision_input(&json!({ "query": "q", "document": "d" }));
+        let text = obj.as_str().unwrap();
+        assert!(text.contains("\"query\": \"q\""));
+        let untyped_arr = prepare_gemini_decision_input(&json!(["a", "b"]));
+        assert!(untyped_arr.is_string());
     }
 
     #[test]

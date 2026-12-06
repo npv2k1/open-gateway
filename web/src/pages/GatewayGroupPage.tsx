@@ -50,6 +50,7 @@ import type {
   CatalogProvider,
   ComboAutoConfig,
   ComboAutoMode,
+  DecisionRerankConfig,
   GatewayComboConfig,
   GatewayConfig,
   GatewayGroupConfig,
@@ -65,6 +66,18 @@ import type {
   UiStatus,
   UsageLogRow,
 } from '../types';
+
+const DEFAULT_DECISION_RERANK: DecisionRerankConfig = {
+  mode: 'binary',
+  isolation: 'per_document',
+  concurrency: 8,
+  max_documents: 1000,
+  max_doc_chars: 8000,
+  batch_max_questions: 32,
+  batch_max_chars: 48000,
+  instructions: 'Is this document relevant and useful for answering the query?',
+  levels: ['Irrelevant', 'Related but does not answer', 'Partially answers', 'Fully answers'],
+};
 
 type CredMode = 'single' | 'multi' | 'pool' | 'oauth';
 
@@ -409,6 +422,7 @@ function TargetModelInput({
   value,
   onChange,
   onApplyCost,
+  decisionCombos,
 }: {
   gatewayId: string;
   kind: GatewayKind;
@@ -419,6 +433,7 @@ function TargetModelInput({
   value: string;
   onChange: (model: string) => void;
   onApplyCost?: (inputPerM: number, outputPerM: number) => void;
+  decisionCombos?: string[];
 }) {
   const { models: cachedModels, metadata, fetchedAt, stale } = useProviderModels(
     gatewayId,
@@ -486,7 +501,10 @@ function TargetModelInput({
     return map;
   }, [suggestions]);
 
-  const combinedModels = suggestions.ids;
+  const combinedModels =
+    providerConfig?.format === 'decision' && decisionCombos && decisionCombos.length > 0
+      ? decisionCombos
+      : suggestions.ids;
 
   const pickModel = (nextId: string) => {
     onChange(nextId);
@@ -954,6 +972,10 @@ function GroupProvidersTab({
     () => getPresetsForKind(catalog, group.kind),
     [catalog, group.kind],
   );
+  const decisionGateways = useMemo(
+    () => Object.entries(draft.gateways || {}).filter(([, g]) => g.kind === 'decision'),
+    [draft.gateways],
+  );
 
   useEffect(() => {
     api.getCatalog().then(setCatalog).catch(() => {});
@@ -1038,6 +1060,34 @@ function GroupProvidersTab({
   };
 
   const buildDraftPayload = (): GatewayProviderConfig => {
+    if (form.format === 'decision') {
+      const dr = form.decision_rerank ?? DEFAULT_DECISION_RERANK;
+      return {
+        ...form,
+        base_url: '',
+        account_id: null,
+        api_key: null,
+        api_keys: [],
+        api_key_pool: null,
+        oauth_pool: null,
+        decision_gateway: form.decision_gateway?.trim() || null,
+        decision_rerank: {
+          mode: dr.mode || 'binary',
+          isolation: dr.isolation || 'per_document',
+          concurrency: Math.max(1, Number(dr.concurrency) || 8),
+          max_documents: Math.max(1, Number(dr.max_documents) || 1000),
+          max_doc_chars: Math.max(1, Number(dr.max_doc_chars) || 8000),
+          batch_max_questions: Math.max(1, Math.min(1000, Number(dr.batch_max_questions) || 32)),
+          batch_max_chars: Math.max(1, Number(dr.batch_max_chars) || 48000),
+          instructions:
+            dr.instructions?.trim() || DEFAULT_DECISION_RERANK.instructions,
+          levels:
+            dr.levels && dr.levels.length >= 2
+              ? dr.levels.map((l) => l.trim()).filter(Boolean)
+              : DEFAULT_DECISION_RERANK.levels,
+        },
+      };
+    }
     const cleanAccountId = form.account_id?.trim() || null;
     const cleanApiKeys =
       credMode === 'multi'
@@ -1056,11 +1106,15 @@ function GroupProvidersTab({
       api_keys: cleanApiKeys,
       api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
       oauth_pool: credMode === 'oauth' ? form.oauth_pool || null : null,
+      decision_gateway: null,
+      decision_rerank: null,
     };
   };
 
   const hasValidEndpoint = () =>
-    !!form.base_url.trim() || form.format === 'cloudflare_clef';
+    !!form.base_url.trim() ||
+    form.format === 'cloudflare_clef' ||
+    form.format === 'decision';
 
   const runDraftTest = async () => {
     if (!hasValidEndpoint()) {
@@ -1212,21 +1266,24 @@ function GroupProvidersTab({
               }
               return fallback ? 1 : 0;
             })();
-            const credDesc = p.oauth_pool
-              ? `oauth:${p.oauth_pool}`
-              : p.api_key_pool
-                ? p.format === 'cloudflare_clef'
-                  ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, pool:${p.api_key_pool}`
-                  : `pool:${p.api_key_pool}`
-                : p.api_keys?.length
-                  ? p.format === 'cloudflare_clef'
-                    ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, ${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys enabled`
-                    : `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
-                  : p.api_key
+            const credDesc =
+              p.format === 'decision'
+                ? `decision:${p.decision_gateway || 'default'} (${p.decision_rerank?.mode || 'binary'}, ${p.decision_rerank?.isolation || 'per_document'})`
+                : p.oauth_pool
+                  ? `oauth:${p.oauth_pool}`
+                  : p.api_key_pool
                     ? p.format === 'cloudflare_clef'
-                      ? `${clefAccountCount || 1} account, 1 inline key`
-                      : '1 inline key'
-                    : 'no key';
+                      ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, pool:${p.api_key_pool}`
+                      : `pool:${p.api_key_pool}`
+                    : p.api_keys?.length
+                      ? p.format === 'cloudflare_clef'
+                        ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, ${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys enabled`
+                        : `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
+                      : p.api_key
+                        ? p.format === 'cloudflare_clef'
+                          ? `${clefAccountCount || 1} account, 1 inline key`
+                          : '1 inline key'
+                        : 'no key';
             return (
               <div
                 key={name}
@@ -1388,19 +1445,203 @@ function GroupProvidersTab({
                       nextFmt === 'cloudflare_clef' && !f.base_url.trim()
                         ? 'https://api.cloudflare.com/client/v4'
                         : f.base_url,
+                    decision_gateway:
+                      nextFmt === 'decision'
+                        ? f.decision_gateway ?? decisionGateways[0]?.[0] ?? null
+                        : f.decision_gateway,
+                    decision_rerank:
+                      nextFmt === 'decision'
+                        ? f.decision_rerank ?? { ...DEFAULT_DECISION_RERANK }
+                        : f.decision_rerank,
                   }));
                 }}
                 className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 {validFormats.map((fmt) => (
                   <option key={fmt} value={fmt}>
-                    {fmt}
+                    {fmt === 'decision' ? 'decision (Decision model)' : fmt}
                   </option>
                 ))}
               </select>
             </label>
           </div>
 
+          {form.format === 'decision' ? (
+            <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">
+                Decision Rerank Settings
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Uses a combo from a Decision gateway (no API key or base URL required here).
+              </p>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Decision Gateway
+                </span>
+                <select
+                  value={form.decision_gateway || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, decision_gateway: e.target.value || null }))
+                  }
+                  className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="">Default decision gateway</option>
+                  {decisionGateways.map(([gid]) => (
+                    <option key={gid} value={gid}>
+                      {gid}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {(() => {
+                const dr = form.decision_rerank ?? DEFAULT_DECISION_RERANK;
+                const patchDr = (patch: Partial<DecisionRerankConfig>) =>
+                  setForm((f) => ({
+                    ...f,
+                    decision_rerank: { ...(f.decision_rerank ?? DEFAULT_DECISION_RERANK), ...patch },
+                  }));
+                return (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <label
+                        className="block"
+                        title="binary uses noul (fast, 1 probability); graded uses score expected value over levels (finer ties)"
+                      >
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                          Scoring Mode ⓘ
+                        </span>
+                        <select
+                          value={dr.mode}
+                          onChange={(e) =>
+                            patchDr({ mode: e.target.value as 'binary' | 'graded' })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="binary">binary (noul, default)</option>
+                          <option value="graded">graded (multi-level score)</option>
+                        </select>
+                      </label>
+                      <label
+                        className="block"
+                        title="per_document eliminates cross-doc position bias; batch sends fewer requests for lower RPM usage"
+                      >
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                          Isolation ⓘ
+                        </span>
+                        <select
+                          value={dr.isolation}
+                          onChange={(e) =>
+                            patchDr({ isolation: e.target.value as 'per_document' | 'batch' })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="per_document">per_document (default)</option>
+                          <option value="batch">batch (lower RPM)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">Concurrency</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={dr.concurrency}
+                          onChange={(e) =>
+                            patchDr({ concurrency: Number(e.target.value) || 8 })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">Max Docs</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={dr.max_documents}
+                          onChange={(e) =>
+                            patchDr({ max_documents: Number(e.target.value) || 1000 })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">Max Doc Chars</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={dr.max_doc_chars}
+                          onChange={(e) =>
+                            patchDr({ max_doc_chars: Number(e.target.value) || 8000 })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </label>
+                    </div>
+                    {dr.isolation === 'batch' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500">
+                            Batch Max Questions
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000}
+                            value={dr.batch_max_questions}
+                            onChange={(e) =>
+                              patchDr({ batch_max_questions: Number(e.target.value) || 32 })
+                            }
+                            className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500">Batch Max Chars</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={dr.batch_max_chars}
+                            onChange={(e) =>
+                              patchDr({ batch_max_chars: Number(e.target.value) || 48000 })
+                            }
+                            className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                          />
+                        </label>
+                      </div>
+                    )}
+                    <label className="block">
+                      <span className="text-[11px] text-slate-500">Instructions</span>
+                      <textarea
+                        rows={2}
+                        value={dr.instructions}
+                        onChange={(e) => patchDr({ instructions: e.target.value })}
+                        className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                    {dr.mode === 'graded' && (
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">
+                          Graded Levels (one per line, lowest to highest)
+                        </span>
+                        <textarea
+                          rows={3}
+                          value={dr.levels.join('\n')}
+                          onChange={(e) =>
+                            patchDr({
+                              levels: e.target.value.split('\n'),
+                            })
+                          }
+                          className="mt-0.5 w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          ) : (
+            <>
           <label className="block">
             <span className="font-medium text-slate-600 dark:text-slate-300">Base URL</span>
             <input
@@ -1628,6 +1869,8 @@ function GroupProvidersTab({
               </div>
             )}
           </div>
+            </>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
@@ -1664,6 +1907,7 @@ function GroupProvidersTab({
             <span>Provider enabled</span>
           </label>
 
+          {form.format !== 'decision' && (
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1721,6 +1965,7 @@ function GroupProvidersTab({
               </div>
             )}
           </div>
+          )}
 
           {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
         </div>
@@ -2743,6 +2988,15 @@ function GroupCombosTab({
                       catalog={catalog}
                       datalistId={`gw-models-${idx}`}
                       value={t.model}
+                      decisionCombos={(() => {
+                        const prov = group.providers[t.provider];
+                        if (prov?.format !== 'decision') return undefined;
+                        const decId = prov.decision_gateway?.trim();
+                        const decGw =
+                          (decId ? draft.gateways?.[decId] : undefined) ??
+                          decisionGateways[0]?.[1];
+                        return (decGw?.combos || []).filter((c) => c.enabled).map((c) => c.id);
+                      })()}
                       onChange={(modelVal) =>
                         setForm((f) => {
                           const arr = [...f.targets];

@@ -86,7 +86,7 @@ impl GatewayKind {
                 Template,
             ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
-            Self::Rerank => &[CohereRerank, JinaRerank, Template],
+            Self::Rerank => &[CohereRerank, JinaRerank, Decision, Template],
             Self::Live => &[Gemini],
         }
     }
@@ -119,6 +119,7 @@ pub enum GatewayProviderFormat {
     GeminiEmbedding,
     CohereRerank,
     JinaRerank,
+    Decision,
     JevSystemone,
     Template,
 }
@@ -157,6 +158,7 @@ impl GatewayProviderFormat {
             TaskAdapter::GeminiEmbedding => Self::GeminiEmbedding,
             TaskAdapter::CohereRerank => Self::CohereRerank,
             TaskAdapter::JinaRerank => Self::JinaRerank,
+            TaskAdapter::DecisionRerank => Self::Decision,
             TaskAdapter::JevSystemone => Self::JevSystemone,
             TaskAdapter::Template => Self::Template,
         }
@@ -212,6 +214,7 @@ impl GatewayProviderFormat {
             Self::GeminiEmbedding => TaskAdapter::GeminiEmbedding,
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
+            Self::Decision => TaskAdapter::DecisionRerank,
             Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => {
                 TaskAdapter::Template
             }
@@ -242,8 +245,111 @@ impl GatewayProviderFormat {
             Self::GeminiEmbedding => "gemini_embedding",
             Self::CohereRerank => "cohere_rerank",
             Self::JinaRerank => "jina_rerank",
+            Self::Decision => "decision",
             Self::JevSystemone => "jev_systemone",
             Self::Template => "template",
+        }
+    }
+}
+
+/// Scoring mode for the `decision` rerank provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionRerankMode {
+    #[default]
+    Binary,
+    Graded,
+}
+
+impl DecisionRerankMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Graded => "graded",
+        }
+    }
+}
+
+/// Document batching strategy for the `decision` rerank provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionRerankIsolation {
+    #[default]
+    PerDocument,
+    Batch,
+}
+
+impl DecisionRerankIsolation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerDocument => "per_document",
+            Self::Batch => "batch",
+        }
+    }
+}
+
+fn default_decision_rerank_concurrency() -> usize {
+    8
+}
+fn default_decision_rerank_max_documents() -> usize {
+    1000
+}
+fn default_decision_rerank_max_doc_chars() -> usize {
+    8000
+}
+fn default_decision_rerank_batch_max_questions() -> usize {
+    32
+}
+fn default_decision_rerank_batch_max_chars() -> usize {
+    48_000
+}
+fn default_decision_rerank_instructions() -> String {
+    "Is this document relevant and useful for answering the query?".to_string()
+}
+fn default_decision_rerank_levels() -> Vec<String> {
+    vec![
+        "Irrelevant".to_string(),
+        "Related but does not answer".to_string(),
+        "Partially answers".to_string(),
+        "Fully answers".to_string(),
+    ]
+}
+
+/// Optional settings on `[gateways.rerank.providers.<name>.decision_rerank]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRerankConfig {
+    #[serde(default)]
+    pub mode: DecisionRerankMode,
+    #[serde(default)]
+    pub isolation: DecisionRerankIsolation,
+    #[serde(default = "default_decision_rerank_concurrency")]
+    pub concurrency: usize,
+    #[serde(default = "default_decision_rerank_max_documents")]
+    pub max_documents: usize,
+    #[serde(default = "default_decision_rerank_max_doc_chars")]
+    pub max_doc_chars: usize,
+    #[serde(default = "default_decision_rerank_batch_max_questions")]
+    pub batch_max_questions: usize,
+    #[serde(default = "default_decision_rerank_batch_max_chars")]
+    pub batch_max_chars: usize,
+    #[serde(default = "default_decision_rerank_instructions")]
+    pub instructions: String,
+    #[serde(default = "default_decision_rerank_levels")]
+    pub levels: Vec<String>,
+}
+
+impl Default for DecisionRerankConfig {
+    fn default() -> Self {
+        Self {
+            mode: DecisionRerankMode::Binary,
+            isolation: DecisionRerankIsolation::PerDocument,
+            concurrency: default_decision_rerank_concurrency(),
+            max_documents: default_decision_rerank_max_documents(),
+            max_doc_chars: default_decision_rerank_max_doc_chars(),
+            batch_max_questions: default_decision_rerank_batch_max_questions(),
+            batch_max_chars: default_decision_rerank_batch_max_chars(),
+            instructions: default_decision_rerank_instructions(),
+            levels: default_decision_rerank_levels(),
         }
     }
 }
@@ -279,6 +385,10 @@ pub struct GatewayProviderConfig {
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_rerank: Option<DecisionRerankConfig>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -300,6 +410,8 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             headers: p.headers.clone(),
             timeout_seconds: p.timeout_seconds,
             description: p.description.clone(),
+            decision_gateway: None,
+            decision_rerank: None,
             enabled: p.enabled,
         }
     }

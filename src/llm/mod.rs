@@ -130,6 +130,8 @@ impl Drop for ProviderAttempt {
                 latency_ms: self.record.latency_ms,
                 outcome: self.record.outcome.clone(),
                 reason: self.reason.clone(),
+                decision_calls: None,
+                mode: None,
             });
         }
         if self.storage.insert_provider_attempt(&self.record).is_err() {
@@ -2925,7 +2927,9 @@ impl LlmRouter {
                 );
                 p.insert(
                     "input".to_string(),
-                    canonical.get("input").cloned().unwrap_or(Value::Null),
+                    jev::prepare_gemini_decision_input(
+                        canonical.get("input").unwrap_or(&Value::Null),
+                    ),
                 );
                 p.insert(
                     "questions".to_string(),
@@ -3256,7 +3260,7 @@ impl LlmRouter {
                             capture_id,
                         );
                         return Ok(
-                            json!({ "body": out, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }),
+                            json!({ "body": out, "cost_usd": cost_usd, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }),
                         );
                     }
                     Ok(resp) => {
