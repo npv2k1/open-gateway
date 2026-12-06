@@ -709,6 +709,12 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                                 }
                             }
                             UpstreamWsMsg::Binary(b) => {
+                                // Gemini Live sends its JSON server messages as binary frames.
+                                if b.first() == Some(&b'{') {
+                                    if let Ok(text) = std::str::from_utf8(&b) {
+                                        tap_server_text(text, &mut tap_stats);
+                                    }
+                                }
                                 if let Err(mpsc::error::TrySendError::Full(_)) = to_client_tx.try_send(AxumWsMsg::Binary(b)) {
                                     warn!(gateway = %ctx.gateway_id, "Closing live session due to client backpressure");
                                     close_status = 429;
