@@ -41,6 +41,7 @@ export function FormatBadge({ format }: { format: string }) {
     openai: 'emerald',
     anthropic: 'amber',
     gemini: 'blue',
+    gemini_cli: 'blue',
     jev: 'cyan',
     cloudflare_clef: 'amber',
     decision: 'purple',

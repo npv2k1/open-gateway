@@ -461,6 +461,10 @@ pub struct LlmProviderConfig {
     /// Extra headers added when calling this provider
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Gemini format over the Gemini CLI (Google Code Assist) transport; `account_id` is then an
+    /// optional GCP project override. Set from gateway format `gemini_cli`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_assist: bool,
     /// Optional per-provider timeout override in seconds
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -2145,7 +2149,15 @@ impl GatewayConfig {
                     );
                 }
                 let url = prov.base_url.trim();
+                if prov.format == GatewayProviderFormat::GeminiCli && prov.oauth_pool.is_none() {
+                    anyhow::bail!(
+                        "Gateway '{}' provider '{}' with format 'gemini_cli' requires oauth_pool (a Google OAuth pool)",
+                        group_id,
+                        prov_name
+                    );
+                }
                 let allow_empty_url = (prov.format == GatewayProviderFormat::CloudflareClef
+                    || prov.format == GatewayProviderFormat::GeminiCli
                     || prov.format == GatewayProviderFormat::Decision
                     || group.kind == GatewayKind::Live)
                     && url.is_empty();

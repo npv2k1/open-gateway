@@ -53,7 +53,7 @@ impl GatewayKind {
     pub fn valid_formats(self) -> &'static [GatewayProviderFormat] {
         use GatewayProviderFormat::*;
         match self {
-            Self::Llm => &[Openai, Anthropic, Gemini],
+            Self::Llm => &[Openai, Anthropic, Gemini, GeminiCli],
             Self::Embedding => &[Openai, Gemini, OpenaiEmbedding, GeminiEmbedding, Template],
             Self::Decision => &[
                 GeminiDecision,
@@ -100,6 +100,8 @@ pub enum GatewayProviderFormat {
     Openai,
     Anthropic,
     Gemini,
+    /// Gemini CLI (Google Code Assist, `cloudcode-pa`) with a Google OAuth pool.
+    GeminiCli,
     GeminiDecision,
     Jev,
     CloudflareClef,
@@ -168,6 +170,7 @@ impl GatewayProviderFormat {
         match self {
             Self::Anthropic => ProviderFormat::Anthropic,
             Self::Gemini
+            | Self::GeminiCli
             | Self::GeminiTts
             | Self::GeminiStt
             | Self::GcloudStt
@@ -190,7 +193,7 @@ impl GatewayProviderFormat {
                 GatewayKind::Image => TaskAdapter::OpenaiImage,
                 _ => TaskAdapter::Template,
             },
-            Self::Gemini => match kind {
+            Self::Gemini | Self::GeminiCli => match kind {
                 GatewayKind::Embedding => TaskAdapter::GeminiEmbedding,
                 GatewayKind::Stt => TaskAdapter::GeminiStt,
                 GatewayKind::Tts => TaskAdapter::GeminiTts,
@@ -226,6 +229,7 @@ impl GatewayProviderFormat {
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::GeminiCli => "gemini_cli",
             Self::GeminiDecision => "gemini_decision",
             Self::Jev => "jev",
             Self::CloudflareClef => "cloudflare_clef",
@@ -396,7 +400,11 @@ pub struct GatewayProviderConfig {
 impl From<&LlmProviderConfig> for GatewayProviderConfig {
     fn from(p: &LlmProviderConfig) -> Self {
         Self {
-            format: GatewayProviderFormat::from_provider_format(p.format),
+            format: if p.code_assist {
+                GatewayProviderFormat::GeminiCli
+            } else {
+                GatewayProviderFormat::from_provider_format(p.format)
+            },
             base_url: p.base_url.clone(),
             account_id: p.account_id.clone(),
             api_key: p.api_key.clone(),
@@ -421,7 +429,13 @@ impl GatewayProviderConfig {
     pub fn to_llm_provider(&self) -> LlmProviderConfig {
         LlmProviderConfig {
             format: self.format.to_provider_format(),
-            base_url: self.base_url.clone(),
+            base_url: if self.format == GatewayProviderFormat::GeminiCli
+                && self.base_url.trim().is_empty()
+            {
+                crate::llm::code_assist::DEFAULT_BASE_URL.to_string()
+            } else {
+                self.base_url.clone()
+            },
             account_id: self.account_id.clone(),
             api_key: self.api_key.clone(),
             api_key_limits: self.api_key_limits,
@@ -430,6 +444,7 @@ impl GatewayProviderConfig {
             api_key_pool: self.api_key_pool.clone(),
             oauth_pool: self.oauth_pool.clone(),
             headers: self.headers.clone(),
+            code_assist: self.format == GatewayProviderFormat::GeminiCli,
             timeout_seconds: self.timeout_seconds,
             description: self.description.clone(),
             enabled: self.enabled,

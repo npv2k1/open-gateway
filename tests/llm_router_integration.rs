@@ -237,6 +237,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
     providers.insert(
         "tier1_oa".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", tier1_url),
             api_key: Some("k1".into()),
@@ -255,6 +256,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
     providers.insert(
         "tier2_ant".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Anthropic,
             base_url: tier2_url,
             api_key: Some("k2".into()),
@@ -273,6 +275,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
     providers.insert(
         "oa_direct".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", oa_ok_url),
             api_key: Some("k3".into()),
@@ -291,6 +294,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
     providers.insert(
         "gem".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Gemini,
             base_url: gemini_url,
             api_key: Some("k4".into()),
@@ -796,6 +800,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
     providers.insert(
         "oa_multi".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
             account_id: None,
@@ -1006,6 +1011,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
     providers.insert(
         "mock".to_string(),
         LlmProviderConfig {
+            code_assist: false,
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", slow_mock_url),
             account_id: None,

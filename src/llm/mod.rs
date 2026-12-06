@@ -11,6 +11,7 @@
 mod auto_routing;
 pub mod catalog;
 pub mod clef;
+pub mod code_assist;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
@@ -360,6 +361,33 @@ impl LlmRouter {
         if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
             oauth.mark_connection_used(cid);
         }
+        let code_assist_chat =
+            provider_cfg.code_assist && matches!(endpoint, UpstreamEndpoint::Chat);
+        let wrapped;
+        let payload = if code_assist_chat {
+            let token = key.secret.as_deref().ok_or_else(|| {
+                UpstreamSendErr::Build(anyhow::anyhow!(
+                    "Gemini CLI provider requires an OAuth pool (oauth_pool)"
+                ))
+            })?;
+            let cache_key = key
+                .oauth_connection_id
+                .clone()
+                .unwrap_or_else(|| format!("{provider_name}:{:?}", key.key_index));
+            let project = code_assist::resolve_project(
+                &self.client,
+                &provider_cfg.base_url,
+                &cache_key,
+                token,
+                provider_cfg.account_id.as_deref(),
+            )
+            .await
+            .map_err(UpstreamSendErr::Build)?;
+            wrapped = code_assist::wrap_payload(upstream_model, &project, payload);
+            &wrapped
+        } else {
+            payload
+        };
         let mut req_builder = self
             .build_upstream_request(provider_cfg, key, endpoint, upstream_model, stream)
             .map_err(UpstreamSendErr::Build)?
@@ -408,11 +436,21 @@ impl LlmRouter {
                             )
                             .await
                             .map_err(UpstreamSendErr::Transport)?;
+                        let retry_resp = if code_assist_chat {
+                            code_assist::unwrap_upstream_response(retry_resp, stream).await
+                        } else {
+                            retry_resp
+                        };
                         return Ok((retry_resp, next_key));
                     }
                 }
             }
         }
+        let resp = if code_assist_chat {
+            code_assist::unwrap_upstream_response(resp, stream).await
+        } else {
+            resp
+        };
         Ok((resp, key.clone()))
     }
 
@@ -650,7 +688,12 @@ impl LlmRouter {
         let pool_header_name = &key.header_name;
         let pool_query_param = &key.query_param_name;
 
+        let code_assist_chat = provider.code_assist && matches!(endpoint, UpstreamEndpoint::Chat);
+        if provider.code_assist && !code_assist_chat {
+            anyhow::bail!("Gemini CLI provider only supports chat generation");
+        }
         let mut url = match (provider.format, endpoint) {
+            _ if code_assist_chat => code_assist::build_url(base, stream),
             (ProviderFormat::Openai, UpstreamEndpoint::Chat) => {
                 format!("{}/chat/completions", base)
             }
@@ -835,6 +878,10 @@ impl LlmRouter {
                 .any(|k| k.eq_ignore_ascii_case("anthropic-version"))
         {
             req = req.header("anthropic-version", "2023-06-01");
+        }
+
+        if code_assist_chat {
+            req = code_assist::apply_headers(req, upstream_model, stream);
         }
 
         for (k, v) in &provider.headers {

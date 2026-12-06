@@ -19,7 +19,7 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     label: 'LLM Chat & Messages',
     shortLabel: 'LLM',
     description: 'OpenAI /chat/completions, Anthropic /messages, Gemini generateContent',
-    validFormats: ['openai', 'anthropic', 'gemini'],
+    validFormats: ['openai', 'anthropic', 'gemini', 'gemini_cli'],
     endpoints: ['POST /chat/completions', 'POST /messages', 'GET /models'],
     icon: Cpu,
   },

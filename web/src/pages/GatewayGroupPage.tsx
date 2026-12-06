@@ -134,6 +134,7 @@ function emptyCombo(defaultProvider: string, kind: GatewayKind): GatewayComboCon
   };
 }
 
+const GEMINI_CLI_BASE_URL = 'https://cloudcode-pa.googleapis.com/v1internal';
 export function GatewayGroupPage({
   gatewayId,
   activeTab,
@@ -1100,7 +1101,11 @@ function GroupProvidersTab({
       ...form,
       base_url:
         form.base_url.trim() ||
-        (form.format === 'cloudflare_clef' ? 'https://api.cloudflare.com/client/v4' : ''),
+        (form.format === 'cloudflare_clef'
+          ? 'https://api.cloudflare.com/client/v4'
+          : form.format === 'gemini_cli'
+            ? GEMINI_CLI_BASE_URL
+            : ''),
       account_id: cleanAccountId,
       api_key: credMode === 'single' ? form.api_key || null : null,
       api_keys: cleanApiKeys,
@@ -1114,6 +1119,7 @@ function GroupProvidersTab({
   const hasValidEndpoint = () =>
     !!form.base_url.trim() ||
     form.format === 'cloudflare_clef' ||
+    form.format === 'gemini_cli' ||
     form.format === 'decision';
 
   const runDraftTest = async () => {
@@ -1438,13 +1444,17 @@ function GroupProvidersTab({
                 value={form.format}
                 onChange={(e) => {
                   const nextFmt = e.target.value as GatewayProviderFormat;
+                  // Gemini CLI only works with a Google OAuth pool.
+                  if (nextFmt === 'gemini_cli') setCredMode('oauth');
                   setForm((f) => ({
                     ...f,
                     format: nextFmt,
                     base_url:
                       nextFmt === 'cloudflare_clef' && !f.base_url.trim()
                         ? 'https://api.cloudflare.com/client/v4'
-                        : f.base_url,
+                        : nextFmt === 'gemini_cli' && !f.base_url.trim()
+                          ? GEMINI_CLI_BASE_URL
+                          : f.base_url,
                     decision_gateway:
                       nextFmt === 'decision'
                         ? f.decision_gateway ?? decisionGateways[0]?.[0] ?? null
@@ -1459,7 +1469,11 @@ function GroupProvidersTab({
               >
                 {validFormats.map((fmt) => (
                   <option key={fmt} value={fmt}>
-                    {fmt === 'decision' ? 'decision (Decision model)' : fmt}
+                    {fmt === 'decision'
+                      ? 'decision (Decision model)'
+                      : fmt === 'gemini_cli'
+                        ? 'gemini_cli (Gemini CLI / Code Assist, OAuth)'
+                        : fmt}
                   </option>
                 ))}
               </select>

@@ -17,6 +17,7 @@ export type GatewayProviderFormat =
   | 'openai'
   | 'anthropic'
   | 'gemini'
+  | 'gemini_cli'
   | 'gemini_decision'
   | 'jev'
   | 'cloudflare_clef'
