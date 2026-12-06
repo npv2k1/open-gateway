@@ -1473,6 +1473,11 @@ impl OAuthManager {
 
         let mut url = reqwest::Url::parse(&authorize_url)
             .map_err(|e| anyhow::anyhow!("Invalid authorize_url '{}': {}", authorize_url, e))?;
+        // Google rejects repeated parameters, and the `google` preset URL already carries
+        // access_type/prompt: only add the ones that are missing.
+        let has_param = |name: &str| url.query_pairs().any(|(k, _)| k == name);
+        let add_access_type = !has_param("access_type");
+        let add_prompt = !has_param("prompt");
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code");
@@ -1488,8 +1493,12 @@ impl OAuthManager {
                 q.append_pair("resource", res);
             }
             if authorize_url.contains("accounts.google.com") {
-                q.append_pair("access_type", "offline");
-                q.append_pair("prompt", "consent");
+                if add_access_type {
+                    q.append_pair("access_type", "offline");
+                }
+                if add_prompt {
+                    q.append_pair("prompt", "consent");
+                }
             }
         }
 
