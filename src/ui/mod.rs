@@ -2170,13 +2170,18 @@ async fn get_oauth_pool_handler(State(state): State<AppState>, Path(id): Path<St
     };
     let connections = state.oauth.list_connections(Some(&id)).unwrap_or_default();
     let audit = state.oauth.list_audit(Some(&id), 50).unwrap_or_default();
+    // The pool's own redirect_uri override wins over the global callback URL.
+    let redirect_uri = summary
+        .redirect_uri
+        .clone()
+        .or_else(|| state.oauth.redirect_uri());
     Json(serde_json::json!({
         "pool": sanitize_pool_summary(summary),
         "connections": connections,
         "audit": audit,
         "secret_key_configured": state.oauth.is_secret_key_configured(),
         "public_base_url": state.oauth.public_base_url(),
-        "redirect_uri": state.oauth.redirect_uri(),
+        "redirect_uri": redirect_uri,
     }))
     .into_response()
 }

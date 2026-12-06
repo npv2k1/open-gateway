@@ -1092,6 +1092,7 @@ export interface OAuthPoolConfig {
   revoke_url?: string | null;
   userinfo_url?: string | null;
   resource?: string | null;
+  redirect_uri?: string | null;
   scopes?: string[];
   inject?: OAuthInjectConfig;
   extra_headers?: Record<string, string>;

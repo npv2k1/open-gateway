@@ -1290,6 +1290,11 @@ pub struct OAuthPoolConfig {
     pub userinfo_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// Per-pool redirect URI overriding `{oauth.public_base_url}{ui.path}/oauth/callback`.
+    /// Needed for installed-app clients (e.g. Google desktop/CLI clients) that only accept
+    /// loopback redirects: the user pastes the redirected URL back into the UI to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default)]
@@ -1315,6 +1320,7 @@ impl Default for OAuthPoolConfig {
             revoke_url: None,
             userinfo_url: None,
             resource: None,
+            redirect_uri: None,
             scopes: Vec::new(),
             inject: OAuthInjectConfig::default(),
             extra_headers: HashMap::new(),

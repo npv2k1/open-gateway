@@ -335,6 +335,16 @@ impl OAuthManager {
         Some(format!("{}{}/oauth/callback", base, guard.ui_base_path))
     }
 
+    /// Redirect URI for a pool: its own `redirect_uri` override, else the global callback URL.
+    pub fn pool_redirect_uri(&self, pool: &OAuthPoolConfig) -> Option<String> {
+        pool.redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.redirect_uri())
+    }
+
     pub fn get_pool(&self, pool_id: &str) -> Option<OAuthPoolConfig> {
         self.runtime
             .read()
@@ -365,8 +375,6 @@ impl OAuthManager {
             .storage
             .list_oauth_connections(None)
             .unwrap_or_default();
-        let redirect_uri = self.redirect_uri();
-
         config
             .oauth_pools
             .iter()
@@ -450,7 +458,7 @@ impl OAuthManager {
                         .filter(|c| c.enabled && c.state == OAUTH_STATE_ERROR)
                         .count(),
                     redirect_uri: if pool_cfg.grant.requires_browser() {
-                        redirect_uri.clone()
+                        self.pool_redirect_uri(pool_cfg)
                     } else {
                         None
                     },
@@ -1332,9 +1340,9 @@ impl OAuthManager {
             .get_pool(pool_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown OAuth pool '{}'", pool_id))?;
         let eff = resolve_effective_pool(&pool);
-        let redirect_uri = self.redirect_uri().ok_or_else(|| {
+        let redirect_uri = self.pool_redirect_uri(&pool).ok_or_else(|| {
             anyhow::anyhow!(
-                "oauth.public_base_url must be configured before connecting browser OAuth flows"
+                "oauth.public_base_url (or the pool's redirect_uri) must be configured before connecting browser OAuth flows"
             )
         })?;
 
