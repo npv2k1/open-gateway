@@ -1537,3 +1537,216 @@ targets = [{{ provider = "mock", model = "mock-decision", input_cost_per_million
     let (status, _) = call_api(Method::GET, &path, Value::Null, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn gemini_live_transcribe_stt_streams_after_setup_failover() {
+    use axum::extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query,
+    };
+    use axum::{response::IntoResponse, routing::get};
+    use futures::{SinkExt, StreamExt};
+    use open_gateway::live::upstream::GEMINI_LIVE_WS_PATH;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    async fn spawn_local(app: Router) -> String {
+        for port in 18800..=18899 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                return format!("http://127.0.0.1:{port}");
+            }
+        }
+        panic!("No loopback test port available");
+    }
+
+    async fn mock_transcribe_session(mut stream: WebSocket) {
+        let setup: Value =
+            serde_json::from_slice(&stream.recv().await.unwrap().unwrap().into_data()).unwrap();
+        let config = &setup["setup"];
+        assert_eq!(
+            config["generationConfig"],
+            json!({"responseModalities": ["TEXT"]})
+        );
+        assert_eq!(
+            config["inputAudioTranscription"],
+            json!({"mode": "VERBATIM", "languageCodes": ["vi-VN"]})
+        );
+        match config["model"].as_str().unwrap() {
+            "models/rejected" => {
+                stream
+                    .send(Message::Text(r#"{"error":{"message":"rejected"}}"#.into()))
+                    .await
+                    .unwrap();
+                return;
+            }
+            "models/timeout" => {
+                // Hold the connection open until the gateway gives up waiting for setup.
+                let _ = stream.recv().await;
+                return;
+            }
+            "models/gemini-3.5-transcribe-live" => {}
+            model => panic!("Unexpected upstream model {model}"),
+        }
+        stream
+            .send(Message::Binary(br#"{"setupComplete":{}}"#.to_vec()))
+            .await
+            .unwrap();
+
+        let audio: Value =
+            serde_json::from_slice(&stream.recv().await.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(
+            audio,
+            json!({"realtimeInput": {"audio": {"data": "AID/fw==", "mimeType": "audio/pcm;rate=16000"}}})
+        );
+        for text in ["Xin", "Xin ch"] {
+            let message = json!({"serverContent": {"interimInputTranscription": {"text": text}}});
+            stream
+                .send(Message::Binary(message.to_string().into_bytes()))
+                .await
+                .unwrap();
+        }
+
+        let end: Value =
+            serde_json::from_slice(&stream.recv().await.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(end, json!({"realtimeInput": {"audioStreamEnd": true}}));
+        for content in [
+            json!({"inputTranscription": {"text": "Xin chào"}}),
+            json!({"turnComplete": true}),
+            json!({"interimInputTranscription": {"text": "Cảm"}}),
+        ] {
+            stream
+                .send(Message::Text(json!({"serverContent": content}).to_string()))
+                .await
+                .unwrap();
+        }
+    }
+
+    let rejected_keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = Router::new().route(
+        GEMINI_LIVE_WS_PATH,
+        get({
+            let rejected_keys = rejected_keys.clone();
+            move |Query(query): Query<HashMap<String, String>>, ws: WebSocketUpgrade| {
+                let rejected_keys = rejected_keys.clone();
+                async move {
+                    if query["key"] == "mock-rejected-key" {
+                        rejected_keys.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    assert_eq!(query["key"], "mock-gemini-key");
+                    ws.on_upgrade(mock_transcribe_session)
+                }
+            }
+        }),
+    );
+    let upstream = spawn_local(mock).await;
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[gateways.stt]
+kind = "stt"
+path = "/test-stt/v1"
+default = true
+enabled = true
+
+[gateways.stt.providers.gemini-live-transcribe]
+format = "gemini_live_transcribe_stt"
+base_url = "{upstream}"
+api_keys = [{{ key = "mock-rejected-key" }}, {{ key = "mock-gemini-key", label = "good" }}]
+timeout_seconds = 1
+
+[[gateways.stt.combos]]
+id = "dictation"
+strategy = "priority"
+targets = [
+    {{ provider = "gemini-live-transcribe", model = "rejected", priority = 1 }},
+    {{ provider = "gemini-live-transcribe", model = "timeout", priority = 2 }},
+    {{ provider = "gemini-live-transcribe", model = "models/gemini-3.5-transcribe-live", priority = 3 }},
+]
+"#
+    ));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/test-stt/v1/audio/transcriptions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"dictation","audio_base64":"AID/fw==","format":"wav"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("/audio/stream"));
+
+    let gateway = spawn_local(app).await.replacen("http://", "ws://", 1);
+    for path in [
+        "/test-stt/v1/audio/stream?model=dictation&language=vi-VN",
+        "/v1/tasks/dictation/stream?language=vi-VN",
+    ] {
+        let (stream, _) = connect_async(format!("{gateway}{path}")).await.unwrap();
+        let (mut send, mut receive) = stream.split();
+        let mut read = async || {
+            let message = timeout(Duration::from_secs(5), receive.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<Value>(&message.into_data()).unwrap()
+        };
+
+        let ready = read().await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["model"], "models/gemini-3.5-transcribe-live");
+        send.send(ClientMessage::Binary(vec![0, 128, 255, 127]))
+            .await
+            .unwrap();
+        for text in ["Xin", "Xin ch"] {
+            let part = read().await;
+            assert_eq!(part["type"], "partial");
+            assert_eq!(part["text"], text);
+        }
+        send.send(ClientMessage::Text(r#"{"type":"flush"}"#.into()))
+            .await
+            .unwrap();
+        assert_eq!(read().await["type"], "flushed");
+        let final_text = read().await;
+        assert_eq!(final_text["type"], "final");
+        assert_eq!(final_text["text"], "Xin chào");
+        let next = read().await;
+        assert_eq!(next["type"], "partial");
+        assert_eq!(next["text"], "Cảm");
+    }
+    assert!(rejected_keys.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let usage = storage
+                .query_usage_logs(&UsageLogFilter::default())
+                .unwrap();
+            let sessions: Vec<_> = usage
+                .rows
+                .iter()
+                .filter(|row| row.status_code == 101)
+                .collect();
+            if sessions.len() == 2 {
+                assert!(sessions.iter().all(|row| {
+                    row.resolved_model == "models/gemini-3.5-transcribe-live"
+                        && row.upstream_key_label.as_deref() == Some("good")
+                }));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

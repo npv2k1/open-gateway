@@ -42,6 +42,8 @@ const fn chat_model(
     }
 }
 
+pub(crate) const GEMINI_LIVE_TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
+
 pub(super) const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
 
 pub(crate) fn is_gemini_decision_model(model: &str) -> bool {
@@ -118,7 +120,7 @@ pub struct CatalogProvider {
     pub models: Vec<CatalogModel>,
 }
 
-/// Return the curated catalog of 23 popular LLM, Embedding, STT, Rerank, and Jev providers
+/// Return the curated catalog of LLM, Embedding, STT, Rerank, and Jev providers
 pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
     vec![
         // ---- Frontier Cloud ----
@@ -237,6 +239,31 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 embed_model(GEMINI_EMBEDDING_MODEL, "Gemini Embedding 2", 8_192, 0.20),
                 embed_model("gemini-embedding-001", "Gemini Embedding 001", 2_048, 0.0),
             ],
+        },
+        CatalogProvider {
+            id: "gemini-live-transcribe",
+            name: "Gemini Live Transcribe",
+            category: "frontier",
+            format: ProviderFormat::Gemini,
+            base_url: "https://generativelanguage.googleapis.com",
+            description: "Realtime speech-to-text via the STT gateway WebSocket /audio/stream endpoint",
+            requires_api_key: true,
+            api_key_hint: "AIza...",
+            env_var: Some("GEMINI_API_KEY"),
+            docs_url: "https://aistudio.google.com/docs/live-api/live-transcribe",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![CatalogModel {
+                supports_audio: true,
+                ..typed_model(
+                    GEMINI_LIVE_TRANSCRIBE_MODEL,
+                    "Gemini 3.5 Transcribe Live",
+                    0,
+                    0.0,
+                    0.0,
+                    "audio",
+                )
+            }],
         },
         CatalogProvider {
             id: "gcloud-stt",
@@ -859,7 +886,7 @@ mod tests {
     #[test]
     fn test_catalog_integrity() {
         let providers = builtin_provider_catalog();
-        assert_eq!(providers.len(), 25);
+        assert_eq!(providers.len(), 26);
 
         let mut ids = HashSet::new();
         for p in &providers {

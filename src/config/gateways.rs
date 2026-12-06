@@ -74,6 +74,7 @@ impl GatewayKind {
                 GeminiStt,
                 GcloudStt,
                 GeminiLiveStt,
+                GeminiLiveTranscribeStt,
                 DeepgramLiveStt,
                 Template,
             ],
@@ -114,6 +115,7 @@ pub enum GatewayProviderFormat {
     GeminiStt,
     GcloudStt,
     GeminiLiveStt,
+    GeminiLiveTranscribeStt,
     DeepgramLiveStt,
     OpenaiImage,
     GeminiImage,
@@ -153,6 +155,7 @@ impl GatewayProviderFormat {
             TaskAdapter::GeminiStt => Self::GeminiStt,
             TaskAdapter::GcloudStt => Self::GcloudStt,
             TaskAdapter::GeminiLiveStt => Self::GeminiLiveStt,
+            TaskAdapter::GeminiLiveTranscribeStt => Self::GeminiLiveTranscribeStt,
             TaskAdapter::DeepgramLiveStt => Self::DeepgramLiveStt,
             TaskAdapter::OpenaiImage => Self::OpenaiImage,
             TaskAdapter::GeminiImage => Self::GeminiImage,
@@ -175,6 +178,7 @@ impl GatewayProviderFormat {
             | Self::GeminiStt
             | Self::GcloudStt
             | Self::GeminiLiveStt
+            | Self::GeminiLiveTranscribeStt
             | Self::GeminiImage
             | Self::GeminiEmbedding => ProviderFormat::Gemini,
             Self::GeminiDecision => ProviderFormat::GeminiDecision,
@@ -210,6 +214,7 @@ impl GatewayProviderFormat {
             Self::GeminiStt => TaskAdapter::GeminiStt,
             Self::GcloudStt => TaskAdapter::GcloudStt,
             Self::GeminiLiveStt => TaskAdapter::GeminiLiveStt,
+            Self::GeminiLiveTranscribeStt => TaskAdapter::GeminiLiveTranscribeStt,
             Self::DeepgramLiveStt => TaskAdapter::DeepgramLiveStt,
             Self::OpenaiImage => TaskAdapter::OpenaiImage,
             Self::GeminiImage => TaskAdapter::GeminiImage,
@@ -242,6 +247,7 @@ impl GatewayProviderFormat {
             Self::GeminiStt => "gemini_stt",
             Self::GcloudStt => "gcloud_stt",
             Self::GeminiLiveStt => "gemini_live_stt",
+            Self::GeminiLiveTranscribeStt => "gemini_live_transcribe_stt",
             Self::DeepgramLiveStt => "deepgram_live_stt",
             Self::OpenaiImage => "openai_image",
             Self::GeminiImage => "gemini_image",

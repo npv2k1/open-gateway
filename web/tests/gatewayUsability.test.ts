@@ -168,6 +168,21 @@ describe('U3 presets, target reorder, and playground endpoints', () => {
     expect(decIds[1]).toBe('gemini');
   });
 
+  test('Gemini Live Transcribe is offered as a streaming STT preset', () => {
+    const preset = {
+      id: 'gemini-live-transcribe', format: 'gemini', base_url: 'https://generativelanguage.googleapis.com',
+      models: [{ id: 'gemini-3.5-transcribe-live', modality: 'audio', supports_audio: true }],
+    };
+    const catalog = [...sampleCatalog, preset];
+    expect(getPresetsForKind(catalog, 'llm').map((item) => item.id)).not.toContain(preset.id);
+    expect(getPresetsForKind(catalog, 'live').map((item) => item.id)).not.toContain(preset.id);
+    expect(getPresetsForKind(catalog, 'stt').find((item) => item.id === preset.id)?.format)
+      .toBe('gemini_live_transcribe_stt');
+    expect(suggestModelsForKind(
+      catalog, 'stt', 'renamed-gemini-provider', preset.base_url, [], 'gemini_live_transcribe_stt',
+    ).ids).toEqual(['gemini-3.5-transcribe-live']);
+  });
+
   test('reorderTargetsWithPriority swaps items and renumbers priority sequentially', () => {
     const targets = [
       { model: 'a', priority: 5 },
