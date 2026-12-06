@@ -53,7 +53,7 @@ impl GatewayKind {
     pub fn valid_formats(self) -> &'static [GatewayProviderFormat] {
         use GatewayProviderFormat::*;
         match self {
-            Self::Llm => &[Openai, Anthropic, Gemini, GeminiCli],
+            Self::Llm => &[Openai, Anthropic, Gemini, GeminiCli, GeminiInteractions],
             Self::Embedding => &[Openai, Gemini, OpenaiEmbedding, GeminiEmbedding, Template],
             Self::Decision => &[
                 GeminiDecision,
@@ -105,6 +105,8 @@ pub enum GatewayProviderFormat {
     Gemini,
     /// Gemini CLI (Google Code Assist, `cloudcode-pa`) with a Google OAuth pool.
     GeminiCli,
+    /// Google Gemini Antigravity Agent Interactions API (`/v1beta/interactions`).
+    GeminiInteractions,
     GeminiDecision,
     Jev,
     CloudflareClef,
@@ -145,6 +147,7 @@ impl GatewayProviderFormat {
             ProviderFormat::GeminiDecision => Self::GeminiDecision,
             ProviderFormat::Jev => Self::Jev,
             ProviderFormat::CloudflareClef => Self::CloudflareClef,
+            ProviderFormat::GeminiInteractions => Self::GeminiInteractions,
         }
     }
 
@@ -191,6 +194,7 @@ impl GatewayProviderFormat {
             Self::GeminiDecision => ProviderFormat::GeminiDecision,
             Self::Jev | Self::JevSystemone => ProviderFormat::Jev,
             Self::CloudflareClef => ProviderFormat::CloudflareClef,
+            Self::GeminiInteractions => ProviderFormat::GeminiInteractions,
             _ => ProviderFormat::Openai,
         }
     }
@@ -232,9 +236,11 @@ impl GatewayProviderFormat {
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
             Self::Decision => TaskAdapter::DecisionRerank,
-            Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => {
-                TaskAdapter::Template
-            }
+            Self::Anthropic
+            | Self::GeminiDecision
+            | Self::CloudflareClef
+            | Self::GeminiInteractions
+            | Self::Template => TaskAdapter::Template,
         }
     }
 
@@ -244,6 +250,7 @@ impl GatewayProviderFormat {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::GeminiCli => "gemini_cli",
+            Self::GeminiInteractions => "gemini_interactions",
             Self::GeminiDecision => "gemini_decision",
             Self::Jev => "jev",
             Self::CloudflareClef => "cloudflare_clef",
@@ -403,6 +410,12 @@ pub struct GatewayProviderConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_poll_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -438,6 +451,9 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             auth_header: None,
             auth_prefix: None,
             headers: p.headers.clone(),
+            api_revision: p.api_revision.clone(),
+            poll_interval_ms: p.poll_interval_ms,
+            max_poll_timeout_seconds: p.max_poll_timeout_seconds,
             timeout_seconds: p.timeout_seconds,
             description: p.description.clone(),
             decision_gateway: None,
@@ -465,6 +481,10 @@ impl GatewayProviderConfig {
                 && self.base_url.trim().is_empty()
             {
                 crate::tasks::google_tts::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::GeminiInteractions
+                && self.base_url.trim().is_empty()
+            {
+                crate::llm::interactions::DEFAULT_BASE_URL.to_string()
             } else {
                 self.base_url.clone()
             },
@@ -478,6 +498,9 @@ impl GatewayProviderConfig {
             headers: self.headers.clone(),
             code_assist: self.format == GatewayProviderFormat::GeminiCli,
             native_tools: self.native_tools.clone(),
+            api_revision: self.api_revision.clone(),
+            poll_interval_ms: self.poll_interval_ms,
+            max_poll_timeout_seconds: self.max_poll_timeout_seconds,
             timeout_seconds: self.timeout_seconds,
             description: self.description.clone(),
             enabled: self.enabled,

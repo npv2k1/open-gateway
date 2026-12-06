@@ -12,6 +12,7 @@ mod auto_routing;
 pub mod catalog;
 pub mod clef;
 pub mod code_assist;
+pub mod interactions;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
@@ -809,12 +810,20 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::EmbeddingsBatch) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Models) => {
+            (
+                ProviderFormat::Gemini
+                | ProviderFormat::GeminiDecision
+                | ProviderFormat::GeminiInteractions,
+                UpstreamEndpoint::Models,
+            ) => {
                 if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models", base)
                 } else {
                     format!("{}/v1beta/models", base)
                 }
+            }
+            (ProviderFormat::GeminiInteractions, _) => {
+                format!("{}/interactions", interactions::interactions_base_url(base))
             }
             (ProviderFormat::Jev, UpstreamEndpoint::Jev) => build_jev_upstream_url(base),
             (ProviderFormat::Jev, UpstreamEndpoint::Models) => {
@@ -882,7 +891,9 @@ impl LlmRouter {
                             let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
                             req = req.header(header_name, key_val.as_str());
                         }
-                        ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
+                        ProviderFormat::Gemini
+                        | ProviderFormat::GeminiDecision
+                        | ProviderFormat::GeminiInteractions => {
                             let header_name =
                                 pool_header_name.as_deref().unwrap_or("x-goog-api-key");
                             req = req.header(header_name, key_val.as_str());
@@ -1402,26 +1413,27 @@ impl LlmRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let target_can_use_native_tools =
+        let target_bypasses_response_cache =
             |provider: &str, model: &str, overrides: Option<&[String]>| {
                 self.config.providers.get(provider).is_some_and(|provider| {
-                    native_tools::always_searches(provider.format, model)
+                    interactions::is_antigravity_target(provider, model)
+                        || native_tools::always_searches(provider.format, model)
                         || !native_tools::defaults(&provider.native_tools, overrides).is_empty()
                 })
             };
-        let auto_route_can_use_native_tools = (route.strategy
+        let auto_route_bypasses_response_cache = (route.strategy
             == crate::config::LlmRoutingStrategy::Auto
             || (route.virtual_model_id == "auto" && self.config.auto_routing.is_some()))
             && self.config.models.iter().any(|combo| {
                 combo.targets.iter().any(|target| {
-                    target_can_use_native_tools(
+                    target_bypasses_response_cache(
                         &target.provider,
                         &target.model,
                         target.native_tools.as_deref(),
                     )
                 })
             });
-        let split_route_can_use_native_tools = route
+        let split_route_bypasses_response_cache = route
             .split
             .as_ref()
             .filter(|_| route.strategy == crate::config::LlmRoutingStrategy::Split)
@@ -1445,7 +1457,7 @@ impl LlmRouter {
                             .iter()
                             .filter(|target| target.enabled)
                             .any(|target| {
-                                target_can_use_native_tools(
+                                target_bypasses_response_cache(
                                     &target.provider,
                                     &target.model,
                                     target.native_tools.as_deref(),
@@ -1453,18 +1465,18 @@ impl LlmRouter {
                             })
                     })
             });
-        let may_use_native_tools = native_tools::has_request_tools(&req_body)
-            || auto_route_can_use_native_tools
-            || split_route_can_use_native_tools
+        let bypass_response_cache = native_tools::has_request_tools(&req_body)
+            || auto_route_bypasses_response_cache
+            || split_route_bypasses_response_cache
             || route.targets.iter().any(|target| {
-                target_can_use_native_tools(
+                target_bypasses_response_cache(
                     &target.provider,
                     &target.model,
                     target.native_tools.as_deref(),
                 )
             });
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
-            && !may_use_native_tools
+            && !bypass_response_cache
             && !split::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
@@ -1729,6 +1741,30 @@ impl LlmRouter {
                 ProviderFormat::Jev | ProviderFormat::CloudflareClef
             ) {
                 continue;
+            }
+            if ingress == IngressFormat::OpenAi
+                && interactions::is_antigravity_target(provider_cfg, &target.model)
+            {
+                if split::is_child() {
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = "Split stages cannot execute Antigravity targets".into();
+                    continue;
+                }
+                let target_owned = target.clone();
+                let provider_owned = provider_cfg.clone();
+                return interactions::execute_chat_wrapper(
+                    Arc::new(self.clone()),
+                    client,
+                    route.clone(),
+                    target_owned,
+                    provider_owned,
+                    requested_model,
+                    req_body,
+                    ingress_headers,
+                    request_id,
+                    started_at,
+                )
+                .await;
             }
 
             let need_vision_bridge = modalities.has_image && !target.supports_vision;
@@ -2700,6 +2736,7 @@ impl LlmRouter {
                     | ProviderFormat::Jev
                     | ProviderFormat::GeminiDecision
                     | ProviderFormat::CloudflareClef
+                    | ProviderFormat::GeminiInteractions
             ) {
                 continue;
             }
@@ -2752,7 +2789,8 @@ impl LlmRouter {
                 ProviderFormat::Anthropic
                 | ProviderFormat::Jev
                 | ProviderFormat::GeminiDecision
-                | ProviderFormat::CloudflareClef => continue,
+                | ProviderFormat::CloudflareClef
+                | ProviderFormat::GeminiInteractions => continue,
             };
 
             let candidate_keys = match self

@@ -321,4 +321,22 @@ describe('kind-aware catalog, presets and capability flags', () => {
     expect(ttsPresets.find((p) => p.id === 'edge-tts')?.format).toBe('edge_tts');
     expect(ttsPresets.find((p) => p.id === 'google-tts')?.format).toBe('google_tts');
   });
+
+  test('gemini_interactions format and preset are wired for llm kind only', () => {
+    expect(GATEWAY_KIND_META.llm.validFormats).toContain('gemini_interactions');
+    const agCatalog = [
+      ...catalog,
+      {
+        id: 'gemini-antigravity',
+        format: 'gemini_interactions',
+        base_url: 'https://generativelanguage.googleapis.com/v1beta',
+        models: [
+          { id: 'antigravity-preview-09-2026', model_type: 'chat' },
+          { id: 'gemini-4-hydrogen', model_type: 'chat' },
+        ],
+      },
+    ];
+    expect(filterCatalogForKind(agCatalog, 'llm').some((p) => p.id === 'gemini-antigravity')).toBe(true);
+    expect(filterCatalogForKind(agCatalog, 'decision').some((p) => p.id === 'gemini-antigravity')).toBe(false);
+  });
 });

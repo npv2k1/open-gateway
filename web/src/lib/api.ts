@@ -1,5 +1,6 @@
 import type {
   ActiveAlertState,
+  AgentInteractionRecord,
   AlertEventRow,
   AlertTestResult,
   AlertsConfig,
@@ -350,6 +351,30 @@ export const api = {
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/voices${suffix}`,
     );
   },
+  listAgentInteractions: (params?: { limit?: number; status?: string; gateway?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.status) qs.set('status', params.status);
+    if (params?.gateway) qs.set('gateway', params.gateway);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ interactions: AgentInteractionRecord[] }>(
+      `${getBasePath()}/api/agents/interactions${suffix}`,
+    );
+  },
+  getAgentInteraction: (id: string) =>
+    requestJson<AgentInteractionRecord>(
+      `${getBasePath()}/api/agents/interactions/${encodeURIComponent(id)}`,
+    ),
+  pollAgentInteraction: (id: string) =>
+    requestJson<{ interaction: AgentInteractionRecord; upstream: unknown }>(
+      `${getBasePath()}/api/agents/interactions/${encodeURIComponent(id)}/poll`,
+      { method: 'POST' },
+    ),
+  cancelAgentInteraction: (id: string) =>
+    requestJson<{ interaction: AgentInteractionRecord; upstream: unknown }>(
+      `${getBasePath()}/api/agents/interactions/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' },
+    ),
   getGatewayProviderKeysHealth: (gw: string) =>
     requestJson<ProviderKeyHealthSnapshot[]>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`,

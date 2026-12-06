@@ -14,6 +14,7 @@ export type NavTab =
   | 'playground'
   | 'doctor'
   | 'usage'
+  | 'agents'
   | 'response-cache'
   | 'captures'
   | 'combo-slo'
@@ -38,6 +39,7 @@ export const TAB_PATHS: Record<NavTab, string> = {
   playground: '/playground',
   doctor: '/observe/doctor',
   usage: '/observe/usage',
+  agents: '/observe/agents',
   'response-cache': '/observe/cache',
   captures: '/observe/captures',
   'combo-slo': '/observe/slo',
@@ -93,6 +95,7 @@ const LEGACY_PATH_ALIASES: Record<string, LegacyAliasTarget> = {
   '/route-preview': { tab: 'playground', query: { tab: 'route-preview' } },
   '/doctor': { tab: 'doctor' },
   '/usage': { tab: 'usage' },
+  '/agents': { tab: 'agents' },
   '/combo-slo': { tab: 'combo-slo' },
   '/forecast': { tab: 'forecast' },
   '/flow-graph': { tab: 'flow-graph' },

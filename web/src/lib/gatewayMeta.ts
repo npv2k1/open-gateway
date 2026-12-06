@@ -19,8 +19,8 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     label: 'LLM Chat & Messages',
     shortLabel: 'LLM',
     description: 'OpenAI /chat/completions, Anthropic /messages, Gemini generateContent',
-    validFormats: ['openai', 'anthropic', 'gemini', 'gemini_cli'],
-    endpoints: ['POST /chat/completions', 'POST /messages', 'GET /models'],
+    validFormats: ['openai', 'anthropic', 'gemini', 'gemini_cli', 'gemini_interactions'],
+    endpoints: ['POST /chat/completions', 'POST /messages', 'POST /v1beta/interactions', 'GET /models'],
     icon: Cpu,
   },
   embedding: {
@@ -481,7 +481,7 @@ export function filterCatalogForKind<
         return validFormats.includes(fmt) && mods.has('embedding');
       case 'decision':
         if (id === 'cloudflare-clef' || fmt === 'cloudflare_clef' || id === 'typesafe' || id === 'gemini') return true;
-        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'google-tts' || id === 'edge-tts' || id === 'jina' || id === 'voyage') return false;
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'google-tts' || id === 'edge-tts' || id === 'jina' || id === 'voyage' || fmt === 'gemini_interactions') return false;
         return validFormats.includes(fmt) && mods.has('chat');
       case 'stt':
         if (id === 'groq-stt' || id === 'gcloud-stt' || id === 'deepgram') return true;

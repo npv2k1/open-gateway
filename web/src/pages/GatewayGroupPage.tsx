@@ -1128,10 +1128,22 @@ function GroupProvidersTab({
               ? 'https://speech.platform.bing.com'
               : form.format === 'google_tts'
                 ? 'https://texttospeech.googleapis.com'
-                : ''),
+                : form.format === 'gemini_interactions'
+                  ? 'https://generativelanguage.googleapis.com/v1beta'
+                  : ''),
       account_id: cleanAccountId,
       chromium_version:
         form.format === 'edge_tts' ? form.chromium_version?.trim() || null : null,
+      api_revision:
+        form.format === 'gemini_interactions' ? form.api_revision?.trim() || null : null,
+      poll_interval_ms:
+        form.format === 'gemini_interactions' && form.poll_interval_ms
+          ? Number(form.poll_interval_ms)
+          : null,
+      max_poll_timeout_seconds:
+        form.format === 'gemini_interactions' && form.max_poll_timeout_seconds
+          ? Number(form.max_poll_timeout_seconds)
+          : null,
       api_key: credMode === 'single' ? form.api_key || null : null,
       api_keys: cleanApiKeys,
       api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
@@ -1147,6 +1159,7 @@ function GroupProvidersTab({
     form.format === 'gemini_cli' ||
     form.format === 'edge_tts' ||
     form.format === 'google_tts' ||
+    form.format === 'gemini_interactions' ||
     form.format === 'decision';
 
   const runDraftTest = async () => {
@@ -1707,7 +1720,9 @@ function GroupProvidersTab({
                     ? 'https://speech.platform.bing.com'
                     : form.format === 'google_tts'
                       ? 'https://texttospeech.googleapis.com'
-                      : 'https://api.openai.com/v1'
+                      : form.format === 'gemini_interactions'
+                        ? 'https://generativelanguage.googleapis.com/v1beta'
+                        : 'https://api.openai.com/v1'
               }
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
@@ -1729,6 +1744,60 @@ function GroupProvidersTab({
                   }
                   placeholder="130.0.2849.68"
                   className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
+
+          {form.format === 'gemini_interactions' && (
+            <div className="p-2.5 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 grid sm:grid-cols-3 gap-2">
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Api-Revision
+                </span>
+                <input
+                  value={form.api_revision || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, api_revision: e.target.value || null }))
+                  }
+                  placeholder="2026-05-20"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Poll Interval (ms)
+                </span>
+                <input
+                  type="number"
+                  min={50}
+                  value={form.poll_interval_ms ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      poll_interval_ms: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="3000"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Max Poll Timeout (s)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={form.max_poll_timeout_seconds ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      max_poll_timeout_seconds: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="900"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </label>
             </div>
@@ -2070,6 +2139,10 @@ function defaultAutoConfig(
   };
 }
 
+function isAntigravityTarget(model: string, format?: GatewayProviderFormat) {
+  return format === 'gemini_interactions' || model.trim().replace(/^models\//, '').startsWith('antigravity-');
+}
+
 function TargetNativeTools({
   capabilities,
   target,
@@ -2081,7 +2154,7 @@ function TargetNativeTools({
   provider?: GatewayProviderConfig;
   onChange: (tools: string[] | undefined) => void;
 }) {
-  if (!provider) return null;
+  if (!provider || isAntigravityTarget(target.model, provider.format)) return null;
   if (provider.format === 'openai' && !capabilities.openai_search_models.includes(target.model.trim())) {
     return null;
   }
@@ -2175,6 +2248,10 @@ function GroupCombosTab({
     () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto' && c.strategy !== 'split'),
     [group.combos, form.id],
   );
+  const splitCombos = nonAutoCombos.filter((combo) => combo.enabled && !combo.targets.some((target) => {
+    const provider = group.providers[target.provider];
+    return target.enabled && provider?.enabled && isAntigravityTarget(target.model, provider.format);
+  }));
 
   useEffect(() => {
     setStrategyFilter(strategyFilterInit);
@@ -2236,10 +2313,9 @@ function GroupCombosTab({
       }
     } else if (form.strategy === 'split') {
       const split = form.split;
-      const available = nonAutoCombos.filter((combo) => combo.enabled);
       if (group.kind !== 'llm' || !split) return setFormErr('Split requires an LLM gateway and stage settings.');
       const stages = [split.planner, split.worker, ...(split.merge === 'aggregate' ? [split.aggregator] : [])];
-      if (stages.some((id) => !available.some((combo) => combo.id === id))) {
+      if (stages.some((id) => !splitCombos.some((combo) => combo.id === id))) {
         return setFormErr('Choose an enabled ordinary chat combo for each Split stage.');
       }
       const limits = [[split.max_subtasks, 32], [split.max_parallel, 32], [split.timeout_secs, 3600]];
@@ -2611,7 +2687,7 @@ function GroupCombosTab({
                   setForm((f) => ({
                     ...f,
                     strategy: next,
-                    split: next === 'split' ? (f.split ?? defaultSplitConfig(nonAutoCombos.filter((combo) => combo.enabled))) : null,
+                    split: next === 'split' ? (f.split ?? defaultSplitConfig(splitCombos)) : null,
                     auto:
                       next === 'auto'
                         ? (f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos))
@@ -2811,7 +2887,7 @@ function GroupCombosTab({
           {form.strategy === 'split' && form.split ? (
             <SplitConfigFields
               value={form.split}
-              combos={nonAutoCombos.filter((combo) => combo.enabled).map((combo) => combo.id)}
+              combos={splitCombos.map((combo) => combo.id)}
               onChange={(split) => setForm((current) => ({ ...current, split }))}
             />
           ) : form.strategy === 'auto' ? (

@@ -1541,6 +1541,9 @@ fn translate_chat_request_wire(
                 "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
             )
         }
+        (IngressFormat::OpenAi, ProviderFormat::GeminiInteractions) => {
+            crate::llm::interactions::openai_chat_to_interaction_create(req, upstream_model)
+        }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
@@ -1568,6 +1571,11 @@ fn translate_chat_request_wire(
         (IngressFormat::Anthropic, ProviderFormat::CloudflareClef) => {
             anyhow::bail!(
                 "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
+            )
+        }
+        (IngressFormat::Anthropic, ProviderFormat::GeminiInteractions) => {
+            anyhow::bail!(
+                "Provider uses Gemini Interactions format; use /v1beta/interactions or /chat/completions"
             )
         }
     }
@@ -1625,6 +1633,9 @@ pub fn translate_chat_response_with_storage(
         (IngressFormat::OpenAi, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             gemini_resp_to_openai_with_store(resp, requested_model, storage)
         }
+        (IngressFormat::OpenAi, ProviderFormat::GeminiInteractions) => {
+            crate::llm::interactions::interaction_to_openai_chat(resp, requested_model)
+        }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut out = resp.clone();
             if let Some(obj) = out.as_object_mut() {
@@ -1637,7 +1648,12 @@ pub fn translate_chat_response_with_storage(
             IngressFormat::Anthropic,
             ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef,
         ) => openai_resp_to_anthropic(resp, requested_model),
-        (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
+        (
+            IngressFormat::Anthropic,
+            ProviderFormat::Gemini
+            | ProviderFormat::GeminiDecision
+            | ProviderFormat::GeminiInteractions,
+        ) => {
             let (openai_ir, usage) =
                 gemini_resp_to_openai_with_store(resp, requested_model, storage);
             let (translated, _) = openai_resp_to_anthropic(&openai_ir, requested_model);

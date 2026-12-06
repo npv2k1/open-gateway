@@ -958,6 +958,45 @@ mod tests {
     }
 
     #[test]
+    fn rejects_interactions_targets_including_mixed_split_stages() {
+        for (format, model) in [
+            ("gemini_interactions", "gemini-4-hydrogen"),
+            ("gemini", "models/antigravity-preview-09-2026"),
+        ] {
+            let config = format!(
+                r#"
+[gateways.llm]
+kind = "llm"
+[gateways.llm.providers.chat]
+format = "openai"
+base_url = "http://127.0.0.1:18801"
+[gateways.llm.providers.agent]
+format = "{format}"
+base_url = "http://127.0.0.1:18802"
+api_key = "mock-agent-key"
+[[gateways.llm.combos]]
+id = "ordinary"
+targets = [{{provider = "chat", model = "ordinary"}}]
+[[gateways.llm.combos]]
+id = "mixed"
+targets = [{{provider = "chat", model = "ordinary"}}, {{provider = "agent", model = "{model}"}}]
+[[gateways.llm.combos]]
+id = "split"
+strategy = "split"
+split = {{planner = "ordinary", worker = "mixed", merge = "join"}}
+"#
+            );
+            let error = crate::GatewayConfig::parse(&config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("split stage 'mixed' cannot use Antigravity targets"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn validates_limits_and_rejects_split_cycles() {
         let config = r#"
 [gateways.llm]

@@ -393,6 +393,8 @@ pub enum ProviderFormat {
     Jev,
     /// Cloudflare Workers AI Clef structured decision models (`/accounts/{account_id}/ai/run/@cf/cloudflare/...`)
     CloudflareClef,
+    /// Google Gemini Antigravity Agent Interactions API (`/v1beta/interactions`)
+    GeminiInteractions,
 }
 
 /// Routing strategy across a virtual model's target deployments
@@ -474,6 +476,15 @@ pub struct LlmProviderConfig {
     /// Default upstream-native tools for OpenAI chat requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<String>,
+    /// Optional `Api-Revision` header for Gemini Interactions (`gemini_interactions`), e.g. `"2026-05-20"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<String>,
+    /// Optional polling interval (ms) for background Gemini Interactions wrapper (default 3000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    /// Optional max poll timeout (seconds) for background Gemini Interactions wrapper (default 900)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_poll_timeout_seconds: Option<u64>,
     /// Optional per-provider timeout override in seconds
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -726,7 +737,8 @@ impl LlmConfig {
                 .is_some_and(|provider| match provider.format {
                     ProviderFormat::Jev
                     | ProviderFormat::GeminiDecision
-                    | ProviderFormat::CloudflareClef => false,
+                    | ProviderFormat::CloudflareClef
+                    | ProviderFormat::GeminiInteractions => false,
                     ProviderFormat::Gemini => {
                         !crate::llm::catalog::is_gemini_decision_model(model)
                             && !model_id.starts_with("gemini-embedding")
@@ -2189,6 +2201,7 @@ impl GatewayConfig {
                     || prov.format == GatewayProviderFormat::Decision
                     || prov.format == GatewayProviderFormat::EdgeTts
                     || prov.format == GatewayProviderFormat::GoogleTts
+                    || prov.format == GatewayProviderFormat::GeminiInteractions
                     || group.kind == GatewayKind::Live)
                     && url.is_empty();
                 let valid_scheme = url.starts_with("http://")
@@ -2608,6 +2621,15 @@ impl GatewayConfig {
                         anyhow::ensure!(
                             !matches!(stage_combo.strategy, LlmRoutingStrategy::Split | LlmRoutingStrategy::Auto),
                             "Gateway '{group_id}' combo '{cid}' split cannot reference split or auto combo '{stage}' (cycle prevention)"
+                        );
+                        anyhow::ensure!(
+                            !stage_combo.targets.iter().any(|target| {
+                                target.enabled && group.providers.get(&target.provider).is_some_and(|provider| {
+                                    provider.enabled && (provider.format == GatewayProviderFormat::GeminiInteractions
+                                        || crate::llm::interactions::is_antigravity_model(&target.model))
+                                })
+                            }),
+                            "Gateway '{group_id}' combo '{cid}' split stage '{stage}' cannot use Antigravity targets"
                         );
                         anyhow::ensure!(
                             stage_combo.targets.iter().any(|target| target.enabled && group.providers.get(&target.provider).is_some_and(|provider| {
