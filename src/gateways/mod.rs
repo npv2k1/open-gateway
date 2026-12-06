@@ -138,7 +138,8 @@ impl GatewayRegistry {
                 metrics.clone(),
             )
             .with_live_logs(live_logs.clone())
-            .with_capture(capture.clone());
+            .with_capture(capture.clone())
+            .with_response_caches(group);
             if let Some(ref oauth_mgr) = oauth {
                 llm_router = llm_router.with_oauth(oauth_mgr.clone());
             }

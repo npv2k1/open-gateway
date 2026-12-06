@@ -18,10 +18,14 @@
     clippy::type_complexity
 )]
 
+pub mod alerts;
 pub mod api_key;
+mod arena;
 pub mod capture;
 pub mod cli;
 pub mod config;
+pub mod doctor;
+pub mod forecast;
 pub mod gateways;
 pub mod handlers;
 pub mod health;
@@ -65,6 +69,8 @@ pub struct AppState {
     pub live_logs: Arc<live_logs::LiveLogHub>,
     pub capture: Arc<capture::CaptureService>,
     pub oauth: Arc<oauth::OAuthManager>,
+    pub alerts: Arc<alerts::AlertManager>,
+    pub doctor: Arc<doctor::DoctorService>,
     pub live: Option<Arc<server::LiveGateway>>,
 }
 

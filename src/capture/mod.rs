@@ -623,7 +623,10 @@ impl CaptureService {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-        if vk_policy == "never" || (is_replay && !force_header) {
+        if vk_policy == "never"
+            || (is_replay && !force_header)
+            || crate::arena::is_arena_request(request_id)
+        {
             return CaptureCollector {
                 request_id: request_id.to_string(),
                 gateway: gateway.to_string(),

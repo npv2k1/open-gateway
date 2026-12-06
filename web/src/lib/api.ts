@@ -1,4 +1,11 @@
 import type {
+  ActiveAlertState,
+  AlertEventRow,
+  AlertTestResult,
+  AlertsConfig,
+  ArenaRun,
+  ArenaRunDetail,
+  StartArenaRun,
   CachedProviderModelsResponse,
   CaptureDetail,
   CaptureListPage,
@@ -10,6 +17,8 @@ import type {
   ComboSloThreshold,
   ComboSloThresholdInput,
   ConfigPreview,
+  DoctorReport,
+  ForecastResponse,
   ConnectFlowResponse,
   CreateCaptureSessionRequest,
   CreatedVirtualKey,
@@ -32,6 +41,8 @@ import type {
   ProviderKeyProbeResult,
   ProviderProbeKey,
   ProviderTestResult,
+  ResponseCacheEntry,
+  ResponseCacheStats,
   RoutePreview,
   RouteSampleRequest,
   TargetHealthSnapshot,
@@ -242,6 +253,28 @@ export const api = {
       `${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}/reset-spend`,
       { method: 'POST' },
     ),
+  getResponseCacheStats: (signal?: AbortSignal) =>
+    requestJson<{ combos: ResponseCacheStats[] }>(`${getBasePath()}/api/cache/stats`, { signal }),
+  getResponseCacheEntries: (
+    params: { gateway?: string; combo?: string; q?: string; limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== '') query.set(key, String(value));
+    }
+    return requestJson<{ entries: ResponseCacheEntry[] }>(
+      `${getBasePath()}/api/cache/entries?${query}`, { signal },
+    );
+  },
+  deleteResponseCacheEntry: (key: string) =>
+    requestJson<{ deleted: number }>(`${getBasePath()}/api/cache/entries/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }),
+  purgeResponseCache: (scope: { gateway?: string; combo?: string }) =>
+    requestJson<{ deleted: number }>(`${getBasePath()}/api/cache/purge`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(scope),
+    }),
   getComboSlo: (
     params: { hours?: number; from?: string; to?: string; combo?: string; gateway?: string },
     signal?: AbortSignal,
@@ -403,6 +436,18 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ task_id: taskId || null }),
     }),
+  startArenaRun: (body: StartArenaRun) =>
+    requestJson<{ id: string }>(`${getBasePath()}/api/arena/runs`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }),
+  listArenaRuns: (signal?: AbortSignal) =>
+    requestJson<{ runs: ArenaRun[] }>(`${getBasePath()}/api/arena/runs`, { signal }),
+  getArenaRun: (id: string, signal?: AbortSignal) =>
+    requestJson<ArenaRunDetail>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}`, { signal }),
+  cancelArenaRun: (id: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  deleteArenaRun: (id: string) =>
+    requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listCaptures: (
     params: {
       gateway?: string;
@@ -605,4 +650,37 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
     }),
+  getAlertEvents: (limit = 50, signal?: AbortSignal) =>
+    requestJson<{ events: AlertEventRow[] }>(
+      `${getBasePath()}/api/alerts/events?limit=${limit}`,
+      { signal },
+    ),
+  getAlertState: (signal?: AbortSignal) =>
+    requestJson<{ enabled: boolean; firing: ActiveAlertState[] }>(
+      `${getBasePath()}/api/alerts/state`,
+      { signal },
+    ),
+  testAlertChannel: (channel: string, alerts?: AlertsConfig) =>
+    requestJson<AlertTestResult>(`${getBasePath()}/api/alerts/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(alerts ? { channel, alerts } : { channel }),
+    }),
+  runDoctor: (payload: { live: boolean; gateway?: string }) =>
+    requestJson<DoctorReport>(`${getBasePath()}/api/doctor/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  getLastDoctorReport: (signal?: AbortSignal) =>
+    requestJson<DoctorReport | null>(`${getBasePath()}/api/doctor/last`, { signal }),
+  getCostForecast: (month?: string, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (month) qs.set('month', month);
+    const q = qs.toString();
+    return requestJson<ForecastResponse>(
+      `${getBasePath()}/api/forecast${q ? `?${q}` : ''}`,
+      { signal },
+    );
+  },
 };

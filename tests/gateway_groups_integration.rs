@@ -98,6 +98,8 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>) {
         live_logs,
         capture,
         oauth,
+        alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
+        doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
     };
     let app = build_inner_router(state, &cfg);
@@ -862,4 +864,676 @@ async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
             "for {gw_id}, expected '{expected}', got: {body_txt}"
         );
     }
+}
+
+#[tokio::test]
+async fn response_cache_exact_semantic_bypass_ttl_streaming_and_admin() {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let chats = Arc::new(AtomicUsize::new(0));
+    let embeddings = Arc::new(AtomicUsize::new(0));
+    let upstream = spawn_mock_upstream(
+        Router::new()
+            .route("/v1/chat/completions", post({
+                let chats = chats.clone();
+                move |Json(request): Json<Value>| {
+                    let index = chats.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        let text = format!("reply-{index}");
+                        let usage = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+                        if request["stream"] == true {
+                            let chunks = [
+                                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"reply-"}}]}),
+                                json!({"choices":[{"index":0,"delta":{"content":index.to_string()},"finish_reason":"stop"}]}),
+                                json!({"choices":[],"usage":usage}),
+                            ];
+                            let mut body = chunks.iter().map(|chunk| format!("data: {chunk}\n\n")).collect::<String>();
+                            if request["messages"][1]["content"] != "broken stream" {
+                                body.push_str("data: [DONE]\n\n");
+                            }
+                            ([("content-type", "text/event-stream")], body).into_response()
+                        } else {
+                            Json(json!({
+                                "id": format!("upstream-{index}"), "created": 10,
+                                "object": "chat.completion", "model": request["model"],
+                                "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+                                "usage":usage,
+                            })).into_response()
+                        }
+                    }
+                }
+            }))
+            .route("/v1/embeddings", post({
+                let embeddings = embeddings.clone();
+                move |Json(request): Json<Value>| {
+                    embeddings.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let vector = if request["input"] == "hello there" { vec![1.0, 0.001] } else { vec![1.0, 0.0] };
+                        Json(json!({"object":"list","data":[{"index":0,"object":"embedding","embedding":vector}],"usage":{"prompt_tokens":2,"total_tokens":2}}))
+                    }
+                }
+            })),
+    ).await;
+
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[master_access_token]
+enabled = true
+tokens = ["cache-test-token"]
+
+[ui]
+enabled = true
+
+[gateways.chat]
+kind = "llm"
+path = "/cache-test/v1"
+default = true
+enabled = true
+[gateways.chat.providers.mock]
+format = "openai"
+base_url = "{upstream}/v1"
+api_key = "mock-key"
+
+[[gateways.chat.combos]]
+id = "semantic"
+aliases = ["semantic-alias"]
+targets = [{{ provider = "mock", model = "mock-chat", input_cost_per_million = 2, output_cost_per_million = 4 }}]
+cache = {{ enabled = true, semantic = true, embedding_gateway = "embed", embedding_combo = "vector" }}
+
+[[gateways.chat.combos]]
+id = "short"
+targets = [{{ provider = "mock", model = "mock-chat" }}]
+cache = {{ enabled = true, ttl_secs = 1 }}
+
+[[gateways.chat.combos]]
+id = "stream"
+targets = [{{ provider = "mock", model = "mock-chat" }}]
+cache = {{ enabled = true }}
+
+[[gateways.chat.combos]]
+id = "off"
+targets = [{{ provider = "mock", model = "mock-chat" }}]
+
+[gateways.embed]
+kind = "embedding"
+path = "/cache-vector/v1"
+default = true
+enabled = true
+[gateways.embed.providers.mock]
+format = "openai_embedding"
+base_url = "{upstream}/v1"
+api_key = "mock-key"
+[[gateways.embed.combos]]
+id = "vector"
+targets = [{{ provider = "mock", model = "mock-vector" }}]
+"#
+    ));
+    let send = |method: Method, path: &str, body: Value, directive: Option<&str>, auth: bool| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if auth {
+            request = request.header("authorization", "cache-test-token");
+        }
+        if let Some(directive) = directive {
+            request = request.header("x-og-cache", directive);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let request = |model: &str, system: &str, prompt: &str| {
+        json!({
+            "model":model, "temperature":0,
+            "messages":[{"role":"system","content":system},{"role":"user","content":prompt}],
+        })
+    };
+    let endpoint = "/cache-test/v1/chat/completions";
+    let first_request = request("semantic", "system A", "hello");
+    let first = send(Method::POST, endpoint, first_request.clone(), None, true).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["x-og-cache"], "miss");
+    let first_body: Value =
+        serde_json::from_slice(&first.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let mut alias = first_request.clone();
+    alias["model"] = json!("semantic-alias");
+    alias["user"] = json!("ignored");
+    let exact = send(Method::POST, endpoint, alias, None, true).await;
+    assert_eq!(exact.headers()["x-og-cache"], "hit");
+    let hit: Value =
+        serde_json::from_slice(&exact.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hit["choices"], first_body["choices"]);
+    assert_eq!(hit["model"], "semantic-alias");
+    assert_ne!(hit["id"], first_body["id"]);
+    assert_ne!(hit["created"], first_body["created"]);
+    assert_eq!(chats.load(Ordering::SeqCst), 1);
+    assert_eq!(embeddings.load(Ordering::SeqCst), 1);
+
+    let similar = send(
+        Method::POST,
+        endpoint,
+        request("semantic", "system A", "hello there"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(similar.headers()["x-og-cache"], "semantic-hit");
+    assert!(
+        similar.headers()["x-og-cache-similarity"]
+            .to_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            >= 0.95
+    );
+    assert_eq!(chats.load(Ordering::SeqCst), 1);
+    assert_eq!(embeddings.load(Ordering::SeqCst), 2);
+    let isolated = send(
+        Method::POST,
+        endpoint,
+        request("semantic", "system B", "hello there"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(isolated.headers()["x-og-cache"], "miss");
+    assert_eq!(chats.load(Ordering::SeqCst), 2);
+
+    let bypass = send(
+        Method::POST,
+        endpoint,
+        first_request.clone(),
+        Some("bypass"),
+        true,
+    )
+    .await;
+    assert_eq!(bypass.headers()["x-og-cache"], "bypass");
+    assert_eq!(chats.load(Ordering::SeqCst), 3);
+    assert_eq!(embeddings.load(Ordering::SeqCst), 3);
+    let hot = send(
+        Method::POST,
+        endpoint,
+        first_request.clone(),
+        Some("refresh"),
+        true,
+    )
+    .await;
+    assert_eq!(hot.headers()["x-og-cache"], "miss");
+    let refreshed: Value =
+        serde_json::from_slice(&hot.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let rehit = send(Method::POST, endpoint, first_request.clone(), None, true).await;
+    let rehit: Value =
+        serde_json::from_slice(&rehit.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rehit["choices"], refreshed["choices"]);
+    assert_eq!(chats.load(Ordering::SeqCst), 4);
+    let mut random = first_request;
+    random["temperature"] = json!(0.7);
+    let random_response = send(Method::POST, endpoint, random, None, true).await;
+    assert!(!random_response.headers().contains_key("x-og-cache"));
+
+    let short = request("short", "system", "expire");
+    let initial = send(Method::POST, endpoint, short.clone(), None, true).await;
+    assert_eq!(initial.headers()["x-og-cache"], "miss");
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let expired = send(Method::POST, endpoint, short, None, true).await;
+    assert_eq!(expired.headers()["x-og-cache"], "miss");
+
+    let plain = request("stream", "system", "stream test");
+    let mut streaming = plain.clone();
+    streaming["stream"] = json!(true);
+    streaming["stream_options"] = json!({"include_usage":true});
+    let miss = send(Method::POST, endpoint, streaming.clone(), None, true).await;
+    assert_eq!(miss.headers()["x-og-cache"], "miss");
+    let miss_body = miss.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&miss_body).contains("[DONE]"));
+    let calls = chats.load(Ordering::SeqCst);
+    let cached_json = send(Method::POST, endpoint, plain, None, true).await;
+    assert_eq!(cached_json.headers()["x-og-cache"], "hit");
+    let cached_json: Value =
+        serde_json::from_slice(&cached_json.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        cached_json["choices"][0]["message"]["content"],
+        format!("reply-{calls}")
+    );
+    let cached_stream = send(Method::POST, endpoint, streaming.clone(), None, true).await;
+    assert_eq!(cached_stream.headers()["x-og-cache"], "hit");
+    let stream_body = cached_stream
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let stream_body = String::from_utf8_lossy(&stream_body);
+    assert!(stream_body.contains("\"total_tokens\":15"));
+    assert!(stream_body.contains("\"role\":\"assistant\""));
+    assert!(stream_body.ends_with("data: [DONE]\n\n"));
+    assert_eq!(chats.load(Ordering::SeqCst), calls);
+
+    let bypassed_stream = send(
+        Method::POST,
+        endpoint,
+        streaming.clone(),
+        Some("ByPaSs"),
+        true,
+    )
+    .await;
+    assert_eq!(bypassed_stream.headers()["x-og-cache"], "bypass");
+    let bypassed_body = bypassed_stream
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(String::from_utf8_lossy(&bypassed_body).contains("[DONE]"));
+    assert_eq!(chats.load(Ordering::SeqCst), calls + 1);
+
+    streaming["messages"][1]["content"] = json!("broken stream");
+    for _ in 0..2 {
+        let broken = send(Method::POST, endpoint, streaming.clone(), None, true).await;
+        assert_eq!(broken.headers()["x-og-cache"], "miss");
+        let _ = broken.into_body().collect().await.unwrap();
+    }
+    for _ in 0..2 {
+        let off = send(
+            Method::POST,
+            endpoint,
+            request("off", "system", "off"),
+            None,
+            true,
+        )
+        .await;
+        assert!(!off.headers().contains_key("x-og-cache"));
+    }
+
+    assert_eq!(
+        send(
+            Method::GET,
+            "/_gateway/api/cache/stats",
+            Value::Null,
+            None,
+            false
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let stats = send(
+        Method::GET,
+        "/_gateway/api/cache/stats",
+        Value::Null,
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(stats.status(), StatusCode::OK);
+    let stats: Value =
+        serde_json::from_slice(&stats.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let semantic = stats["combos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["combo"] == "semantic")
+        .unwrap();
+    assert_eq!(semantic["hits"], 3);
+    assert_eq!(semantic["misses"], 3);
+    assert_eq!(semantic["tokens_saved"], 45);
+    assert_eq!(semantic["last_24h"]["hits"], 3);
+    assert!(semantic["saved_cost_usd"].as_f64().unwrap() > 0.0);
+    let usage = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
+    assert!(usage.rows.iter().any(|row| row.resolved_provider == "cache"
+        && row.cost_usd == 0.0
+        && row.total_tokens == 0
+        && row.saved_cost_usd.unwrap_or_default() > 0.0));
+
+    let entries = send(
+        Method::GET,
+        "/_gateway/api/cache/entries?combo=semantic&q=there&limit=1",
+        Value::Null,
+        None,
+        true,
+    )
+    .await;
+    let entries: Value =
+        serde_json::from_slice(&entries.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let entry = &entries["entries"][0];
+    assert_eq!(entry["prompt_preview"], "hello there");
+    let path = format!(
+        "/_gateway/api/cache/entries/{}",
+        entry["key"].as_str().unwrap()
+    );
+    assert_eq!(
+        send(Method::DELETE, &path, Value::Null, None, true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let purged = send(
+        Method::POST,
+        "/_gateway/api/cache/purge",
+        json!({"combo":"semantic"}),
+        None,
+        true,
+    )
+    .await;
+    let purged: Value =
+        serde_json::from_slice(&purged.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(purged["deleted"], 1);
+    assert!(!storage
+        .response_cache_entries(None, Some("stream"), None, 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn prompt_arena_runs_both_judges_replays_complete_captures_and_cancels() {
+    use open_gateway::storage::captures::{CapturePartRecord, CaptureRecordInput, CaptureSummary};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let slow_started = Arc::new(Notify::new());
+    let mock = Router::new().route("/v1/chat/completions", post({
+        let calls = chat_calls.clone();
+        let slow = slow_started.clone();
+        move |Json(request): Json<Value>| {
+            let calls = calls.clone();
+            let slow = slow.clone();
+            async move {
+                assert_eq!(request["stream"], false);
+                let message = request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+                let reply = match request["model"].as_str().unwrap() {
+                    "mock-baseline" | "mock-candidate" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if message == "slow input" {
+                            slow.notify_one();
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        if request["model"] == "mock-baseline" { "Short answer." } else { "Complete answer with examples." }.to_owned()
+                    }
+                    "mock-judge" => {
+                        assert_eq!(request["response_format"]["type"], "json_object");
+                        let blind: Value = serde_json::from_str(message).unwrap();
+                        assert!(blind["conversation"].as_str().unwrap().contains("test query"));
+                        assert!(!message.contains("mock-baseline") && !message.contains("mock-candidate"));
+                        let label = if blind["A"] == "Complete answer with examples." { "A" } else { "B" };
+                        format!("Verdict:\n```json\n{}\n```", json!({"winner":label,"reason":"The examples help."}))
+                    }
+                    "mock-decision" => {
+                        assert!(message.contains("captured input"));
+                        assert!(message.contains("\"winner\"") && message.contains("\"reason\""));
+                        let input = message.split_once("INPUT:\n").unwrap().1.split_once("\n\nQUESTIONS:").unwrap().0;
+                        let blind: Value = serde_json::from_str(input).unwrap();
+                        let label = if blind["A"] == "Complete answer with examples." { "A" } else { "B" };
+                        json!({
+                            "winner":{"type":"choice","choice":label},
+                            "reason":{"type":"choice","choice":"completeness"}
+                        }).to_string()
+                    }
+                    model => panic!("Unexpected model {model}"),
+                };
+                Json(json!({
+                    "id":"mock-id","object":"chat.completion","model":request["model"],
+                    "choices":[{"index":0,"message":{"role":"assistant","content":reply},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150},
+                }))
+            }
+        }
+    }));
+    let upstream = spawn_mock_upstream(mock).await;
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[master_access_token]
+enabled = true
+tokens = ["arena-test-token"]
+
+[ui]
+enabled = true
+
+[gateways.chat]
+kind = "llm"
+path = "/arena-test/v1"
+enabled = true
+default = true
+[gateways.chat.providers.mock]
+format = "openai"
+base_url = "{upstream}/v1"
+api_key = "mock-key"
+[[gateways.chat.combos]]
+id = "baseline"
+cache = {{ enabled = true }}
+targets = [{{ provider = "mock", model = "mock-baseline", input_cost_per_million = 4, output_cost_per_million = 4 }}]
+[[gateways.chat.combos]]
+id = "candidate"
+targets = [{{ provider = "mock", model = "mock-candidate", input_cost_per_million = 2, output_cost_per_million = 2 }}]
+[[gateways.chat.combos]]
+id = "judge"
+targets = [{{ provider = "mock", model = "mock-judge", input_cost_per_million = 1, output_cost_per_million = 1 }}]
+
+[gateways.decision]
+kind = "decision"
+path = "/arena-decision/v1"
+enabled = true
+default = true
+[gateways.decision.providers.mock]
+format = "openai"
+base_url = "{upstream}/v1"
+api_key = "mock-key"
+[[gateways.decision.combos]]
+id = "structured"
+targets = [{{ provider = "mock", model = "mock-decision", input_cost_per_million = 1, output_cost_per_million = 1 }}]
+"#
+    ));
+
+    let call_api = |method: Method, path: &str, body: Value, auth: bool| {
+        let app = app.clone();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if auth {
+            req = req.header("authorization", "arena-test-token");
+        }
+        let request = req.body(Body::from(body.to_string())).unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let base = "/_gateway/api/arena/runs";
+    let selectors = |judge: Value, source: Value| {
+        json!({
+            "baseline":{"gateway":"chat","combo":"baseline"},
+            "candidate":{"gateway":"chat","combo":"candidate"},
+            "judge":judge,"source":source,"n":2,"concurrency":1,
+        })
+    };
+    let chat_judge = json!({"gateway":"chat","combo":"judge"});
+    let (status, _) = call_api(Method::GET, base, Value::Null, false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let ordinary = json!({
+        "model": "baseline", "stream": false,
+        "messages": [{"role": "user", "content": "test query one"}]
+    });
+    for _ in 0..2 {
+        let (status, _) = call_api(
+            Method::POST,
+            "/arena-test/v1/chat/completions",
+            ordinary.clone(),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        1,
+        "the ordinary repeat should hit the cache"
+    );
+
+    let (status, created) = call_api(Method::POST, base, selectors(
+        chat_judge.clone(), json!({"type":"prompts","prompts":["test query one", "test query two", "not selected"]}),
+    ), true).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let await_run = async |id: &str| {
+        let path = format!("{base}/{id}");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (status, detail) = call_api(Method::GET, &path, Value::Null, true).await;
+                assert_eq!(status, StatusCode::OK);
+                if detail["status"] != "running" {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let report = await_run(id).await;
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["n"], 2);
+    assert_eq!(report["summary"]["wins"], 2);
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        5,
+        "Arena must bypass the warm baseline cache"
+    );
+    assert_eq!(report["summary"]["savings_pct"], 50.0);
+    assert!(report["summary"]["judge_cost_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(report["items"][0]["baseline_answer"], "Short answer.");
+    assert_eq!(
+        report["items"][0]["candidate_answer"],
+        "Complete answer with examples."
+    );
+    assert_eq!(report["items"][0]["reason"], "The examples help.");
+    let (_, history) = call_api(Method::GET, base, Value::Null, true).await;
+    assert_eq!(history["runs"][0]["id"], id);
+
+    let from = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let to = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let slo = storage
+        .combo_slo_samples(
+            &from,
+            &to,
+            &["baseline".into(), "candidate".into(), "judge".into()],
+            Some("chat"),
+        )
+        .unwrap();
+    assert_eq!(slo.len(), 1, "only ordinary upstream traffic should count");
+    let stats = storage.gateway_error_rate_stats(300).unwrap();
+    let chat_stats = stats.iter().find(|row| row.gateway == "chat").unwrap();
+    assert_eq!(
+        (chat_stats.total_requests, chat_stats.error_requests),
+        (1, 0)
+    );
+    let usage = storage
+        .query_usage_logs(&UsageLogFilter {
+            search: Some(format!("req_arena_{id}")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(usage.total, 6);
+
+    let captures: Vec<_> = [
+        ("complete", false, "selected-session"),
+        ("truncated", true, "selected-session"),
+        ("other", false, "other-session"),
+    ]
+    .into_iter()
+    .map(|(id, truncated, session)| CaptureRecordInput {
+        summary: CaptureSummary {
+            id: id.into(),
+            request_id: format!("req_capture_{id}"),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            gateway: "chat".into(),
+            combo: "baseline".into(),
+            status: 200,
+            latency_ms: 1.0,
+            fallback_count: 0,
+            size_bytes: 128,
+            truncated,
+            session_id: Some(session.into()),
+            virtual_key_id: None,
+            attempt_count: 0,
+        },
+        parts: vec![CapturePartRecord {
+            seq: 1,
+            kind: "ingress_request".into(),
+            attempt_no: 0,
+            provider: None,
+            model: Some("/arena-test/v1/chat/completions".into()),
+            status: None,
+            headers_json: "{}".into(),
+            body_bytes:
+                br#"{"stream":true,"messages":[{"role":"user","content":"captured input"}]}"#
+                    .to_vec(),
+            body_mime: "application/json".into(),
+            truncated,
+        }],
+    })
+    .collect();
+    storage.insert_capture_batch(&captures).unwrap();
+    let (status, captured) = call_api(
+        Method::POST,
+        base,
+        selectors(
+            json!({"gateway":"decision","combo":"structured"}),
+            json!({"type":"captures","filter":{"session_id":"selected-session","gateway":"chat"}}),
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{captured}");
+    let captured = await_run(captured["id"].as_str().unwrap()).await;
+    assert_eq!(captured["n"], 1);
+    assert_eq!(captured["summary"]["wins"], 1, "{captured}");
+    assert_eq!(captured["items"][0]["prompt_preview"], "captured input");
+    assert_eq!(
+        captured["items"][0]["reason"],
+        "The winning answer addresses more of the request."
+    );
+    assert!(captured["summary"]["judge_cost_usd"].as_f64().unwrap() > 0.0);
+
+    let calls_before = chat_calls.load(Ordering::SeqCst);
+    let (_, slow) = call_api(
+        Method::POST,
+        base,
+        selectors(
+            chat_judge,
+            json!({"type":"prompts","prompts":["slow input", "pending input"]}),
+        ),
+        true,
+    )
+    .await;
+    let slow_id = slow["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), slow_started.notified())
+        .await
+        .unwrap();
+    let path = format!("{base}/{slow_id}");
+    let (status, _) = call_api(Method::DELETE, &path, Value::Null, true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call_api(Method::POST, &format!("{path}/cancel"), Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let cancelled = await_run(slow_id).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["summary"]["completed"], 0);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(chat_calls.load(Ordering::SeqCst), calls_before + 1);
+    let (status, _) = call_api(Method::DELETE, &path, Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call_api(Method::GET, &path, Value::Null, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

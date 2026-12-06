@@ -2,10 +2,14 @@
 //!
 //! This module handles loading and parsing configuration from TOML files.
 
+pub mod alerts;
+pub mod budget;
 pub mod gateways;
 pub mod migration;
 pub(crate) mod preview;
 
+pub use alerts::*;
+pub use budget::*;
 pub use gateways::*;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -1448,6 +1452,12 @@ pub struct GatewayConfig {
     /// Global live realtime WebSocket gateway settings (`[live]`)
     #[serde(default)]
     pub live: LiveGatewayConfig,
+    /// Alerts & notifications configuration (`[alerts]`)
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+    /// Monthly budget targets (`[budget]`)
+    #[serde(default, skip_serializing_if = "BudgetConfig::is_empty")]
+    pub budget: BudgetConfig,
 }
 
 impl Default for GatewayConfig {
@@ -1472,6 +1482,8 @@ impl Default for GatewayConfig {
             oauth: OAuthGlobalConfig::default(),
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
+            alerts: AlertsConfig::default(),
+            budget: BudgetConfig::default(),
         }
     }
 }
@@ -1674,7 +1686,10 @@ impl GatewayConfig {
             }
         }
 
+        self.alerts.validate()?;
+
         // Validate master access token configuration
+        self.budget.validate()?;
         if self.master_access_token.enabled && self.master_access_token.tokens.is_empty() {
             anyhow::bail!("Master access token guard is enabled but no tokens are configured");
         }
@@ -2423,6 +2438,39 @@ impl GatewayConfig {
                         group_id,
                         cid
                     );
+                }
+                if let Some(cache) = &combo.cache {
+                    let invalid = |reason: &str| {
+                        anyhow::anyhow!("Gateway '{group_id}' combo '{cid}' cache {reason}")
+                    };
+                    if group.kind != GatewayKind::Llm {
+                        return Err(invalid("is supported only for LLM combos"));
+                    }
+                    if cache.ttl_secs == 0 || cache.ttl_secs > (i64::MAX as u64 / 1000) {
+                        return Err(invalid("ttl_secs is out of range"));
+                    }
+                    if cache.max_entries == 0 {
+                        return Err(invalid("max_entries must be positive"));
+                    }
+                    if !(0.0..=1.0).contains(&cache.similarity_threshold) {
+                        return Err(invalid("similarity_threshold must be between 0 and 1"));
+                    }
+                    if cache.semantic {
+                        let embedding = cache
+                            .embedding_gateway
+                            .as_deref()
+                            .and_then(|id| self.gateways.get(id))
+                            .filter(|group| group.kind == GatewayKind::Embedding && group.enabled)
+                            .ok_or_else(|| invalid("requires an enabled embedding gateway"))?;
+                        if !embedding.combos.iter().any(|combo| {
+                            combo.enabled
+                                && Some(combo.id.as_str()) == cache.embedding_combo.as_deref()
+                        }) {
+                            return Err(invalid(
+                                "requires an enabled combo in the embedding gateway",
+                            ));
+                        }
+                    }
                 }
                 for alias in &combo.aliases {
                     let a = alias.trim();

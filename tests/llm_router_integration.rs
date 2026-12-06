@@ -130,6 +130,8 @@ fn build_test_router_with_config(
         live_logs,
         capture,
         oauth,
+        alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
+        doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
     };
 

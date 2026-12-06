@@ -172,6 +172,7 @@ pub struct OAuthManager {
     rr_counters: Mutex<HashMap<String, usize>>,
     pending_states: Mutex<HashMap<String, PendingOAuthState>>,
     scheduler_started: AtomicBool,
+    alerts: RwLock<Option<Arc<crate::alerts::AlertManager>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,9 +279,41 @@ impl OAuthManager {
             rr_counters: Mutex::new(HashMap::new()),
             pending_states: Mutex::new(HashMap::new()),
             scheduler_started: AtomicBool::new(false),
+            alerts: RwLock::new(None),
         });
         mgr.sync_metrics();
         mgr
+    }
+
+    pub fn set_alerts(&self, alerts: Arc<crate::alerts::AlertManager>) {
+        if let Ok(mut guard) = self.alerts.write() {
+            *guard = Some(alerts);
+        }
+    }
+
+    fn emit_refresh_alert(
+        &self,
+        row: &OAuthConnectionRow,
+        status: crate::alerts::AlertStatus,
+        message: String,
+    ) {
+        if let Ok(guard) = self.alerts.read() {
+            if let Some(ref mgr) = *guard {
+                mgr.emit(crate::alerts::AlertEventInput {
+                    kind: crate::config::AlertRuleKind::OauthRefreshFailed,
+                    status,
+                    subject: format!("{}:{}", row.pool_id, row.id),
+                    message,
+                    details: serde_json::json!({
+                        "pool": row.pool_id,
+                        "connection_id": row.id,
+                        "label": row.label,
+                    }),
+                    target_channels: None,
+                    alert_key_scope: None,
+                });
+            }
+        }
     }
 
     pub fn with_cipher_key(self: Arc<Self>, key: [u8; 32]) -> Arc<Self> {
@@ -999,6 +1032,7 @@ impl OAuthManager {
                         &ts,
                     );
                     self.sync_metrics();
+                    self.emit_refresh_alert(&row, crate::alerts::AlertStatus::Firing, msg.clone());
                     anyhow::bail!(msg);
                 };
                 secret.access_token = access;
@@ -1044,6 +1078,14 @@ impl OAuthManager {
                     Some(&row.id),
                     None,
                 );
+                self.emit_refresh_alert(
+                    &row,
+                    crate::alerts::AlertStatus::Resolved,
+                    format!(
+                        "OAuth connection '{}' refreshed successfully",
+                        row.label.as_deref().unwrap_or(&row.id)
+                    ),
+                );
                 Ok((row, secret))
             }
             Err(RefreshFailure::InvalidGrant(reason)) => {
@@ -1070,6 +1112,14 @@ impl OAuthManager {
                     connection_id: row.id.clone(),
                     error: err.clone(),
                 });
+                self.emit_refresh_alert(
+                    &row,
+                    crate::alerts::AlertStatus::Firing,
+                    format!(
+                        "OAuth transient refresh error on pool '{}': {}",
+                        row.pool_id, err
+                    ),
+                );
                 let _ = self.storage.insert_oauth_audit(
                     &ts,
                     actor.unwrap_or("scheduler"),
@@ -1105,6 +1155,14 @@ impl OAuthManager {
             connection_id: row.id.clone(),
             reason: reason.to_string(),
         });
+        self.emit_refresh_alert(
+            row,
+            crate::alerts::AlertStatus::Firing,
+            format!(
+                "OAuth connection in pool '{}' requires re-auth: {}",
+                row.pool_id, reason
+            ),
+        );
         let _ = self.storage.insert_oauth_audit(
             &ts,
             actor.unwrap_or("scheduler"),

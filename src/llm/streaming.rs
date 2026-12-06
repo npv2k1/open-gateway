@@ -3,6 +3,7 @@
 use crate::capture::{CaptureCollector, CaptureService};
 use crate::config::{PromptCachePricing, ProviderFormat};
 use crate::live_logs::{now_iso, LiveLogEvent, LiveLogHub};
+use crate::llm::response_cache::{CacheRequest, CompletionAssembler};
 use crate::llm::translate::{anthropic_usage, gemini_usage, openai_usage};
 use crate::llm::types::{estimate_cost_usd, IngressFormat, RateLimiterMap, UsageInfo};
 use crate::metrics::GatewayMetrics;
@@ -40,6 +41,8 @@ pub struct StreamLogContext {
     pub metrics: Arc<GatewayMetrics>,
     pub live_logs: Arc<LiveLogHub>,
     pub rate_limiter: RateLimiterMap,
+    pub(super) response_cache: Option<CacheRequest>,
+    pub(super) expected_choices: u64,
     pub capture: Option<(Arc<CaptureService>, CaptureCollector, u32)>,
 }
 
@@ -55,18 +58,27 @@ pub(super) fn spawn_sse_stream(
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     let capture_slot = ctx.capture.take();
-    let tee = capture_slot.as_ref().and_then(|(svc, coll, _)| {
-        if !coll.is_active() {
-            return None;
-        }
-        let max_bytes = svc.config().max_body_kb.max(1).saturating_mul(1024);
+    let cache_write = ctx.response_cache.take();
+    let capture_config = capture_slot.as_ref().and_then(|(service, collector, _)| {
+        collector.is_active().then(|| {
+            (
+                service.config().max_body_kb.max(1).saturating_mul(1024),
+                collector.include_stream_chunks(),
+            )
+        })
+    });
+    let tee = if capture_config.is_some() || cache_write.is_some() {
+        let (max_bytes, include_chunks) = capture_config.unwrap_or_default();
         Some(Arc::new(std::sync::Mutex::new(StreamCaptureTee {
             max_bytes,
-            include_chunks: coll.include_stream_chunks(),
+            include_chunks,
             assembled_text: String::new(),
             raw_chunks: Vec::new(),
+            completion: cache_write.as_ref().map(|_| CompletionAssembler::default()),
         })))
-    });
+    } else {
+        None
+    };
 
     let tx = StreamOutput {
         sender: tx,
@@ -181,6 +193,20 @@ pub(super) fn spawn_sse_stream(
                     .then(|| "Provider stream error".into())
             });
         let failed = stream_err.is_some();
+        if !failed && state.openai_sent_done {
+            if let (Some(cache), Some(tee)) = (cache_write, tee.as_ref()) {
+                let assembler = tee.lock().ok().and_then(|mut tee| tee.completion.take());
+                if let Some(completion) = assembler.and_then(|assembler| {
+                    assembler.finish(&ctx.requested_model, ctx.expected_choices, usage)
+                }) {
+                    let saved_cost = usage
+                        .cache_accounting(ctx.prompt_cache_pricing)
+                        .and_then(|usage| usage.upstream_cost_estimate_usd)
+                        .unwrap_or(cost_usd);
+                    cache.store(&ctx.storage, &completion, usage, saved_cost);
+                }
+            }
+        }
         let final_status = if failed && ctx.status_code < 400 {
             502
         } else {
@@ -235,6 +261,7 @@ pub(super) fn spawn_sse_stream(
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
+            saved_cost_usd: None,
             latency_ms,
             error: stream_err.clone(),
             captured: capture_id.is_some(),
@@ -341,6 +368,7 @@ struct StreamCaptureTee {
     include_chunks: bool,
     assembled_text: String,
     raw_chunks: Vec<u8>,
+    completion: Option<CompletionAssembler>,
 }
 
 impl StreamCaptureTee {
@@ -351,7 +379,7 @@ impl StreamCaptureTee {
             let take = rem.min(b.len());
             self.raw_chunks.extend_from_slice(&b[..take]);
         }
-        if self.assembled_text.len() >= self.max_bytes {
+        if self.completion.is_none() && self.assembled_text.len() >= self.max_bytes {
             return;
         }
         for line in payload.lines() {
@@ -363,6 +391,12 @@ impl StreamCaptureTee {
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(completion) = &mut self.completion {
+                    completion.push(&v, trimmed.len());
+                }
+                if self.assembled_text.len() >= self.max_bytes {
+                    continue;
+                }
                 if let Some(delta) = v
                     .get("choices")
                     .and_then(|c| c.get(0))
@@ -390,6 +424,8 @@ impl StreamCaptureTee {
                         }
                     }
                 }
+            } else {
+                self.completion = None;
             }
         }
     }

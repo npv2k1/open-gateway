@@ -288,6 +288,7 @@ export function LiveLogsPanel({
               </div>
               <div>
                 <span className="text-slate-500">Cost:</span> ${selected.cost_usd.toFixed(4)}
+                {selected.saved_cost_usd != null && <> · Saved ${selected.saved_cost_usd.toFixed(6)}</>}
               </div>
               {selected.capture_id && (
                 <div className="col-span-2">

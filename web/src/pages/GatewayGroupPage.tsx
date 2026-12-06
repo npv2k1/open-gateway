@@ -52,6 +52,7 @@ import type {
   ComboAutoMode,
   DecisionRerankConfig,
   GatewayComboConfig,
+  ResponseCacheConfig,
   GatewayConfig,
   GatewayGroupConfig,
   GatewayKind,
@@ -120,6 +121,11 @@ function emptyTarget(provider: string, kind: GatewayKind, priority = 1): Gateway
     enabled: true,
   };
 }
+
+const DEFAULT_RESPONSE_CACHE: ResponseCacheConfig = {
+  enabled: false, ttl_secs: 3600, semantic: false, similarity_threshold: 0.95,
+  max_entries: 5000, allow_nonzero_temperature: false,
+};
 
 function emptyCombo(defaultProvider: string, kind: GatewayKind): GatewayComboConfig {
   return {
@@ -2037,6 +2043,14 @@ function GroupCombosTab({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editIdx, setEditIdx] = useState<number | null>(null);
   const [form, setForm] = useState<GatewayComboConfig>(() => emptyCombo('', group.kind));
+  const cache = { ...DEFAULT_RESPONSE_CACHE, ...form.cache };
+  const embeddingGateways = Object.entries(draft.gateways ?? {}).filter(([, gateway]) =>
+    gateway.kind === 'embedding' && gateway.enabled,
+  );
+  const embeddingCombos = embeddingGateways
+    .find(([id]) => id === cache.embedding_gateway)?.[1].combos.filter((combo) => combo.enabled) ?? [];
+  const updateCache = (patch: Partial<ResponseCacheConfig>) =>
+    setForm((current) => ({ ...current, cache: { ...DEFAULT_RESPONSE_CACHE, ...current.cache, ...patch } }));
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
@@ -2125,6 +2139,20 @@ function GroupCombosTab({
           return setFormErr(`Unknown provider "${t.provider}" in group "${gatewayId}".`);
         }
         if (!t.model.trim()) return setFormErr('Each target needs a model ID.');
+      }
+    }
+    if (group.kind === 'llm' && form.cache) {
+      if (!Number.isSafeInteger(cache.ttl_secs) || cache.ttl_secs < 1) {
+        return setFormErr('Cache TTL must be a positive number of seconds.');
+      }
+      if (!Number.isInteger(cache.max_entries) || cache.max_entries < 1 || cache.max_entries > 4_294_967_295) {
+        return setFormErr('Cache entry limit is out of range.');
+      }
+      if (!Number.isFinite(cache.similarity_threshold) || cache.similarity_threshold < 0 || cache.similarity_threshold > 1) {
+        return setFormErr('Cache similarity threshold must be between 0 and 1.');
+      }
+      if (cache.semantic && !embeddingCombos.some((combo) => combo.id === cache.embedding_combo)) {
+        return setFormErr('Select an enabled embedding gateway and combo for semantic caching.');
       }
     }
     const aliases = aliasesInput
@@ -2592,6 +2620,66 @@ function GroupCombosTab({
                 </label>
               </div>
             </div>
+          )}
+
+          {group.kind === 'llm' && (
+            <section className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+              <h3 className="font-semibold">Cache</h3>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={cache.enabled} onChange={(e) => updateCache({ enabled: e.target.checked })} />
+                Enable response cache
+              </label>
+              {(cache.enabled || form.cache?.semantic) && (
+                <>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="block">
+                      TTL (seconds)
+                      <input type="number" min="1" value={cache.ttl_secs} onChange={(e) => updateCache({ ttl_secs: Number(e.target.value) })}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                    </label>
+                    <label className="block">
+                      Max entries
+                      <input type="number" min="1" value={cache.max_entries} onChange={(e) => updateCache({ max_entries: Number(e.target.value) })}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={cache.allow_nonzero_temperature} onChange={(e) => updateCache({ allow_nonzero_temperature: e.target.checked })} />
+                    Allow caching requests with positive temperature
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={cache.semantic} onChange={(e) => updateCache({ semantic: e.target.checked })} />
+                    Match similar text prompts
+                  </label>
+                  {cache.semantic && (
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <label className="block">
+                        Embedding gateway
+                        <select value={cache.embedding_gateway ?? ''} onChange={(e) => updateCache({ embedding_gateway: e.target.value || null, embedding_combo: null })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                          <option value="">Select gateway</option>
+                          {embeddingGateways.map(([id]) => <option key={id}>{id}</option>)}
+                        </select>
+                      </label>
+                      <label className="block">
+                        Embedding combo
+                        <select value={cache.embedding_combo ?? ''} onChange={(e) => updateCache({ embedding_combo: e.target.value || null })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                          <option value="">Select combo</option>
+                          {embeddingCombos.map(({ id }) => <option key={id}>{id}</option>)}
+                        </select>
+                      </label>
+                      <label className="block">
+                        Similarity threshold
+                        <input type="number" min="0" max="1" step="0.01" value={cache.similarity_threshold}
+                          onChange={(e) => updateCache({ similarity_threshold: Number(e.target.value) })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                      </label>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
           )}
 
           {form.strategy === 'auto' ? (

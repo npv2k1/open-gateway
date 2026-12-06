@@ -43,6 +43,8 @@ fn resources(config: &GatewayConfig) -> Resources {
         "tasks",
         "mcp",
         "oauth",
+        "alerts",
+        "budget",
     ] {
         items.insert((section, section.to_owned()), root[section].clone());
     }
