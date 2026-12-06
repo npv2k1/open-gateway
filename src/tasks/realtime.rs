@@ -2,13 +2,15 @@
 //!
 //! Exposes `GET /v1/tasks/:task_id/stream` and `GET /v1/audio/stream` for low-latency
 //! streaming speech-to-text over WebSocket:
-//! - Native WebSocket bridge for `gemini_live_stt` (Gemini BidiGenerateContent Live API)
-//!   and `deepgram_live_stt` (Deepgram streaming `/v1/listen`).
+//! - Native WebSocket bridge for `gemini_live_stt` and `gemini_live_transcribe_stt` (Gemini Live API),
+//!   plus `deepgram_live_stt` (Deepgram streaming `/v1/listen`).
 //! - Server-side VAD utterance pipeline fallback/streaming for `groq_stt`, `gemini_stt`,
 //!   `gcloud_stt`, `openai_stt`, and multi-provider combos like `asr-fallback`.
 
 use super::{compute_task_unit_cost, AdapterResult, TaskGateway, TaskPipelineConfig};
 use crate::config::{TaskAdapter, TaskTargetConfig, TaskType};
+use crate::live::upstream::connect_and_setup;
+use crate::llm::catalog::GEMINI_LIVE_TRANSCRIBE_MODEL;
 use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::AppState;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
@@ -443,7 +445,9 @@ async fn send_ws_json(socket: &mut WebSocket, val: &Value) -> bool {
 fn is_native_stream_adapter(adapter: TaskAdapter) -> bool {
     matches!(
         adapter,
-        TaskAdapter::GeminiLiveStt | TaskAdapter::DeepgramLiveStt
+        TaskAdapter::GeminiLiveStt
+            | TaskAdapter::GeminiLiveTranscribeStt
+            | TaskAdapter::DeepgramLiveStt
     )
 }
 
@@ -523,7 +527,7 @@ async fn try_native_bridge(
     client: &AuthenticatedClient,
     opts: &RealtimeOptions,
 ) -> Result<(), String> {
-    let (base_url, static_headers, keys, _timeout_override) = tasks
+    let (base_url, static_headers, keys, timeout_override) = tasks
         .resolve_target_base_and_keys(&pipeline.id, target_idx, target, &state.llm)
         .map_err(|e| e.to_string())?;
     let cooldown_secs = pipeline
@@ -531,6 +535,7 @@ async fn try_native_bridge(
         .unwrap_or(tasks.config().default_cooldown_seconds);
     let provider_label = target.provider.clone().unwrap_or_else(|| base_url.clone());
 
+    let transcribe = target.adapter == TaskAdapter::GeminiLiveTranscribeStt;
     let mut last_err = String::from("No available keys for native WS target");
 
     for key in &keys {
@@ -556,7 +561,7 @@ async fn try_native_bridge(
 
         let secret = key.secret.as_deref().unwrap_or("");
         let (ws_url, auth_header): (String, Option<(&str, String)>) = match target.adapter {
-            TaskAdapter::GeminiLiveStt => {
+            TaskAdapter::GeminiLiveStt | TaskAdapter::GeminiLiveTranscribeStt => {
                 let effective_base = if base_url.trim().is_empty() {
                     "https://generativelanguage.googleapis.com"
                 } else {
@@ -596,42 +601,86 @@ async fn try_native_bridge(
             _ => return Err("Non-native adapter".into()),
         };
 
-        let mut req = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| format!("Invalid upstream WS URL: {}", e))?;
-        if let Some((hn, hv)) = auth_header {
-            if let (Ok(name), Ok(val)) = (
-                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(hn.as_bytes()),
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&hv),
-            ) {
-                req.headers_mut().insert(name, val);
-            }
-        }
-        for (k, v) in &static_headers {
-            if let (Ok(name), Ok(val)) = (
-                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()),
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_str(v),
-            ) {
-                req.headers_mut().insert(name, val);
-            }
-        }
-
-        let (mut upstream_ws, _) = match connect_async(req).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                last_err = format!("WebSocket connect failed: {}", e);
-                let active_llm = tasks.effective_llm(&state.llm);
-                if let Some(ref prov) = target.provider {
-                    active_llm.key_balancer().record_key_failure(
-                        prov,
-                        key,
-                        Some(502),
-                        last_err.clone(),
-                        cooldown_secs,
+        let mut upstream_ws = if transcribe {
+            let model = target.model.trim();
+            let model = if model.is_empty() {
+                GEMINI_LIVE_TRANSCRIBE_MODEL
+            } else {
+                model
+            };
+            let model = model.strip_prefix("models/").unwrap_or(model);
+            let language = opts.language.as_deref().map(str::trim);
+            let setup = json!({
+                "setup": {
+                    "model": format!("models/{model}"),
+                    "generationConfig": { "responseModalities": ["TEXT"] },
+                    "inputAudioTranscription": {
+                        "mode": "VERBATIM",
+                        "languageCodes": language.as_slice(),
+                    },
+                },
+            });
+            let timeout = Duration::from_secs(timeout_override.unwrap_or(5).max(1));
+            match connect_and_setup(&ws_url, &static_headers, &setup.to_string(), timeout).await {
+                Ok((ws, _)) => ws,
+                Err(err) => {
+                    last_err = format!(
+                        "Gemini Live Transcribe setup failed (code {})",
+                        err.close_code
                     );
+                    if let Some(ref prov) = target.provider {
+                        tasks
+                            .effective_llm(&state.llm)
+                            .key_balancer()
+                            .record_key_failure(
+                                prov,
+                                key,
+                                err.status_code,
+                                last_err.clone(),
+                                cooldown_secs,
+                            );
+                    }
+                    continue;
                 }
-                continue;
+            }
+        } else {
+            let mut req = ws_url
+                .as_str()
+                .into_client_request()
+                .map_err(|e| format!("Invalid upstream WS URL: {}", e))?;
+            if let Some((hn, hv)) = auth_header {
+                if let (Ok(name), Ok(val)) = (
+                    tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(hn.as_bytes()),
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&hv),
+                ) {
+                    req.headers_mut().insert(name, val);
+                }
+            }
+            for (k, v) in &static_headers {
+                if let (Ok(name), Ok(val)) = (
+                    tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()),
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_str(v),
+                ) {
+                    req.headers_mut().insert(name, val);
+                }
+            }
+
+            match connect_async(req).await {
+                Ok((ws, _)) => ws,
+                Err(e) => {
+                    last_err = format!("WebSocket connect failed: {}", e);
+                    let active_llm = tasks.effective_llm(&state.llm);
+                    if let Some(ref prov) = target.provider {
+                        active_llm.key_balancer().record_key_failure(
+                            prov,
+                            key,
+                            Some(502),
+                            last_err.clone(),
+                            cooldown_secs,
+                        );
+                    }
+                    continue;
+                }
             }
         };
 
@@ -698,7 +747,7 @@ async fn try_native_bridge(
         let mut gemini_buf = String::new();
         let mut audio_bytes_sent: usize = 0;
 
-        loop {
+        'stream: loop {
             tokio::select! {
                 client_msg = socket.recv() => {
                     let Some(Ok(msg)) = client_msg else {
@@ -708,7 +757,7 @@ async fn try_native_bridge(
                         AxumWsMsg::Binary(bytes) => {
                             audio_bytes_sent += bytes.len();
                             let up_msg = match target.adapter {
-                                TaskAdapter::GeminiLiveStt => {
+                                TaskAdapter::GeminiLiveStt | TaskAdapter::GeminiLiveTranscribeStt => {
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                                     UpstreamWsMsg::Text(json!({
                                         "realtimeInput": {
@@ -750,6 +799,13 @@ async fn try_native_bridge(
                                                     })).await;
                                                 }
                                             }
+                                            TaskAdapter::GeminiLiveTranscribeStt => {
+                                                if up_tx.send(UpstreamWsMsg::Text(
+                                                    json!({ "realtimeInput": { "audioStreamEnd": true } }).to_string(),
+                                                )).await.is_err() {
+                                                    break;
+                                                }
+                                            }
                                             TaskAdapter::DeepgramLiveStt => {
                                                 let _ = up_tx.send(UpstreamWsMsg::Text(
                                                     json!({ "type": "Finalize" }).to_string(),
@@ -776,9 +832,28 @@ async fn try_native_bridge(
                         break;
                     };
                     match msg {
-                        UpstreamWsMsg::Text(txt) => {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
+                        msg if msg.is_text() || (transcribe && msg.is_binary()) => {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(&msg.into_data()) {
                                 match target.adapter {
+                                    TaskAdapter::GeminiLiveTranscribeStt => {
+                                        for (field, event_type) in [
+                                            ("/serverContent/interimInputTranscription/text", "partial"),
+                                            ("/serverContent/inputTranscription/text", "final"),
+                                        ] {
+                                            if let Some(text) = parsed.pointer(field).and_then(Value::as_str)
+                                                .map(str::trim).filter(|text| !text.is_empty())
+                                            {
+                                                if !send_ws_json(socket, &json!({
+                                                    "type": event_type,
+                                                    "text": text,
+                                                    "provider": provider_label,
+                                                    "model": target.model,
+                                                })).await {
+                                                    break 'stream;
+                                                }
+                                            }
+                                        }
+                                    }
                                     TaskAdapter::GeminiLiveStt => {
                                         if let Some(chunk) = parsed
                                             .pointer("/serverContent/inputTranscription/text")

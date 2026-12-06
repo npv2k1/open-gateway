@@ -894,6 +894,7 @@ pub enum TaskAdapter {
     GeminiStt,
     GcloudStt,
     GeminiLiveStt,
+    GeminiLiveTranscribeStt,
     DeepgramLiveStt,
     OpenaiImage,
     GeminiImage,

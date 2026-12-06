@@ -53,6 +53,7 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
       'gemini_stt',
       'gcloud_stt',
       'gemini_live_stt',
+      'gemini_live_transcribe_stt',
       'deepgram_live_stt',
       'openai',
       'gemini',
@@ -364,7 +365,8 @@ export function suggestModelsForKind<
 ): { ids: string[]; providers: T[] } {
   const norm = (u?: string) => (u || '').trim().replace(/\/+$/, '');
   const url = norm(baseUrl);
-  const byId = catalog.filter((c) => c.id === provider);
+  const catalogId = providerFormat === 'gemini_live_transcribe_stt' ? 'gemini-live-transcribe' : provider;
+  const byId = catalog.filter((c) => c.id === catalogId);
   const byUrl = url ? catalog.filter((c) => norm(c.base_url) === url) : [];
   const byFormat = providerFormat ? catalog.filter((c) => c.format === providerFormat) : [];
   const matched = byId.length ? byId : byUrl.length ? byUrl : byFormat;
@@ -405,6 +407,7 @@ export function presetForKind<T extends { id: string; format: string; base_url?:
     return format === 'gemini' ? { ...preset, format: 'gemini_decision' } : preset;
   }
   if (id === 'groq-stt') return { ...preset, format: 'groq_stt' };
+  if (id === 'gemini-live-transcribe' && kind === 'stt') return { ...preset, format: 'gemini_live_transcribe_stt' };
   if (id === 'gcloud-stt') return { ...preset, format: 'gcloud_stt' };
   const suffix = ADAPTER_SUFFIX[kind];
   if (suffix && (format === 'openai' || format === 'gemini')) {
@@ -480,7 +483,7 @@ export function filterCatalogForKind<
         return validFormats.includes(fmt) && mods.has('chat');
       case 'stt':
         if (id === 'groq-stt' || id === 'gcloud-stt' || id === 'deepgram') return true;
-        if (id === 'openai' || id === 'gemini') return true;
+        if (id === 'openai' || id === 'gemini' || id === 'gemini-live-transcribe') return true;
         return fmt === 'deepgram_stt' || fmt === 'groq_stt' || fmt === 'openai_stt' || fmt === 'gcloud_stt';
       case 'tts':
         return id === 'openai' || id === 'gemini' || id.includes('tts') || id === 'elevenlabs';

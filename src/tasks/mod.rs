@@ -2843,6 +2843,13 @@ impl TaskGateway {
                 ))
             }
 
+            TaskAdapter::GeminiLiveTranscribeStt => Err((
+                Some(400),
+                "Gemini Live Transcribe requires WebSocket streaming: use GET /audio/stream on the STT gateway or GET /v1/tasks/<task_id>/stream"
+                    .into(),
+                AdapterFailureKind::ClientInvalid,
+            )),
+
             TaskAdapter::GeminiLiveStt | TaskAdapter::DeepgramLiveStt => Err((
                 Some(400),
                 "Adapter requires WebSocket streaming endpoint: GET /v1/tasks/<task_id>/stream"
