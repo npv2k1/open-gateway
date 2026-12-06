@@ -33,7 +33,10 @@ fn is_decision_target(provider_fmt: Option<ProviderFormat>, model_id: &str) -> b
         && catalog::is_gemini_decision_model(model_id))
 }
 
-fn is_embedding_only_model(model: &LlmModelConfig, providers: &HashMap<String, LlmProviderConfig>) -> (bool, bool) {
+fn is_embedding_only_model(
+    model: &LlmModelConfig,
+    providers: &HashMap<String, LlmProviderConfig>,
+) -> (bool, bool) {
     if model.targets.is_empty() {
         return (false, false);
     }
@@ -50,7 +53,10 @@ fn is_embedding_only_model(model: &LlmModelConfig, providers: &HashMap<String, L
     (all_emb, any_emb && !all_emb)
 }
 
-fn is_decision_only_model(model: &LlmModelConfig, providers: &HashMap<String, LlmProviderConfig>) -> (bool, bool) {
+fn is_decision_only_model(
+    model: &LlmModelConfig,
+    providers: &HashMap<String, LlmProviderConfig>,
+) -> (bool, bool) {
     if model.targets.is_empty() {
         return (false, false);
     }
@@ -112,19 +118,19 @@ fn ensure_group<'a>(
     enabled: bool,
     make_default: bool,
 ) -> &'a mut GatewayGroupConfig {
-    let has_default = gateways
-        .values()
-        .any(|g| g.kind == kind && g.default);
-    gateways.entry(id.to_string()).or_insert_with(|| GatewayGroupConfig {
-        kind,
-        path: Some(format!("/{}/v1", id)),
-        ingress: kind.default_ingress(),
-        enabled,
-        default: make_default && !has_default,
-        description: None,
-        providers: IndexMap::new(),
-        combos: Vec::new(),
-    })
+    let has_default = gateways.values().any(|g| g.kind == kind && g.default);
+    gateways
+        .entry(id.to_string())
+        .or_insert_with(|| GatewayGroupConfig {
+            kind,
+            path: Some(format!("/{}/v1", id)),
+            ingress: kind.default_ingress(),
+            enabled,
+            default: make_default && !has_default,
+            description: None,
+            providers: IndexMap::new(),
+            combos: Vec::new(),
+        })
 }
 
 fn normalize_target_priorities(targets: &mut [GatewayTargetConfig]) {
@@ -164,7 +170,11 @@ fn classify_unreferenced_provider(
     let url_lower = p.base_url.to_ascii_lowercase();
 
     if p.format == ProviderFormat::Jev {
-        return Some((GatewayKind::Decision, "decision", Some(GatewayProviderFormat::Jev)));
+        return Some((
+            GatewayKind::Decision,
+            "decision",
+            Some(GatewayProviderFormat::Jev),
+        ));
     }
     if p.format == ProviderFormat::GeminiDecision {
         return Some((
@@ -196,7 +206,8 @@ fn classify_unreferenced_provider(
                         }),
                     ));
                 }
-                let fmt = if lower.contains("gcloud") || url_lower.contains("speech.googleapis.com") {
+                let fmt = if lower.contains("gcloud") || url_lower.contains("speech.googleapis.com")
+                {
                     GatewayProviderFormat::GcloudStt
                 } else if lower.contains("groq") {
                     GatewayProviderFormat::GroqStt
@@ -596,7 +607,10 @@ impl GatewayConfig {
                                 })
                                 .unwrap_or((0.0, 0.0))
                         } else {
-                            (target.input_cost_per_million, target.output_cost_per_million)
+                            (
+                                target.input_cost_per_million,
+                                target.output_cost_per_million,
+                            )
                         };
                         (target.model.clone(), in_c, out_c)
                     } else if let Some((m, in_c, out_c)) = dec_prov_cfg.and_then(|dp| {
@@ -822,13 +836,8 @@ impl GatewayConfig {
         if has_legacy_tasks {
             for pipeline in &self.tasks.pipelines {
                 if let Some((kind, group_id)) = task_type_to_kind(pipeline.task_type) {
-                    let group = ensure_group(
-                        &mut gateways,
-                        group_id,
-                        kind,
-                        self.tasks.enabled,
-                        true,
-                    );
+                    let group =
+                        ensure_group(&mut gateways, group_id, kind, self.tasks.enabled, true);
                     migrate_pipeline_to_group(pipeline, &self.llm.providers, group, &mut warnings);
                 } else {
                     warnings.push(format!(
@@ -1015,7 +1024,9 @@ fn ensure_default_live_gateway(
 ) -> bool {
     if gateways.values().any(|g| g.kind == GatewayKind::Live)
         || gateways.contains_key("live")
-        || gateways.iter().any(|(id, g)| g.effective_path(id) == "/live/v1")
+        || gateways
+            .iter()
+            .any(|(id, g)| g.effective_path(id) == "/live/v1")
     {
         return false;
     }
@@ -1023,7 +1034,9 @@ fn ensure_default_live_gateway(
     let live_provider = find_gemini_provider_for_live(gateways, legacy_llm_providers);
     let live_group = ensure_group(gateways, "live", GatewayKind::Live, enabled_default, true);
     live_group.description = Some("Realtime Gemini Live gateway".to_string());
-    live_group.providers.insert("gemini".to_string(), live_provider);
+    live_group
+        .providers
+        .insert("gemini".to_string(), live_provider);
     live_group.combos.push(GatewayComboConfig {
         id: "gemini-live".to_string(),
         aliases: Vec::new(),

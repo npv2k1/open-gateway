@@ -473,7 +473,8 @@ pub fn anthropic_req_to_openai(req: &Value, upstream_model: &str) -> anyhow::Res
                                         .get("media_type")
                                         .and_then(Value::as_str)
                                         .unwrap_or("image/png");
-                                    let data = src.get("data").and_then(Value::as_str).unwrap_or("");
+                                    let data =
+                                        src.get("data").and_then(Value::as_str).unwrap_or("");
                                     text_parts.push(json!({
                                         "type": "image_url",
                                         "image_url": {"url": format!("data:{};base64,{}", mime, data)}
@@ -738,9 +739,7 @@ fn resolve_local_ref<'a>(
 
 fn schema_contains_ref(val: &Value) -> bool {
     match val {
-        Value::Object(map) => {
-            map.contains_key("$ref") || map.values().any(schema_contains_ref)
-        }
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(schema_contains_ref),
         Value::Array(arr) => arr.iter().any(schema_contains_ref),
         _ => false,
     }
@@ -781,12 +780,8 @@ fn normalize_schema_node(
                                 merged.insert(k.clone(), v.clone());
                             }
                         }
-                        let resolved = normalize_schema_node(
-                            &Value::Object(merged),
-                            defs,
-                            definitions,
-                            refs,
-                        );
+                        let resolved =
+                            normalize_schema_node(&Value::Object(merged), defs, definitions, refs);
                         refs.active.remove(ref_str);
                         return resolved;
                     }
@@ -815,10 +810,7 @@ fn normalize_schema_node(
                         }
                     }
                     "items" | "not" => {
-                        out.insert(
-                            k.clone(),
-                            normalize_schema_node(v, defs, definitions, refs),
-                        );
+                        out.insert(k.clone(), normalize_schema_node(v, defs, definitions, refs));
                     }
                     "additionalProperties" => {
                         if v.is_object() {
@@ -837,12 +829,7 @@ fn normalize_schema_node(
                                 Value::Array(
                                     arr.iter()
                                         .map(|item| {
-                                            normalize_schema_node(
-                                                item,
-                                                defs,
-                                                definitions,
-                                                refs,
-                                            )
+                                            normalize_schema_node(item, defs, definitions, refs)
                                         })
                                         .collect(),
                                 ),
@@ -903,8 +890,7 @@ pub fn normalize_gemini_tool_schema(schema: &Value) -> Value {
         obj.remove("$defs");
         obj.remove("definitions");
         // Only keep $defs / definitions if an unresolved/cyclic $ref still references them
-        let remaining_has_ref =
-            obj.contains_key("$ref") || obj.values().any(schema_contains_ref);
+        let remaining_has_ref = obj.contains_key("$ref") || obj.values().any(schema_contains_ref);
         if remaining_has_ref {
             if let Some(d) = defs_val {
                 obj.insert("$defs".to_string(), d);
@@ -1041,9 +1027,8 @@ pub fn openai_req_to_gemini_with_context(
                         let sig = extract_inline_thought_signature(tc)
                             .or_else(|| {
                                 storage.and_then(|st| {
-                                    call_id.and_then(|id| {
-                                        st.get_thought_signature(id).ok().flatten()
-                                    })
+                                    call_id
+                                        .and_then(|id| st.get_thought_signature(id).ok().flatten())
                                 })
                             })
                             .or_else(|| {
@@ -1076,11 +1061,7 @@ pub fn openai_req_to_gemini_with_context(
                 let name = call_id_to_name
                     .get(call_id)
                     .cloned()
-                    .or_else(|| {
-                        msg.get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
+                    .or_else(|| msg.get("name").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or_else(|| "tool".to_string());
                 let text = extract_text_from_content(msg.get("content").unwrap_or(&Value::Null));
                 let response_obj = serde_json::from_str::<Value>(&text)
@@ -1181,8 +1162,14 @@ pub fn openai_req_to_gemini_with_context(
             })
             .collect();
         if !decls.is_empty() {
-            body.insert("tools".to_string(), json!([{ "functionDeclarations": decls }]));
-            if let Some(tool_cfg) = req.get("tool_choice").and_then(openai_tool_choice_to_gemini) {
+            body.insert(
+                "tools".to_string(),
+                json!([{ "functionDeclarations": decls }]),
+            );
+            if let Some(tool_cfg) = req
+                .get("tool_choice")
+                .and_then(openai_tool_choice_to_gemini)
+            {
                 body.insert("toolConfig".to_string(), tool_cfg);
             }
         }
@@ -1458,12 +1445,19 @@ pub fn translate_chat_request_with_storage(
     storage: Option<&Storage>,
 ) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
-        (IngressFormat::GeminiDecision, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
+        (
+            IngressFormat::GeminiDecision,
+            ProviderFormat::Gemini | ProviderFormat::GeminiDecision,
+        ) => {
             let mut payload = req["native_payload"].clone();
-            payload["model"] = json!(upstream_model.strip_prefix("models/").unwrap_or(upstream_model));
+            payload["model"] = json!(upstream_model
+                .strip_prefix("models/")
+                .unwrap_or(upstream_model));
             Ok(payload)
         }
-        (IngressFormat::GeminiDecision, _) => anyhow::bail!("Gemini Decisions requires a Gemini provider"),
+        (IngressFormat::GeminiDecision, _) => {
+            anyhow::bail!("Gemini Decisions requires a Gemini provider")
+        }
         (IngressFormat::Gemini, ProviderFormat::Gemini) => Ok(req["native_payload"].clone()),
         (IngressFormat::Gemini, _) => {
             anyhow::bail!("Gemini native requests require a Gemini provider")
@@ -1487,13 +1481,19 @@ pub fn translate_chat_request_with_storage(
             openai_req_to_gemini_with_context(req, Some(upstream_model), storage)
         }
         (IngressFormat::OpenAi, ProviderFormat::GeminiDecision) => {
-            anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Gemini Decision format; send structured decisions to /decisions"
+            )
         }
         (IngressFormat::OpenAi, ProviderFormat::Jev) => {
-            anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Jev System One format; send structured decisions to /decisions"
+            )
         }
         (IngressFormat::OpenAi, ProviderFormat::CloudflareClef) => {
-            anyhow::bail!("Provider uses Cloudflare Clef format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
+            )
         }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut body = req.clone();
@@ -1510,13 +1510,19 @@ pub fn translate_chat_request_with_storage(
             openai_req_to_gemini_with_context(&openai_ir, Some(upstream_model), storage)
         }
         (IngressFormat::Anthropic, ProviderFormat::GeminiDecision) => {
-            anyhow::bail!("Provider uses Gemini Decision format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Gemini Decision format; send structured decisions to /decisions"
+            )
         }
         (IngressFormat::Anthropic, ProviderFormat::Jev) => {
-            anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Jev System One format; send structured decisions to /decisions"
+            )
         }
         (IngressFormat::Anthropic, ProviderFormat::CloudflareClef) => {
-            anyhow::bail!("Provider uses Cloudflare Clef format; send structured decisions to /decisions")
+            anyhow::bail!(
+                "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
+            )
         }
     }
 }
@@ -1530,7 +1536,8 @@ pub(super) fn gemini_decision_usage(resp: &Value) -> UsageInfo {
         total_tokens: reported["total_tokens"].as_u64().unwrap_or_default(),
         upstream_output_tokens: completion,
         ..UsageInfo::default()
-    }.normalize()
+    }
+    .normalize()
 }
 
 /// Translate a non-streaming upstream chat response back into the caller's ingress format
@@ -1553,11 +1560,12 @@ pub fn translate_chat_response_with_storage(
     storage: Option<&Storage>,
 ) -> (Value, UsageInfo) {
     match (ingress, provider_fmt) {
-        (IngressFormat::GeminiDecision, _) => {
-            (resp.clone(), gemini_decision_usage(resp))
-        }
+        (IngressFormat::GeminiDecision, _) => (resp.clone(), gemini_decision_usage(resp)),
         (IngressFormat::Gemini, _) => (resp.clone(), gemini_usage(resp, UsageInfo::default())),
-        (IngressFormat::OpenAi, ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef) => {
+        (
+            IngressFormat::OpenAi,
+            ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef,
+        ) => {
             let mut out = resp.clone();
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("model".to_string(), json!(requested_model));
@@ -1579,9 +1587,10 @@ pub fn translate_chat_response_with_storage(
             let usage = anthropic_usage(&out["usage"], UsageInfo::default());
             (out, usage)
         }
-        (IngressFormat::Anthropic, ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef) => {
-            openai_resp_to_anthropic(resp, requested_model)
-        }
+        (
+            IngressFormat::Anthropic,
+            ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef,
+        ) => openai_resp_to_anthropic(resp, requested_model),
         (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             let (openai_ir, usage) =
                 gemini_resp_to_openai_with_store(resp, requested_model, storage);
@@ -1668,7 +1677,10 @@ pub fn openai_embedding_to_gemini_payload(
     let build_single = |text: &str| {
         let mut obj = Map::new();
         obj.insert("model".to_string(), json!(model_ref));
-        obj.insert("content".to_string(), json!({ "parts": [{ "text": text }] }));
+        obj.insert(
+            "content".to_string(),
+            json!({ "parts": [{ "text": text }] }),
+        );
         if let Some(d) = dims {
             obj.insert("outputDimensionality".to_string(), json!(d));
         }
@@ -1764,7 +1776,9 @@ pub fn gemini_embedding_to_openai(
                 })
                 .filter(|&sum| sum > 0)
         });
-    let prompt_tokens = upstream_tokens.filter(|&t| t > 0).unwrap_or(fallback_prompt_tokens);
+    let prompt_tokens = upstream_tokens
+        .filter(|&t| t > 0)
+        .unwrap_or(fallback_prompt_tokens);
 
     let out = json!({
         "object": "list",
@@ -1896,7 +1910,10 @@ mod tests {
 
         let (oa_resp, usage) = anthropic_resp_to_openai(&ant_resp, "smart-coding");
         assert_eq!(oa_resp["model"], "smart-coding");
-        assert_eq!(oa_resp["choices"][0]["message"]["content"], "print('hello')");
+        assert_eq!(
+            oa_resp["choices"][0]["message"]["content"],
+            "print('hello')"
+        );
         assert_eq!(oa_resp["choices"][0]["finish_reason"], "stop");
         assert_eq!(usage.prompt_tokens, 12);
         assert_eq!(usage.completion_tokens, 8);
@@ -1961,7 +1978,10 @@ mod tests {
             "max_tokens": 256
         });
         let gem_req = openai_req_to_gemini(&req).unwrap();
-        assert_eq!(gem_req["systemInstruction"]["parts"][0]["text"], "System prompt");
+        assert_eq!(
+            gem_req["systemInstruction"]["parts"][0]["text"],
+            "System prompt"
+        );
         assert_eq!(gem_req["contents"][0]["role"], "user");
         assert_eq!(gem_req["generationConfig"]["maxOutputTokens"], 256);
 
@@ -1974,7 +1994,10 @@ mod tests {
         });
 
         let (oa_resp, usage) = gemini_resp_to_openai(&gem_resp, "gemini-pro");
-        assert_eq!(oa_resp["choices"][0]["message"]["content"], "Hello from Gemini");
+        assert_eq!(
+            oa_resp["choices"][0]["message"]["content"],
+            "Hello from Gemini"
+        );
         assert_eq!(usage.prompt_tokens, 7);
         assert_eq!(usage.completion_tokens, 4);
         assert_eq!(usage.total_tokens, 11);
@@ -1997,7 +2020,10 @@ mod tests {
             (vi.len() as u64).div_ceil(4)
         );
         // Token-ID arrays and nested token-ID arrays
-        assert_eq!(count_embedding_input_tokens(&json!({"input": [1, 2, 3]})), 3);
+        assert_eq!(
+            count_embedding_input_tokens(&json!({"input": [1, 2, 3]})),
+            3
+        );
         assert_eq!(
             count_embedding_input_tokens(&json!({"input": [[1, 2], [3, 4, 5]]})),
             5
@@ -2067,8 +2093,10 @@ mod tests {
             "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8, "totalTokenCount": 18}
         });
 
-        let (oa_1, _) = gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
-        let (oa_2, _) = gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
+        let (oa_1, _) =
+            gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
+        let (oa_2, _) =
+            gemini_resp_to_openai_with_store(&gem_resp, "gemini-3-flash", Some(&storage));
 
         let id1 = oa_1["choices"][0]["message"]["tool_calls"][0]["id"]
             .as_str()
@@ -2079,7 +2107,8 @@ mod tests {
         assert!(id1.starts_with("call_"));
         assert_ne!(id1, id2);
         assert_eq!(
-            oa_1["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            oa_1["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]
+                ["thought_signature"],
             "sig_fc_0"
         );
         assert_eq!(
@@ -2145,7 +2174,10 @@ mod tests {
         let gem3_payload =
             openai_req_to_gemini_with_context(&req, Some("gemini-3.5-flash"), None).unwrap();
         let gem3_parts = gem3_payload["contents"][1]["parts"].as_array().unwrap();
-        assert_eq!(gem3_parts[0]["thoughtSignature"], GEMINI_SKIP_THOUGHT_SIGNATURE);
+        assert_eq!(
+            gem3_parts[0]["thoughtSignature"],
+            GEMINI_SKIP_THOUGHT_SIGNATURE
+        );
         assert!(gem3_parts[1].get("thoughtSignature").is_none());
 
         let gem2_payload =
@@ -2240,7 +2272,10 @@ mod tests {
                 "tool_choice": oa_choice
             });
             let gem = openai_req_to_gemini(&req).unwrap();
-            assert_eq!(gem["toolConfig"]["functionCallingConfig"]["mode"], expected_mode);
+            assert_eq!(
+                gem["toolConfig"]["functionCallingConfig"]["mode"],
+                expected_mode
+            );
             if let Some(allowed) = expected_allowed {
                 assert_eq!(
                     gem["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
@@ -2267,6 +2302,9 @@ mod tests {
             "gemini-3-flash",
         )
         .unwrap();
-        assert_eq!(gem_from_ant["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+        assert_eq!(
+            gem_from_ant["toolConfig"]["functionCallingConfig"]["mode"],
+            "NONE"
+        );
     }
 }

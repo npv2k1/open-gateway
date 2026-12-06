@@ -297,8 +297,12 @@ targets = [{{ provider = "oa_dec", model = "gpt-4o-mini-judge" }}]
             .and_then(|v| v.to_str().ok()),
         Some("fast")
     );
-    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "served:gpt-4o-mini");
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "served:gpt-4o-mini"
+    );
 
     // Verify AutoDecision event was emitted
     let mut saw_fast_decision = false;
@@ -355,8 +359,12 @@ targets = [{{ provider = "oa_dec", model = "gpt-4o-mini-judge" }}]
             .and_then(|v| v.to_str().ok()),
         Some("strong")
     );
-    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "served:gpt-4o-strong");
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "served:gpt-4o-strong"
+    );
 
     // 3. Shadow mode -> classifier picks fast, serves strong-combo, logs shadow=true
     decision_mode.store(0, Ordering::Relaxed);
@@ -386,8 +394,12 @@ targets = [{{ provider = "oa_dec", model = "gpt-4o-mini-judge" }}]
             .and_then(|v| v.to_str().ok()),
         Some("shadow-fast")
     );
-    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "served:gpt-4o-strong");
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "served:gpt-4o-strong"
+    );
 
     let mut saw_shadow_decision = false;
     while let Ok(ev) = rx.try_recv() {
@@ -434,8 +446,12 @@ targets = [{{ provider = "oa_dec", model = "gpt-4o-mini-judge" }}]
             .and_then(|v| v.to_str().ok()),
         Some("custom-rule-1")
     );
-    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "served:coder-model");
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "served:coder-model"
+    );
 
     // 5. Non-chat/completions ingress (/messages) rejects strategy=auto combos with 400
     let resp = app
@@ -488,14 +504,17 @@ targets = [{{ provider = "oa_dec", model = "gpt-4o-mini-judge" }}]
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let preview: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let preview: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(preview["deterministic"], false);
     assert_eq!(preview["strategy"], "auto");
     assert_eq!(
         preview["candidate_combos"],
         json!(["fast-combo", "strong-combo"])
     );
-    let uncertainty_msg = preview["uncertainties"][0]["message"].as_str().unwrap_or("");
+    let uncertainty_msg = preview["uncertainties"][0]["message"]
+        .as_str()
+        .unwrap_or("");
     assert!(uncertainty_msg.contains("decision_gateway='decision'"));
     assert!(uncertainty_msg.contains("decision_combo='gemini-clf'"));
 }

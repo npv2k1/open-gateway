@@ -60,8 +60,14 @@ fn provider(name: &str, url: &str) -> String {
 }
 
 fn combo(id: &str, aliases: &[&str], providers: &[&str]) -> String {
-    let aliases = aliases.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ");
-    let mut out = format!("[[llm.models]]\nid = \"{id}\"\naliases = [{aliases}]\nstrategy = \"priority\"\n\n");
+    let aliases = aliases
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!(
+        "[[llm.models]]\nid = \"{id}\"\naliases = [{aliases}]\nstrategy = \"priority\"\n\n"
+    );
     for (i, p) in providers.iter().enumerate() {
         out += &format!(
             "[[llm.models.targets]]\nprovider = \"{p}\"\nmodel = \"m-{p}\"\npriority = {}\n\n",
@@ -92,7 +98,12 @@ async fn build_app() -> (Router, Arc<Storage>) {
 
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let metrics = Arc::new(GatewayMetrics::new());
-    let llm = Arc::new(LlmRouter::new(cfg.llm.clone(), HashMap::new(), storage.clone(), metrics.clone()));
+    let llm = Arc::new(LlmRouter::new(
+        cfg.llm.clone(),
+        HashMap::new(),
+        storage.clone(),
+        metrics.clone(),
+    ));
     let gateways = Arc::new(open_gateway::gateways::GatewayRegistry::from_config(
         &cfg,
         &HashMap::new(),
@@ -126,7 +137,13 @@ async fn build_app() -> (Router, Arc<Storage>) {
         storage: storage.clone(),
         llm,
         mcp: Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new())),
-        tasks: Arc::new(TaskGateway::new(cfg.tasks.clone(), cfg.llm.clone(), HashMap::new(), storage.clone(), metrics)),
+        tasks: Arc::new(TaskGateway::new(
+            cfg.tasks.clone(),
+            cfg.llm.clone(),
+            HashMap::new(),
+            storage.clone(),
+            metrics,
+        )),
         gateways,
         live_logs,
         capture,
@@ -134,24 +151,39 @@ async fn build_app() -> (Router, Arc<Storage>) {
         live: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)
-        .layer(middleware::from_fn_with_state(state.clone(), master_access_token_guard))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            master_access_token_guard,
+        ))
         .with_state(state);
     (app, storage)
 }
 
 async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(uri).header("Authorization", AUTH);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Authorization", AUTH);
     if body.is_some() {
         req = req.header("content-type", "application/json");
     }
     let resp = app
         .clone()
-        .oneshot(req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap())
+        .oneshot(
+            req.body(
+                body.map(|b| Body::from(b.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn chat(app: &Router, model: &str) -> StatusCode {
@@ -166,7 +198,12 @@ async fn chat(app: &Router, model: &str) -> StatusCode {
 }
 
 fn combo_row<'a>(report: &'a Value, id: &str) -> &'a Value {
-    report["combos"].as_array().unwrap().iter().find(|c| c["combo"] == id).unwrap()
+    report["combos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["combo"] == id)
+        .unwrap()
 }
 
 #[tokio::test]
@@ -183,7 +220,12 @@ async fn fallback_success_and_exhausted_failure_each_count_once() {
     assert_eq!(logs.total, 2);
     for row in &logs.rows {
         let attempts = storage.query_provider_attempts(&row.request_id).unwrap();
-        assert_eq!(attempts.len(), 2, "{} should have 2 attempts", row.requested_model);
+        assert_eq!(
+            attempts.len(),
+            2,
+            "{} should have 2 attempts",
+            row.requested_model
+        );
     }
 
     // Default thresholds need 20 samples → no verdict yet.
@@ -201,7 +243,10 @@ async fn fallback_success_and_exhausted_failure_each_count_once() {
     assert_eq!(doomed["failures"], 1);
     assert_eq!(doomed["success_rate_pct"], 0.0);
     assert_eq!(combo_row(&report, "idle")["samples"], 0);
-    assert!(report["method"]["p95"].as_str().unwrap().contains("ceil(0.95"));
+    assert!(report["method"]["p95"]
+        .as_str()
+        .unwrap()
+        .contains("ceil(0.95"));
 
     // Save a default threshold that needs only one sample, plus a stricter override for "rescued".
     let (status, _) = call(
@@ -246,26 +291,58 @@ async fn fallback_success_and_exhausted_failure_each_count_once() {
     assert_eq!(combo_row(&report, "idle")["status"], "insufficient_data");
 
     // Combo filter and an empty earlier window.
-    let (_, only) = call(&app, Method::GET, "/_gateway/api/llm/slo?hours=1&combo=doomed", None).await;
+    let (_, only) = call(
+        &app,
+        Method::GET,
+        "/_gateway/api/llm/slo?hours=1&combo=doomed",
+        None,
+    )
+    .await;
     assert_eq!(only["combos"].as_array().unwrap().len(), 1);
     let (status, _) = call(&app, Method::GET, "/_gateway/api/llm/slo?combo=nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (_, old) = call(&app, Method::GET, "/_gateway/api/llm/slo?from=2020-01-01&to=2020-01-02", None).await;
+    let (_, old) = call(
+        &app,
+        Method::GET,
+        "/_gateway/api/llm/slo?from=2020-01-01&to=2020-01-02",
+        None,
+    )
+    .await;
     assert_eq!(combo_row(&old, "rescued")["samples"], 0);
-    let (status, _) = call(&app, Method::GET, "/_gateway/api/llm/slo?from=2020-01-02&to=2020-01-01", None).await;
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/_gateway/api/llm/slo?from=2020-01-02&to=2020-01-01",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Without a token the report is not served.
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri("/_gateway/api/llm/slo").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/_gateway/api/llm/slo")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // Removing the override falls back to the default.
-    let (status, _) = call(&app, Method::DELETE, "/_gateway/api/llm/slo/thresholds/rescued", None).await;
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/_gateway/api/llm/slo/thresholds/rescued",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, report) = call(&app, Method::GET, "/_gateway/api/llm/slo?hours=1", None).await;
-    assert_eq!(combo_row(&report, "rescued")["threshold"]["source"], "default");
+    assert_eq!(
+        combo_row(&report, "rescued")["threshold"]["source"],
+        "default"
+    );
 }

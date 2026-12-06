@@ -35,9 +35,7 @@ fn phone_regex() -> &'static Regex {
 
 fn card_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\b(?:\d[ \-]*?){13,19}\b").expect("valid card regex")
-    })
+    RE.get_or_init(|| Regex::new(r"\b(?:\d[ \-]*?){13,19}\b").expect("valid card regex"))
 }
 
 /// Redact headers unconditionally including mandatory credential headers + configured headers.
@@ -55,7 +53,10 @@ pub fn redact_url(raw: &str) -> String {
     }
     let has_sensitive = pairs.iter().any(|(k, _)| {
         let low = k.to_ascii_lowercase();
-        low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("auth")
+        low.contains("key")
+            || low.contains("token")
+            || low.contains("secret")
+            || low.contains("auth")
     });
     if !has_sensitive {
         return raw.to_string();
@@ -175,7 +176,10 @@ enum PathSeg {
 
 fn parse_json_path(path: &str) -> Vec<PathSeg> {
     let trimmed = path.trim();
-    let stripped = trimmed.strip_prefix("$.").or_else(|| trimmed.strip_prefix('$')).unwrap_or(trimmed);
+    let stripped = trimmed
+        .strip_prefix("$.")
+        .or_else(|| trimmed.strip_prefix('$'))
+        .unwrap_or(trimmed);
     let mut segs = Vec::new();
     for raw in stripped.split('.').filter(|s| !s.is_empty()) {
         if let Some((name, bracket)) = raw.split_once('[') {

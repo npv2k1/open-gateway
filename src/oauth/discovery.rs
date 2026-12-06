@@ -183,7 +183,10 @@ pub fn auth_server_metadata_candidates(issuer: &str) -> Vec<String> {
             "{}/.well-known/oauth-authorization-server{}",
             origin, path
         ));
-        out.push(format!("{}/.well-known/openid-configuration{}", origin, path));
+        out.push(format!(
+            "{}/.well-known/openid-configuration{}",
+            origin, path
+        ));
         out.push(format!("{}/.well-known/openid-configuration", trimmed));
     }
     out.push(format!("{}/.well-known/oauth-authorization-server", origin));
@@ -263,7 +266,12 @@ pub async fn probe_mcp_oauth(client: &reqwest::Client, mcp_url: &str) -> McpOAut
 
     let mut prm: Option<(String, ProtectedResourceMetadata)> = None;
     for cand in prm_candidates {
-        if let Ok(resp) = client.get(&cand).header("Accept", "application/json").send().await {
+        if let Ok(resp) = client
+            .get(&cand)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(meta) = resp.json::<ProtectedResourceMetadata>().await {
                     prm = Some((cand, meta));
@@ -300,7 +308,12 @@ pub async fn probe_mcp_oauth(client: &reqwest::Client, mcp_url: &str) -> McpOAut
 
     for issuer in auth_server_candidates {
         for cand in auth_server_metadata_candidates(&issuer) {
-            if let Ok(resp) = client.get(&cand).header("Accept", "application/json").send().await {
+            if let Ok(resp) = client
+                .get(&cand)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     if let Ok(as_meta) = resp.json::<AuthorizationServerMetadata>().await {
                         out.authorization_server = Some(issuer.clone());
@@ -312,11 +325,12 @@ pub async fn probe_mcp_oauth(client: &reqwest::Client, mcp_url: &str) -> McpOAut
                         if out.scopes_supported.is_empty() {
                             out.scopes_supported = as_meta.scopes_supported;
                         }
-                        out.supports_pkce_s256 = as_meta.code_challenge_methods_supported.is_empty()
-                            || as_meta
-                                .code_challenge_methods_supported
-                                .iter()
-                                .any(|m| m.eq_ignore_ascii_case("S256"));
+                        out.supports_pkce_s256 =
+                            as_meta.code_challenge_methods_supported.is_empty()
+                                || as_meta
+                                    .code_challenge_methods_supported
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case("S256"));
                         out.supports_dcr = out.registration_endpoint.is_some();
                         break;
                     }
@@ -418,6 +432,8 @@ mod tests {
             auth_cands[0],
             "https://auth.example.com/.well-known/oauth-authorization-server/tenant1"
         );
-        assert!(auth_cands.contains(&"https://auth.example.com/.well-known/oauth-authorization-server".to_string()));
+        assert!(auth_cands.contains(
+            &"https://auth.example.com/.well-known/oauth-authorization-server".to_string()
+        ));
     }
 }

@@ -45,7 +45,11 @@ async fn spawn_mock_server(app: Router) -> String {
     format!("http://{}", addr)
 }
 
-fn build_gemini_test_app(base_url: String, upstream_model: &str, capture_enabled: bool) -> (Router, Arc<Storage>) {
+fn build_gemini_test_app(
+    base_url: String,
+    upstream_model: &str,
+    capture_enabled: bool,
+) -> (Router, Arc<Storage>) {
     let cfg = GatewayConfig::parse(&format!(
         r#"
 [server]
@@ -77,9 +81,14 @@ model = "{upstream_model}"
     let live_logs = Arc::new(LiveLogHub::new());
     let capture = CaptureService::new(cfg.capture.clone(), storage.clone(), metrics.clone());
     let llm = Arc::new(
-        LlmRouter::new(cfg.llm.clone(), HashMap::new(), storage.clone(), metrics.clone())
-            .with_live_logs(live_logs.clone())
-            .with_capture(capture.clone()),
+        LlmRouter::new(
+            cfg.llm.clone(),
+            HashMap::new(),
+            storage.clone(),
+            metrics.clone(),
+        )
+        .with_live_logs(live_logs.clone())
+        .with_capture(capture.clone()),
     );
     let mcp = Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new()));
     let tasks = Arc::new(TaskGateway::new(
@@ -98,7 +107,11 @@ model = "{upstream_model}"
         capture.clone(),
     ));
     let (reload_tx, _) = watch::channel(false);
-    let proxy = Arc::new(ProxyService::new(vec![], metrics.clone(), Duration::from_secs(10)));
+    let proxy = Arc::new(ProxyService::new(
+        vec![],
+        metrics.clone(),
+        Duration::from_secs(10),
+    ));
     let oauth = OAuthManager::new(&cfg, storage.clone(), metrics.clone(), live_logs.clone());
     let state = AppState {
         proxy,
@@ -130,7 +143,13 @@ async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Vec<u8
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, bytes)
 }
 
@@ -232,13 +251,18 @@ async fn test_mock_gemini_non_streaming_multiturn_tools_coalesce_and_schema() {
     assert_eq!(status1, StatusCode::OK);
     let oa1: Value = serde_json::from_slice(&bytes1).unwrap();
     assert_eq!(oa1["choices"][0]["finish_reason"], "tool_calls");
-    let tcs = oa1["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    let tcs = oa1["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap();
     assert_eq!(tcs.len(), 2);
     let id0 = tcs[0]["id"].as_str().unwrap().to_string();
     let id1 = tcs[1]["id"].as_str().unwrap().to_string();
     assert!(id0.starts_with("call_"));
     assert_ne!(id0, id1);
-    assert_eq!(tcs[0]["extra_content"]["google"]["thought_signature"], "sig_turn1_real");
+    assert_eq!(
+        tcs[0]["extra_content"]["google"]["thought_signature"],
+        "sig_turn1_real"
+    );
 
     // Verify Turn 1 Gemini payload: parametersJsonSchema normalized + toolConfig ANY
     {
@@ -277,7 +301,10 @@ async fn test_mock_gemini_non_streaming_multiturn_tools_coalesce_and_schema() {
     .await;
     assert_eq!(status2, StatusCode::OK);
     let oa2: Value = serde_json::from_slice(&bytes2).unwrap();
-    assert_eq!(oa2["choices"][0]["message"]["content"], "Both files inspected successfully.");
+    assert_eq!(
+        oa2["choices"][0]["message"]["content"],
+        "Both files inspected successfully."
+    );
 
     // Verify Turn 2 Gemini payload: signature echoed on part 0, omitted on part 1, 2 tool results coalesced
     let guard = recorded.lock().unwrap();
@@ -565,10 +592,16 @@ async fn test_mock_gemini_anthropic_ingress_streaming_and_multiturn() {
         .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok())
         .filter(|v| v["type"] == "content_block_start")
         .map(|v| {
-            (v["index"].as_u64().unwrap(), v["content_block"]["type"].as_str().unwrap().to_string())
+            (
+                v["index"].as_u64().unwrap(),
+                v["content_block"]["type"].as_str().unwrap().to_string(),
+            )
         })
         .collect();
-    assert_eq!(starts, [(0, "text".to_string()), (1, "tool_use".to_string())]);
+    assert_eq!(
+        starts,
+        [(0, "text".to_string()), (1, "tool_use".to_string())]
+    );
 
     // Extract generated tool_use id from Anthropic SSE
     let mut tool_use_id = None;
@@ -686,7 +719,9 @@ async fn test_mock_gemini_error_body_preserved_with_secret_redaction() {
     assert!(err_resp.contains("key=[REDACTED]"));
 
     // Usage log has sanitized diagnostic error
-    let logs = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
+    let logs = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
     assert_eq!(logs.rows.len(), 1);
     let logged_err = logs.rows[0].error_message.as_deref().unwrap();
     assert!(logged_err.contains("INVALID_ARGUMENT"));

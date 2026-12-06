@@ -13,9 +13,9 @@ use http_body_util::BodyExt;
 use open_gateway::{
     config::{
         ApiKeyStrategy, GatewayConfig, LlmConfig, LlmModelConfig, LlmModelTarget,
-        LlmProviderConfig, LlmRoutingStrategy, McpGatewayConfig,
-        McpServerConfig, ProviderApiKeyConfig, ProviderFormat, TaskAdapter, TaskGatewayConfig,
-        TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType, UpstreamKeyLimits,
+        LlmProviderConfig, LlmRoutingStrategy, McpGatewayConfig, McpServerConfig,
+        ProviderApiKeyConfig, ProviderFormat, TaskAdapter, TaskGatewayConfig, TaskOutputMode,
+        TaskPipelineConfig, TaskTargetConfig, TaskType, UpstreamKeyLimits,
     },
     handlers::master_access_token_guard,
     health::HealthChecker,
@@ -463,7 +463,10 @@ async fn test_jev_native_and_llm_fallback_emulation() {
     .await;
 
     let mut providers = HashMap::new();
-    providers.insert("typesafe".into(), base_provider(ProviderFormat::Jev, jev_url));
+    providers.insert(
+        "typesafe".into(),
+        base_provider(ProviderFormat::Jev, jev_url),
+    );
     providers.insert(
         "oa".into(),
         base_provider(ProviderFormat::Openai, format!("{}/v1", oa_fallback_url)),
@@ -547,7 +550,10 @@ async fn test_jev_native_and_llm_fallback_emulation() {
         .await
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
-    assert_eq!(r1.headers().get("x-open-gateway-provider").unwrap(), "typesafe");
+    assert_eq!(
+        r1.headers().get("x-open-gateway-provider").unwrap(),
+        "typesafe"
+    );
     let j1: Value =
         serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(j1["answers"]["topic"]["choice"], "billing");
@@ -776,9 +782,15 @@ async fn test_mcp_gateway_multi_key_lb_and_tool_aggregation() {
         .await
         .unwrap();
     assert_eq!(call_a.status(), StatusCode::OK);
-    assert_eq!(call_a.headers().get("x-open-gateway-mcp-server").unwrap(), "github");
     assert_eq!(
-        call_a.headers().get("x-open-gateway-mcp-key-label").unwrap(),
+        call_a.headers().get("x-open-gateway-mcp-server").unwrap(),
+        "github"
+    );
+    assert_eq!(
+        call_a
+            .headers()
+            .get("x-open-gateway-mcp-key-label")
+            .unwrap(),
         "gh-2"
     );
     let ca_json: Value =
@@ -879,115 +891,115 @@ async fn test_task_gateway_text_to_audio_provider_switching_and_custom_template(
             ..Default::default()
         },
         tasks: TaskGatewayConfig {
-        enabled: true,
-        path_prefix: "/v1/tasks".into(),
-        pipelines: vec![
-            TaskPipelineConfig {
-                id: "tts".into(),
-                task_type: TaskType::TextToAudio,
-                description: Some("Canonical Text -> Audio".into()),
-                strategy: LlmRoutingStrategy::Priority,
-                input_schema: None,
-                output_schema: None,
-                targets: vec![
-                    TaskTargetConfig {
-                        provider: Some("oa".into()),
-                        url: None,
-                        api_key: None,
+            enabled: true,
+            path_prefix: "/v1/tasks".into(),
+            pipelines: vec![
+                TaskPipelineConfig {
+                    id: "tts".into(),
+                    task_type: TaskType::TextToAudio,
+                    description: Some("Canonical Text -> Audio".into()),
+                    strategy: LlmRoutingStrategy::Priority,
+                    input_schema: None,
+                    output_schema: None,
+                    targets: vec![
+                        TaskTargetConfig {
+                            provider: Some("oa".into()),
+                            url: None,
+                            api_key: None,
+                            api_keys: vec![],
+                            key_strategy: ApiKeyStrategy::RoundRobin,
+                            api_key_pool: None,
+                            oauth_pool: None,
+                            auth_header: None,
+                            auth_prefix: None,
+                            adapter: TaskAdapter::OpenaiTts,
+                            model: "gpt-4o-mini-tts".into(),
+                            priority: 1,
+                            weight: 1,
+                            method: None,
+                            endpoint_path: None,
+                            headers: HashMap::new(),
+                            static_params: HashMap::new(),
+                            param_value_map: HashMap::new(),
+                            request_template: None,
+                            response_map: HashMap::new(),
+                            output_mode: TaskOutputMode::Auto,
+                            timeout_seconds: Some(5),
+                            enabled: true,
+                        },
+                        TaskTargetConfig {
+                            provider: None,
+                            url: Some(el_tts_url),
+                            api_key: Some("el-key".into()),
+                            api_keys: vec![],
+                            key_strategy: ApiKeyStrategy::RoundRobin,
+                            api_key_pool: None,
+                            oauth_pool: None,
+                            auth_header: None,
+                            auth_prefix: None,
+                            adapter: TaskAdapter::ElevenlabsTts,
+                            model: "eleven_multilingual_v2".into(),
+                            priority: 2,
+                            weight: 1,
+                            method: None,
+                            endpoint_path: None,
+                            headers: HashMap::new(),
+                            static_params: HashMap::new(),
+                            param_value_map: param_map_el,
+                            request_template: None,
+                            response_map: HashMap::new(),
+                            output_mode: TaskOutputMode::Auto,
+                            timeout_seconds: Some(5),
+                            enabled: true,
+                        },
+                    ],
+                    cooldown_seconds: Some(60),
+                    max_retries: Some(2),
+                    enabled: true,
+                },
+                TaskPipelineConfig {
+                    id: "rewrite".into(),
+                    task_type: TaskType::Custom,
+                    description: None,
+                    strategy: LlmRoutingStrategy::Priority,
+                    input_schema: None,
+                    output_schema: None,
+                    targets: vec![TaskTargetConfig {
+                        provider: None,
+                        url: Some(custom_url),
+                        api_key: Some("custom-k".into()),
                         api_keys: vec![],
                         key_strategy: ApiKeyStrategy::RoundRobin,
                         api_key_pool: None,
                         oauth_pool: None,
                         auth_header: None,
                         auth_prefix: None,
-                        adapter: TaskAdapter::OpenaiTts,
-                        model: "gpt-4o-mini-tts".into(),
+                        adapter: TaskAdapter::Template,
+                        model: "m1".into(),
                         priority: 1,
                         weight: 1,
-                        method: None,
-                        endpoint_path: None,
+                        method: Some("POST".into()),
+                        endpoint_path: Some("/custom/transform".into()),
                         headers: HashMap::new(),
                         static_params: HashMap::new(),
-                        param_value_map: HashMap::new(),
-                        request_template: None,
-                        response_map: HashMap::new(),
-                        output_mode: TaskOutputMode::Auto,
+                        param_value_map: custom_param_map,
+                        request_template: Some(json!({
+                            "payload_text": "{{input.text}}",
+                            "tone_code": "{{map:style|DEFAULT}}"
+                        })),
+                        response_map: resp_map,
+                        output_mode: TaskOutputMode::Json,
                         timeout_seconds: Some(5),
                         enabled: true,
-                    },
-                    TaskTargetConfig {
-                        provider: None,
-                        url: Some(el_tts_url),
-                        api_key: Some("el-key".into()),
-                        api_keys: vec![],
-                        key_strategy: ApiKeyStrategy::RoundRobin,
-                        api_key_pool: None,
-                        oauth_pool: None,
-                        auth_header: None,
-                        auth_prefix: None,
-                        adapter: TaskAdapter::ElevenlabsTts,
-                        model: "eleven_multilingual_v2".into(),
-                        priority: 2,
-                        weight: 1,
-                        method: None,
-                        endpoint_path: None,
-                        headers: HashMap::new(),
-                        static_params: HashMap::new(),
-                        param_value_map: param_map_el,
-                        request_template: None,
-                        response_map: HashMap::new(),
-                        output_mode: TaskOutputMode::Auto,
-                        timeout_seconds: Some(5),
-                        enabled: true,
-                    },
-                ],
-                cooldown_seconds: Some(60),
-                max_retries: Some(2),
-                enabled: true,
-            },
-            TaskPipelineConfig {
-                id: "rewrite".into(),
-                task_type: TaskType::Custom,
-                description: None,
-                strategy: LlmRoutingStrategy::Priority,
-                input_schema: None,
-                output_schema: None,
-                targets: vec![TaskTargetConfig {
-                    provider: None,
-                    url: Some(custom_url),
-                    api_key: Some("custom-k".into()),
-                    api_keys: vec![],
-                    key_strategy: ApiKeyStrategy::RoundRobin,
-                    api_key_pool: None,
-                    oauth_pool: None,
-                    auth_header: None,
-                    auth_prefix: None,
-                    adapter: TaskAdapter::Template,
-                    model: "m1".into(),
-                    priority: 1,
-                    weight: 1,
-                    method: Some("POST".into()),
-                    endpoint_path: Some("/custom/transform".into()),
-                    headers: HashMap::new(),
-                    static_params: HashMap::new(),
-                    param_value_map: custom_param_map,
-                    request_template: Some(json!({
-                        "payload_text": "{{input.text}}",
-                        "tone_code": "{{map:style|DEFAULT}}"
-                    })),
-                    response_map: resp_map,
-                    output_mode: TaskOutputMode::Json,
-                    timeout_seconds: Some(5),
+                    }],
+                    cooldown_seconds: None,
+                    max_retries: None,
                     enabled: true,
-                }],
-                cooldown_seconds: None,
-                max_retries: None,
-                enabled: true,
-            },
-        ],
+                },
+            ],
+            ..Default::default()
+        },
         ..Default::default()
-    },
-    ..Default::default()
     };
 
     let app = build_gateway_router(cfg);
@@ -1013,8 +1025,14 @@ async fn test_task_gateway_text_to_audio_provider_switching_and_custom_template(
         .await
         .unwrap();
     assert_eq!(tts_resp.status(), StatusCode::OK);
-    assert_eq!(tts_resp.headers().get("x-open-gateway-task-id").unwrap(), "tts");
-    assert_eq!(tts_resp.headers().get("x-open-gateway-fallbacks").unwrap(), "1");
+    assert_eq!(
+        tts_resp.headers().get("x-open-gateway-task-id").unwrap(),
+        "tts"
+    );
+    assert_eq!(
+        tts_resp.headers().get("x-open-gateway-fallbacks").unwrap(),
+        "1"
+    );
     let tts_json: Value =
         serde_json::from_slice(&tts_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(tts_json["audio_base64"].as_str().is_some());
@@ -1195,7 +1213,12 @@ async fn test_mcp_inspect_direct_call_and_tool_toggle_visibility() {
         .await
         .unwrap();
     let dash_tools: Value = serde_json::from_slice(
-        &dash_tools_resp.into_body().collect().await.unwrap().to_bytes(),
+        &dash_tools_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(dash_tools["tools"].as_array().unwrap().len(), 2);
@@ -1216,7 +1239,12 @@ async fn test_mcp_inspect_direct_call_and_tool_toggle_visibility() {
         .await
         .unwrap();
     let rpc_list: Value = serde_json::from_slice(
-        &rpc_list_resp.into_body().collect().await.unwrap().to_bytes(),
+        &rpc_list_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let rpc_names: Vec<&str> = rpc_list["result"]["tools"]
@@ -1482,7 +1510,10 @@ async fn test_embedding_input_token_counting_and_account_summary() {
         serde_json::from_slice(&gem_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let gem_tokens = gem_json["usage"]["prompt_tokens"].as_u64().unwrap();
     assert!(gem_tokens > 0);
-    assert_eq!(gem_json["usage"]["total_tokens"].as_u64().unwrap(), gem_tokens);
+    assert_eq!(
+        gem_json["usage"]["total_tokens"].as_u64().unwrap(),
+        gem_tokens
+    );
 
     let oa_resp = app
         .clone()
@@ -1538,7 +1569,9 @@ async fn test_embedding_input_token_counting_and_account_summary() {
         gem_tokens + oa_tokens
     );
     let by_key = summary["by_upstream_key"].as_array().unwrap();
-    assert!(by_key.iter().any(|k| k["key_label"] == "default" && k["embedding_tokens"].as_u64().unwrap() > 0));
+    assert!(by_key
+        .iter()
+        .any(|k| k["key_label"] == "default" && k["embedding_tokens"].as_u64().unwrap() > 0));
 }
 
 #[tokio::test]
@@ -1813,7 +1846,12 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         .await
         .unwrap();
     let attempts_json: Value = serde_json::from_slice(
-        &attempts_resp.into_body().collect().await.unwrap().to_bytes(),
+        &attempts_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let attempts = attempts_json["attempts"].as_array().unwrap();
@@ -1832,15 +1870,19 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         )
         .await
         .unwrap();
-    let summary: Value = serde_json::from_slice(
-        &summary_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let summary: Value =
+        serde_json::from_slice(&summary_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(summary["most_failing_key"]["provider"], "inline_prov");
     assert_eq!(summary["most_failing_key"]["key_label"], "bad-key");
     assert_eq!(summary["most_failing_key"]["is_most_failing"], true);
     assert_eq!(summary["most_failing_key"]["error_rank"], 1);
-    assert!(summary["most_failing_key"]["rate_limit_errors"].as_u64().unwrap() >= 2);
+    assert!(
+        summary["most_failing_key"]["rate_limit_errors"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
     let by_account = summary["by_account"].as_array().unwrap();
     assert!(by_account.iter().any(|a| a["account_name"] == "acct-1"));
     assert!(by_account.iter().any(|a| a["account_name"] == "acct-2"));
@@ -1913,12 +1955,12 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     let keys = health_json.as_array().unwrap();
-    assert!(keys
-        .iter()
-        .any(|k| k["provider"] == "inline_prov" && k["label"] == "bad-key" && k["is_most_failing"] == true));
-    assert!(keys
-        .iter()
-        .any(|k| k["pool"] == "shared_pool" && k["label"] == "pool:shared_pool/1" && k["failures_24h"].as_u64().unwrap() >= 1));
+    assert!(keys.iter().any(|k| k["provider"] == "inline_prov"
+        && k["label"] == "bad-key"
+        && k["is_most_failing"] == true));
+    assert!(keys.iter().any(|k| k["pool"] == "shared_pool"
+        && k["label"] == "pool:shared_pool/1"
+        && k["failures_24h"].as_u64().unwrap() >= 1));
 }
 
 #[tokio::test]
@@ -2308,10 +2350,9 @@ async fn test_groq_llm_tpd_quota_failover() {
         )
         .await
         .unwrap();
-    let health_json: Value = serde_json::from_slice(
-        &health_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let health_json: Value =
+        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let k1 = health_json
         .as_array()
         .unwrap()
@@ -2600,7 +2641,8 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         .await
         .unwrap();
     assert_eq!(r_v1.status(), StatusCode::OK);
-    let b_v1: Value = serde_json::from_slice(&r_v1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b_v1: Value =
+        serde_json::from_slice(&r_v1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b_v1["text"], "xin chao gcloud v1");
     assert_eq!(b_v1["language"], "vi-VN");
     assert_eq!(b_v1["duration_seconds"], 3.5);
@@ -2633,7 +2675,8 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         .await
         .unwrap();
     assert_eq!(r_v2.status(), StatusCode::OK);
-    let b_v2: Value = serde_json::from_slice(&r_v2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b_v2: Value =
+        serde_json::from_slice(&r_v2.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b_v2["text"], "xin chao chirp 3");
     assert_eq!(b_v2["duration_seconds"], 4.2);
     {
@@ -2666,7 +2709,8 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
     assert_eq!(r_fb.status(), StatusCode::OK);
     assert_eq!(r_fb.headers()["x-open-gateway-provider"], "gemini");
     assert_eq!(r_fb.headers()["x-open-gateway-fallbacks"], "1");
-    let b_fb: Value = serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b_fb: Value =
+        serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b_fb["text"], "xin chao gemini fallback");
     {
         let calls = seen_gemini.lock().unwrap();
@@ -2837,11 +2881,17 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
     let gw_ws = gw_http.replacen("http://", "ws://", 1);
 
     // 1. Unauthenticated WebSocket attempt must fail with 401 before upgrade
-    let err = connect_async(format!("{}/v1/tasks/asr-fallback/stream?language=vi", gw_ws))
-        .await
-        .expect_err("unauthenticated WS must be rejected");
+    let err = connect_async(format!(
+        "{}/v1/tasks/asr-fallback/stream?language=vi",
+        gw_ws
+    ))
+    .await
+    .expect_err("unauthenticated WS must be rejected");
     let err_str = format!("{:?}", err);
-    assert!(err_str.contains("401"), "expected 401 rejection, got {err_str}");
+    assert!(
+        err_str.contains("401"),
+        "expected 401 rejection, got {err_str}"
+    );
 
     // 2. Authenticated WS stream in manual buffer mode (vad=false) + flush
     let mut req = format!(
@@ -2854,22 +2904,27 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         .insert("Authorization", "Bearer ws-secret".parse().unwrap());
 
     let (mut ws, _) = connect_async(req).await.unwrap();
-    let ready: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let ready: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["task_id"], "asr-fallback");
     assert_eq!(ready["mode"], "utterance_pipeline");
 
     // Send 1600 bytes (50ms PCM16) and flush
     ws.send(WsMsg::Binary(vec![0x22u8; 1600])).await.unwrap();
-    ws.send(WsMsg::Text(json!({ "type": "flush" }).to_string())).await.unwrap();
+    ws.send(WsMsg::Text(json!({ "type": "flush" }).to_string()))
+        .await
+        .unwrap();
 
-    let final_msg: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let final_msg: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(final_msg["type"], "final");
     assert_eq!(final_msg["text"], "realtime fallback ok");
     assert_eq!(final_msg["provider"], "gemini");
     assert_eq!(final_msg["fallbacks"], 1);
 
-    let flushed_msg: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let flushed_msg: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(flushed_msg["type"], "flushed");
     assert_eq!(seen_gemini.lock().unwrap().len(), 1);
 }
@@ -3019,22 +3074,26 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
         .await
         .unwrap();
 
-    let ready: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let ready: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["mode"], "native_stream");
     assert_eq!(ready["provider"], "gemini");
 
     ws.send(WsMsg::Binary(vec![0x11u8; 640])).await.unwrap();
 
-    let p1: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let p1: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(p1["type"], "partial");
     assert_eq!(p1["text"], "xin chao");
 
-    let p2: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let p2: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(p2["type"], "partial");
     assert_eq!(p2["text"], "xin chao gemini live");
 
-    let f1: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let f1: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(f1["type"], "final");
     assert_eq!(f1["text"], "xin chao gemini live");
 

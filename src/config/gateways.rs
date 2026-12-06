@@ -77,7 +77,14 @@ impl GatewayKind {
                 DeepgramLiveStt,
                 Template,
             ],
-            Self::Tts => &[Openai, Gemini, OpenaiTts, ElevenlabsTts, GeminiTts, Template],
+            Self::Tts => &[
+                Openai,
+                Gemini,
+                OpenaiTts,
+                ElevenlabsTts,
+                GeminiTts,
+                Template,
+            ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
             Self::Rerank => &[CohereRerank, JinaRerank, Template],
             Self::Live => &[Gemini],
@@ -205,7 +212,9 @@ impl GatewayProviderFormat {
             Self::GeminiEmbedding => TaskAdapter::GeminiEmbedding,
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
-            Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => TaskAdapter::Template,
+            Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => {
+                TaskAdapter::Template
+            }
         }
     }
 
@@ -550,7 +559,11 @@ impl GatewayComboConfig {
             id: self.id.clone(),
             aliases: self.aliases.clone(),
             strategy: self.strategy,
-            targets: self.targets.iter().map(GatewayTargetConfig::to_llm_target).collect(),
+            targets: self
+                .targets
+                .iter()
+                .map(GatewayTargetConfig::to_llm_target)
+                .collect(),
             vision_fallback_model: self.vision_fallback_model.clone(),
             audio_fallback_model: self.audio_fallback_model.clone(),
             vision_bridge_prompt: self.vision_bridge_prompt.clone(),
@@ -661,8 +674,12 @@ impl GatewayComboConfig {
                     key_strategy: ApiKeyStrategy::default(),
                     api_key_pool: None,
                     oauth_pool: None,
-                    auth_header: providers.get(&t.provider).and_then(|p| p.auth_header.clone()),
-                    auth_prefix: providers.get(&t.provider).and_then(|p| p.auth_prefix.clone()),
+                    auth_header: providers
+                        .get(&t.provider)
+                        .and_then(|p| p.auth_header.clone()),
+                    auth_prefix: providers
+                        .get(&t.provider)
+                        .and_then(|p| p.auth_prefix.clone()),
                     adapter: t.adapter.unwrap_or_else(|| prov_fmt.to_task_adapter(kind)),
                     model: t.model.clone(),
                     priority: t.priority,
@@ -703,7 +720,11 @@ impl LlmConfig {
             .iter()
             .map(|(k, v)| (k.clone(), v.to_llm_provider()))
             .collect();
-        let models = group.combos.iter().map(GatewayComboConfig::to_llm_model).collect();
+        let models = group
+            .combos
+            .iter()
+            .map(GatewayComboConfig::to_llm_model)
+            .collect();
         Self {
             enabled: group.enabled,
             path_prefix: group.effective_path(id),

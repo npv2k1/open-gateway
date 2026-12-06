@@ -163,7 +163,8 @@ impl CaptureCollector {
         }
         let seq = self.alloc_seq();
         let safe_path = redact::redact_path_and_query(path);
-        let headers_json = redact::header_map_to_redacted_json(headers, &self.config.redact_headers);
+        let headers_json =
+            redact::header_map_to_redacted_json(headers, &self.config.redact_headers);
         self.parts.push(PendingPart {
             seq,
             kind: "ingress_request".to_string(),
@@ -247,7 +248,13 @@ impl CaptureCollector {
         });
     }
 
-    pub fn record_stream_chunks(&mut self, attempt_no: u32, provider: &str, model: &str, raw_chunks: &[u8]) {
+    pub fn record_stream_chunks(
+        &mut self,
+        attempt_no: u32,
+        provider: &str,
+        model: &str,
+        raw_chunks: &[u8],
+    ) {
         if !self.is_active() || !self.decision.include_stream_chunks || raw_chunks.is_empty() {
             return;
         }
@@ -276,7 +283,8 @@ impl CaptureCollector {
             return;
         }
         let seq = self.alloc_seq();
-        let headers_json = redact::header_map_to_redacted_json(headers, &self.config.redact_headers);
+        let headers_json =
+            redact::header_map_to_redacted_json(headers, &self.config.redact_headers);
         self.parts.push(PendingPart {
             seq,
             kind: "ingress_response".to_string(),
@@ -332,10 +340,7 @@ impl CaptureCollector {
             });
         }
 
-        let attempt_count = parts
-            .iter()
-            .filter(|p| p.kind == "attempt_request")
-            .count() as u32;
+        let attempt_count = parts.iter().filter(|p| p.kind == "attempt_request").count() as u32;
 
         let input = CaptureRecordInput {
             summary: CaptureSummary {
@@ -560,7 +565,10 @@ impl CaptureService {
         self.config().enabled || self.active_session_count() > 0
     }
 
-    pub fn create_session(&self, req: CreateCaptureSessionRequest) -> anyhow::Result<CaptureSession> {
+    pub fn create_session(
+        &self,
+        req: CreateCaptureSessionRequest,
+    ) -> anyhow::Result<CaptureSession> {
         if req.duration_minutes == 0 || req.duration_minutes > 60 {
             anyhow::bail!("duration_minutes must be between 1 and 60");
         }

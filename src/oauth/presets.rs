@@ -31,8 +31,11 @@ pub fn builtin_oauth_presets() -> Vec<OAuthPresetInfo> {
             id: "google",
             label: "Google (OAuth User + PKCE)",
             grant: OAuthGrantType::AuthorizationCode,
-            description: "Google OAuth 2.0 with offline refresh tokens for Google APIs and Workspace.",
-            authorize_url: Some("https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent"),
+            description:
+                "Google OAuth 2.0 with offline refresh tokens for Google APIs and Workspace.",
+            authorize_url: Some(
+                "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+            ),
             token_url: Some("https://oauth2.googleapis.com/token"),
             revoke_url: Some("https://oauth2.googleapis.com/revoke"),
             userinfo_url: Some("https://openidconnect.googleapis.com/v1/userinfo"),
@@ -83,7 +86,8 @@ pub fn builtin_oauth_presets() -> Vec<OAuthPresetInfo> {
             id: "notion_mcp",
             label: "Notion MCP (Discovery + DCR)",
             grant: OAuthGrantType::McpDiscovery,
-            description: "Remote Notion MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
+            description:
+                "Remote Notion MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
             authorize_url: None,
             token_url: None,
             revoke_url: None,
@@ -96,7 +100,8 @@ pub fn builtin_oauth_presets() -> Vec<OAuthPresetInfo> {
             id: "linear_mcp",
             label: "Linear MCP (Discovery + DCR)",
             grant: OAuthGrantType::McpDiscovery,
-            description: "Remote Linear MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
+            description:
+                "Remote Linear MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
             authorize_url: None,
             token_url: None,
             revoke_url: None,
@@ -109,7 +114,8 @@ pub fn builtin_oauth_presets() -> Vec<OAuthPresetInfo> {
             id: "atlassian_mcp",
             label: "Atlassian MCP (Discovery + DCR)",
             grant: OAuthGrantType::McpDiscovery,
-            description: "Remote Atlassian MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
+            description:
+                "Remote Atlassian MCP server using MCP OAuth 2.1 discovery & dynamic registration.",
             authorize_url: None,
             token_url: None,
             revoke_url: None,
@@ -196,14 +202,26 @@ pub fn resolve_effective_pool(pool: &OAuthPoolConfig) -> EffectivePoolConfig {
     EffectivePoolConfig {
         client_id: pool.client_id.as_deref().and_then(resolve_env_value),
         client_secret: pool.client_secret.as_deref().and_then(resolve_env_value),
-        authorize_url: non_empty(&pool.authorize_url)
-            .or_else(|| preset.as_ref().and_then(|p| p.authorize_url.map(str::to_string))),
-        token_url: non_empty(&pool.token_url)
-            .or_else(|| preset.as_ref().and_then(|p| p.token_url.map(str::to_string))),
-        revoke_url: non_empty(&pool.revoke_url)
-            .or_else(|| preset.as_ref().and_then(|p| p.revoke_url.map(str::to_string))),
-        userinfo_url: non_empty(&pool.userinfo_url)
-            .or_else(|| preset.as_ref().and_then(|p| p.userinfo_url.map(str::to_string))),
+        authorize_url: non_empty(&pool.authorize_url).or_else(|| {
+            preset
+                .as_ref()
+                .and_then(|p| p.authorize_url.map(str::to_string))
+        }),
+        token_url: non_empty(&pool.token_url).or_else(|| {
+            preset
+                .as_ref()
+                .and_then(|p| p.token_url.map(str::to_string))
+        }),
+        revoke_url: non_empty(&pool.revoke_url).or_else(|| {
+            preset
+                .as_ref()
+                .and_then(|p| p.revoke_url.map(str::to_string))
+        }),
+        userinfo_url: non_empty(&pool.userinfo_url).or_else(|| {
+            preset
+                .as_ref()
+                .and_then(|p| p.userinfo_url.map(str::to_string))
+        }),
         resource: non_empty(&pool.resource)
             .or_else(|| preset.as_ref().and_then(|p| p.resource.map(str::to_string))),
         scopes,

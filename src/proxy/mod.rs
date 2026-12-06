@@ -227,7 +227,8 @@ impl ProxyService {
 
         for plugin in &route.plugins {
             if let Err((status, message)) = plugin.access(req.headers_mut()) {
-                self.metrics.record_request(&method, &path, status.as_u16(), start.elapsed());
+                self.metrics
+                    .record_request(&method, &path, status.as_u16(), start.elapsed());
                 return Err((status, message));
             }
         }
@@ -250,11 +251,16 @@ impl ProxyService {
         let query = parts.uri.query();
         let oauth_candidates = if let Some(ref pool_id) = route.oauth_pool {
             let oauth = self.oauth.as_ref().ok_or_else(|| {
-                self.metrics.record_request(&method, &path, 502, start.elapsed());
-                (StatusCode::BAD_GATEWAY, "OAuth manager not configured".to_string())
+                self.metrics
+                    .record_request(&method, &path, 502, start.elapsed());
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "OAuth manager not configured".to_string(),
+                )
             })?;
             oauth.acquire_pool_candidates(pool_id).await.map_err(|e| {
-                self.metrics.record_request(&method, &path, 502, start.elapsed());
+                self.metrics
+                    .record_request(&method, &path, 502, start.elapsed());
                 (StatusCode::BAD_GATEWAY, e.to_string())
             })?
         } else {
@@ -265,9 +271,14 @@ impl ProxyService {
         let api_key = api_key_selector.and_then(|s| s.get_key().map(|k| k.to_string()));
 
         // Helper closure to build upstream Request for one attempt
-        let build_forward_req = |oauth_tok: Option<&crate::oauth::ResolvedOAuthToken>| -> Result<Request<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>, (StatusCode, String)> {
+        let build_forward_req = |oauth_tok: Option<&crate::oauth::ResolvedOAuthToken>| -> Result<
+            Request<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>,
+            (StatusCode, String),
+        > {
             let base_url = route.get_target_url(&path, query);
-            let target_url = if let (None, Some(selector), Some(ref key)) = (oauth_tok, api_key_selector, &api_key) {
+            let target_url = if let (None, Some(selector), Some(ref key)) =
+                (oauth_tok, api_key_selector, &api_key)
+            {
                 if let Some(ref query_param_name) = selector.query_param_name {
                     let encoded_key = percent_encoding::utf8_percent_encode(
                         key,
@@ -286,7 +297,9 @@ impl ProxyService {
                 base_url
             };
 
-            let mut builder = Request::builder().method(parts.method.clone()).uri(&target_url);
+            let mut builder = Request::builder()
+                .method(parts.method.clone())
+                .uri(&target_url);
             if let Some(headers) = builder.headers_mut() {
                 for (key, value) in parts.headers.iter() {
                     if !is_hop_by_hop_header(key.as_str()) {
@@ -295,7 +308,9 @@ impl ProxyService {
                 }
                 match extract_host_from_url(&target_url) {
                     Some(target_host) => {
-                        if let Ok(header_value) = target_host.parse::<axum::http::header::HeaderValue>() {
+                        if let Ok(header_value) =
+                            target_host.parse::<axum::http::header::HeaderValue>()
+                        {
                             headers.insert(axum::http::header::HOST, header_value);
                         }
                     }
@@ -311,16 +326,23 @@ impl ProxyService {
                     }
                 }
                 if route.protocol == ProtocolType::Mcp {
-                    if let Ok(header_value) = "text/event-stream, application/json, */*".parse::<axum::http::header::HeaderValue>() {
+                    if let Ok(header_value) = "text/event-stream, application/json, */*"
+                        .parse::<axum::http::header::HeaderValue>()
+                    {
                         headers.insert(axum::http::header::ACCEPT, header_value);
                     }
-                    if let Ok(header_value) = "keep-alive".parse::<axum::http::header::HeaderValue>() {
+                    if let Ok(header_value) =
+                        "keep-alive".parse::<axum::http::header::HeaderValue>()
+                    {
                         headers.insert(axum::http::header::CONNECTION, header_value);
                     }
                 }
                 if let Some(tok) = oauth_tok {
                     if let Ok(hn) = tok.header_name.parse::<axum::http::header::HeaderName>() {
-                        if let Ok(hv) = tok.formatted_header_value().parse::<axum::http::header::HeaderValue>() {
+                        if let Ok(hv) = tok
+                            .formatted_header_value()
+                            .parse::<axum::http::header::HeaderValue>()
+                        {
                             headers.insert(hn, hv);
                         }
                     }
@@ -335,8 +357,13 @@ impl ProxyService {
                 } else if let Some(selector) = api_key_selector {
                     if selector.query_param_name.is_none() {
                         if let Some(ref key) = api_key {
-                            if let Ok(header_name) = selector.header_name.parse::<axum::http::header::HeaderName>() {
-                                if let Ok(header_value) = key.parse::<axum::http::header::HeaderValue>() {
+                            if let Ok(header_name) = selector
+                                .header_name
+                                .parse::<axum::http::header::HeaderName>()
+                            {
+                                if let Ok(header_value) =
+                                    key.parse::<axum::http::header::HeaderValue>()
+                                {
                                     headers.insert(header_name, header_value);
                                 }
                             }
@@ -348,8 +375,12 @@ impl ProxyService {
                 .map_err(|e| match e {})
                 .boxed();
             builder.body(boxed_body).map_err(|e| {
-                self.metrics.record_request(&method, &path, 500, start.elapsed());
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to build request: {}", e))
+                self.metrics
+                    .record_request(&method, &path, 500, start.elapsed());
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to build request: {}", e),
+                )
             })
         };
 
@@ -384,11 +415,17 @@ impl ProxyService {
                                     continue;
                                 }
                                 Ok(Err(e)) => {
-                                    last_err = Some((StatusCode::BAD_GATEWAY, format!("Failed to forward request: {}", e)));
+                                    last_err = Some((
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("Failed to forward request: {}", e),
+                                    ));
                                     continue;
                                 }
                                 Err(_) => {
-                                    last_err = Some((StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out".to_string()));
+                                    last_err = Some((
+                                        StatusCode::GATEWAY_TIMEOUT,
+                                        "Upstream request timed out".to_string(),
+                                    ));
                                     continue;
                                 }
                             }
@@ -402,11 +439,17 @@ impl ProxyService {
                         break;
                     }
                     Ok(Err(e)) => {
-                        last_err = Some((StatusCode::BAD_GATEWAY, format!("Failed to forward request: {}", e)));
+                        last_err = Some((
+                            StatusCode::BAD_GATEWAY,
+                            format!("Failed to forward request: {}", e),
+                        ));
                         continue;
                     }
                     Err(_) => {
-                        last_err = Some((StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out".to_string()));
+                        last_err = Some((
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Upstream request timed out".to_string(),
+                        ));
                         continue;
                     }
                 }
@@ -414,8 +457,12 @@ impl ProxyService {
             match final_resp {
                 Some(r) => r,
                 None => {
-                    let (st, msg) = last_err.unwrap_or((StatusCode::BAD_GATEWAY, "No OAuth candidate succeeded".to_string()));
-                    self.metrics.record_request(&method, &path, st.as_u16(), start.elapsed());
+                    let (st, msg) = last_err.unwrap_or((
+                        StatusCode::BAD_GATEWAY,
+                        "No OAuth candidate succeeded".to_string(),
+                    ));
+                    self.metrics
+                        .record_request(&method, &path, st.as_u16(), start.elapsed());
                     return Err((st, msg));
                 }
             }

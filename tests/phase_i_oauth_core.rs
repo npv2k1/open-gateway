@@ -44,7 +44,13 @@ async fn spawn_mock(app: Router) -> String {
 
 fn generate_ephemeral_pkcs8_pem() -> String {
     let output = std::process::Command::new("openssl")
-        .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
         .output()
         .expect("openssl should be available in test environment");
     assert!(
@@ -55,7 +61,16 @@ fn generate_ephemeral_pkcs8_pem() -> String {
     String::from_utf8(output.stdout).expect("PEM is UTF-8")
 }
 
-fn build_app(toml: &str, key_override: Option<[u8; 32]>) -> (Router, Arc<Storage>, Arc<OAuthManager>, Arc<GatewayMetrics>, Arc<LiveLogHub>) {
+fn build_app(
+    toml: &str,
+    key_override: Option<[u8; 32]>,
+) -> (
+    Router,
+    Arc<Storage>,
+    Arc<OAuthManager>,
+    Arc<GatewayMetrics>,
+    Arc<LiveLogHub>,
+) {
     let cfg = GatewayConfig::parse(toml).expect("test TOML should parse");
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let metrics = Arc::new(GatewayMetrics::new());
@@ -70,9 +85,14 @@ fn build_app(toml: &str, key_override: Option<[u8; 32]>) -> (Router, Arc<Storage
         .map(|(n, p)| (n.clone(), create_selector(p)))
         .collect();
     let llm = Arc::new(
-        LlmRouter::new(cfg.llm.clone(), selectors.clone(), storage.clone(), metrics.clone())
-            .with_live_logs(live_logs.clone())
-            .with_oauth(oauth.clone()),
+        LlmRouter::new(
+            cfg.llm.clone(),
+            selectors.clone(),
+            storage.clone(),
+            metrics.clone(),
+        )
+        .with_live_logs(live_logs.clone())
+        .with_oauth(oauth.clone()),
     );
     let mcp = Arc::new(McpGateway::new(cfg.mcp.clone(), selectors.clone()));
     let tasks = Arc::new(
@@ -102,8 +122,12 @@ fn build_app(toml: &str, key_override: Option<[u8; 32]>) -> (Router, Arc<Storage
     ));
     let proxy_routes = ProxyService::routes_from_config(&cfg.routes, &selectors);
     let proxy = Arc::new(
-        ProxyService::new(proxy_routes, metrics.clone(), std::time::Duration::from_secs(10))
-            .with_oauth(oauth.clone()),
+        ProxyService::new(
+            proxy_routes,
+            metrics.clone(),
+            std::time::Duration::from_secs(10),
+        )
+        .with_oauth(oauth.clone()),
     );
     let (reload_tx, _) = watch::channel(false);
     let state = AppState {
@@ -124,7 +148,13 @@ fn build_app(toml: &str, key_override: Option<[u8; 32]>) -> (Router, Arc<Storage
         oauth: oauth.clone(),
         live: None,
     };
-    (build_inner_router(state, &cfg), storage, oauth, metrics, live_logs)
+    (
+        build_inner_router(state, &cfg),
+        storage,
+        oauth,
+        metrics,
+        live_logs,
+    )
 }
 
 #[test]
@@ -165,7 +195,9 @@ path = "/proxy/*"
 target = "https://upstream.example.com"
 oauth_pool = "mcp_only"
 "#;
-    let err2 = GatewayConfig::parse(bad_mcp_on_route).unwrap_err().to_string();
+    let err2 = GatewayConfig::parse(bad_mcp_on_route)
+        .unwrap_err()
+        .to_string();
     assert!(err2.contains("mcp_discovery"), "got: {err2}");
 
     // Same pool on MCP server succeeds
@@ -274,7 +306,8 @@ grant = "static_token"
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(!body.contains("super_secret_raw_token_9876"));
     assert!(body.contains("ya29…9876"));
 }
@@ -302,15 +335,11 @@ async fn google_service_account_gcloud_stt_v2_llm_and_proxy_injection() {
                         let assertion = form.get("assertion").expect("JWT assertion expected");
                         let parts: Vec<&str> = assertion.split('.').collect();
                         assert_eq!(parts.len(), 3, "JWT must have 3 dot-separated parts");
-                        let claims_bytes = general_purpose::URL_SAFE_NO_PAD
-                            .decode(parts[1])
-                            .unwrap();
+                        let claims_bytes =
+                            general_purpose::URL_SAFE_NO_PAD.decode(parts[1]).unwrap();
                         let claims: Value = serde_json::from_slice(&claims_bytes).unwrap();
                         assert_eq!(claims["iss"], "stt-bot@my-proj.iam.gserviceaccount.com");
-                        assert!(claims["scope"]
-                            .as_str()
-                            .unwrap()
-                            .contains("cloud-platform"));
+                        assert!(claims["scope"].as_str().unwrap().contains("cloud-platform"));
                         return Json(json!({
                             "access_token": format!("ya29.sa_tok_{}", n),
                             "token_type": "Bearer",
@@ -803,7 +832,10 @@ targets = [{{ provider = "oa", model = "m" }}]
         }));
     }
     let results = futures::future::join_all(futs).await;
-    let tokens: Vec<String> = results.into_iter().map(|r| r.unwrap().access_token).collect();
+    let tokens: Vec<String> = results
+        .into_iter()
+        .map(|r| r.unwrap().access_token)
+        .collect();
     assert_eq!(refresh_calls.load(Ordering::SeqCst) - before, 1);
     assert!(tokens.iter().all(|t| t == "tok_c1_3"));
 
@@ -831,7 +863,10 @@ targets = [{{ provider = "oa", model = "m" }}]
             saw_needs_reauth = true;
         }
     }
-    assert!(saw_needs_reauth, "expected oauth_needs_reauth live log event");
+    assert!(
+        saw_needs_reauth,
+        "expected oauth_needs_reauth live log event"
+    );
 
     // Check Prometheus metrics
     let prom = metrics.prometheus_output();
@@ -848,7 +883,8 @@ targets = [{{ provider = "oa", model = "m" }}]
                 .header("Authorization", "Bearer m")
                 .header("Content-Type", "application/json")
                 .body(Body::from(
-                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -857,7 +893,10 @@ targets = [{{ provider = "oa", model = "m" }}]
     assert_eq!(res.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "auth=Bearer tok_c2_2");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "auth=Bearer tok_c2_2"
+    );
 
     // End-to-end runtime 401 -> force_refresh -> retry succeeds, AND 401 -> retry still 401 -> failover!
     fail_invalid_grant_on_first.store(0, Ordering::SeqCst);
@@ -1034,7 +1073,8 @@ targets = [{{ provider = "oa", model = "m" }}]
                 .header("Authorization", "Bearer m")
                 .header("Content-Type", "application/json")
                 .body(Body::from(
-                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -1046,7 +1086,10 @@ targets = [{{ provider = "oa", model = "m" }}]
     assert_eq!(b1["choices"][0]["message"]["content"], "Bearer tok_conn1_3");
     assert_eq!(
         *seen_upstreams.lock().unwrap(),
-        vec!["Bearer tok_conn1_1".to_string(), "Bearer tok_conn1_3".to_string()]
+        vec![
+            "Bearer tok_conn1_1".to_string(),
+            "Bearer tok_conn1_3".to_string()
+        ]
     );
 
     // Case B: conn1 keeps 401ing even after refresh -> fails over to conn2 (tok_conn2_2)!
@@ -1060,7 +1103,8 @@ targets = [{{ provider = "oa", model = "m" }}]
                 .header("Authorization", "Bearer m")
                 .header("Content-Type", "application/json")
                 .body(Body::from(
-                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                    json!({"model": "c", "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -1148,5 +1192,8 @@ targets = [{{ provider = "oa", model = "m" }}]
     assert_eq!(a.unwrap().status(), StatusCode::OK);
     assert_eq!(b.unwrap().status(), StatusCode::OK);
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(storage.list_oauth_connections(Some("m2m")).unwrap().len(), 1);
+    assert_eq!(
+        storage.list_oauth_connections(Some("m2m")).unwrap().len(),
+        1
+    );
 }

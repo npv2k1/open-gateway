@@ -9,20 +9,10 @@ use axum::{
 use base64::{engine::general_purpose, Engine as _};
 use http_body_util::BodyExt;
 use open_gateway::{
-    api_key::create_selector,
-    config::GatewayConfig,
-    gateways::GatewayRegistry,
-    health::HealthChecker,
-    live_logs::LiveLogHub,
-    llm::LlmRouter,
-    mcp::McpGateway,
-    metrics::GatewayMetrics,
-    oauth::OAuthManager,
-    proxy::ProxyService,
-    server::build_inner_router,
-    storage::Storage,
-    tasks::TaskGateway,
-    AppState,
+    api_key::create_selector, config::GatewayConfig, gateways::GatewayRegistry,
+    health::HealthChecker, live_logs::LiveLogHub, llm::LlmRouter, mcp::McpGateway,
+    metrics::GatewayMetrics, oauth::OAuthManager, proxy::ProxyService, server::build_inner_router,
+    storage::Storage, tasks::TaskGateway, AppState,
 };
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
@@ -60,13 +50,17 @@ fn build_app(
         .map(|(n, p)| (n.clone(), create_selector(p)))
         .collect();
     let llm = Arc::new(
-        LlmRouter::new(cfg.llm.clone(), selectors.clone(), storage.clone(), metrics.clone())
-            .with_live_logs(live_logs.clone())
-            .with_oauth(oauth.clone()),
+        LlmRouter::new(
+            cfg.llm.clone(),
+            selectors.clone(),
+            storage.clone(),
+            metrics.clone(),
+        )
+        .with_live_logs(live_logs.clone())
+        .with_oauth(oauth.clone()),
     );
-    let mcp = Arc::new(
-        McpGateway::new(cfg.mcp.clone(), selectors.clone()).with_oauth(oauth.clone()),
-    );
+    let mcp =
+        Arc::new(McpGateway::new(cfg.mcp.clone(), selectors.clone()).with_oauth(oauth.clone()));
     let tasks = Arc::new(
         TaskGateway::new(
             cfg.tasks.clone(),
@@ -163,7 +157,10 @@ async fn mcp_discovery_dcr_pkce_callback_mcp_401_refresh_and_revoke() {
             .route(
                 "/register",
                 post(|Json(body): Json<Value>| async move {
-                    let uris = body["redirect_uris"].as_array().cloned().unwrap_or_default();
+                    let uris = body["redirect_uris"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
                     assert_eq!(
                         uris.first().and_then(Value::as_str),
                         Some("http://gateway.local:28080/_gateway/oauth/callback")
@@ -211,8 +208,14 @@ async fn mcp_discovery_dcr_pkce_callback_mcp_401_refresh_and_revoke() {
                                 form
                             );
                             if gt == "authorization_code" {
-                                assert_eq!(form.get("code").map(String::as_str), Some("auth-code-1"));
-                                assert_eq!(form.get("client_id").map(String::as_str), Some("dcr-client-1"));
+                                assert_eq!(
+                                    form.get("code").map(String::as_str),
+                                    Some("auth-code-1")
+                                );
+                                assert_eq!(
+                                    form.get("client_id").map(String::as_str),
+                                    Some("dcr-client-1")
+                                );
                                 assert_eq!(
                                     form.get("client_secret").map(String::as_str),
                                     Some("dcr-secret-1")
@@ -237,7 +240,10 @@ async fn mcp_discovery_dcr_pkce_callback_mcp_401_refresh_and_revoke() {
                                     form.get("refresh_token").map(String::as_str),
                                     Some("mcp-rt-1")
                                 );
-                                assert_eq!(form.get("client_id").map(String::as_str), Some("dcr-client-1"));
+                                assert_eq!(
+                                    form.get("client_id").map(String::as_str),
+                                    Some("dcr-client-1")
+                                );
                                 assert_eq!(
                                     form.get("client_secret").map(String::as_str),
                                     Some("dcr-secret-1")
@@ -414,10 +420,9 @@ oauth_pool = "notion-mcp"
         .await
         .unwrap();
     assert_eq!(inspect_resp.status(), StatusCode::OK);
-    let inspect_json: Value = serde_json::from_slice(
-        &inspect_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let inspect_json: Value =
+        serde_json::from_slice(&inspect_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(inspect_json["ok"], false);
     assert_eq!(inspect_json["oauth_discovery"]["requires_oauth"], true);
     assert_eq!(inspect_json["oauth_discovery"]["supports_dcr"], true);
@@ -440,10 +445,9 @@ oauth_pool = "notion-mcp"
         .await
         .unwrap();
     assert_eq!(conn_start.status(), StatusCode::OK);
-    let conn_json: Value = serde_json::from_slice(
-        &conn_start.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let conn_json: Value =
+        serde_json::from_slice(&conn_start.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let authorize_url = conn_json["authorize_url"].as_str().unwrap();
     let parsed_auth = reqwest::Url::parse(authorize_url).unwrap();
     let qmap: HashMap<String, String> = parsed_auth
@@ -451,18 +455,30 @@ oauth_pool = "notion-mcp"
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     assert_eq!(qmap.get("response_type").map(String::as_str), Some("code"));
-    assert_eq!(qmap.get("client_id").map(String::as_str), Some("dcr-client-1"));
+    assert_eq!(
+        qmap.get("client_id").map(String::as_str),
+        Some("dcr-client-1")
+    );
     assert_eq!(
         qmap.get("code_challenge_method").map(String::as_str),
         Some("S256")
     );
-    assert_eq!(qmap.get("resource").map(String::as_str), Some(mcp_url.as_str()));
-    assert_eq!(qmap.get("scope").map(String::as_str), Some("mcp:read mcp:tools"));
+    assert_eq!(
+        qmap.get("resource").map(String::as_str),
+        Some(mcp_url.as_str())
+    );
+    assert_eq!(
+        qmap.get("scope").map(String::as_str),
+        Some("mcp:read mcp:tools")
+    );
     let state_val = qmap.get("state").unwrap().clone();
     *expected_challenge.lock().unwrap() = qmap.get("code_challenge").unwrap().clone();
 
     // 3. Unauthenticated browser GET /_gateway/oauth/callback succeeds & stores encrypted connection
-    let cb_uri = format!("/_gateway/oauth/callback?code=auth-code-1&state={}", state_val);
+    let cb_uri = format!(
+        "/_gateway/oauth/callback?code=auth-code-1&state={}",
+        state_val
+    );
     let cb_resp = app
         .clone()
         .oneshot(Request::builder().uri(&cb_uri).body(Body::empty()).unwrap())
@@ -470,7 +486,13 @@ oauth_pool = "notion-mcp"
         .unwrap();
     assert_eq!(cb_resp.status(), StatusCode::OK);
     let cb_html = String::from_utf8(
-        cb_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        cb_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(cb_html.contains("Connected"), "html={cb_html}");
@@ -506,15 +528,14 @@ oauth_pool = "notion-mcp"
         .await
         .unwrap();
     assert_eq!(list_res.status(), StatusCode::OK);
-    let list_json: Value = serde_json::from_slice(
-        &list_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        list_json["result"]["tools"][0]["name"],
-        "notion__search"
-    );
-    assert!(token_grants.lock().unwrap().iter().any(|g| g == "refresh_token"));
+    let list_json: Value =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json["result"]["tools"][0]["name"], "notion__search");
+    assert!(token_grants
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|g| g == "refresh_token"));
 
     let call_res = app
         .clone()
@@ -538,10 +559,8 @@ oauth_pool = "notion-mcp"
         .await
         .unwrap();
     assert_eq!(call_res.status(), StatusCode::OK);
-    let call_json: Value = serde_json::from_slice(
-        &call_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let call_json: Value =
+        serde_json::from_slice(&call_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
         call_json["result"]["content"][0]["text"],
         "ok-from-oauth-mcp"
@@ -562,7 +581,12 @@ oauth_pool = "notion-mcp"
         .unwrap();
     assert_eq!(test_pool_resp.status(), StatusCode::OK);
     let test_pool_json: Value = serde_json::from_slice(
-        &test_pool_resp.into_body().collect().await.unwrap().to_bytes(),
+        &test_pool_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(test_pool_json["ok"], true, "test_pool={test_pool_json}");
@@ -581,10 +605,16 @@ oauth_pool = "notion-mcp"
         .await
         .unwrap();
     assert_eq!(del_resp.status(), StatusCode::OK);
-    assert!(storage.list_oauth_connections(Some("notion-mcp")).unwrap().is_empty());
+    assert!(storage
+        .list_oauth_connections(Some("notion-mcp"))
+        .unwrap()
+        .is_empty());
     let revoked = revoked_calls.lock().unwrap();
     assert_eq!(revoked.len(), 1);
-    assert_eq!(revoked[0].get("token").map(String::as_str), Some("mcp-rt-2"));
+    assert_eq!(
+        revoked[0].get("token").map(String::as_str),
+        Some("mcp-rt-2")
+    );
     assert_eq!(
         revoked[0].get("client_id").map(String::as_str),
         Some("dcr-client-1")
@@ -665,8 +695,8 @@ oauth_pool = "static_mcp"
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
-        .unwrap();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("public_base_url"), "body={body}");
 
     // 2. Add two static tokens in pool -> conn1 triggers 401 -> fails over to conn2 cleanly

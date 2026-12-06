@@ -134,7 +134,9 @@ impl UsageInfo {
 
 /// Thread-safe sliding-window rate limiter map (virtual_key_id -> deque of (timestamp, tokens))
 pub type RateLimiterMap = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<(std::time::Instant, u64)>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::VecDeque<(std::time::Instant, u64)>>,
+    >,
 >;
 
 /// Authenticated caller identity for an LLM API request

@@ -9,7 +9,7 @@
 //! - Hot reload support when config file changes
 
 use clap::Parser;
-use open_gateway::cli::{Cli, Commands, generate_sample_config, start_monitor, validate_config};
+use open_gateway::cli::{generate_sample_config, start_monitor, validate_config, Cli, Commands};
 use open_gateway::server::{run_servers, watch_config_file, SharedLiveGateway};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;

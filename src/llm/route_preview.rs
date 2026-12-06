@@ -22,7 +22,10 @@ pub struct Exclusion {
 }
 
 fn exclusion(code: &'static str, message: impl Into<String>) -> Option<Exclusion> {
-    Some(Exclusion { code, message: message.into() })
+    Some(Exclusion {
+        code,
+        message: message.into(),
+    })
 }
 
 /// Configuration-level checks applied when a combo is resolved.
@@ -53,24 +56,42 @@ pub fn request_exclusion(
     has_tools: bool,
 ) -> Option<Exclusion> {
     let format = config.providers.get(provider).map(|p| p.format);
-    if matches!(format, Some(ProviderFormat::Jev | ProviderFormat::CloudflareClef)) {
-        return exclusion("jev_provider", "Decision-only providers serve /decisions only, not chat");
+    if matches!(
+        format,
+        Some(ProviderFormat::Jev | ProviderFormat::CloudflareClef)
+    ) {
+        return exclusion(
+            "jev_provider",
+            "Decision-only providers serve /decisions only, not chat",
+        );
     }
     let is_gemini = format == Some(ProviderFormat::Gemini);
     let is_decision_model = format == Some(ProviderFormat::GeminiDecision)
         || (is_gemini && catalog::is_gemini_decision_model(model));
     let is_decision = ingress == IngressFormat::GeminiDecision;
     if is_decision && !is_decision_model {
-        return exclusion("ingress_mismatch", "Gemini /decisions requires a Gemini Decision 1 target");
+        return exclusion(
+            "ingress_mismatch",
+            "Gemini /decisions requires a Gemini Decision 1 target",
+        );
     }
     if !is_decision && is_decision_model {
-        return exclusion("ingress_mismatch", "Gemini Decision 1 targets serve /decisions only");
+        return exclusion(
+            "ingress_mismatch",
+            "Gemini Decision 1 targets serve /decisions only",
+        );
     }
     if ingress == IngressFormat::Gemini && !is_gemini {
-        return exclusion("ingress_mismatch", "Native Gemini requests need a Gemini-format provider");
+        return exclusion(
+            "ingress_mismatch",
+            "Native Gemini requests need a Gemini-format provider",
+        );
     }
     if has_tools && !supports_tools {
-        return exclusion("tools_unsupported", "The request has tools, and this target does not support tool calling");
+        return exclusion(
+            "tools_unsupported",
+            "The request has tools, and this target does not support tool calling",
+        );
     }
     None
 }
@@ -206,9 +227,10 @@ pub fn preview(
         return Ok(out);
     }
 
-    let found = config.models.iter().find(|m| {
-        m.enabled && (m.id == requested || m.aliases.iter().any(|a| a == requested))
-    });
+    let found = config
+        .models
+        .iter()
+        .find(|m| m.enabled && (m.id == requested || m.aliases.iter().any(|a| a == requested)));
     let (targets, model_cfg): (Vec<LlmModelTarget>, Option<&LlmModelConfig>) = match found {
         Some(model) => {
             out.matched_by = Some(if model.id == requested { "id" } else { "alias" });
@@ -253,13 +275,12 @@ pub fn preview(
     if let Some(model) = model_cfg.filter(|m| m.strategy == LlmRoutingStrategy::Auto) {
         if let Some(auto) = model.auto.as_ref() {
             let mut combos: Vec<String> = match auto.mode {
-                crate::config::gateways::ComboAutoMode::Difficulty => [
-                    auto.fast_combo.clone(),
-                    auto.strong_combo.clone(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
+                crate::config::gateways::ComboAutoMode::Difficulty => {
+                    [auto.fast_combo.clone(), auto.strong_combo.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                }
                 crate::config::gateways::ComboAutoMode::Rules => auto
                     .rules
                     .iter()
@@ -289,7 +310,10 @@ pub fn preview(
         if let Some(auto) = config.auto_routing.as_ref() {
             let mut combos: Vec<String> = match auto.strategy {
                 AutoRoutingStrategy::Difficulty => {
-                    [auto.fast_combo.clone(), auto.strong_combo.clone()].into_iter().flatten().collect()
+                    [auto.fast_combo.clone(), auto.strong_combo.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect()
                 }
                 AutoRoutingStrategy::CustomRules => auto
                     .rules
@@ -356,7 +380,12 @@ pub fn preview(
         }
         if item.reasons.is_empty() && ingress != IngressFormat::GeminiDecision {
             for (needed, native, helper, kind) in [
-                (request.image, target.supports_vision, &vision_helper, "vision"),
+                (
+                    request.image,
+                    target.supports_vision,
+                    &vision_helper,
+                    "vision",
+                ),
                 (request.audio, target.supports_audio, &audio_helper, "audio"),
             ] {
                 if !needed || native {
@@ -382,10 +411,13 @@ pub fn preview(
     }
 
     // Same ordering as LlmSelector::order_candidates, without advancing counters.
-    let (mut healthy, cooled): (Vec<usize>, Vec<usize>) =
-        eligible.into_iter().partition(|&i| !out.targets[i].cooling_down);
+    let (mut healthy, cooled): (Vec<usize>, Vec<usize>) = eligible
+        .into_iter()
+        .partition(|&i| !out.targets[i].cooling_down);
     match out.strategy.unwrap_or_default() {
-        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|&i| targets[i].priority),
+        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+            healthy.sort_by_key(|&i| targets[i].priority)
+        }
         strategy if healthy.len() > 1 => {
             out.deterministic = false;
             let (kind, message) = match strategy {
@@ -393,7 +425,10 @@ pub fn preview(
                 LlmRoutingStrategy::Weighted => ("random", "Weighted strategy draws the order at random by weight. Targets are shown in configuration order"),
                 _ => ("random", "Random strategy shuffles the order on each request. Targets are shown in configuration order"),
             };
-            out.uncertainties.push(Uncertainty { kind, message: message.into() });
+            out.uncertainties.push(Uncertainty {
+                kind,
+                message: message.into(),
+            });
         }
         _ => {}
     }
@@ -406,14 +441,19 @@ pub fn preview(
     let order: Vec<usize> = healthy.into_iter().chain(cooled).collect();
     let max_retries = model_cfg
         .and_then(|m| m.max_retries)
-        .unwrap_or(if model_cfg.is_some() { config.default_max_retries } else { 0 });
+        .unwrap_or(if model_cfg.is_some() {
+            config.default_max_retries
+        } else {
+            0
+        });
     out.max_attempts = (1 + max_retries as usize).min(order.len());
     for (position, &index) in order.iter().enumerate() {
         let item = &mut out.targets[index];
         item.order = Some(position + 1);
         item.within_attempt_budget = position < out.max_attempts;
         if item.cooling_down {
-            item.notes.push("Cooling down on the running gateway".into());
+            item.notes
+                .push("Cooling down on the running gateway".into());
         }
         if !item.within_attempt_budget {
             item.notes.push(format!(
@@ -460,7 +500,14 @@ mod tests {
     }
 
     fn sample(model: &str, tools: bool) -> SampleRequest {
-        SampleRequest { gateway: None, model: model.into(), ingress: "openai".into(), tools, image: false, audio: false }
+        SampleRequest {
+            gateway: None,
+            model: model.into(),
+            ingress: "openai".into(),
+            tools,
+            image: false,
+            audio: false,
+        }
     }
 
     #[test]
@@ -528,7 +575,9 @@ mod tests {
 
     #[test]
     fn detects_tools_in_request_body() {
-        assert!(request_uses_tools(&json!({"tools": [{"type": "function"}]})));
+        assert!(request_uses_tools(
+            &json!({"tools": [{"type": "function"}]})
+        ));
         assert!(request_uses_tools(&json!({"functions": [{"name": "f"}]})));
         assert!(!request_uses_tools(&json!({"tools": []})));
         assert!(!request_uses_tools(&json!({"messages": []})));

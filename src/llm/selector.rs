@@ -145,12 +145,21 @@ impl LlmSelector {
             })
             .ok_or_else(|| anyhow::anyhow!("No enabled chat combo '{id}'"))?;
         let mut route = self.resolve_configured_model(model)?;
-        route.targets.retain(|target| self.config.is_auto_chat_target(&target.provider, &target.model));
-        anyhow::ensure!(!route.targets.is_empty(), "No enabled chat targets in combo '{id}'");
+        route.targets.retain(|target| {
+            self.config
+                .is_auto_chat_target(&target.provider, &target.model)
+        });
+        anyhow::ensure!(
+            !route.targets.is_empty(),
+            "No enabled chat targets in combo '{id}'"
+        );
         Ok(route)
     }
 
-    fn resolve_configured_model(&self, model_cfg: &LlmModelConfig) -> anyhow::Result<ResolvedRoute> {
+    fn resolve_configured_model(
+        &self,
+        model_cfg: &LlmModelConfig,
+    ) -> anyhow::Result<ResolvedRoute> {
         let candidates: Vec<LlmModelTarget> = model_cfg
             .targets
             .iter()
@@ -160,14 +169,14 @@ impl LlmSelector {
 
         let allow_empty_auto = (model_cfg.strategy == LlmRoutingStrategy::Auto
             && model_cfg.auto.as_ref().is_some_and(|auto| {
-                auto.fast_combo.is_some()
-                    || auto.strong_combo.is_some()
-                    || !auto.rules.is_empty()
+                auto.fast_combo.is_some() || auto.strong_combo.is_some() || !auto.rules.is_empty()
             }))
             || (model_cfg.id == "auto"
-                && self.config.auto_routing.as_ref().is_some_and(|auto| {
-                    auto.fast_combo.is_some() || auto.strong_combo.is_some()
-                }));
+                && self
+                    .config
+                    .auto_routing
+                    .as_ref()
+                    .is_some_and(|auto| auto.fast_combo.is_some() || auto.strong_combo.is_some()));
 
         if candidates.is_empty() && !allow_empty_auto {
             let mut disabled_providers: Vec<String> = model_cfg
@@ -228,16 +237,16 @@ impl LlmSelector {
 
     fn find_model_config(&self, requested: &str) -> Option<&LlmModelConfig> {
         self.config.models.iter().find(|m| {
-            m.enabled
-                && (m.id == requested || m.aliases.iter().any(|alias| alias == requested))
+            m.enabled && (m.id == requested || m.aliases.iter().any(|alias| alias == requested))
         })
     }
 
     pub(super) fn is_auto_model(&self, requested: &str) -> bool {
-        self.find_model_config(requested.trim()).is_some_and(|model| {
-            model.strategy == LlmRoutingStrategy::Auto
-                || (self.config.auto_routing.is_some() && model.id == "auto")
-        })
+        self.find_model_config(requested.trim())
+            .is_some_and(|model| {
+                model.strategy == LlmRoutingStrategy::Auto
+                    || (self.config.auto_routing.is_some() && model.id == "auto")
+            })
     }
 
     pub(super) fn is_cooling_down(&self, target: &ResolvedTarget) -> bool {
@@ -246,9 +255,12 @@ impl LlmSelector {
 
     /// Read-only cooldown check for `(provider, model)`
     pub fn is_target_cooling_down(&self, provider: &str, model: &str) -> bool {
-        self.states.read().ok()
+        self.states
+            .read()
+            .ok()
             .and_then(|states| {
-                states.get(&(provider.to_string(), model.to_string()))
+                states
+                    .get(&(provider.to_string(), model.to_string()))
                     .and_then(|state| state.cooldown_until)
             })
             .is_some_and(|until| until > Instant::now())

@@ -11,7 +11,6 @@ use super::{compute_task_unit_cost, AdapterResult, TaskGateway, TaskPipelineConf
 use crate::config::{TaskAdapter, TaskTargetConfig, TaskType};
 use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::AppState;
-use std::sync::Arc;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -21,6 +20,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -214,7 +214,10 @@ pub(crate) fn upgrade_realtime_stream(
         return openai_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            &format!("Task '{}' has no enabled targets with enabled providers", task_id),
+            &format!(
+                "Task '{}' has no enabled targets with enabled providers",
+                task_id
+            ),
         );
     }
 
@@ -308,12 +311,7 @@ pub struct RealtimeSegmenter {
 }
 
 impl RealtimeSegmenter {
-    pub fn new(
-        sample_rate: u32,
-        threshold: f32,
-        silence_ms: u64,
-        max_utterance_sec: f32,
-    ) -> Self {
+    pub fn new(sample_rate: u32, threshold: f32, silence_ms: u64, max_utterance_sec: f32) -> Self {
         let frame_samples = ((sample_rate as usize) / 50).max(160);
         let frame_bytes = frame_samples * 2;
         let silence_frames_limit = ((silence_ms / 20) as usize).max(1);
@@ -350,8 +348,8 @@ impl RealtimeSegmenter {
     fn frame_rms(frame: &[u8]) -> f32 {
         let mut sum = 0.0f64;
         let mut count = 0usize;
-        for chunk in frame.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        for chunk in frame.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk) as f64 / 32768.0;
             sum += sample * sample;
             count += 1;
         }
@@ -510,7 +508,8 @@ async fn handle_realtime_session(
         return;
     }
 
-    run_utterance_pipeline_session(&mut socket, &state, &tasks, &pipeline, &client, &mut opts).await;
+    run_utterance_pipeline_session(&mut socket, &state, &tasks, &pipeline, &client, &mut opts)
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,10 +529,7 @@ async fn try_native_bridge(
     let cooldown_secs = pipeline
         .cooldown_seconds
         .unwrap_or(tasks.config().default_cooldown_seconds);
-    let provider_label = target
-        .provider
-        .clone()
-        .unwrap_or_else(|| base_url.clone());
+    let provider_label = target.provider.clone().unwrap_or_else(|| base_url.clone());
 
     let mut last_err = String::from("No available keys for native WS target");
 
@@ -666,16 +662,14 @@ async fn try_native_bridge(
             }
 
             // Wait briefly for Gemini Live `setupComplete` before emitting client `ready`.
-            if let Ok(Some(Ok(first_msg))) =
+            if let Ok(Some(Ok(UpstreamWsMsg::Close(frame)))) =
                 tokio::time::timeout(Duration::from_secs(5), upstream_ws.next()).await
             {
-                if let UpstreamWsMsg::Close(frame) = first_msg {
-                    last_err = format!(
-                        "Gemini Live rejected setup: {}",
-                        frame.map(|f| f.reason.to_string()).unwrap_or_default()
-                    );
-                    continue;
-                }
+                last_err = format!(
+                    "Gemini Live rejected setup: {}",
+                    frame.map(|f| f.reason.to_string()).unwrap_or_default()
+                );
+                continue;
             }
         }
 
@@ -953,8 +947,10 @@ async fn run_utterance_pipeline_session(
                     let completed = segmenter.push(&bytes);
                     for utt in completed {
                         last_partial_len = 0;
-                        emit_utterance_result(socket, state, tasks, pipeline, client, opts, &utt, false)
-                            .await;
+                        emit_utterance_result(
+                            socket, state, tasks, pipeline, client, opts, &utt, false,
+                        )
+                        .await;
                     }
                     if opts.partials {
                         if let Some(speech) = segmenter.current_speech() {
@@ -1115,11 +1111,7 @@ async fn emit_utterance_result(
     {
         Ok(ok) => {
             if let AdapterResult::Json(val) = ok.adapter_res {
-                let text = val
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let text = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
                 if text.is_empty() {
                     return;
                 }
@@ -1178,9 +1170,7 @@ mod tests {
         let mut seg = RealtimeSegmenter::new(16_000, 0.01, 200, 10.0);
         let silence_frame = vec![0u8; 640]; // 20ms
         let loud_sample = (0.25 * 32767.0) as i16;
-        let loud_frame: Vec<u8> = (0..320)
-            .flat_map(|_| loud_sample.to_le_bytes())
-            .collect();
+        let loud_frame: Vec<u8> = (0..320).flat_map(|_| loud_sample.to_le_bytes()).collect();
 
         // Leading silence does not trigger speech
         for _ in 0..15 {

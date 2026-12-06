@@ -20,8 +20,14 @@ fn migrate_config_example_toml() {
     assert!(cfg.gateways.contains_key("stt"));
     assert_eq!(cfg.gateways["llm"].kind, GatewayKind::Llm);
     assert_eq!(cfg.gateways["stt"].kind, GatewayKind::Stt);
-    assert!(cfg.gateways["llm"].combos.iter().any(|c| c.id == "smart-coding"));
-    assert!(cfg.gateways["stt"].combos.iter().any(|c| c.id == "asr-fallback"));
+    assert!(cfg.gateways["llm"]
+        .combos
+        .iter()
+        .any(|c| c.id == "smart-coding"));
+    assert!(cfg.gateways["stt"]
+        .combos
+        .iter()
+        .any(|c| c.id == "asr-fallback"));
 
     let canonical = cfg.to_canonical_for_save();
     let toml_out = toml::to_string_pretty(&canonical).unwrap();
@@ -75,7 +81,10 @@ fn migrate_prod_sanitized_fixture() {
         .combos
         .iter()
         .any(|c| c.id == "asr-fallback"));
-    assert!(cfg.gateways["stt"].combos.iter().any(|c| c.id == "groq-stt"));
+    assert!(cfg.gateways["stt"]
+        .combos
+        .iter()
+        .any(|c| c.id == "groq-stt"));
 
     // Item 2: STT providers must NOT leak into group `llm`
     assert!(!cfg.gateways["llm"].providers.contains_key("gcloud-stt"));
@@ -124,7 +133,15 @@ fn init_generates_four_default_gateway_groups() {
     let out_path = dir.path().join("init.toml");
     generate_sample_config(out_path.to_str().unwrap()).unwrap();
     let cfg = GatewayConfig::from_file(&out_path).expect("init config should validate");
-    for id in ["llm", "embedding", "decision", "stt", "tts", "image", "rerank"] {
+    for id in [
+        "llm",
+        "embedding",
+        "decision",
+        "stt",
+        "tts",
+        "image",
+        "rerank",
+    ] {
         assert!(cfg.gateways.contains_key(id), "missing group {id}");
         assert!(cfg.gateways[id].enabled, "group {id} should be enabled");
         assert!(cfg.gateways[id].default, "group {id} should be default");
@@ -562,10 +579,8 @@ task_type = "rerank"
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
     assert_eq!(list_resp.headers()["deprecation"], "true");
-    let list_json: serde_json::Value = serde_json::from_slice(
-        &list_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(list_json["tasks"]
         .as_array()
         .unwrap()
@@ -677,7 +692,11 @@ task_type = "rerank"
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "legacy alias {uri} failed");
         if expect_dep {
-            assert_eq!(resp.headers()["deprecation"], "true", "missing Deprecation on {uri}");
+            assert_eq!(
+                resp.headers()["deprecation"],
+                "true",
+                "missing Deprecation on {uri}"
+            );
         }
     }
 
@@ -696,9 +715,7 @@ task_type = "rerank"
         .await
         .unwrap();
     assert_eq!(dec_err.status(), StatusCode::BAD_REQUEST);
-    let dec_err_json: serde_json::Value = serde_json::from_slice(
-        &dec_err.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let dec_err_json: serde_json::Value =
+        serde_json::from_slice(&dec_err.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(dec_err_json["error"]["message"].is_string());
 }

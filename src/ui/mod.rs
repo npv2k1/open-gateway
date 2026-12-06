@@ -33,8 +33,8 @@ use crate::storage::captures::CaptureFilter;
 use crate::storage::{
     compute_combo_slo, resolve_slo_window, usage_logs_to_csv, CachedProviderModels, ComboDef,
     ComboSloQuery, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput,
-    CreateVirtualKeyRequest, DEFAULT_THRESHOLD_KEY, ProviderModelMeta, SLO_METHOD,
-    UpdateVirtualKeyRequest, UsageLogFilter, UsageQueryError, UsageSummary, UsageTimeSeriesFilter,
+    CreateVirtualKeyRequest, ProviderModelMeta, UpdateVirtualKeyRequest, UsageLogFilter,
+    UsageQueryError, UsageSummary, UsageTimeSeriesFilter, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
 };
 use crate::AppState;
 
@@ -77,7 +77,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/llm/provider-keys/quota/reset", base),
         post(llm_upstream_quota_reset_handler),
     )
-    .route(&format!("{}/api/llm/catalog", base), get(llm_catalog_handler))
+    .route(
+        &format!("{}/api/llm/catalog", base),
+        get(llm_catalog_handler),
+    )
     .route(
         &format!("{}/api/llm/cooldown/reset", base),
         post(llm_cooldown_reset_handler),
@@ -186,7 +189,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/gateways/:gw/providers/:provider/models", base),
         get(gw_provider_models_handler),
     )
-    .route(&format!("{}/api/logs/stream", base), get(logs_stream_handler))
+    .route(
+        &format!("{}/api/logs/stream", base),
+        get(logs_stream_handler),
+    )
     .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),
@@ -227,7 +233,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/captures/:id/replay", base),
         post(replay_capture_handler),
     )
-    .route(&format!("{}/api/oauth/presets", base), get(oauth_presets_handler))
+    .route(
+        &format!("{}/api/oauth/presets", base),
+        get(oauth_presets_handler),
+    )
     .route(
         &format!("{}/api/oauth/pools", base),
         get(list_oauth_pools_handler).post(create_oauth_pool_handler),
@@ -250,7 +259,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/oauth/probe-mcp", base),
         post(probe_mcp_oauth_handler),
     )
-    .route(&format!("{}/oauth/callback", base), get(oauth_callback_handler))
+    .route(
+        &format!("{}/oauth/callback", base),
+        get(oauth_callback_handler),
+    )
     .route(
         &format!("{}/api/oauth/connections/:cid/refresh", base),
         post(refresh_oauth_connection_handler),
@@ -267,7 +279,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/oauth/pools/:id/test", base),
         post(test_oauth_pool_handler),
     )
-    .route(&format!("{}/api/oauth/audit", base), get(oauth_audit_handler))
+    .route(
+        &format!("{}/api/oauth/audit", base),
+        get(oauth_audit_handler),
+    )
     .route(&format!("{}/*path", base), get(asset_or_spa_handler))
 }
 
@@ -686,10 +701,17 @@ async fn llm_upstream_quota_reset_handler(
     State(state): State<AppState>,
     Json(payload): Json<UpstreamQuotaResetPayload>,
 ) -> Response {
-    match state.llm.reset_provider_key_quota(&payload.quota_id, payload.counter) {
+    match state
+        .llm
+        .reset_provider_key_quota(&payload.quota_id, payload.counter)
+    {
         Ok(true) => Json(serde_json::json!({"ok": true})).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "Upstream key quota not found").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Unable to reset upstream key quota").into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to reset upstream key quota",
+        )
+            .into_response(),
     }
 }
 
@@ -1044,16 +1066,17 @@ async fn gw_provider_models_handler(
                     let ts = chrono::Utc::now().timestamp();
                     match bg_llm.fetch_provider_models_live(&bg_prov).await {
                         Ok((models, metadata)) => {
-                            let _ = bg_storage.upsert_provider_models_cache(&CachedProviderModels {
-                                gateway: bg_gw,
-                                provider: bg_prov,
-                                base_url_hash: bg_hash,
-                                models,
-                                metadata,
-                                source: "live".to_string(),
-                                fetched_at: ts,
-                                error: None,
-                            });
+                            let _ =
+                                bg_storage.upsert_provider_models_cache(&CachedProviderModels {
+                                    gateway: bg_gw,
+                                    provider: bg_prov,
+                                    base_url_hash: bg_hash,
+                                    models,
+                                    metadata,
+                                    source: "live".to_string(),
+                                    fetched_at: ts,
+                                    error: None,
+                                });
                         }
                         Err(err) => {
                             let _ =
@@ -1118,8 +1141,7 @@ async fn gw_provider_models_handler(
                 }))
                 .into_response()
             } else {
-                let models =
-                    crate::llm::catalog::catalog_models_for_provider(&provider, &base_url);
+                let models = crate::llm::catalog::catalog_models_for_provider(&provider, &base_url);
                 let metadata = catalog_meta_for_provider(&provider, &base_url);
                 Json(serde_json::json!({
                     "gateway": gw,
@@ -1240,13 +1262,10 @@ fn combo_defs(config: &GatewayConfig, gateway: Option<&str>) -> Vec<ComboDef> {
             .iter()
             .filter(|(id, _)| gateway.is_none_or(|g| g == id.as_str()))
             .flat_map(|(_, group)| {
-                group
-                    .combos
-                    .iter()
-                    .map(|c| ComboDef {
-                        id: c.id.clone(),
-                        aliases: c.aliases.clone(),
-                    })
+                group.combos.iter().map(|c| ComboDef {
+                    id: c.id.clone(),
+                    aliases: c.aliases.clone(),
+                })
             })
             .collect();
     }
@@ -1254,7 +1273,10 @@ fn combo_defs(config: &GatewayConfig, gateway: Option<&str>) -> Vec<ComboDef> {
         .llm
         .models
         .iter()
-        .map(|m| ComboDef { id: m.id.clone(), aliases: m.aliases.clone() })
+        .map(|m| ComboDef {
+            id: m.id.clone(),
+            aliases: m.aliases.clone(),
+        })
         .collect()
 }
 
@@ -1288,12 +1310,8 @@ async fn llm_slo_handler(
     let storage = state.storage.clone();
     let (window_from, window_to) = (from.clone(), to.clone());
     let loaded = tokio::task::spawn_blocking(move || {
-        let samples = storage.combo_slo_samples(
-            &window_from,
-            &window_to,
-            &models,
-            gw_filter.as_deref(),
-        )?;
+        let samples =
+            storage.combo_slo_samples(&window_from, &window_to, &models, gw_filter.as_deref())?;
         let thresholds = storage.list_combo_slo_thresholds()?;
         Ok::<_, UsageQueryError>((samples, thresholds))
     })
@@ -1327,7 +1345,10 @@ async fn llm_slo_thresholds_handler(State(state): State<AppState>) -> Response {
                 .find(|t| t.combo == DEFAULT_THRESHOLD_KEY)
                 .cloned()
                 .unwrap_or_else(ComboSloThreshold::builtin_default);
-            let combos: Vec<_> = rows.into_iter().filter(|t| t.combo != DEFAULT_THRESHOLD_KEY).collect();
+            let combos: Vec<_> = rows
+                .into_iter()
+                .filter(|t| t.combo != DEFAULT_THRESHOLD_KEY)
+                .collect();
             Json(serde_json::json!({ "default": default, "combos": combos })).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1384,8 +1405,7 @@ async fn llm_logs_export_handler(
     Query(filter): Query<UsageLogFilter>,
 ) -> Response {
     let storage = state.storage.clone();
-    let rows = match tokio::task::spawn_blocking(move || storage.export_usage_logs(&filter)).await
-    {
+    let rows = match tokio::task::spawn_blocking(move || storage.export_usage_logs(&filter)).await {
         Ok(Ok(rows)) => rows,
         Ok(Err(e)) => return usage_query_error_response(e),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1705,10 +1725,7 @@ async fn delete_capture_session_handler(
     }
 }
 
-async fn get_capture_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_capture_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.storage.get_capture(&id) {
         Ok(Some(detail)) => Json(detail).into_response(),
         Ok(None) => (
@@ -1724,10 +1741,7 @@ async fn get_capture_handler(
     }
 }
 
-async fn delete_capture_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn delete_capture_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.storage.delete_capture(&id) {
         Ok(true) => {
             if let Ok(bytes) = state.storage.capture_storage_bytes() {
@@ -1894,11 +1908,7 @@ async fn replay_capture_handler(
                 .into_response();
             }
             Err((status, msg)) => {
-                return (
-                    status,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response();
+                return (status, Json(serde_json::json!({ "error": msg }))).into_response();
             }
         }
     }
@@ -2111,7 +2121,9 @@ async fn replay_capture_handler(
 // OAuth Pools & Connections Management APIs
 // =========================================================================
 
-fn sanitize_pool_summary(mut summary: crate::oauth::OAuthPoolSummary) -> crate::oauth::OAuthPoolSummary {
+fn sanitize_pool_summary(
+    mut summary: crate::oauth::OAuthPoolSummary,
+) -> crate::oauth::OAuthPoolSummary {
     if let Some(ref sec) = summary.config.client_secret {
         if !sec.trim().starts_with('$') {
             summary.config.client_secret = Some(crate::oauth::mask_token_preview(sec));
@@ -2143,10 +2155,7 @@ async fn list_oauth_pools_handler(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn get_oauth_pool_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_oauth_pool_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let summary = state
         .oauth
         .list_pools_summary(&state.config)
@@ -2259,7 +2268,11 @@ async fn list_oauth_pool_connections_handler(
 ) -> Response {
     match state.oauth.list_connections(Some(&id)) {
         Ok(connections) => Json(serde_json::json!({ "connections": connections })).into_response(),
-        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+        Err(e) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2269,7 +2282,11 @@ async fn create_oauth_connection_handler(
     Json(body): Json<crate::oauth::CreateOAuthConnectionRequest>,
 ) -> Response {
     match state.oauth.create_connection(&id, body, "admin").await {
-        Ok(conn) => (StatusCode::CREATED, Json(serde_json::json!({ "connection": conn }))).into_response(),
+        Ok(conn) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "connection": conn })),
+        )
+            .into_response(),
         Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_error", &e.to_string()),
     }
 }
@@ -2278,14 +2295,22 @@ async fn refresh_oauth_connection_handler(
     State(state): State<AppState>,
     Path(cid): Path<String>,
 ) -> Response {
-    match state.oauth.force_refresh_connection(&cid, Some("admin"), None).await {
+    match state
+        .oauth
+        .force_refresh_connection(&cid, Some("admin"), None)
+        .await
+    {
         Ok(tok) => Json(serde_json::json!({
             "ok": true,
             "connection_id": tok.connection_id,
             "token_preview": tok.token_preview,
         }))
         .into_response(),
-        Err(e) => openai_error_response(StatusCode::BAD_GATEWAY, "oauth_refresh_error", &e.to_string()),
+        Err(e) => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "oauth_refresh_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2303,8 +2328,14 @@ async fn disable_oauth_connection_handler(
     let enabled = body.map(|b| b.enabled).unwrap_or(false);
     match state.oauth.set_connection_enabled(&cid, enabled, "admin") {
         Ok(true) => Json(serde_json::json!({ "ok": true, "enabled": enabled })).into_response(),
-        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
-        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+        Ok(false) => {
+            openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found")
+        }
+        Err(e) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2314,8 +2345,14 @@ async fn delete_oauth_connection_handler(
 ) -> Response {
     match state.oauth.delete_connection(&cid, "admin").await {
         Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
-        Ok(false) => openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found"),
-        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+        Ok(false) => {
+            openai_error_response(StatusCode::NOT_FOUND, "not_found", "Connection not found")
+        }
+        Err(e) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2352,7 +2389,11 @@ async fn oauth_audit_handler(
         .list_audit(q.pool_id.as_deref(), q.limit.unwrap_or(100))
     {
         Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
-        Err(e) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+        Err(e) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2369,7 +2410,11 @@ async fn connect_oauth_pool_handler(
     let label = body.and_then(|b| b.0.label);
     match state.oauth.start_connect_flow(&id, "admin", label).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => openai_error_response(StatusCode::BAD_REQUEST, "oauth_connect_error", &e.to_string()),
+        Err(e) => openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "oauth_connect_error",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -2446,7 +2491,10 @@ async fn oauth_callback_handler(
             StatusCode::OK,
             true,
             "Connected — có thể đóng tab này",
-            &format!("OAuth account connected to pool \"{}\". You may close this window.", res.pool_id),
+            &format!(
+                "OAuth account connected to pool \"{}\". You may close this window.",
+                res.pool_id
+            ),
             Some(&res.pool_id),
         ),
         Err(e) => render(
@@ -2473,7 +2521,10 @@ mod tests {
     #[test]
     fn js_string_literal_cannot_leave_script_or_string() {
         let out = js_string_literal("a'\"</script>");
-        assert_eq!(serde_json::from_str::<String>(&out).unwrap(), "a'\"</script>");
+        assert_eq!(
+            serde_json::from_str::<String>(&out).unwrap(),
+            "a'\"</script>"
+        );
         assert!(!out.contains('<'));
     }
 
@@ -2528,7 +2579,8 @@ mod tests {
         let asset_pos1 = html1.find("src=\"./assets/index.js\"").unwrap();
         assert!(base_pos1 < asset_pos1);
 
-        let without_placeholder = "<html><head><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
+        let without_placeholder =
+            "<html><head><script type=\"module\" src=\"./assets/index.js\"></script></head></html>";
         let html2 = inject_base_script(without_placeholder, &ui_config("/_gateway"));
         let base_pos2 = html2.find("<base href=\"/_gateway/\">").unwrap();
         let asset_pos2 = html2.find("src=\"./assets/index.js\"").unwrap();

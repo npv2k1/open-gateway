@@ -52,7 +52,9 @@ fn decode_pkcs8_pem(pem: &str) -> anyhow::Result<Vec<u8>> {
     let body: String = pem
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----BEGIN") && !line.starts_with("-----END"))
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("-----BEGIN") && !line.starts_with("-----END")
+        })
         .collect::<Vec<_>>()
         .join("");
     if body.is_empty() {
@@ -71,13 +73,20 @@ pub fn build_service_account_jwt_assertion(
     now_unix: i64,
 ) -> anyhow::Result<String> {
     let der = decode_pkcs8_pem(&creds.private_key)?;
-    let key_pair = RsaKeyPair::from_pkcs8(&der)
-        .map_err(|_| anyhow::anyhow!("Failed parsing RSA PKCS#8 private key from service account JSON"))?;
+    let key_pair = RsaKeyPair::from_pkcs8(&der).map_err(|_| {
+        anyhow::anyhow!("Failed parsing RSA PKCS#8 private key from service account JSON")
+    })?;
 
     let aud = audience_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| creds.token_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            creds
+                .token_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
 
     let scope_str = if scopes.is_empty() {

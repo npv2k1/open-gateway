@@ -32,11 +32,13 @@ pub fn normalize_decision_input(req: &Value) -> Value {
                                 map.insert(trimmed.to_string(), Value::String(trimmed.to_string()));
                             }
                         } else if let Some(pair) = item.as_object() {
-                            if let Some(k) = pair.get("id").or_else(|| pair.get("label")).and_then(Value::as_str) {
-                                let desc = pair
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(k);
+                            if let Some(k) = pair
+                                .get("id")
+                                .or_else(|| pair.get("label"))
+                                .and_then(Value::as_str)
+                            {
+                                let desc =
+                                    pair.get("description").and_then(Value::as_str).unwrap_or(k);
                                 map.insert(k.to_string(), Value::String(desc.to_string()));
                             }
                         }
@@ -64,7 +66,11 @@ pub fn normalize_decision_input(req: &Value) -> Value {
             let Some(q_obj) = q_spec.as_object_mut() else {
                 continue;
             };
-            if let Some(criteria_str) = q_obj.get("criteria").and_then(Value::as_str).map(str::to_string) {
+            if let Some(criteria_str) = q_obj
+                .get("criteria")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
                 q_obj.remove("criteria");
                 let has_instructions = q_obj
                     .get("instructions")
@@ -88,7 +94,11 @@ pub fn validate_decision_request(req: &Value) -> anyhow::Result<Value> {
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Expected a JSON object decision request"))?;
 
-    let model = obj.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if model.is_empty() {
         anyhow::bail!("Missing required field 'model'");
     }
@@ -165,7 +175,10 @@ pub fn validate_decision_request(req: &Value) -> anyhow::Result<Value> {
                 anyhow::anyhow!("Field 'images' must be an array of at most 4 image entries")
             })?;
             if images.len() > 4 {
-                anyhow::bail!("Field 'images' supports at most 4 images, got {}", images.len());
+                anyhow::bail!(
+                    "Field 'images' supports at most 4 images, got {}",
+                    images.len()
+                );
             }
             for (idx, item) in images.iter().enumerate() {
                 validate_decision_image(idx, item)?;
@@ -271,7 +284,11 @@ pub fn build_canonical_decision_response(
 
 /// Validate that a Jev decision request has `model`, `state`, and valid `questions`
 pub fn validate_jev_request(req: &Value) -> anyhow::Result<()> {
-    let model = req.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if model.is_empty() {
         anyhow::bail!("Missing required field 'model'");
     }
@@ -319,7 +336,10 @@ pub fn normalize_jev_response(raw: &Value, requested_model: &str) -> (Value, Usa
         .unwrap_or(0);
     let output_t = raw
         .get("usage")
-        .and_then(|u| u.get("output_tokens").or_else(|| u.get("completion_tokens")))
+        .and_then(|u| {
+            u.get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+        })
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total_t = raw
@@ -340,7 +360,10 @@ pub fn normalize_jev_response(raw: &Value, requested_model: &str) -> (Value, Usa
     } else if let Some(obj) = raw.as_object() {
         let mut collected = Map::new();
         for (k, v) in obj {
-            if !matches!(k.as_str(), "model" | "usage" | "id" | "created" | "metadata") {
+            if !matches!(
+                k.as_str(),
+                "model" | "usage" | "id" | "created" | "metadata"
+            ) {
                 collected.insert(k.clone(), v.clone());
             }
         }
@@ -567,7 +590,10 @@ mod tests {
             norm_opt["questions"]["decision"]["instructions"],
             "Choose the option that best matches the input."
         );
-        assert_eq!(norm_opt["questions"]["decision"]["criteria"]["fast"], "fast");
+        assert_eq!(
+            norm_opt["questions"]["decision"]["criteria"]["fast"],
+            "fast"
+        );
 
         // choice without criteria/options must fail
         let bad_choice = json!({
@@ -602,8 +628,14 @@ mod tests {
 
         // missing instructions must fail and name the question for all types
         for (q_name, q_body) in [
-            ("route_q", json!({ "type": "choice", "criteria": { "a": "A", "b": "B" } })),
-            ("risk_q", json!({ "type": "score", "criteria": ["low", "high"] })),
+            (
+                "route_q",
+                json!({ "type": "choice", "criteria": { "a": "A", "b": "B" } }),
+            ),
+            (
+                "risk_q",
+                json!({ "type": "score", "criteria": ["low", "high"] }),
+            ),
             ("urgent_q", json!({ "type": "noul" })),
         ] {
             let missing_instr = json!({
@@ -611,8 +643,15 @@ mod tests {
                 "input": "Hi",
                 "questions": { q_name: q_body }
             });
-            let err = validate_decision_request(&missing_instr).unwrap_err().to_string();
-            assert!(err.contains(q_name), "error '{}' should contain '{}'", err, q_name);
+            let err = validate_decision_request(&missing_instr)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(q_name),
+                "error '{}' should contain '{}'",
+                err,
+                q_name
+            );
         }
 
         // invalid question type must fail
@@ -643,14 +682,22 @@ mod tests {
 
         let norm = validate_decision_request(&req).unwrap();
         assert_eq!(norm["questions"]["route"]["criteria"]["billing"], "Refund");
-        assert_eq!(norm["questions"]["urgent"]["instructions"], "Needs immediate attention?");
+        assert_eq!(
+            norm["questions"]["urgent"]["instructions"],
+            "Needs immediate attention?"
+        );
         assert!(norm["questions"]["urgent"].get("criteria").is_none());
-        assert_eq!(norm["questions"]["severity"]["criteria"], json!(["low", "medium", "high"]));
+        assert_eq!(
+            norm["questions"]["severity"]["criteria"],
+            json!(["low", "medium", "high"])
+        );
         assert_eq!(
             norm["questions"]["already_instructed"]["instructions"],
             "Keep existing instructions"
         );
-        assert!(norm["questions"]["already_instructed"].get("criteria").is_none());
+        assert!(norm["questions"]["already_instructed"]
+            .get("criteria")
+            .is_none());
 
         // score with only string criteria (no array levels) fails validation
         let score_str_only = json!({
@@ -673,7 +720,9 @@ mod tests {
             "input": "Hi",
             "questions": { "q1": { "type": "choice", "instructions": "Pick", "criteria": ["billing", "tech"] } }
         });
-        let array_err = validate_decision_request(&array_choice).unwrap_err().to_string();
+        let array_err = validate_decision_request(&array_choice)
+            .unwrap_err()
+            .to_string();
         assert!(array_err.contains("requires 'criteria' object"));
 
         // LLM emulation prompt must include normalized instructions and not string criteria

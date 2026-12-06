@@ -152,7 +152,10 @@ pub fn render_json_template(tpl: &Value, input: &Value, target: &TaskTargetConfi
     match tpl {
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1 {
+            if trimmed.starts_with("{{")
+                && trimmed.ends_with("}}")
+                && trimmed.matches("{{").count() == 1
+            {
                 let expr = &trimmed[2..trimmed.len() - 2];
                 return resolve_token(expr, input, target).unwrap_or(Value::Null);
             }
@@ -342,11 +345,8 @@ mod tests {
         let target = sample_target();
         let input = json!({ "text": "Xin chao", "voice": "narrator", "speed": 1.25 });
 
-        let path = render_string_template(
-            target.endpoint_path.as_deref().unwrap(),
-            &input,
-            &target,
-        );
+        let path =
+            render_string_template(target.endpoint_path.as_deref().unwrap(), &input, &target);
         assert_eq!(path, "/v1/speak/voice_custom_1");
 
         let tpl = json!({

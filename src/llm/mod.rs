@@ -23,13 +23,16 @@ pub mod types;
 use crate::api_key::SharedApiKeySelector;
 use crate::capture::{redact::header_map_to_redacted_json, CaptureCollector, CaptureService};
 use crate::config::{
-    ApiKeyPool, CaptureConfig, GatewayConfig, LlmConfig, LlmProviderConfig, MasterAccessTokenConfig,
-    PromptCachePricing, ProviderFormat,
+    ApiKeyPool, CaptureConfig, GatewayConfig, LlmConfig, LlmProviderConfig,
+    MasterAccessTokenConfig, PromptCachePricing, ProviderFormat,
 };
 mod shop;
 use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::metrics::GatewayMetrics;
-use crate::storage::{NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter, UpstreamQuotaTicket, VirtualKeyRecord};
+use crate::storage::{
+    NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter,
+    UpstreamQuotaTicket, VirtualKeyRecord,
+};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::{FromRequest, Path, Request, State};
@@ -55,12 +58,14 @@ use streaming::{spawn_sse_stream, StreamLogContext};
 use tracing::{info, warn};
 use translate::{
     gemini_embedding_to_openai, maybe_encode_openai_embeddings_base64,
-    openai_embedding_to_gemini_payload, translate_chat_request, translate_chat_request_with_storage,
-    translate_chat_response, translate_chat_response_with_storage,
+    openai_embedding_to_gemini_payload, translate_chat_request,
+    translate_chat_request_with_storage, translate_chat_response,
+    translate_chat_response_with_storage,
 };
 use types::{
     estimate_cost_usd, format_error_response, openai_error_response, AuthenticatedClient,
-    IngressFormat, ProviderKeyProbeResult, ProviderProbeKey, ProviderProbeOutcome, ProviderTestResult, RateLimiterMap, UsageInfo,
+    IngressFormat, ProviderKeyProbeResult, ProviderProbeKey, ProviderProbeOutcome,
+    ProviderTestResult, RateLimiterMap, UsageInfo,
 };
 
 /// Records one provider/key attempt, including cancellation while awaiting the upstream.
@@ -143,7 +148,10 @@ struct BudgetReservation {
 
 impl Drop for BudgetReservation {
     fn drop(&mut self) {
-        if let Err(error) = self.storage.settle_budget(&self.request_id, self.actual_cost) {
+        if let Err(error) = self
+            .storage
+            .settle_budget(&self.request_id, self.actual_cost)
+        {
             warn!(request_id = %self.request_id, %error, "Failed to settle budget reservation");
         }
     }
@@ -171,23 +179,36 @@ pub(crate) struct UpstreamQuotaCharge {
 
 impl UpstreamQuotaCharge {
     pub(crate) fn finish(self, storage: &Storage, usage: UsageInfo) {
-        let input = usage.prompt_cache.map(|cache| {
-            cache.uncached_input_tokens.saturating_add(cache.cache_read_input_tokens)
-                .saturating_add(cache.cache_write_input_tokens)
-        }).unwrap_or(usage.prompt_tokens);
-        let output = usage.upstream_output_tokens.unwrap_or(usage.completion_tokens);
+        let input = usage
+            .prompt_cache
+            .map(|cache| {
+                cache
+                    .uncached_input_tokens
+                    .saturating_add(cache.cache_read_input_tokens)
+                    .saturating_add(cache.cache_write_input_tokens)
+            })
+            .unwrap_or(usage.prompt_tokens);
+        let output = usage
+            .upstream_output_tokens
+            .unwrap_or(usage.completion_tokens);
         let tokens = usage.total_tokens.max(input.saturating_add(output));
-        let cached_cost = usage.cache_accounting(self.pricing).and_then(|cache| cache.upstream_cost_estimate_usd);
+        let cached_cost = usage
+            .cache_accounting(self.pricing)
+            .and_then(|cache| cache.upstream_cost_estimate_usd);
         let cost = cached_cost.or_else(|| {
             if tokens == 0 {
                 return None;
             }
-            let (input_price, output_price) = self.pricing.map(|price| {
-                (price.input_per_million, price.output_per_million)
-            }).unwrap_or((self.input_price, self.output_price));
+            let (input_price, output_price) = self
+                .pricing
+                .map(|price| (price.input_per_million, price.output_per_million))
+                .unwrap_or((self.input_price, self.output_price));
             Some((input as f64 * input_price + output as f64 * output_price) / 1_000_000.0)
         });
-        if storage.settle_upstream_key(self.ticket, tokens, cost).is_err() {
+        if storage
+            .settle_upstream_key(self.ticket, tokens, cost)
+            .is_err()
+        {
             warn!("Failed to settle upstream key quota");
         }
     }
@@ -207,7 +228,11 @@ pub struct LlmRouter {
     live_logs: Arc<LiveLogHub>,
     capture: Arc<CaptureService>,
     oauth: Option<Arc<crate::oauth::OAuthManager>>,
-    gateway_lookup: Arc<std::sync::OnceLock<std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>>>,
+    gateway_lookup: Arc<
+        std::sync::OnceLock<
+            std::sync::Weak<indexmap::IndexMap<String, Arc<crate::gateways::GatewayRuntime>>>,
+        >,
+    >,
     client: reqwest::Client,
     probe_client: Option<reqwest::Client>,
     rate_limiter: RateLimiterMap,
@@ -299,7 +324,10 @@ impl LlmRouter {
     ) -> Result<Vec<ResolvedProviderKey>, String> {
         if let Some(ref pool_id) = provider.oauth_pool {
             let Some(ref oauth) = self.oauth else {
-                return Err(format!("OAuth manager is unavailable for pool '{}'", pool_id));
+                return Err(format!(
+                    "OAuth manager is unavailable for pool '{}'",
+                    pool_id
+                ));
             };
             let tokens = oauth
                 .acquire_pool_candidates(pool_id)
@@ -526,13 +554,21 @@ impl LlmRouter {
     }
 
     pub fn provider_key_health_snapshot(&self) -> Vec<ProviderKeyHealthSnapshot> {
-        self.key_balancer.health_snapshot(&self.config, &self.api_key_selectors, &self.storage)
+        self.key_balancer
+            .health_snapshot(&self.config, &self.api_key_selectors, &self.storage)
     }
 
-    pub fn reset_provider_key_quota(&self, quota_id: &str, counter: UpstreamCounter) -> anyhow::Result<bool> {
+    pub fn reset_provider_key_quota(
+        &self,
+        quota_id: &str,
+        counter: UpstreamCounter,
+    ) -> anyhow::Result<bool> {
         let exists = self.provider_key_health_snapshot().iter().any(|key| {
             key.quota_id.as_deref() == Some(quota_id)
-                && key.quota_counters.iter().any(|entry| entry.counter == counter)
+                && key
+                    .quota_counters
+                    .iter()
+                    .any(|entry| entry.counter == counter)
         });
         if exists {
             self.storage.reset_upstream_quota(quota_id, counter)?;
@@ -548,24 +584,49 @@ impl LlmRouter {
         let Some(quota) = &key.quota else {
             return Ok(None);
         };
-        let pricing = self.config.prompt_cache_pricing
-            .get(&format!("{}/{}", target.provider, target.model)).copied();
-        let (mut input_price, mut output_price) = (target.input_cost_per_million, target.output_cost_per_million);
-        if quota.limits.max_budget_usd.is_some() && pricing.is_none() && input_price == 0.0 && output_price == 0.0 {
-            let Some(configured) = self.config.models.iter().flat_map(|model| &model.targets)
-                .find(|candidate| candidate.enabled && candidate.provider == target.provider
-                    && candidate.model == target.model
-                    && (candidate.input_cost_per_million > 0.0 || candidate.output_cost_per_million > 0.0))
+        let pricing = self
+            .config
+            .prompt_cache_pricing
+            .get(&format!("{}/{}", target.provider, target.model))
+            .copied();
+        let (mut input_price, mut output_price) = (
+            target.input_cost_per_million,
+            target.output_cost_per_million,
+        );
+        if quota.limits.max_budget_usd.is_some()
+            && pricing.is_none()
+            && input_price == 0.0
+            && output_price == 0.0
+        {
+            let Some(configured) = self
+                .config
+                .models
+                .iter()
+                .flat_map(|model| &model.targets)
+                .find(|candidate| {
+                    candidate.enabled
+                        && candidate.provider == target.provider
+                        && candidate.model == target.model
+                        && (candidate.input_cost_per_million > 0.0
+                            || candidate.output_cost_per_million > 0.0)
+                })
             else {
                 return Err("Upstream API key has a budget limit but the model has no pricing");
             };
             input_price = configured.input_cost_per_million;
             output_price = configured.output_cost_per_million;
         }
-        let ticket = self.storage.admit_upstream_key(&quota.id, quota.limits, chrono::Utc::now().timestamp())
+        let ticket = self
+            .storage
+            .admit_upstream_key(&quota.id, quota.limits, chrono::Utc::now().timestamp())
             .map_err(|_| "Upstream API key quota could not be checked")?
             .ok_or("Upstream API key quota exhausted")?;
-        Ok(Some(UpstreamQuotaCharge { ticket, pricing, input_price, output_price }))
+        Ok(Some(UpstreamQuotaCharge {
+            ticket,
+            pricing,
+            input_price,
+            output_price,
+        }))
     }
 
     pub fn reset_cooldown(&self, provider: Option<&str>, model: Option<&str>) {
@@ -612,7 +673,10 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::Embeddings) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Decisions) => {
+            (
+                ProviderFormat::Gemini | ProviderFormat::GeminiDecision,
+                UpstreamEndpoint::Decisions,
+            ) => {
                 if base.ends_with("/v1beta") {
                     format!("{base}/decisions")
                 } else {
@@ -623,7 +687,12 @@ impl LlmRouter {
             (_, UpstreamEndpoint::Decisions) => {
                 anyhow::bail!("Gemini Decisions requires a Gemini provider")
             }
-            (ProviderFormat::GeminiDecision, UpstreamEndpoint::Chat | UpstreamEndpoint::Embeddings | UpstreamEndpoint::EmbeddingsBatch) => {
+            (
+                ProviderFormat::GeminiDecision,
+                UpstreamEndpoint::Chat
+                | UpstreamEndpoint::Embeddings
+                | UpstreamEndpoint::EmbeddingsBatch,
+            ) => {
                 anyhow::bail!("Gemini Decision provider only supports /decisions")
             }
             (ProviderFormat::Gemini, UpstreamEndpoint::Chat) => {
@@ -648,8 +717,13 @@ impl LlmRouter {
                     format!("{}/v1beta/models/{}:{}", base, model, action)
                 }
             }
-            (ProviderFormat::Gemini, UpstreamEndpoint::Embeddings | UpstreamEndpoint::EmbeddingsBatch) => {
-                let model = upstream_model.strip_prefix("models/").unwrap_or(upstream_model);
+            (
+                ProviderFormat::Gemini,
+                UpstreamEndpoint::Embeddings | UpstreamEndpoint::EmbeddingsBatch,
+            ) => {
+                let model = upstream_model
+                    .strip_prefix("models/")
+                    .unwrap_or(upstream_model);
                 let action = match endpoint {
                     UpstreamEndpoint::EmbeddingsBatch => "batchEmbedContents",
                     _ => "embedContent",
@@ -721,8 +795,11 @@ impl LlmRouter {
                     req = req.header(header_name, val);
                 } else {
                     match provider.format {
-                        ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef => {
-                            let header_name = pool_header_name.as_deref().unwrap_or("Authorization");
+                        ProviderFormat::Openai
+                        | ProviderFormat::Jev
+                        | ProviderFormat::CloudflareClef => {
+                            let header_name =
+                                pool_header_name.as_deref().unwrap_or("Authorization");
                             let val = if header_name.eq_ignore_ascii_case("authorization")
                                 && !key_val.to_ascii_lowercase().starts_with("bearer ")
                             {
@@ -737,7 +814,8 @@ impl LlmRouter {
                             req = req.header(header_name, key_val.as_str());
                         }
                         ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
-                            let header_name = pool_header_name.as_deref().unwrap_or("x-goog-api-key");
+                            let header_name =
+                                pool_header_name.as_deref().unwrap_or("x-goog-api-key");
                             req = req.header(header_name, key_val.as_str());
                         }
                     }
@@ -1010,7 +1088,11 @@ impl LlmRouter {
     }
 
     /// Execute an internal non-streaming OpenAI helper chat call (no recursion into modality bridge)
-    pub async fn call_helper_chat(&self, helper_model: &str, mut req_body: Value) -> anyhow::Result<Value> {
+    pub async fn call_helper_chat(
+        &self,
+        helper_model: &str,
+        mut req_body: Value,
+    ) -> anyhow::Result<Value> {
         if let Some(obj) = req_body.as_object_mut() {
             obj.insert("model".to_string(), json!(helper_model));
             obj.insert("stream".to_string(), json!(false));
@@ -1052,7 +1134,10 @@ impl LlmRouter {
         payload: &Value,
         target: &ResolvedTarget,
     ) -> Result<Option<BudgetReservation>, (StatusCode, &'static str, &'static str)> {
-        let Some(key) = client.virtual_key().filter(|key| key.max_budget_usd.is_some()) else {
+        let Some(key) = client
+            .virtual_key()
+            .filter(|key| key.max_budget_usd.is_some())
+        else {
             return Ok(None);
         };
         let (output_cap, choices) = if ingress == IngressFormat::GeminiDecision {
@@ -1104,11 +1189,18 @@ impl LlmRouter {
                 request_id: request_id.to_owned(),
                 actual_cost: 0.0,
             })),
-            Ok(false) => Err((StatusCode::TOO_MANY_REQUESTS, "rate_limit_error",
-                "Insufficient virtual API key budget for the requested token limit")),
+            Ok(false) => Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Insufficient virtual API key budget for the requested token limit",
+            )),
             Err(error) => {
                 warn!(%request_id, %error, "Budget reservation failed");
-                Err((StatusCode::INTERNAL_SERVER_ERROR, "gateway_error", "Budget reservation failed"))
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gateway_error",
+                    "Budget reservation failed",
+                ))
             }
         }
     }
@@ -1124,7 +1216,10 @@ impl LlmRouter {
         mut shop_hold: Option<shop::Hold>,
     ) -> Response {
         let started_at = Instant::now();
-        let request_id = shop_hold.as_ref().map(|h| h.id.clone()).unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
+        let request_id = shop_hold
+            .as_ref()
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
 
         let requested_model = req_body
             .get("model")
@@ -1212,18 +1307,26 @@ impl LlmRouter {
 
         let is_combo_auto =
             route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();
-        let is_legacy_auto =
-            !is_combo_auto && self.config.auto_routing.is_some() && route.virtual_model_id == "auto";
+        let is_legacy_auto = !is_combo_auto
+            && self.config.auto_routing.is_some()
+            && route.virtual_model_id == "auto";
         let auto_outcome = if is_combo_auto || is_legacy_auto {
             if ingress != IngressFormat::OpenAi || !allow_modality_bridge {
                 return format_error_response(
-                    ingress, StatusCode::BAD_REQUEST, "invalid_request_error",
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
                     "Auto routing is supported only on /chat/completions",
                 );
             }
-            if !matches!(client, AuthenticatedClient::Master | AuthenticatedClient::VirtualKey(_)) {
+            if !matches!(
+                client,
+                AuthenticatedClient::Master | AuthenticatedClient::VirtualKey(_)
+            ) {
                 return format_error_response(
-                    ingress, StatusCode::FORBIDDEN, "permission_error",
+                    ingress,
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
                     "Auto routing requires a gateway master token or virtual key",
                 );
             }
@@ -1233,18 +1336,27 @@ impl LlmRouter {
             } else if let Some(config) = self.config.auto_routing.as_ref() {
                 match config.strategy {
                     crate::config::AutoRoutingStrategy::Difficulty => self
-                        .select_auto_tier(&mut route, config, &req_body, &request_id).await.map(str::to_owned),
-                    crate::config::AutoRoutingStrategy::CustomRules => self
-                        .select_custom_route(&mut route, config, &req_body, &request_id).await,
+                        .select_auto_tier(&mut route, config, &req_body, &request_id)
+                        .await
+                        .map(str::to_owned),
+                    crate::config::AutoRoutingStrategy::CustomRules => {
+                        self.select_custom_route(&mut route, config, &req_body, &request_id)
+                            .await
+                    }
                 }
             } else {
                 Err("The auto model has no auto configuration")
             };
             match selection {
                 Ok(outcome) => Some(outcome),
-                Err(error) => return format_error_response(
-                    ingress, StatusCode::SERVICE_UNAVAILABLE, "upstream_error", error,
-                ),
+                Err(error) => {
+                    return format_error_response(
+                        ingress,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "upstream_error",
+                        error,
+                    )
+                }
             }
         } else {
             None
@@ -1255,7 +1367,12 @@ impl LlmRouter {
         let mut exclusions = Vec::new();
         route.targets.retain(|target| {
             match route_preview::request_exclusion(
-                &self.config, &target.provider, &target.model, target.supports_tools, ingress, has_tools,
+                &self.config,
+                &target.provider,
+                &target.model,
+                target.supports_tools,
+                ingress,
+                has_tools,
             ) {
                 Some(reason) => {
                     exclusions.push(reason);
@@ -1266,10 +1383,19 @@ impl LlmRouter {
         });
         if route.targets.is_empty() {
             let message = route_preview::no_target_message(ingress, &exclusions);
-            return format_error_response(ingress, StatusCode::NOT_FOUND, "invalid_request_error", message);
+            return format_error_response(
+                ingress,
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                message,
+            );
         }
 
-        let endpoint = if is_decision { UpstreamEndpoint::Decisions } else { UpstreamEndpoint::Chat };
+        let endpoint = if is_decision {
+            UpstreamEndpoint::Decisions
+        } else {
+            UpstreamEndpoint::Chat
+        };
         let modalities = detect_modalities(ingress, &req_body);
         let stream = req_body
             .get("stream")
@@ -1371,8 +1497,10 @@ impl LlmRouter {
                                 }
                                 Err(e) => {
                                     last_status = StatusCode::BAD_GATEWAY;
-                                    last_error =
-                                        format!("Vision fallback helper '{}' failed: {}", helper, e);
+                                    last_error = format!(
+                                        "Vision fallback helper '{}' failed: {}",
+                                        helper, e
+                                    );
                                     continue;
                                 }
                             }
@@ -1454,7 +1582,9 @@ impl LlmRouter {
                 target,
             ) {
                 Ok(hold) => hold,
-                Err((status, kind, message)) => return format_error_response(ingress, status, kind, message),
+                Err((status, kind, message)) => {
+                    return format_error_response(ingress, status, kind, message)
+                }
             };
 
             let candidate_keys = match self
@@ -1511,7 +1641,11 @@ impl LlmRouter {
                     target,
                     Some(key.label.as_str()),
                 )
-                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
+                .with_live(
+                    &self.live_logs,
+                    &self.gateway_id,
+                    &route.virtual_model_id,
+                );
 
                 let upstream_bytes = if collector.is_active() {
                     serde_json::to_vec(&upstream_payload).unwrap_or_default()
@@ -1551,7 +1685,11 @@ impl LlmRouter {
                     }
                     Err(UpstreamSendErr::Transport(e)) => {
                         let is_timeout = e.is_timeout();
-                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        attempt.finish(if is_timeout {
+                            "timeout"
+                        } else {
+                            "transport_error"
+                        });
                         last_status = if is_timeout {
                             StatusCode::GATEWAY_TIMEOUT
                         } else {
@@ -1603,8 +1741,7 @@ impl LlmRouter {
                         .copied();
                     self.selector
                         .record_success(&target.provider, &target.model);
-                    self.key_balancer
-                        .record_key_success(&target.provider, key);
+                    self.key_balancer.record_key_success(&target.provider, key);
                     if let Some(ref secret) = key.secret {
                         self.metrics.record_api_key_usage(secret, &target.provider);
                     }
@@ -1755,7 +1892,9 @@ impl LlmRouter {
                         target.output_cost_per_million,
                     );
 
-                    if let Some(h) = &shop_hold { h.finish(usage,false).await; }
+                    if let Some(h) = &shop_hold {
+                        h.finish(usage, false).await;
+                    }
                     let capture_body_bytes = if collector.is_active() {
                         serde_json::to_vec(&translated).unwrap_or_default()
                     } else {
@@ -1787,7 +1926,12 @@ impl LlmRouter {
                             &capture_body_bytes,
                             "application/json",
                         );
-                        collector.finish(&self.capture, StatusCode::OK.as_u16(), latency_ms, fallback_count)
+                        collector.finish(
+                            &self.capture,
+                            StatusCode::OK.as_u16(),
+                            latency_ms,
+                            fallback_count,
+                        )
                     } else {
                         None
                     };
@@ -1867,7 +2011,11 @@ impl LlmRouter {
                 }
 
                 let retryable = is_retryable_status(status_code);
-                attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                attempt.finish(if retryable {
+                    "retryable_http_error"
+                } else {
+                    "http_error"
+                });
                 if retryable {
                     warn!(
                         "LLM target {}:{} (key={}) returned retryable HTTP {} (attempt {}): {}",
@@ -1890,19 +2038,35 @@ impl LlmRouter {
                 }
 
                 // Non-retryable 4xx error — log & propagate immediately
-                if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
-                let mut response = format_error_response(ingress, last_status, "upstream_error", &last_error);
-                attach_gateway_headers(response.headers_mut(), &request_id, &target.provider, &target.model, attempt_idx as u32, None);
+                if let Some(h) = &shop_hold {
+                    h.finish(UsageInfo::default(), true).await;
+                }
+                let mut response =
+                    format_error_response(ingress, last_status, "upstream_error", &last_error);
+                attach_gateway_headers(
+                    response.headers_mut(),
+                    &request_id,
+                    &target.provider,
+                    &target.model,
+                    attempt_idx as u32,
+                    None,
+                );
                 let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
                 let capture_id = if collector.is_active() {
-                    let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
+                    let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}}))
+                        .unwrap_or_default();
                     collector.record_ingress_response(
                         last_status.as_u16(),
                         response.headers(),
                         &err_json,
                         "application/json",
                     );
-                    collector.finish(&self.capture, last_status.as_u16(), latency_ms, attempt_idx as u32)
+                    collector.finish(
+                        &self.capture,
+                        last_status.as_u16(),
+                        latency_ms,
+                        attempt_idx as u32,
+                    )
                 } else {
                     None
                 };
@@ -1929,7 +2093,11 @@ impl LlmRouter {
                         prompt_cache: None,
                         latency_ms,
                         ttft_ms: None,
-                        error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
+                        error_message: Some(if shop_hold.is_some() {
+                            format!("Provider HTTP {}", last_status.as_u16())
+                        } else {
+                            last_error.clone()
+                        }),
                     },
                     capture_id,
                 );
@@ -1949,9 +2117,10 @@ impl LlmRouter {
 
         // All attempts exhausted
         let fallback_count = max_attempts.saturating_sub(1) as u32;
-        if let Some(h) = &shop_hold { h.finish(UsageInfo::default(),true).await; }
-        let mut resp =
-            format_error_response(ingress, last_status, "upstream_error", &last_error);
+        if let Some(h) = &shop_hold {
+            h.finish(UsageInfo::default(), true).await;
+        }
+        let mut resp = format_error_response(ingress, last_status, "upstream_error", &last_error);
         if let Ok(v) = HeaderValue::from_str(&request_id) {
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-open-gateway-request-id"), v);
@@ -1959,14 +2128,20 @@ impl LlmRouter {
         auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
         let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
         let capture_id = if collector.is_active() {
-            let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
+            let err_json =
+                serde_json::to_vec(&json!({"error":{"message": last_error}})).unwrap_or_default();
             collector.record_ingress_response(
                 last_status.as_u16(),
                 resp.headers(),
                 &err_json,
                 "application/json",
             );
-            collector.finish(&self.capture, last_status.as_u16(), latency_ms, fallback_count)
+            collector.finish(
+                &self.capture,
+                last_status.as_u16(),
+                latency_ms,
+                fallback_count,
+            )
         } else {
             None
         };
@@ -1993,7 +2168,11 @@ impl LlmRouter {
                 prompt_cache: None,
                 latency_ms,
                 ttft_ms: None,
-                error_message: Some(if shop_hold.is_some() { format!("Provider HTTP {}", last_status.as_u16()) } else { last_error.clone() }),
+                error_message: Some(if shop_hold.is_some() {
+                    format!("Provider HTTP {}", last_status.as_u16())
+                } else {
+                    last_error.clone()
+                }),
             },
             capture_id,
         );
@@ -2060,11 +2239,7 @@ impl LlmRouter {
                 msg,
                 started_at.elapsed().as_secs_f64() * 1000.0,
             );
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                msg,
-            );
+            return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
         }
 
         let route = match self.resolve_targets_or_empty_gateway_msg(&requested_model) {
@@ -2077,11 +2252,7 @@ impl LlmRouter {
                     &msg,
                     started_at.elapsed().as_secs_f64() * 1000.0,
                 );
-                return openai_error_response(
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    &msg,
-                );
+                return openai_error_response(StatusCode::NOT_FOUND, "invalid_request_error", &msg);
             }
         };
 
@@ -2102,7 +2273,8 @@ impl LlmRouter {
             || (self.config.auto_routing.is_some() && route.virtual_model_id == "auto")
         {
             return openai_error_response(
-                StatusCode::BAD_REQUEST, "invalid_request_error",
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
                 "Auto routing is supported only on /chat/completions",
             );
         }
@@ -2177,10 +2349,16 @@ impl LlmRouter {
                     p
                 }
                 ProviderFormat::Gemini => {
-                    let model = target.model.strip_prefix("models/").unwrap_or(&target.model);
+                    let model = target
+                        .model
+                        .strip_prefix("models/")
+                        .unwrap_or(&target.model);
                     if model == catalog::RETIRED_GEMINI_EMBEDDING_MODEL
-                        && reqwest::Url::parse(&provider_cfg.base_url).ok()
-                            .is_some_and(|url| url.host_str() == Some("generativelanguage.googleapis.com"))
+                        && reqwest::Url::parse(&provider_cfg.base_url)
+                            .ok()
+                            .is_some_and(|url| {
+                                url.host_str() == Some("generativelanguage.googleapis.com")
+                            })
                     {
                         last_status = StatusCode::NOT_FOUND;
                         last_error = format!(
@@ -2266,7 +2444,11 @@ impl LlmRouter {
                     target,
                     Some(key.label.as_str()),
                 )
-                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
+                .with_live(
+                    &self.live_logs,
+                    &self.gateway_id,
+                    &route.virtual_model_id,
+                );
 
                 let payload_bytes = if collector.is_active() {
                     serde_json::to_vec(&payload).unwrap_or_default()
@@ -2312,7 +2494,8 @@ impl LlmRouter {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);
                         attempt.finish("success");
-                        self.selector.record_success(&target.provider, &target.model);
+                        self.selector
+                            .record_success(&target.provider, &target.model);
                         self.key_balancer.record_key_success(&target.provider, key);
                         if let Some(ref secret) = key.secret {
                             self.metrics.record_api_key_usage(secret, &target.provider);
@@ -2337,7 +2520,8 @@ impl LlmRouter {
                                 "application/json",
                             );
                         }
-                        let parsed: Value = serde_json::from_str(&raw_resp_txt).unwrap_or_else(|_| json!({}));
+                        let parsed: Value =
+                            serde_json::from_str(&raw_resp_txt).unwrap_or_else(|_| json!({}));
                         let (out, usage): (Value, UsageInfo) = match provider_cfg.format {
                             ProviderFormat::Gemini => gemini_embedding_to_openai(
                                 &parsed,
@@ -2355,7 +2539,10 @@ impl LlmRouter {
                                     encoding_format.as_deref(),
                                 );
                                 let mut u = translate::extract_openai_usage(&p);
-                                if u.prompt_tokens == 0 && u.total_tokens == 0 && estimated_prompt_tokens > 0 {
+                                if u.prompt_tokens == 0
+                                    && u.total_tokens == 0
+                                    && estimated_prompt_tokens > 0
+                                {
                                     u.prompt_tokens = estimated_prompt_tokens;
                                     u.total_tokens = estimated_prompt_tokens;
                                     p["usage"] = json!({
@@ -2444,7 +2631,11 @@ impl LlmRouter {
                             truncate_error(&err_raw)
                         };
                         let retryable = is_retryable_status(sc);
-                        attempt.finish(if retryable { "retryable_http_error" } else { "http_error" });
+                        attempt.finish(if retryable {
+                            "retryable_http_error"
+                        } else {
+                            "http_error"
+                        });
                         if retryable {
                             self.key_balancer.record_key_failure(
                                 &target.provider,
@@ -2482,7 +2673,8 @@ impl LlmRouter {
                                 error_message: Some(last_error.clone()),
                             },
                         );
-                        let mut err_resp = openai_error_response(last_status, "upstream_error", &last_error);
+                        let mut err_resp =
+                            openai_error_response(last_status, "upstream_error", &last_error);
                         attach_gateway_headers(
                             err_resp.headers_mut(),
                             &request_id,
@@ -2495,7 +2687,11 @@ impl LlmRouter {
                     }
                     Err(e) => {
                         let is_timeout = e.is_timeout();
-                        attempt.finish(if is_timeout { "timeout" } else { "transport_error" });
+                        attempt.finish(if is_timeout {
+                            "timeout"
+                        } else {
+                            "transport_error"
+                        });
                         last_status = if is_timeout {
                             StatusCode::GATEWAY_TIMEOUT
                         } else {
@@ -2593,8 +2789,8 @@ impl LlmRouter {
         ingress_path: Option<&str>,
     ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
-        let request_id = request_id_override
-            .unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
+        let request_id =
+            request_id_override.unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4().simple()));
 
         let canonical = validate_decision_request(&req_body).map_err(|e| {
             let msg = e.to_string();
@@ -2610,12 +2806,7 @@ impl LlmRouter {
                 &msg,
                 started_at.elapsed().as_secs_f64() * 1000.0,
             );
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                msg,
-                None,
-            )
+            (StatusCode::BAD_REQUEST, "invalid_request_error", msg, None)
         })?;
 
         let requested_model = canonical
@@ -2629,19 +2820,14 @@ impl LlmRouter {
             .resolve_targets_or_empty_gateway_msg(&requested_model)
             .map_err(|msg| {
                 self.emit_early_rejection(
-                &request_id,
-                &requested_model,
-                StatusCode::NOT_FOUND,
-                &msg,
-                started_at.elapsed().as_secs_f64() * 1000.0,
-            );
-            (
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                msg,
-                None,
-            )
-        })?;
+                    &request_id,
+                    &requested_model,
+                    StatusCode::NOT_FOUND,
+                    &msg,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                );
+                (StatusCode::NOT_FOUND, "invalid_request_error", msg, None)
+            })?;
 
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
@@ -2732,7 +2918,10 @@ impl LlmRouter {
                 let mut p = serde_json::Map::new();
                 p.insert(
                     "model".to_string(),
-                    json!(target.model.strip_prefix("models/").unwrap_or(&target.model)),
+                    json!(target
+                        .model
+                        .strip_prefix("models/")
+                        .unwrap_or(&target.model)),
                 );
                 p.insert(
                     "input".to_string(),
@@ -2836,7 +3025,11 @@ impl LlmRouter {
                     target,
                     Some(key.label.as_str()),
                 )
-                .with_live(&self.live_logs, &self.gateway_id, &route.virtual_model_id);
+                .with_live(
+                    &self.live_logs,
+                    &self.gateway_id,
+                    &route.virtual_model_id,
+                );
 
                 let payload_bytes = if collector.is_active() {
                     serde_json::to_vec(&payload).unwrap_or_default()
@@ -2979,7 +3172,8 @@ impl LlmRouter {
                         };
 
                         attempt.finish("success");
-                        self.selector.record_success(&target.provider, &target.model);
+                        self.selector
+                            .record_success(&target.provider, &target.model);
                         self.key_balancer.record_key_success(&target.provider, key);
                         if let Some(ref secret) = key.secret {
                             self.metrics.record_api_key_usage(secret, &target.provider);
@@ -3061,7 +3255,9 @@ impl LlmRouter {
                             },
                             capture_id,
                         );
-                        return Ok(json!({ "body": out, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }));
+                        return Ok(
+                            json!({ "body": out, "headers_provider": target.provider, "headers_model": target.model, "request_id": request_id, "fallbacks": attempt_idx, "key_label": key.key_index.map(|_| key.label.clone()) }),
+                        );
                     }
                     Ok(resp) => {
                         let sc = resp.status().as_u16();
@@ -3371,7 +3567,9 @@ impl LlmRouter {
     /// Discover available model IDs from a configured provider (live `/models` with catalog fallback)
     pub async fn discover_provider_models(&self, provider_name: &str) -> DiscoverModelsResult {
         if let Some(cfg) = self.config.providers.get(provider_name) {
-            return self.discover_provider_models_config(provider_name, cfg).await;
+            return self
+                .discover_provider_models_config(provider_name, cfg)
+                .await;
         }
         let catalog_models = catalog::catalog_models_for_provider(provider_name, "");
         DiscoverModelsResult {
@@ -3543,9 +3741,15 @@ impl LlmRouter {
             let has_acct = key.account_id.is_some() || config.base_url.contains("/accounts/");
             let has_key = key.secret.is_some();
             let (outcome, message) = if !has_key {
-                (MissingCredential, "Cloudflare API token is missing or unresolved")
+                (
+                    MissingCredential,
+                    "Cloudflare API token is missing or unresolved",
+                )
             } else if !has_acct {
-                (RequestError, "Cloudflare account_id is missing for this key")
+                (
+                    RequestError,
+                    "Cloudflare account_id is missing for this key",
+                )
             } else {
                 (
                     Connected,
@@ -3819,9 +4023,11 @@ pub fn sanitize_gemini_error_body(status_code: u16, raw_body: &str) -> String {
     }
 
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let err_obj = val
-            .get("error")
-            .or_else(|| val.as_array().and_then(|a| a.first()).and_then(|v| v.get("error")));
+        let err_obj = val.get("error").or_else(|| {
+            val.as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("error"))
+        });
         if let Some(err) = err_obj {
             let status = err
                 .get("status")
@@ -3881,10 +4087,8 @@ fn parse_per_token_price(v: Option<&Value>) -> Option<f64> {
     let raw = v?;
     let per_tok = if let Some(n) = raw.as_f64() {
         n
-    } else if let Some(s) = raw.as_str() {
-        s.parse::<f64>().ok()?
     } else {
-        return None;
+        raw.as_str()?.parse::<f64>().ok()?
     };
     if per_tok >= 0.0 {
         Some(per_tok * 1_000_000.0)
@@ -3972,7 +4176,10 @@ pub fn add_llm_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<A
             post(chat_completions_handler),
         )
         .route(&format!("{}/embeddings", prefix), post(embeddings_handler))
-        .route(&format!("{}/decisions", prefix), post(gemini_decisions_handler))
+        .route(
+            &format!("{}/decisions", prefix),
+            post(gemini_decisions_handler),
+        )
         .route(&format!("{}/messages", prefix), post(messages_handler))
         .route(&format!("{}/jev/decide", prefix), post(jev_decide_handler))
         .route(&format!("{}/systemone", prefix), post(jev_decide_handler))
@@ -4100,9 +4307,18 @@ async fn gemini_decisions_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
-    handle_decisions_with_path(&state.llm, &state.master_access_token, Some(path), headers, body)
-        .await
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
+    handle_decisions_with_path(
+        &state.llm,
+        &state.master_access_token,
+        Some(path),
+        headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn handle_models_with(
@@ -4144,7 +4360,8 @@ pub(crate) async fn handle_chat_completions_with_path(
         if let Some(model) = parsed.get("model").and_then(Value::as_str) {
             if llm.selector.is_auto_model(model) {
                 return openai_error_response(
-                    StatusCode::FORBIDDEN, "permission_error",
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
                     "Auto routing requires a gateway master token or virtual key",
                 );
             }
@@ -4152,7 +4369,8 @@ pub(crate) async fn handle_chat_completions_with_path(
         let id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let mut request = parsed;
         let hold = match shop.reserve(raw, &id, &mut request).await {
-            Ok(h) => h, Err(response) => return response,
+            Ok(h) => h,
+            Err(response) => return response,
         };
         let router = llm.clone();
         let req_hdrs = headers.clone();
@@ -4195,7 +4413,10 @@ async fn chat_completions_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     handle_chat_completions_with_path(
         &state.llm,
         &state.master_access_token,
@@ -4240,7 +4461,10 @@ async fn messages_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     handle_messages_with_path(
         &state.llm,
         &state.master_access_token,
@@ -4278,7 +4502,10 @@ async fn embeddings_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     handle_embeddings_with_path(
         &state.llm,
         &state.master_access_token,
@@ -4316,7 +4543,10 @@ async fn jev_decide_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     handle_jev_decide_with_path(
         &state.llm,
         &state.master_access_token,

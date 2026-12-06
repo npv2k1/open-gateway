@@ -250,7 +250,8 @@ impl GatewayMetrics {
     }
 
     pub fn set_capture_storage_bytes(&self, bytes: u64) {
-        self.capture_storage_bytes.set(bytes.min(i64::MAX as u64) as i64);
+        self.capture_storage_bytes
+            .set(bytes.min(i64::MAX as u64) as i64);
     }
 
     pub fn record_oauth_refresh(&self, pool: &str, result: &str) {

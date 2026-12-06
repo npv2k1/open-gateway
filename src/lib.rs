@@ -9,6 +9,15 @@
 //! - Master access token guard for gateway protection
 //! - Built-in web UI
 
+// Design choices kept on purpose: axum handlers return `Response` as the error
+// variant, router entry points carry many context parameters, and a few shared
+// handles have nested generic types.
+#![allow(
+    clippy::result_large_err,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+
 pub mod api_key;
 pub mod capture;
 pub mod cli;

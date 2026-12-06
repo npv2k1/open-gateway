@@ -219,19 +219,39 @@ impl Storage {
             format!("?{}", values.len())
         };
 
-        if let Some(gw) = filter.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(gw) = filter
+            .gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let p = push_param(rusqlite::types::Value::Text(gw.to_string()));
             clauses.push(format!("c.gateway = {p}"));
         }
-        if let Some(combo) = filter.combo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(combo) = filter
+            .combo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let p = push_param(rusqlite::types::Value::Text(combo.to_string()));
             clauses.push(format!("c.combo = {p}"));
         }
-        if let Some(vk) = filter.vk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(vk) = filter
+            .vk
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let p = push_param(rusqlite::types::Value::Text(vk.to_string()));
             clauses.push(format!("c.virtual_key_id = {p}"));
         }
-        if let Some(st) = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(st) = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             match st {
                 "2xx" => clauses.push("c.status >= 200 AND c.status < 300".to_string()),
                 "4xx" => clauses.push("c.status >= 400 AND c.status < 500".to_string()),
@@ -245,16 +265,31 @@ impl Storage {
                 }
             }
         }
-        if let Some(from) = filter.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(from) = filter
+            .from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let p = push_param(rusqlite::types::Value::Text(from.to_string()));
             clauses.push(format!("c.created_at >= {p}"));
         }
-        if let Some(to) = filter.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(to) = filter
+            .to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let p = push_param(rusqlite::types::Value::Text(to.to_string()));
             clauses.push(format!("c.created_at <= {p}"));
         }
         if include_cursor {
-            if let Some(cursor) = filter.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(cursor) = filter
+                .cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if let Some((ts, id)) = cursor.split_once('|') {
                     let p_ts = push_param(rusqlite::types::Value::Text(ts.to_string()));
                     let p_id = push_param(rusqlite::types::Value::Text(id.to_string()));
@@ -357,7 +392,10 @@ impl Storage {
                             break;
                         }
                         if let Ok(raw) = decompress_body(&blob) {
-                            if String::from_utf8_lossy(&raw).to_lowercase().contains(needle) {
+                            if String::from_utf8_lossy(&raw)
+                                .to_lowercase()
+                                .contains(needle)
+                            {
                                 body_match = true;
                                 break;
                             }
@@ -464,7 +502,10 @@ impl Storage {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
-        conn.execute("DELETE FROM capture_parts WHERE capture_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM capture_parts WHERE capture_id = ?1",
+            params![id],
+        )?;
         let deleted = conn.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
     }
@@ -489,7 +530,10 @@ impl Storage {
         }
         let mut deleted = 0usize;
         for id in &ids {
-            tx.execute("DELETE FROM capture_parts WHERE capture_id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM capture_parts WHERE capture_id = ?1",
+                params![id],
+            )?;
             deleted += tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
@@ -508,7 +552,8 @@ impl Storage {
         let tx = conn.transaction()?;
         let mut deleted = 0usize;
 
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
         let mut expired_ids = Vec::new();
         {
             let mut stmt = tx.prepare("SELECT id FROM captures WHERE created_at < ?1")?;
@@ -518,15 +563,19 @@ impl Storage {
             }
         }
         for id in &expired_ids {
-            tx.execute("DELETE FROM capture_parts WHERE capture_id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM capture_parts WHERE capture_id = ?1",
+                params![id],
+            )?;
             deleted += tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
         }
 
         let max_bytes = max_storage_mb.saturating_mul(1024 * 1024) as i64;
-        let mut total_bytes: i64 =
-            tx.query_row("SELECT COALESCE(SUM(size_bytes), 0) FROM captures", [], |r| {
-                r.get(0)
-            })?;
+        let mut total_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM captures",
+            [],
+            |r| r.get(0),
+        )?;
 
         if max_bytes > 0 && total_bytes > max_bytes {
             let mut oldest_stmt =
@@ -539,7 +588,10 @@ impl Storage {
                 if total_bytes <= max_bytes {
                     break;
                 }
-                tx.execute("DELETE FROM capture_parts WHERE capture_id = ?1", params![id])?;
+                tx.execute(
+                    "DELETE FROM capture_parts WHERE capture_id = ?1",
+                    params![id],
+                )?;
                 deleted += tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
                 total_bytes = (total_bytes - sz).max(0);
             }

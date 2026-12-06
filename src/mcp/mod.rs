@@ -186,16 +186,18 @@ impl McpKeyBalancer {
                 for _ in 0..attempts {
                     if let Some(raw) = sel.get_key() {
                         if let Some(secret) = resolve_env_value(raw) {
-                            if !seen
-                                .iter()
-                                .any(|s: &ResolvedMcpKey| s.secret.as_deref() == Some(secret.as_str()))
-                            {
+                            if !seen.iter().any(|s: &ResolvedMcpKey| {
+                                s.secret.as_deref() == Some(secret.as_str())
+                            }) {
                                 seen.push(ResolvedMcpKey {
                                     key_index: None,
                                     label: format!("pool:{}", pool_name),
                                     secret: Some(secret),
                                     header_name: sel.header_name.clone(),
-                                    header_prefix: if sel.header_name.eq_ignore_ascii_case("authorization") {
+                                    header_prefix: if sel
+                                        .header_name
+                                        .eq_ignore_ascii_case("authorization")
+                                    {
                                         "Bearer ".to_string()
                                     } else {
                                         String::new()
@@ -471,7 +473,10 @@ impl McpGateway {
     ) -> Result<Vec<ResolvedMcpKey>, String> {
         if let Some(ref pool_id) = server.oauth_pool {
             let Some(ref oauth) = self.oauth else {
-                return Err(format!("OAuth manager is unavailable for pool '{}'", pool_id));
+                return Err(format!(
+                    "OAuth manager is unavailable for pool '{}'",
+                    pool_id
+                ));
             };
             let tokens = oauth
                 .acquire_pool_candidates(pool_id)
@@ -643,14 +648,21 @@ impl McpGateway {
 
         if !status.is_success() {
             let retryable = is_retryable_status(sc);
-            return Err((Some(sc), format!("HTTP {}: {}", sc, truncate_msg(&body_text)), retryable));
+            return Err((
+                Some(sc),
+                format!("HTTP {}: {}", sc, truncate_msg(&body_text)),
+                retryable,
+            ));
         }
 
         if is_notification || body_text.trim().is_empty() {
             return Ok((json!({}), new_session_id));
         }
 
-        let parsed = if content_type.contains("text/event-stream") || body_text.trim_start().starts_with("event:") || body_text.trim_start().starts_with("data:") {
+        let parsed = if content_type.contains("text/event-stream")
+            || body_text.trim_start().starts_with("event:")
+            || body_text.trim_start().starts_with("data:")
+        {
             extract_json_rpc_from_sse(&body_text).map_err(|e| (Some(sc), e.to_string(), false))?
         } else {
             serde_json::from_str::<Value>(&body_text).map_err(|e| {
@@ -823,7 +835,8 @@ impl McpGateway {
                     .await
                 {
                     Ok((res_val, key_lbl)) => {
-                        let tools_list = Self::extract_tools_from_result(&s_name, &srv, &prefix, &res_val);
+                        let tools_list =
+                            Self::extract_tools_from_result(&s_name, &srv, &prefix, &res_val);
                         let total_tools_count = tools_list.len();
                         let enabled_count = tools_list.iter().filter(|t| t.enabled).count();
                         (
@@ -1021,7 +1034,11 @@ impl McpGateway {
             self.call_upstream_rpc(server_name, &srv, "resources/list", Some(json!({})))
                 .await
                 .ok()
-                .and_then(|(v, _)| v.get("resources").and_then(Value::as_array).map(|a| a.len()))
+                .and_then(|(v, _)| {
+                    v.get("resources")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                })
                 .unwrap_or(0)
         } else {
             0
@@ -1193,56 +1210,62 @@ impl McpGateway {
     }
 
     async fn aggregate_resources_list(&self) -> Value {
-        let futures = self.config.servers.iter().filter(|(_, s)| s.enabled).map(
-            |(s_name, srv)| async move {
-                let Ok((res, _)) = self
-                    .call_upstream_rpc(s_name, srv, "resources/list", Some(json!({})))
-                    .await
-                else {
-                    return Vec::new();
-                };
-                res.get("resources")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|mut item| {
-                        if let Some(uri) = item.get("uri").and_then(Value::as_str) {
-                            item["uri"] = json!(format!("mcp://{}/{}", s_name, uri));
-                        }
-                        item
-                    })
-                    .collect::<Vec<_>>()
-            },
-        );
+        let futures =
+            self.config
+                .servers
+                .iter()
+                .filter(|(_, s)| s.enabled)
+                .map(|(s_name, srv)| async move {
+                    let Ok((res, _)) = self
+                        .call_upstream_rpc(s_name, srv, "resources/list", Some(json!({})))
+                        .await
+                    else {
+                        return Vec::new();
+                    };
+                    res.get("resources")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut item| {
+                            if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                                item["uri"] = json!(format!("mcp://{}/{}", s_name, uri));
+                            }
+                            item
+                        })
+                        .collect::<Vec<_>>()
+                });
         let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
         json!({ "resources": merged })
     }
 
     async fn aggregate_prompts_list(&self) -> Value {
-        let futures = self.config.servers.iter().filter(|(_, s)| s.enabled).map(
-            |(s_name, srv)| async move {
-                let prefix = Self::effective_prefix(s_name, srv);
-                let Ok((res, _)) = self
-                    .call_upstream_rpc(s_name, srv, "prompts/list", Some(json!({})))
-                    .await
-                else {
-                    return Vec::new();
-                };
-                res.get("prompts")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|mut item| {
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            item["name"] = json!(Self::namespace_name(&prefix, name));
-                        }
-                        item
-                    })
-                    .collect::<Vec<_>>()
-            },
-        );
+        let futures =
+            self.config
+                .servers
+                .iter()
+                .filter(|(_, s)| s.enabled)
+                .map(|(s_name, srv)| async move {
+                    let prefix = Self::effective_prefix(s_name, srv);
+                    let Ok((res, _)) = self
+                        .call_upstream_rpc(s_name, srv, "prompts/list", Some(json!({})))
+                        .await
+                    else {
+                        return Vec::new();
+                    };
+                    res.get("prompts")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut item| {
+                            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                                item["name"] = json!(Self::namespace_name(&prefix, name));
+                            }
+                            item
+                        })
+                        .collect::<Vec<_>>()
+                });
         let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
         json!({ "prompts": merged })
     }
@@ -1269,10 +1292,8 @@ impl McpGateway {
                             .insert(HeaderName::from_static("x-open-gateway-mcp-server"), v);
                     }
                     if let Ok(v) = HeaderValue::from_str(&key_lbl) {
-                        http.headers_mut().insert(
-                            HeaderName::from_static("x-open-gateway-mcp-key-label"),
-                            v,
-                        );
+                        http.headers_mut()
+                            .insert(HeaderName::from_static("x-open-gateway-mcp-key-label"), v);
                     }
                 }
                 http
@@ -1281,10 +1302,7 @@ impl McpGateway {
         }
     }
 
-    async fn dispatch_single_rpc(
-        &self,
-        req: &Value,
-    ) -> (Option<Value>, Option<(String, String)>) {
+    async fn dispatch_single_rpc(&self, req: &Value) -> (Option<Value>, Option<(String, String)>) {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1347,10 +1365,17 @@ impl McpGateway {
             }
             "tools/call" => {
                 let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 if tool_name.is_empty() {
                     return (
-                        Some(jsonrpc_error(req_id, -32602, "Missing required params.name")),
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "Missing required params.name",
+                        )),
                         None,
                     );
                 }
@@ -1403,13 +1428,21 @@ impl McpGateway {
                 };
                 let Some((s_name, orig_uri)) = rest.split_once('/') else {
                     return (
-                        Some(jsonrpc_error(req_id, -32602, "Malformed aggregated resource URI")),
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "Malformed aggregated resource URI",
+                        )),
                         None,
                     );
                 };
                 let Some(srv) = self.config.servers.get(s_name).filter(|s| s.enabled) else {
                     return (
-                        Some(jsonrpc_error(req_id, -32602, "Unknown or disabled MCP server")),
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "Unknown or disabled MCP server",
+                        )),
                         None,
                     );
                 };
@@ -1449,7 +1482,11 @@ impl McpGateway {
                 }
                 let Some((s_name, srv, orig)) = found else {
                     return (
-                        Some(jsonrpc_error(req_id, -32602, "Unknown aggregated prompt name")),
+                        Some(jsonrpc_error(
+                            req_id,
+                            -32602,
+                            "Unknown aggregated prompt name",
+                        )),
                         None,
                     );
                 };
@@ -1581,9 +1618,8 @@ async fn mcp_rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err((status, err_type, msg)) = state
-        .llm
-        .authenticate(&headers, &state.master_access_token)
+    if let Err((status, err_type, msg)) =
+        state.llm.authenticate(&headers, &state.master_access_token)
     {
         return openai_error_response(status, err_type, &msg);
     }
@@ -1593,7 +1629,11 @@ async fn mcp_rpc_handler(
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(jsonrpc_error(Value::Null, -32700, &format!("Parse error: {}", e))),
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: {}", e),
+                )),
             )
                 .into_response();
         }
