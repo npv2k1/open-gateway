@@ -414,30 +414,33 @@ export function OAuthPoolDetailPage({
           >
             {connectUrlNotice}
           </a>
-          {isLoopbackRedirect && (
-            <div className="pt-2 space-y-1.5">
-              <div className="text-blue-900 dark:text-blue-200">
-                After consent the browser opens <span className="font-mono">{computedRedirect}</span>, which will not load.
-                Copy the full URL from the address bar and paste it here:
-              </div>
-              <div className="flex gap-2">
-                <input
-                  value={pastedCallback}
-                  onChange={(e) => setPastedCallback(e.target.value)}
-                  placeholder="http://localhost:8085/oauth2callback?state=...&code=..."
-                  className="flex-1 px-3 py-1.5 font-mono text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-                <button
-                  type="button"
-                  disabled={!pastedCallback.trim()}
-                  onClick={finishPastedCallback}
-                  className="px-3 py-1.5 rounded-lg bg-[#1155CB] text-white font-semibold disabled:opacity-50"
-                >
-                  Finish
-                </button>
-              </div>
-            </div>
-          )}
+        </div>
+      )}
+
+      {isBrowserGrant && isLoopbackRedirect && (
+        <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 space-y-1.5">
+          <div className="font-semibold text-amber-900 dark:text-amber-200">Finish a localhost (CLI client) connection</div>
+          <div className="text-amber-900 dark:text-amber-200">
+            Click <b>Connect</b> and approve in Google. The browser then opens{' '}
+            <span className="font-mono">{computedRedirect}</span>, which will not load. Copy the full URL from
+            its address bar and paste it here within 10 minutes:
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={pastedCallback}
+              onChange={(e) => setPastedCallback(e.target.value)}
+              placeholder="http://localhost:8085/oauth2callback?state=...&code=..."
+              className="flex-1 px-3 py-1.5 font-mono text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              disabled={!pastedCallback.trim()}
+              onClick={finishPastedCallback}
+              className="px-3 py-1.5 rounded-lg bg-[#1155CB] text-white font-semibold disabled:opacity-50"
+            >
+              Finish
+            </button>
+          </div>
         </div>
       )}
 
