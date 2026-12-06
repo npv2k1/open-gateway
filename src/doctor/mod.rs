@@ -287,6 +287,7 @@ mod tests {
                 oauth_pool: None,
                 headers: Default::default(),
                 code_assist: false,
+                native_tools: Vec::new(),
                 timeout_seconds: None,
                 description: None,
                 enabled: true,

@@ -577,6 +577,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms,
                 ttft_ms: None,

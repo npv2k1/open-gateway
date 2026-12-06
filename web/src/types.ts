@@ -57,7 +57,13 @@ export interface DecisionRerankConfig {
   levels: string[];
 }
 
+export interface NativeToolCapabilities {
+  formats: Partial<Record<GatewayProviderFormat, string[]>>;
+  openai_search_models: string[];
+}
+
 export interface GatewayProviderConfig {
+  native_tools?: string[];
   format: GatewayProviderFormat;
   base_url: string;
   account_id?: string | null;
@@ -92,6 +98,7 @@ export interface ComboAutoConfig {
 }
 
 export interface GatewayTargetConfig {
+  native_tools?: string[] | null;
   provider: string;
   model: string;
   priority: number;
@@ -836,6 +843,7 @@ export interface PromptCacheUsage {
 }
 
 export interface UsageLogRow {
+  grounded?: boolean;
   id: number;
   request_id: string;
   gateway?: string;

@@ -125,6 +125,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
 fn base_provider(format: ProviderFormat, base_url: String) -> LlmProviderConfig {
     LlmProviderConfig {
         code_assist: false,
+        native_tools: Vec::new(),
         format,
         base_url,
         account_id: None,
@@ -252,6 +253,7 @@ async fn test_multimodal_vision_and_audio_fallback_bridge() {
                     supports_vision: false,
                     supports_audio: false,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 }],
                 vision_fallback_model: Some("gemini_mock/gemini-2.5-flash".into()),
@@ -368,6 +370,7 @@ async fn test_batch_embeddings_openai_and_gemini_with_base64() {
                     supports_vision: false,
                     supports_audio: false,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 }],
                 vision_fallback_model: None,
@@ -500,6 +503,7 @@ async fn test_jev_native_and_llm_fallback_emulation() {
                         supports_vision: false,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                     LlmModelTarget {
@@ -512,6 +516,7 @@ async fn test_jev_native_and_llm_fallback_emulation() {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                 ],
@@ -1432,6 +1437,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                         supports_vision: false,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     }],
                     vision_fallback_model: None,
@@ -1458,6 +1464,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                         supports_vision: false,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     }],
                     vision_fallback_model: None,
@@ -1615,6 +1622,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         "inline_prov".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
             account_id: None,
@@ -1651,6 +1659,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         "pool_prov".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
             account_id: None,
@@ -1719,6 +1728,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                         supports_vision: false,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     }],
                     vision_fallback_model: None,
@@ -1745,6 +1755,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                         supports_vision: false,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     }],
                     vision_fallback_model: None,
@@ -2004,6 +2015,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
         "groq".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -2029,6 +2041,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
         "groq-stt".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -2229,6 +2242,7 @@ async fn test_groq_llm_tpd_quota_failover() {
         "groq".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -2297,6 +2311,7 @@ async fn test_groq_llm_tpd_quota_failover() {
                     supports_vision: false,
                     supports_audio: false,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 }],
                 vision_fallback_model: None,
@@ -2470,6 +2485,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         "groq-stt".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -2489,6 +2505,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         "gemini".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
             account_id: None,
@@ -2508,6 +2525,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         "gcloud-stt".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
             account_id: None,
@@ -2783,6 +2801,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         "groq-stt".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -2802,6 +2821,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         "gemini".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
             account_id: None,
@@ -3015,6 +3035,7 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
         "gemini".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: mock_url,
             account_id: None,
@@ -3187,6 +3208,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         "groq-stt".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
             account_id: None,
@@ -3223,6 +3245,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         "gemini".into(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: mock_url,
             account_id: None,

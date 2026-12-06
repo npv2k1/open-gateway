@@ -261,6 +261,7 @@ pub fn preview(
                     supports_vision: true,
                     supports_audio: provider.format == ProviderFormat::Gemini,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 };
                 (vec![passthrough], None)

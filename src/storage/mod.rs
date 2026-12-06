@@ -183,6 +183,7 @@ pub struct NewUsageLog {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub grounded: bool,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -214,6 +215,7 @@ pub struct UsageLogRow {
     pub cost_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_cost_usd: Option<f64>,
+    pub grounded: bool,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -803,6 +805,7 @@ impl Storage {
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
             ("llm_usage_logs", "saved_cost_usd", "REAL"),
+            ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
         ] {
@@ -1293,8 +1296,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -1318,6 +1321,7 @@ impl Storage {
                 entry.error_message,
                 entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
                 saved_cost_usd,
+                entry.grounded,
             ],
         )?;
 
@@ -1483,7 +1487,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1537,7 +1541,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1581,6 +1585,7 @@ impl Storage {
             error_message: row.get(18)?,
             capture_id: row.get(24)?,
             saved_cost_usd: row.get(25)?,
+            grounded: row.get(26)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))
@@ -2747,6 +2752,7 @@ mod tests {
                 completion_tokens: 50,
                 total_tokens: 150,
                 cost_usd: 0.001,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 450.0,
                 ttft_ms: None,
@@ -2772,6 +2778,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 120.0,
                 ttft_ms: Some(80.0),
@@ -3158,6 +3165,7 @@ mod tests {
                 completion_tokens: 50,
                 total_tokens: 150,
                 cost_usd: 0.002,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 140.0,
                 ttft_ms: None,
@@ -3196,6 +3204,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 30.0,
                 ttft_ms: None,
@@ -3234,6 +3243,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 84,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 55.0,
                 ttft_ms: None,
@@ -3260,6 +3270,7 @@ mod tests {
                 completion_tokens: 5,
                 total_tokens: 15,
                 cost_usd: 0.0001,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 20.0,
                 ttft_ms: None,

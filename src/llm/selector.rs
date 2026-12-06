@@ -20,6 +20,7 @@ pub struct ResolvedTarget {
     pub supports_vision: bool,
     pub supports_audio: bool,
     pub supports_tools: bool,
+    pub native_tools: Option<Vec<String>>,
 }
 
 /// Ordered candidate targets and fallback settings for a single request
@@ -118,6 +119,7 @@ impl LlmSelector {
                         supports_vision: true,
                         supports_audio: provider.format == crate::config::ProviderFormat::Gemini,
                         supports_tools: true,
+                        native_tools: None,
                     }],
                     vision_fallback_model: None,
                     audio_fallback_model: None,
@@ -214,6 +216,7 @@ impl LlmSelector {
                 supports_vision: t.supports_vision,
                 supports_audio: t.supports_audio,
                 supports_tools: t.supports_tools,
+                native_tools: t.native_tools,
             })
             .collect();
 
@@ -464,6 +467,7 @@ mod tests {
             "p1".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Openai,
                 base_url: "https://p1.example.com/v1".to_string(),
                 account_id: None,
@@ -483,6 +487,7 @@ mod tests {
             "p2".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Anthropic,
                 base_url: "https://p2.example.com".to_string(),
                 account_id: None,
@@ -517,6 +522,7 @@ mod tests {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                     LlmModelTarget {
@@ -529,6 +535,7 @@ mod tests {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                 ],

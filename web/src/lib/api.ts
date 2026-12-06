@@ -30,6 +30,7 @@ import type {
   McpServerConfig,
   McpServerInspectResult,
   McpToolCallResult,
+  NativeToolCapabilities,
   McpToolsSnapshot,
   OAuthAuditEntry,
   OAuthConnectionSummary,
@@ -113,6 +114,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => requestJson<UiStatus>(`${getBasePath()}/api/status`),
+  getNativeToolCapabilities: () =>
+    requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),
   getConfig: async (adminPath: string) => {
     const res = await request(adminPath);
     return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag') };

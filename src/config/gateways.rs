@@ -399,6 +399,9 @@ pub struct GatewayProviderConfig {
     pub decision_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_rerank: Option<DecisionRerankConfig>,
+    /// Default upstream-native tools for OpenAI chat requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -426,6 +429,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             description: p.description.clone(),
             decision_gateway: None,
             decision_rerank: None,
+            native_tools: p.native_tools.clone(),
             enabled: p.enabled,
         }
     }
@@ -451,6 +455,7 @@ impl GatewayProviderConfig {
             oauth_pool: self.oauth_pool.clone(),
             headers: self.headers.clone(),
             code_assist: self.format == GatewayProviderFormat::GeminiCli,
+            native_tools: self.native_tools.clone(),
             timeout_seconds: self.timeout_seconds,
             description: self.description.clone(),
             enabled: self.enabled,
@@ -539,6 +544,9 @@ pub struct GatewayTargetConfig {
     pub supports_audio: bool,
     #[serde(default = "default_enabled", skip_serializing_if = "is_true")]
     pub supports_tools: bool,
+    /// Optional native tool override. An empty list disables provider defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<TaskAdapter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -590,6 +598,7 @@ impl From<&LlmModelTarget> for GatewayTargetConfig {
             supports_vision: t.supports_vision,
             supports_audio: t.supports_audio,
             supports_tools: t.supports_tools,
+            native_tools: t.native_tools.clone(),
             adapter: None,
             method: None,
             endpoint_path: None,
@@ -631,6 +640,7 @@ impl GatewayTargetConfig {
             supports_vision: self.supports_vision,
             supports_audio: self.supports_audio,
             supports_tools: self.supports_tools,
+            native_tools: self.native_tools.clone(),
             enabled: self.enabled,
         }
     }

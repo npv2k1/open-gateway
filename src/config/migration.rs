@@ -389,6 +389,7 @@ fn resolve_task_target_provider(
             description: None,
             decision_gateway: None,
             decision_rerank: None,
+            native_tools: Vec::new(),
             enabled: target.enabled,
         };
         Some((format!("{}-{}", pipeline_id, target_idx + 1), gp))
@@ -462,6 +463,7 @@ fn migrate_pipeline_to_group(
             supports_vision: false,
             supports_audio: false,
             supports_tools: false,
+            native_tools: None,
             adapter: Some(t.adapter),
             method: t.method.clone(),
             endpoint_path: t.endpoint_path.clone(),
@@ -668,6 +670,7 @@ impl GatewayConfig {
                             supports_vision: false,
                             supports_audio: false,
                             supports_tools: false,
+                            native_tools: None,
                             adapter: None,
                             method: None,
                             endpoint_path: None,
@@ -1015,6 +1018,7 @@ fn find_gemini_provider_for_live(
             description: Some("Google Gemini Live API".to_string()),
             decision_gateway: None,
             decision_rerank: None,
+            native_tools: Vec::new(),
             enabled: true,
         }
     };
@@ -1065,6 +1069,7 @@ fn ensure_default_live_gateway(
                 supports_vision: true,
                 supports_audio: true,
                 supports_tools: true,
+                native_tools: None,
                 adapter: None,
                 method: None,
                 endpoint_path: None,
@@ -1095,6 +1100,7 @@ fn ensure_default_live_gateway(
                 supports_vision: true,
                 supports_audio: true,
                 supports_tools: true,
+                native_tools: None,
                 adapter: None,
                 method: None,
                 endpoint_path: None,

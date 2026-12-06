@@ -362,6 +362,7 @@ impl LlmRouter {
             supports_vision: false,
             supports_audio: false,
             supports_tools: true,
+            native_tools: None,
         };
         let timeout = Duration::from_millis(config.timeout_ms).min(Duration::from_secs(
             provider
@@ -487,6 +488,7 @@ impl LlmRouter {
                     completion_tokens: usage.completion_tokens,
                     total_tokens: usage.total_tokens,
                     cost_usd: estimate_cost_usd(usage, DECISION_INPUT_PRICE, 0.0),
+                    grounded: false,
                     prompt_cache: None,
                     latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                     ttft_ms: None,
