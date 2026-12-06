@@ -389,6 +389,7 @@ fn resolve_task_target_provider(
             description: None,
             decision_gateway: None,
             decision_rerank: None,
+            chromium_version: None,
             enabled: target.enabled,
         };
         Some((format!("{}-{}", pipeline_id, target_idx + 1), gp))
@@ -1015,6 +1016,7 @@ fn find_gemini_provider_for_live(
             description: Some("Google Gemini Live API".to_string()),
             decision_gateway: None,
             decision_rerank: None,
+            chromium_version: None,
             enabled: true,
         }
     };

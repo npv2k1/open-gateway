@@ -25,6 +25,7 @@ import type {
   DiscoverModelsResult,
   GatewayConfig,
   GatewayProviderConfig,
+  GatewayVoicesResponse,
   McpKeyHealthSnapshot,
   McpOAuthProbeResult,
   McpServerConfig,
@@ -333,6 +334,19 @@ export const api = {
     requestJson<TargetHealthSnapshot[]>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/health`,
     ),
+  getGatewayVoices: (
+    gw: string,
+    opts?: { combo?: string; provider?: string; refresh?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.combo) qs.set('combo', opts.combo);
+    if (opts?.provider) qs.set('provider', opts.provider);
+    if (opts?.refresh) qs.set('refresh', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<GatewayVoicesResponse>(
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/voices${suffix}`,
+    );
+  },
   getGatewayProviderKeysHealth: (gw: string) =>
     requestJson<ProviderKeyHealthSnapshot[]>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`,

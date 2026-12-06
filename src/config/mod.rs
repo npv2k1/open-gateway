@@ -888,6 +888,8 @@ pub enum TaskAdapter {
     OpenaiTts,
     ElevenlabsTts,
     GeminiTts,
+    EdgeTts,
+    GoogleTts,
     OpenaiStt,
     GroqStt,
     DeepgramStt,
@@ -2174,11 +2176,14 @@ impl GatewayConfig {
                 let allow_empty_url = (prov.format == GatewayProviderFormat::CloudflareClef
                     || prov.format == GatewayProviderFormat::GeminiCli
                     || prov.format == GatewayProviderFormat::Decision
+                    || prov.format == GatewayProviderFormat::EdgeTts
+                    || prov.format == GatewayProviderFormat::GoogleTts
                     || group.kind == GatewayKind::Live)
                     && url.is_empty();
                 let valid_scheme = url.starts_with("http://")
                     || url.starts_with("https://")
-                    || (group.kind == GatewayKind::Live
+                    || ((group.kind == GatewayKind::Live
+                        || prov.format == GatewayProviderFormat::EdgeTts)
                         && (url.starts_with("ws://") || url.starts_with("wss://")));
                 if !allow_empty_url && !valid_scheme {
                     anyhow::bail!(

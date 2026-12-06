@@ -282,4 +282,28 @@ describe('kind-aware catalog, presets and capability flags', () => {
   test('decision format is valid for rerank kind', () => {
     expect(GATEWAY_KIND_META.rerank.validFormats).toContain('decision');
   });
+
+  test('edge_tts and google_tts formats and presets are wired for tts kind', () => {
+    expect(GATEWAY_KIND_META.tts.validFormats).toContain('edge_tts');
+    expect(GATEWAY_KIND_META.tts.validFormats).toContain('google_tts');
+    const ttsCatalog = [
+      ...catalog,
+      {
+        id: 'edge-tts',
+        format: 'openai',
+        base_url: 'https://speech.platform.bing.com',
+        models: [{ id: 'en-US-AriaNeural', model_type: 'audio' }],
+      },
+      {
+        id: 'google-tts',
+        format: 'gemini',
+        base_url: 'https://texttospeech.googleapis.com',
+        models: [{ id: 'vi-VN-Wavenet-A', model_type: 'audio' }],
+      },
+    ];
+    expect(filterCatalogForKind(ttsCatalog, 'llm').some((p) => p.id === 'edge-tts' || p.id === 'google-tts')).toBe(false);
+    const ttsPresets = getPresetsForKind(ttsCatalog, 'tts');
+    expect(ttsPresets.find((p) => p.id === 'edge-tts')?.format).toBe('edge_tts');
+    expect(ttsPresets.find((p) => p.id === 'google-tts')?.format).toBe('google_tts');
+  });
 });

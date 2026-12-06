@@ -24,6 +24,8 @@ export type GatewayProviderFormat =
   | 'openai_tts'
   | 'elevenlabs_tts'
   | 'gemini_tts'
+  | 'edge_tts'
+  | 'google_tts'
   | 'openai_stt'
   | 'groq_stt'
   | 'deepgram_stt'
@@ -73,6 +75,7 @@ export interface GatewayProviderConfig {
   description?: string | null;
   decision_gateway?: string | null;
   decision_rerank?: DecisionRerankConfig | null;
+  chromium_version?: string | null;
   enabled: boolean;
 }
 
@@ -214,6 +217,8 @@ export type TaskAdapter =
   | 'openai_tts'
   | 'elevenlabs_tts'
   | 'gemini_tts'
+  | 'edge_tts'
+  | 'google_tts'
   | 'openai_stt'
   | 'groq_stt'
   | 'deepgram_stt'
@@ -919,6 +924,21 @@ export interface ProviderModelMeta {
   input_cost_per_million?: number;
   output_cost_per_million?: number;
   capabilities?: string[];
+}
+
+export interface TtsVoiceItem {
+  id: string;
+  name: string;
+  language: string;
+  gender?: string;
+  provider: string;
+  format: string;
+}
+
+export interface GatewayVoicesResponse {
+  gateway: string;
+  voices: TtsVoiceItem[];
+  warnings: string[];
 }
 
 export interface CachedProviderModelsResponse {

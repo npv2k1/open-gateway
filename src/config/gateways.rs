@@ -83,6 +83,8 @@ impl GatewayKind {
                 OpenaiTts,
                 ElevenlabsTts,
                 GeminiTts,
+                EdgeTts,
+                GoogleTts,
                 Template,
             ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
@@ -108,6 +110,8 @@ pub enum GatewayProviderFormat {
     OpenaiTts,
     ElevenlabsTts,
     GeminiTts,
+    EdgeTts,
+    GoogleTts,
     OpenaiStt,
     GroqStt,
     DeepgramStt,
@@ -147,6 +151,8 @@ impl GatewayProviderFormat {
             TaskAdapter::OpenaiTts => Self::OpenaiTts,
             TaskAdapter::ElevenlabsTts => Self::ElevenlabsTts,
             TaskAdapter::GeminiTts => Self::GeminiTts,
+            TaskAdapter::EdgeTts => Self::EdgeTts,
+            TaskAdapter::GoogleTts => Self::GoogleTts,
             TaskAdapter::OpenaiStt => Self::OpenaiStt,
             TaskAdapter::GroqStt => Self::GroqStt,
             TaskAdapter::DeepgramStt => Self::DeepgramStt,
@@ -172,6 +178,7 @@ impl GatewayProviderFormat {
             Self::Gemini
             | Self::GeminiCli
             | Self::GeminiTts
+            | Self::GoogleTts
             | Self::GeminiStt
             | Self::GcloudStt
             | Self::GeminiLiveStt
@@ -204,6 +211,8 @@ impl GatewayProviderFormat {
             Self::OpenaiTts => TaskAdapter::OpenaiTts,
             Self::ElevenlabsTts => TaskAdapter::ElevenlabsTts,
             Self::GeminiTts => TaskAdapter::GeminiTts,
+            Self::EdgeTts => TaskAdapter::EdgeTts,
+            Self::GoogleTts => TaskAdapter::GoogleTts,
             Self::OpenaiStt => TaskAdapter::OpenaiStt,
             Self::GroqStt => TaskAdapter::GroqStt,
             Self::DeepgramStt => TaskAdapter::DeepgramStt,
@@ -236,6 +245,8 @@ impl GatewayProviderFormat {
             Self::OpenaiTts => "openai_tts",
             Self::ElevenlabsTts => "elevenlabs_tts",
             Self::GeminiTts => "gemini_tts",
+            Self::EdgeTts => "edge_tts",
+            Self::GoogleTts => "google_tts",
             Self::OpenaiStt => "openai_stt",
             Self::GroqStt => "groq_stt",
             Self::DeepgramStt => "deepgram_stt",
@@ -393,6 +404,8 @@ pub struct GatewayProviderConfig {
     pub decision_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_rerank: Option<DecisionRerankConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chromium_version: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -420,6 +433,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             description: p.description.clone(),
             decision_gateway: None,
             decision_rerank: None,
+            chromium_version: None,
             enabled: p.enabled,
         }
     }
@@ -433,6 +447,14 @@ impl GatewayProviderConfig {
                 && self.base_url.trim().is_empty()
             {
                 crate::llm::code_assist::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::EdgeTts
+                && self.base_url.trim().is_empty()
+            {
+                crate::tasks::edge_tts::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::GoogleTts
+                && self.base_url.trim().is_empty()
+            {
+                crate::tasks::google_tts::DEFAULT_BASE_URL.to_string()
             } else {
                 self.base_url.clone()
             },
@@ -824,10 +846,20 @@ impl GatewayComboConfig {
             .targets
             .iter()
             .map(|t| {
-                let prov_fmt = providers
-                    .get(&t.provider)
+                let prov_cfg = providers.get(&t.provider);
+                let prov_fmt = prov_cfg
                     .map(|p| p.format)
                     .unwrap_or(GatewayProviderFormat::Openai);
+                let mut static_params = t.static_params.clone();
+                if let Some(ver) = prov_cfg
+                    .and_then(|p| p.chromium_version.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    static_params
+                        .entry("chromium_version".to_string())
+                        .or_insert_with(|| serde_json::Value::String(ver.to_string()));
+                }
                 TaskTargetConfig {
                     provider: Some(t.provider.clone()),
                     url: None,
@@ -836,12 +868,8 @@ impl GatewayComboConfig {
                     key_strategy: ApiKeyStrategy::default(),
                     api_key_pool: None,
                     oauth_pool: None,
-                    auth_header: providers
-                        .get(&t.provider)
-                        .and_then(|p| p.auth_header.clone()),
-                    auth_prefix: providers
-                        .get(&t.provider)
-                        .and_then(|p| p.auth_prefix.clone()),
+                    auth_header: prov_cfg.and_then(|p| p.auth_header.clone()),
+                    auth_prefix: prov_cfg.and_then(|p| p.auth_prefix.clone()),
                     adapter: t.adapter.unwrap_or_else(|| prov_fmt.to_task_adapter(kind)),
                     model: t.model.clone(),
                     priority: t.priority,
@@ -849,7 +877,7 @@ impl GatewayComboConfig {
                     method: t.method.clone(),
                     endpoint_path: t.endpoint_path.clone(),
                     headers: t.headers.clone(),
-                    static_params: t.static_params.clone(),
+                    static_params,
                     param_value_map: t.param_value_map.clone(),
                     request_template: t.request_template.clone(),
                     response_map: t.response_map.clone(),
