@@ -93,6 +93,7 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
     items: [
       { id: 'doctor', label: 'Doctor', icon: Stethoscope, keywords: ['health', 'checkup', 'doctor', 'probe'] },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'agents', label: 'Agents', icon: Bot, keywords: ['antigravity', 'interactions', 'agent'] },
       { id: 'response-cache', label: 'Response Cache', icon: Database },
       { id: 'captures', label: 'Captures', icon: Camera, keywords: ['capture', 'debug', 'trace'] },
       { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },

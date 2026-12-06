@@ -12,6 +12,7 @@ mod auto_routing;
 pub mod catalog;
 pub mod clef;
 pub mod code_assist;
+pub mod interactions;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
@@ -807,12 +808,20 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::EmbeddingsBatch) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Models) => {
+            (
+                ProviderFormat::Gemini
+                | ProviderFormat::GeminiDecision
+                | ProviderFormat::GeminiInteractions,
+                UpstreamEndpoint::Models,
+            ) => {
                 if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models", base)
                 } else {
                     format!("{}/v1beta/models", base)
                 }
+            }
+            (ProviderFormat::GeminiInteractions, _) => {
+                format!("{}/interactions", interactions::interactions_base_url(base))
             }
             (ProviderFormat::Jev, UpstreamEndpoint::Jev) => build_jev_upstream_url(base),
             (ProviderFormat::Jev, UpstreamEndpoint::Models) => {
@@ -880,7 +889,9 @@ impl LlmRouter {
                             let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
                             req = req.header(header_name, key_val.as_str());
                         }
-                        ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
+                        ProviderFormat::Gemini
+                        | ProviderFormat::GeminiDecision
+                        | ProviderFormat::GeminiInteractions => {
                             let header_name =
                                 pool_header_name.as_deref().unwrap_or("x-goog-api-key");
                             req = req.header(header_name, key_val.as_str());
@@ -1587,6 +1598,25 @@ impl LlmRouter {
                 ProviderFormat::Jev | ProviderFormat::CloudflareClef
             ) {
                 continue;
+            }
+            if ingress == IngressFormat::OpenAi
+                && interactions::is_antigravity_target(provider_cfg, &target.model)
+            {
+                let target_owned = target.clone();
+                let provider_owned = provider_cfg.clone();
+                return interactions::execute_chat_wrapper(
+                    Arc::new(self.clone()),
+                    client,
+                    route.clone(),
+                    target_owned,
+                    provider_owned,
+                    requested_model,
+                    req_body,
+                    ingress_headers,
+                    request_id,
+                    started_at,
+                )
+                .await;
             }
 
             let need_vision_bridge = modalities.has_image && !target.supports_vision;
@@ -2533,6 +2563,7 @@ impl LlmRouter {
                     | ProviderFormat::Jev
                     | ProviderFormat::GeminiDecision
                     | ProviderFormat::CloudflareClef
+                    | ProviderFormat::GeminiInteractions
             ) {
                 continue;
             }
@@ -2585,7 +2616,8 @@ impl LlmRouter {
                 ProviderFormat::Anthropic
                 | ProviderFormat::Jev
                 | ProviderFormat::GeminiDecision
-                | ProviderFormat::CloudflareClef => continue,
+                | ProviderFormat::CloudflareClef
+                | ProviderFormat::GeminiInteractions => continue,
             };
 
             let candidate_keys = match self

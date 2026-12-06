@@ -5,6 +5,7 @@ pub(crate) mod arena;
 pub mod captures;
 mod combo_slo;
 pub mod forecast;
+pub mod interactions;
 pub mod oauth;
 pub mod response_cache;
 mod thought_signatures;
@@ -834,6 +835,7 @@ impl Storage {
         )?;
 
         arena::init(&conn)?;
+        interactions::init(&conn)?;
 
         let reservation_lock = if let Some(path) = db_path {
             let mut lock_path = std::fs::canonicalize(path)?.into_os_string();

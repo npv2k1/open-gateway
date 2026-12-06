@@ -239,6 +239,32 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             ],
         },
         CatalogProvider {
+            id: "gemini-antigravity",
+            name: "Gemini Antigravity Agent",
+            category: "frontier",
+            format: ProviderFormat::GeminiInteractions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta",
+            description: "Google Gemini Antigravity Agent (Interactions API /v1beta/interactions with remote/local environment, background polling & tools)",
+            requires_api_key: true,
+            api_key_hint: "AIza...",
+            env_var: Some("GEMINI_API_KEY"),
+            docs_url: "https://aistudio.google.com/docs/antigravity-agent?codelanguage=rest",
+            default_key_limits: None,
+            default_headers: vec![CatalogHeader {
+                name: "Api-Revision",
+                value: "2026-05-20",
+            }],
+            models: vec![
+                chat_model("antigravity-preview-09-2026", "Antigravity Preview (09-2026)", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-hydrogen", "Gemini 4 Hydrogen (Antigravity Default)", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-carbon", "Gemini 4 Carbon", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-neon", "Gemini 4 Neon", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-3.8-flash", "Gemini 3.8 Flash", 1_048_576, 0.30, 1.20, true, true, false),
+                chat_model("gemini-3.6-flash", "Gemini 3.6 Flash", 1_048_576, 0.20, 0.80, true, true, false),
+                chat_model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", 1_048_576, 0.10, 0.40, true, true, false),
+            ],
+        },
+        CatalogProvider {
             id: "gcloud-stt",
             name: "Google Cloud Speech-to-Text",
             category: "frontier",
@@ -859,7 +885,7 @@ mod tests {
     #[test]
     fn test_catalog_integrity() {
         let providers = builtin_provider_catalog();
-        assert_eq!(providers.len(), 25);
+        assert_eq!(providers.len(), 26);
 
         let mut ids = HashSet::new();
         for p in &providers {

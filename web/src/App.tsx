@@ -22,6 +22,7 @@ import { CapturesPage } from './pages/CapturesPage';
 import { CaptureDetailPage } from './pages/CaptureDetailPage';
 import { RawConfigPage } from './pages/RawConfigPage';
 import { AlertsPage } from './pages/AlertsPage';
+import { AgentsPage } from './pages/AgentsPage';
 import { OAuthPoolsPage } from './pages/OAuthPoolsPage';
 import { OAuthPoolDetailPage } from './pages/OAuthPoolDetailPage';
 import { TestHubPage } from './pages/TestHubPage';
@@ -354,6 +355,7 @@ export function App() {
       {tab === 'alerts' && (
         <AlertsPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
+      {tab === 'agents' && <AgentsPage onToast={showToast} />}
       {tab === 'plugins' && <PluginsPage draft={draft} onChangeDraft={updateDraft} />}
       {tab === 'routes' && (
         <RoutesPage draft={draft} status={status} onChangeDraft={updateDraft} />

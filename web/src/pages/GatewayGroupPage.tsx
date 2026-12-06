@@ -1111,8 +1111,20 @@ function GroupProvidersTab({
           ? 'https://api.cloudflare.com/client/v4'
           : form.format === 'gemini_cli'
             ? GEMINI_CLI_BASE_URL
-            : ''),
+            : form.format === 'gemini_interactions'
+              ? 'https://generativelanguage.googleapis.com/v1beta'
+              : ''),
       account_id: cleanAccountId,
+      api_revision:
+        form.format === 'gemini_interactions' ? form.api_revision?.trim() || null : null,
+      poll_interval_ms:
+        form.format === 'gemini_interactions' && form.poll_interval_ms
+          ? Number(form.poll_interval_ms)
+          : null,
+      max_poll_timeout_seconds:
+        form.format === 'gemini_interactions' && form.max_poll_timeout_seconds
+          ? Number(form.max_poll_timeout_seconds)
+          : null,
       api_key: credMode === 'single' ? form.api_key || null : null,
       api_keys: cleanApiKeys,
       api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
@@ -1126,6 +1138,7 @@ function GroupProvidersTab({
     !!form.base_url.trim() ||
     form.format === 'cloudflare_clef' ||
     form.format === 'gemini_cli' ||
+    form.format === 'gemini_interactions' ||
     form.format === 'decision';
 
   const runDraftTest = async () => {
@@ -1670,11 +1683,67 @@ function GroupProvidersTab({
               placeholder={
                 form.format === 'cloudflare_clef'
                   ? 'https://api.cloudflare.com/client/v4'
-                  : 'https://api.openai.com/v1'
+                  : form.format === 'gemini_interactions'
+                    ? 'https://generativelanguage.googleapis.com/v1beta'
+                    : 'https://api.openai.com/v1'
               }
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+
+          {form.format === 'gemini_interactions' && (
+            <div className="p-2.5 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 grid sm:grid-cols-3 gap-2">
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Api-Revision
+                </span>
+                <input
+                  value={form.api_revision || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, api_revision: e.target.value || null }))
+                  }
+                  placeholder="2026-05-20"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Poll Interval (ms)
+                </span>
+                <input
+                  type="number"
+                  min={50}
+                  value={form.poll_interval_ms ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      poll_interval_ms: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="3000"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Max Poll Timeout (s)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={form.max_poll_timeout_seconds ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      max_poll_timeout_seconds: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="900"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
 
           {form.format === 'cloudflare_clef' && (
             <label className="block">

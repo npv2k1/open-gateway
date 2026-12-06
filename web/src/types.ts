@@ -1,4 +1,4 @@
-export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef';
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef' | 'gemini_interactions';
 export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
@@ -18,6 +18,7 @@ export type GatewayProviderFormat =
   | 'anthropic'
   | 'gemini'
   | 'gemini_cli'
+  | 'gemini_interactions'
   | 'gemini_decision'
   | 'jev'
   | 'cloudflare_clef'
@@ -73,7 +74,40 @@ export interface GatewayProviderConfig {
   description?: string | null;
   decision_gateway?: string | null;
   decision_rerank?: DecisionRerankConfig | null;
+  api_revision?: string | null;
+  poll_interval_ms?: number | null;
+  max_poll_timeout_seconds?: number | null;
   enabled: boolean;
+}
+
+export interface AgentInteractionRecord {
+  id: string;
+  gateway: string;
+  combo: string;
+  provider: string;
+  model: string;
+  key_id: string;
+  key_index?: number | null;
+  key_pool?: string | null;
+  status: string;
+  environment_id?: string | null;
+  previous_interaction_id?: string | null;
+  caller?: string | null;
+  created_at: string;
+  updated_at: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  usage_logged: boolean;
+  output_text?: string | null;
+  error_message?: string | null;
+  usage_json?: unknown;
+  last_response_json?: {
+    steps?: Record<string, unknown>[];
+    [k: string]: unknown;
+  } | null;
 }
 
 export type ComboAutoMode = 'difficulty' | 'rules';
