@@ -3,6 +3,9 @@
 //! Serves the React + Vite + Tailwind Kong-style dashboard (embedded in the binary
 //! from `web/dist` via `rust-embed`) and JSON management endpoints under `{ui.path}/api/*`.
 
+mod arena;
+mod response_cache;
+
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
@@ -110,6 +113,7 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         get(llm_usage_timeseries_handler),
     )
     .route(&format!("{}/api/llm/slo", base), get(llm_slo_handler))
+    .route(&format!("{}/api/forecast", base), get(forecast_handler))
     .route(
         &format!("{}/api/llm/slo/thresholds", base),
         get(llm_slo_thresholds_handler),
@@ -117,6 +121,34 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(
         &format!("{}/api/llm/slo/thresholds/:combo", base),
         put(llm_slo_threshold_put_handler).delete(llm_slo_threshold_delete_handler),
+    )
+    .route(
+        &format!("{}/api/cache/stats", base),
+        get(response_cache::stats),
+    )
+    .route(
+        &format!("{}/api/cache/entries", base),
+        get(response_cache::entries),
+    )
+    .route(
+        &format!("{}/api/cache/entries/:key", base),
+        delete(response_cache::delete_entry),
+    )
+    .route(
+        &format!("{}/api/cache/purge", base),
+        post(response_cache::purge),
+    )
+    .route(
+        &format!("{}/api/arena/runs", base),
+        get(arena::list).post(arena::start),
+    )
+    .route(
+        &format!("{}/api/arena/runs/:id", base),
+        get(arena::detail).delete(arena::delete_run),
+    )
+    .route(
+        &format!("{}/api/arena/runs/:id/cancel", base),
+        post(arena::cancel),
     )
     .route(&format!("{}/api/llm/logs", base), get(llm_logs_handler))
     .route(
@@ -282,6 +314,26 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(
         &format!("{}/api/oauth/audit", base),
         get(oauth_audit_handler),
+    )
+    .route(
+        &format!("{}/api/alerts/events", base),
+        get(alerts_events_handler),
+    )
+    .route(
+        &format!("{}/api/alerts/state", base),
+        get(alerts_state_handler),
+    )
+    .route(
+        &format!("{}/api/alerts/test", base),
+        post(alerts_test_handler),
+    )
+    .route(
+        &format!("{}/api/doctor/run", base),
+        post(doctor_run_handler),
+    )
+    .route(
+        &format!("{}/api/doctor/last", base),
+        get(doctor_last_handler),
     )
     .route(&format!("{}/*path", base), get(asset_or_spa_handler))
 }
@@ -2509,6 +2561,89 @@ async fn oauth_callback_handler(
             &e.to_string(),
             None,
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AlertsEventsQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn alerts_events_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AlertsEventsQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match state.storage.list_alert_events(limit) {
+        Ok(events) => Json(serde_json::json!({ "events": events })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn alerts_state_handler(State(state): State<AppState>) -> Response {
+    Json(serde_json::json!({
+        "enabled": state.alerts.is_enabled(),
+        "firing": state.alerts.firing_state(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AlertTestBody {
+    channel: String,
+    #[serde(default)]
+    alerts: Option<crate::config::AlertsConfig>,
+}
+
+async fn alerts_test_handler(
+    State(state): State<AppState>,
+    Json(body): Json<AlertTestBody>,
+) -> Response {
+    if let Some(ref override_cfg) = body.alerts {
+        if let Err(e) = override_cfg.validate() {
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+    }
+    match state
+        .alerts
+        .send_test(&body.channel, body.alerts.as_ref())
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+async fn doctor_run_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<crate::doctor::DoctorRunRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let report = state.doctor.run(&state, req).await;
+    Json(report)
+}
+
+async fn doctor_last_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.doctor.last_report())
+}
+
+#[derive(Deserialize)]
+struct ForecastQuery {
+    month: Option<String>,
+}
+
+async fn forecast_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ForecastQuery>,
+) -> Response {
+    match crate::forecast::compute_forecast(
+        &state.storage,
+        &state.config.budget,
+        q.month.as_deref(),
+    ) {
+        Ok(report) => Json(report).into_response(),
+        Err(msg) => openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg),
     }
 }
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  Bell,
   Bot,
   Boxes,
   Box,
@@ -9,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Database,
   Gauge,
   GitFork,
   KeyRound,
@@ -27,8 +29,10 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  Stethoscope,
   Sun,
   Terminal,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -87,10 +91,14 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
   {
     label: 'OBSERVE',
     items: [
+      { id: 'doctor', label: 'Doctor', icon: Stethoscope, keywords: ['health', 'checkup', 'doctor', 'probe'] },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
+      { id: 'response-cache', label: 'Response Cache', icon: Database },
       { id: 'captures', label: 'Captures', icon: Camera, keywords: ['capture', 'debug', 'trace'] },
       { id: 'combo-slo', label: 'Combo SLO', icon: Gauge },
+      { id: 'forecast', label: 'Cost Forecast', icon: TrendingUp, keywords: ['budget', 'spend', 'projection'] },
       { id: 'flow-graph', label: 'Flow Graph', icon: GitFork },
+      { id: 'alerts', label: 'Alerts', icon: Bell, keywords: ['telegram', 'webhook', 'notify'] },
     ],
   },
   {

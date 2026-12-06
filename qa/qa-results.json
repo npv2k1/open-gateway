@@ -1,0 +1,874 @@
+{
+  "response_cache": {
+    "miss": {
+      "status": 200,
+      "x-og-cache": "miss"
+    },
+    "exact_hit": {
+      "status": 200,
+      "x-og-cache": "hit"
+    },
+    "semantic_hit": {
+      "status": 200,
+      "x-og-cache": "semantic-hit",
+      "x-og-cache-similarity": "0.967180"
+    },
+    "bypass": {
+      "status": 200,
+      "x-og-cache": "bypass"
+    },
+    "refresh": {
+      "status": 200,
+      "x-og-cache": "miss"
+    },
+    "stream_miss": {
+      "status": 200,
+      "x-og-cache": "miss",
+      "has_sse_done": true
+    },
+    "stream_hit": {
+      "status": 200,
+      "x-og-cache": "hit",
+      "has_sse_done": true
+    },
+    "stats": {
+      "combos": [
+        {
+          "combo": "cached-chat",
+          "entries": 4,
+          "gateway": "llm",
+          "hit_rate": 0.5,
+          "hits": 5,
+          "last_24h": {
+            "hit_rate": 0.5,
+            "hits": 5,
+            "misses": 5,
+            "saved_cost_usd": 0.02504,
+            "tokens_saved": 1368
+          },
+          "misses": 5,
+          "saved_cost_usd": 0.02504,
+          "tokens_saved": 1368
+        }
+      ]
+    },
+    "entries_count": 4,
+    "delete_entry": {
+      "key": "e86b9b90b368a551f3b1780523ccffe3add94be2abc18c4903ac4f94b7d8ba57",
+      "status": 200
+    }
+  },
+  "alerts": {
+    "test_tg": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "results": [
+          {
+            "channel_id": "tg",
+            "kind": "telegram",
+            "ok": true,
+            "status_code": 200
+          }
+        ]
+      }
+    },
+    "test_hook": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "results": [
+          {
+            "channel_id": "hook",
+            "kind": "webhook",
+            "ok": true,
+            "status_code": 200
+          }
+        ]
+      }
+    },
+    "firing_state_before_reset": {
+      "enabled": true,
+      "firing": [
+        {
+          "alert_key": "gateway_error_rate:llm",
+          "details": {
+            "error_rate": 0.46153846153846156,
+            "error_requests": 6,
+            "gateway": "llm",
+            "threshold": 0.4,
+            "total_requests": 13,
+            "window_secs": 300
+          },
+          "fired_at": "2026-12-06T13:23:10.006474274+00:00",
+          "kind": "gateway_error_rate",
+          "last_notified_at": "2026-12-06T13:23:10.006474274+00:00",
+          "message": "Gateway 'llm' error rate 46.2% (6/13 requests over last 300s >= 40.0%)",
+          "subject": "llm"
+        },
+        {
+          "alert_key": "provider_keys_exhausted:llm:mock_rate_limited",
+          "details": {
+            "gateway": "llm",
+            "keys_in_cooldown": 1,
+            "keys_total": 1,
+            "max_cooldown_remaining_secs": 56,
+            "provider": "mock_rate_limited"
+          },
+          "fired_at": "2026-12-06T13:23:10.004780955+00:00",
+          "kind": "provider_keys_exhausted",
+          "last_notified_at": "2026-12-06T13:23:10.004780955+00:00",
+          "message": "All 1/1 enabled keys for provider 'mock_rate_limited' are in cooldown (max remaining 56s)",
+          "subject": "llm:mock_rate_limited"
+        }
+      ]
+    },
+    "events_before_reset": [
+      {
+        "at": "2026-12-06T13:23:10.006474274+00:00",
+        "channels": [
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 4,
+        "kind": "gateway_error_rate",
+        "message": "Gateway 'llm' error rate 46.2% (6/13 requests over last 300s >= 40.0%)",
+        "status": "firing",
+        "subject": "llm"
+      },
+      {
+        "at": "2026-12-06T13:23:10.004780955+00:00",
+        "channels": [
+          "tg",
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"tg\",\"kind\":\"telegram\",\"ok\":true,\"status_code\":200},{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 3,
+        "kind": "provider_keys_exhausted",
+        "message": "All 1/1 enabled keys for provider 'mock_rate_limited' are in cooldown (max remaining 58s)",
+        "status": "firing",
+        "subject": "llm:mock_rate_limited"
+      },
+      {
+        "at": "2026-12-06T13:23:08.758578063+00:00",
+        "channels": [
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 2,
+        "kind": "test",
+        "message": "Manual test notification",
+        "status": "test",
+        "subject": "hook"
+      },
+      {
+        "at": "2026-12-06T13:23:08.756629063+00:00",
+        "channels": [
+          "tg"
+        ],
+        "delivery_result": "[{\"channel_id\":\"tg\",\"kind\":\"telegram\",\"ok\":true,\"status_code\":200}]",
+        "id": 1,
+        "kind": "test",
+        "message": "Manual test notification",
+        "status": "test",
+        "subject": "tg"
+      }
+    ],
+    "firing_state_after_reset": {
+      "enabled": true,
+      "firing": [
+        {
+          "alert_key": "gateway_error_rate:llm",
+          "details": {
+            "error_rate": 0.46153846153846156,
+            "error_requests": 6,
+            "gateway": "llm",
+            "threshold": 0.4,
+            "total_requests": 13,
+            "window_secs": 300
+          },
+          "fired_at": "2026-12-06T13:23:10.006474274+00:00",
+          "kind": "gateway_error_rate",
+          "last_notified_at": "2026-12-06T13:23:10.006474274+00:00",
+          "message": "Gateway 'llm' error rate 46.2% (6/13 requests over last 300s >= 40.0%)",
+          "subject": "llm"
+        }
+      ]
+    },
+    "events_after_reset": [
+      {
+        "at": "2026-12-06T13:23:14.015581411+00:00",
+        "channels": [
+          "tg",
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"tg\",\"kind\":\"telegram\",\"ok\":true,\"status_code\":200},{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 5,
+        "kind": "provider_keys_exhausted",
+        "message": "Provider 'mock_rate_limited' has healthy key(s) available (1 total, 0 cooling)",
+        "status": "resolved",
+        "subject": "llm:mock_rate_limited"
+      },
+      {
+        "at": "2026-12-06T13:23:10.006474274+00:00",
+        "channels": [
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 4,
+        "kind": "gateway_error_rate",
+        "message": "Gateway 'llm' error rate 46.2% (6/13 requests over last 300s >= 40.0%)",
+        "status": "firing",
+        "subject": "llm"
+      },
+      {
+        "at": "2026-12-06T13:23:10.004780955+00:00",
+        "channels": [
+          "tg",
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"tg\",\"kind\":\"telegram\",\"ok\":true,\"status_code\":200},{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 3,
+        "kind": "provider_keys_exhausted",
+        "message": "All 1/1 enabled keys for provider 'mock_rate_limited' are in cooldown (max remaining 58s)",
+        "status": "firing",
+        "subject": "llm:mock_rate_limited"
+      },
+      {
+        "at": "2026-12-06T13:23:08.758578063+00:00",
+        "channels": [
+          "hook"
+        ],
+        "delivery_result": "[{\"channel_id\":\"hook\",\"kind\":\"webhook\",\"ok\":true,\"status_code\":200}]",
+        "id": 2,
+        "kind": "test",
+        "message": "Manual test notification",
+        "status": "test",
+        "subject": "hook"
+      },
+      {
+        "at": "2026-12-06T13:23:08.756629063+00:00",
+        "channels": [
+          "tg"
+        ],
+        "delivery_result": "[{\"channel_id\":\"tg\",\"kind\":\"telegram\",\"ok\":true,\"status_code\":200}]",
+        "id": 1,
+        "kind": "test",
+        "message": "Manual test notification",
+        "status": "test",
+        "subject": "tg"
+      }
+    ],
+    "token_leaked_in_events": false,
+    "token_leaked_in_gateway_log": false,
+    "token_leaked_in_received_log": false,
+    "received_log_lines": 7
+  },
+  "doctor": {
+    "run_status": 200,
+    "last_status": 200,
+    "score": 11,
+    "summary": {
+      "ok": 12,
+      "warn": 7,
+      "error": 2
+    },
+    "secret_leaked_401": false,
+    "secret_leaked_good": false,
+    "last_matches_started_at": true,
+    "findings": [
+      {
+        "id": "combo_fail:llm:broken",
+        "severity": "error",
+        "area": "combos",
+        "subject": "llm:broken",
+        "title": "Combo 'broken': Upstream model not found (HTTP 404)",
+        "detail": "{\"error\": {\"message\": \"The model `mock-404` does not exist\", \"type\": \"invalid_request_error\"}}",
+        "fix": "Update the combo target model to an available upstream model id. Pick one of: mock-chat, mock-embed-v1, mock-judge, mock-smart",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "probe_key_fail:llm:mock_main:0",
+        "severity": "error",
+        "area": "providers",
+        "subject": "llm:mock_main:sk-d\u20260001",
+        "title": "Key #1 (revoked-k1, sk-d\u20260001) of provider 'mock_main': Authentication rejected upstream (HTTP 401)",
+        "detail": "Credential or access rejected by upstream",
+        "fix": "Key appears invalid or revoked \u2014 replace or disable it in the provider's API keys.",
+        "ui_path": "/gateways/llm/providers"
+      },
+      {
+        "id": "single_target_no_fallback:emb:mock-embed",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "emb:mock-embed",
+        "title": "Combo 'mock-embed' has only 1 target and no fallback",
+        "detail": "Combo 'mock-embed' in gateway 'emb' relies on a single upstream target with no backup failover.",
+        "fix": "Add a secondary fallback target (priority 2) to combo 'mock-embed' for resilience.",
+        "ui_path": "/gateways/emb/combos"
+      },
+      {
+        "id": "single_target_no_fallback:llm:broken",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:broken",
+        "title": "Combo 'broken' has only 1 target and no fallback",
+        "detail": "Combo 'broken' in gateway 'llm' relies on a single upstream target with no backup failover.",
+        "fix": "Add a secondary fallback target (priority 2) to combo 'broken' for resilience.",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "single_target_no_fallback:llm:cached-chat",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:cached-chat",
+        "title": "Combo 'cached-chat' has only 1 target and no fallback",
+        "detail": "Combo 'cached-chat' in gateway 'llm' relies on a single upstream target with no backup failover.",
+        "fix": "Add a secondary fallback target (priority 2) to combo 'cached-chat' for resilience.",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "single_target_no_fallback:llm:judge",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:judge",
+        "title": "Combo 'judge' has only 1 target and no fallback",
+        "detail": "Combo 'judge' in gateway 'llm' relies on a single upstream target with no backup failover.",
+        "fix": "Add a secondary fallback target (priority 2) to combo 'judge' for resilience.",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "single_target_no_fallback:llm:rate-limited",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:rate-limited",
+        "title": "Combo 'rate-limited' has only 1 target and no fallback",
+        "detail": "Combo 'rate-limited' in gateway 'llm' relies on a single upstream target with no backup failover.",
+        "fix": "Add a secondary fallback target (priority 2) to combo 'rate-limited' for resilience.",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "combo_target_fail:llm:rate-limited:mock_rate_limited:mock-429",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:rate-limited:mock_rate_limited/mock-429",
+        "title": "Combo 'rate-limited' target 'mock_rate_limited/mock-429': Upstream rate-limited or quota reached (HTTP 429)",
+        "detail": "{\"error\": {\"message\": \"Rate limit reached on mock-429\", \"type\": \"rate_limit_error\"}}",
+        "fix": "Add more API keys to rotate load or configure a fallback target on your combos.",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "combo_failover_target:llm:smart:mock_clean:mock-flaky",
+        "severity": "warn",
+        "area": "combos",
+        "subject": "llm:smart:mock_clean/mock-flaky",
+        "title": "Combo 'smart' primary target 'mock_clean/mock-flaky' failed during probe: Upstream check failed (HTTP 503)",
+        "detail": "Failover recovered via 'mock_clean/mock-smart' (1 fallback(s)), error: {\"error\": {\"message\": \"Upstream mock-flaky temporarily overloaded\", \"type\": \"server_error\"}}",
+        "fix": "Inspect provider configuration and error details: {\"error\": {\"message\": \"Upstream mock-flaky temporarily overloaded\", \"type\": \"server_error\"}}",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "combo_ok:llm:cached-chat",
+        "severity": "ok",
+        "area": "combos",
+        "subject": "llm:cached-chat",
+        "title": "Combo 'cached-chat' served by mock_clean/mock-chat (1ms)",
+        "detail": "served_target=mock_clean/mock-chat, fallbacks=0, latency_ms=1",
+        "fix": "",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "combo_ok:llm:judge",
+        "severity": "ok",
+        "area": "combos",
+        "subject": "llm:judge",
+        "title": "Combo 'judge' served by mock_clean/mock-judge (3ms)",
+        "detail": "served_target=mock_clean/mock-judge, fallbacks=0, latency_ms=3",
+        "fix": "",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "combo_ok:llm:smart",
+        "severity": "ok",
+        "area": "combos",
+        "subject": "llm:smart",
+        "title": "Combo 'smart' succeeded via failover to mock_clean/mock-smart (85ms)",
+        "detail": "served_target=mock_clean/mock-smart, fallbacks=1, latency_ms=85",
+        "fix": "",
+        "ui_path": "/gateways/llm/combos"
+      },
+      {
+        "id": "static_ok:env",
+        "severity": "ok",
+        "area": "env",
+        "subject": "global",
+        "title": "All $ENV credential references resolve cleanly",
+        "detail": "Static configuration inspection found zero warnings or errors in this area.",
+        "fix": "",
+        "ui_path": "/config/settings"
+      },
+      {
+        "id": "static_ok:oauth",
+        "severity": "ok",
+        "area": "oauth",
+        "subject": "global",
+        "title": "OAuth pools and encryption key checks passed",
+        "detail": "Static configuration inspection found zero warnings or errors in this area.",
+        "fix": "",
+        "ui_path": "/access/oauth-pools"
+      },
+      {
+        "id": "static_ok:pricing",
+        "severity": "ok",
+        "area": "pricing",
+        "subject": "global",
+        "title": "All LLM combo targets have pricing configured",
+        "detail": "Static configuration inspection found zero warnings or errors in this area.",
+        "fix": "",
+        "ui_path": "/gateways"
+      },
+      {
+        "id": "probe_key_ok:emb:mock_emb:0",
+        "severity": "ok",
+        "area": "providers",
+        "subject": "emb:mock_emb:sk-d\u20260002",
+        "title": "Key #1 (Default key, sk-d\u20260002) of provider 'mock_emb' is healthy (1ms)",
+        "detail": "Upstream models endpoint responded",
+        "fix": "",
+        "ui_path": "/gateways/emb/providers"
+      },
+      {
+        "id": "static_ok:providers",
+        "severity": "ok",
+        "area": "providers",
+        "subject": "global",
+        "title": "All enabled providers have credentials configured",
+        "detail": "Static configuration inspection found zero warnings or errors in this area.",
+        "fix": "",
+        "ui_path": "/gateways"
+      },
+      {
+        "id": "probe_key_ok:llm:mock_clean:0",
+        "severity": "ok",
+        "area": "providers",
+        "subject": "llm:mock_clean:sk-d\u20260002",
+        "title": "Key #1 (Default key, sk-d\u20260002) of provider 'mock_clean' is healthy (2ms)",
+        "detail": "Upstream models endpoint responded",
+        "fix": "",
+        "ui_path": "/gateways/llm/providers"
+      },
+      {
+        "id": "probe_key_ok:llm:mock_main:1",
+        "severity": "ok",
+        "area": "providers",
+        "subject": "llm:mock_main:sk-d\u20260002",
+        "title": "Key #2 (good-k2, sk-d\u20260002) of provider 'mock_main' is healthy (2ms)",
+        "detail": "Upstream models endpoint responded",
+        "fix": "",
+        "ui_path": "/gateways/llm/providers"
+      },
+      {
+        "id": "probe_key_ok:llm:mock_rate_limited:0",
+        "severity": "ok",
+        "area": "providers",
+        "subject": "llm:mock_rate_limited:sk-d\u20260002",
+        "title": "Key #1 (Default key, sk-d\u20260002) of provider 'mock_rate_limited' is healthy (2ms)",
+        "detail": "Upstream models endpoint responded",
+        "fix": "",
+        "ui_path": "/gateways/llm/providers"
+      },
+      {
+        "id": "static_ok:routing",
+        "severity": "ok",
+        "area": "routing",
+        "subject": "global",
+        "title": "Auto-routing, decision, and bridge references are consistent",
+        "detail": "Static configuration inspection found zero warnings or errors in this area.",
+        "fix": "",
+        "ui_path": "/gateways"
+      }
+    ]
+  },
+  "arena": {
+    "start_status": 202,
+    "run_id": "f32d7ab8ccda4421bc5e210e2f084a71",
+    "status": "completed",
+    "summary": {
+      "completed": 2,
+      "judged": 2,
+      "wins": 2,
+      "ties": 0,
+      "losses": 0,
+      "unjudged": 0,
+      "win_rate": 1.0,
+      "tie_rate": 0.0,
+      "loss_rate": 0.0,
+      "comparable": 2,
+      "baseline_avg_latency_ms": 45.8408185,
+      "candidate_avg_latency_ms": 43.9112075,
+      "baseline_cost_per_request_usd": 0.00554,
+      "candidate_cost_per_request_usd": 0.006648,
+      "judge_cost_usd": 0.00802,
+      "savings_pct": -20.000000000000018,
+      "verdict": "Candidate wins 100%, ties 0%, and loses 0% at 20% higher cost. Review the quality and cost trade-off before switching."
+    },
+    "items_count": 2,
+    "items": [
+      {
+        "idx": 0,
+        "prompt_preview": "Explain why semantic caching lowers LLM latency.",
+        "baseline_answer": "[mock-chat] Deterministic response (eb0181cf): Explain why semantic caching lowers LLM latency.",
+        "candidate_answer": "[mock-smart] Deterministic response (678d9417): Explain why semantic caching lowers LLM latency.",
+        "winner": "candidate",
+        "reason": "Answer B provides clearer structure and covers all key details.",
+        "baseline_latency_ms": 44.097498,
+        "candidate_latency_ms": 43.912492,
+        "judge_latency_ms": 43.390967,
+        "baseline_cost_usd": 0.00554,
+        "candidate_cost_usd": 0.006648,
+        "judge_cost_usd": 0.00401,
+        "baseline_error": null,
+        "candidate_error": null,
+        "judge_error": null
+      },
+      {
+        "idx": 1,
+        "prompt_preview": "Compare priority failover and round-robin load balancing.",
+        "baseline_answer": "[mock-chat] Deterministic response (f2311ed5): Compare priority failover and round-robin load balancing.",
+        "candidate_answer": "[mock-smart] Deterministic response (88beccc8): Compare priority failover and round-robin load balancing.",
+        "winner": "candidate",
+        "reason": "Answer B provides clearer structure and covers all key details.",
+        "baseline_latency_ms": 47.584139,
+        "candidate_latency_ms": 43.909923,
+        "judge_latency_ms": 43.846265,
+        "baseline_cost_usd": 0.00554,
+        "candidate_cost_usd": 0.006648,
+        "judge_cost_usd": 0.00401,
+        "baseline_error": null,
+        "candidate_error": null,
+        "judge_error": null
+      }
+    ],
+    "slo_samples_before": {
+      "cached-chat": 7,
+      "smart": 2,
+      "broken": 2,
+      "judge": 1,
+      "rate-limited": 6,
+      "mock-embed": 7,
+      "gemini-live": 0
+    },
+    "slo_samples_after": {
+      "cached-chat": 7,
+      "smart": 2,
+      "broken": 2,
+      "judge": 1,
+      "rate-limited": 6,
+      "mock-embed": 7,
+      "gemini-live": 0
+    },
+    "forecast_mtd_before": 0.5363,
+    "forecast_mtd_after": 0.5363,
+    "forecast_reqs_before": 35,
+    "forecast_reqs_after": 35
+  },
+  "forecast": {
+    "month": "2026-12",
+    "timezone": "UTC",
+    "totals": {
+      "mtd_usd": 0.5363,
+      "projected_usd": 2.7345,
+      "band_low_usd": 2.4805,
+      "band_high_usd": 2.9884,
+      "blended_daily_rate_usd": 0.0864,
+      "mtd_daily_avg_usd": 0.098,
+      "last_7d_daily_avg_usd": 0.0814,
+      "prev_month_last_7d_daily_avg_usd": 0.0114,
+      "stddev_14d_usd": 0.0504,
+      "saved_cost_mtd_usd": 0.025,
+      "requests_mtd": 35,
+      "elapsed_days": 5,
+      "remaining_days": 25,
+      "today_remaining_fraction": 0.4422,
+      "days_in_month": 31,
+      "low_confidence": false,
+      "used_prev_month_fallback": false
+    },
+    "series_len": 31,
+    "breakdowns": {
+      "gateways": [
+        {
+          "id": "llm",
+          "label": "llm",
+          "mtd_usd": 0.5363,
+          "projected_usd": 2.7345,
+          "saved_cost_usd": 0.025,
+          "requests": 28,
+          "last_7d_usd": 0.57,
+          "prev_7d_usd": 0.0,
+          "change_pct": 100.0
+        },
+        {
+          "id": "emb",
+          "label": "emb",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 7,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        }
+      ],
+      "combos": [
+        {
+          "id": "smart",
+          "label": "smart",
+          "mtd_usd": 0.3496,
+          "projected_usd": 1.9372,
+          "saved_cost_usd": 0.0,
+          "requests": 5,
+          "last_7d_usd": 0.42,
+          "prev_7d_usd": 0.0,
+          "change_pct": 100.0
+        },
+        {
+          "id": "cached-chat",
+          "label": "cached-chat",
+          "mtd_usd": 0.1839,
+          "projected_usd": 0.7945,
+          "saved_cost_usd": 0.025,
+          "requests": 14,
+          "last_7d_usd": 0.15,
+          "prev_7d_usd": 0.0,
+          "change_pct": 100.0
+        },
+        {
+          "id": "judge",
+          "label": "judge",
+          "mtd_usd": 0.0028,
+          "projected_usd": 0.0028,
+          "saved_cost_usd": 0.0,
+          "requests": 1,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "broken",
+          "label": "broken",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 2,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "mock-embed",
+          "label": "mock-embed",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 7,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "rate-limited",
+          "label": "rate-limited",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 6,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        }
+      ],
+      "providers": [
+        {
+          "id": "mock_clean",
+          "label": "mock_clean",
+          "mtd_usd": 0.5363,
+          "projected_usd": 2.7345,
+          "saved_cost_usd": 0.0,
+          "requests": 15,
+          "last_7d_usd": 0.57,
+          "prev_7d_usd": 0.0,
+          "change_pct": 100.0
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.025,
+          "requests": 5,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "mock_emb",
+          "label": "mock_emb",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 7,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "mock_main",
+          "label": "mock_main",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 2,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        },
+        {
+          "id": "mock_rate_limited",
+          "label": "mock_rate_limited",
+          "mtd_usd": 0.0,
+          "projected_usd": 0.0,
+          "saved_cost_usd": 0.0,
+          "requests": 6,
+          "last_7d_usd": 0.0,
+          "prev_7d_usd": 0.0,
+          "change_pct": null
+        }
+      ],
+      "virtual_keys": [
+        {
+          "id": "vk_demo",
+          "label": "demo-team",
+          "mtd_usd": 0.49,
+          "projected_usd": 2.6882,
+          "saved_cost_usd": 0.0,
+          "requests": 5,
+          "last_7d_usd": 0.57,
+          "prev_7d_usd": 0.0,
+          "change_pct": 100.0
+        }
+      ]
+    },
+    "budgets": {
+      "global": {
+        "scope": "global",
+        "id": "global",
+        "label": "Global Monthly Budget",
+        "monthly_usd": 5.0,
+        "warn_pct": 80.0,
+        "mtd_usd": 0.5363,
+        "projected_usd": 2.7345,
+        "mtd_pct": 10.7,
+        "projected_pct": 54.7,
+        "state": "ok",
+        "estimated_cross_date": null
+      },
+      "scopes": [
+        {
+          "scope": "combo",
+          "id": "smart",
+          "label": "smart",
+          "monthly_usd": 2.0,
+          "warn_pct": 80.0,
+          "mtd_usd": 0.3496,
+          "projected_usd": 1.9372,
+          "mtd_pct": 17.5,
+          "projected_pct": 96.9,
+          "state": "warn",
+          "estimated_cross_date": null
+        },
+        {
+          "scope": "gateway",
+          "id": "llm",
+          "label": "llm",
+          "monthly_usd": 4.5,
+          "warn_pct": 80.0,
+          "mtd_usd": 0.5363,
+          "projected_usd": 2.7345,
+          "mtd_pct": 11.9,
+          "projected_pct": 60.8,
+          "state": "ok",
+          "estimated_cross_date": null
+        }
+      ]
+    }
+  },
+  "ui": {
+    "pages": {
+      "/_gateway/": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      },
+      "/_gateway/observe/cache": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      },
+      "/_gateway/observe/alerts": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      },
+      "/_gateway/observe/doctor": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      },
+      "/_gateway/playground?tab=arena": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      },
+      "/_gateway/observe/forecast": {
+        "status": 200,
+        "has_root_div": true,
+        "has_base_script": true
+      }
+    },
+    "assets": {
+      "/_gateway/assets/index-Du9lrGEz.js": {
+        "status": 200,
+        "bytes": 1168191
+      },
+      "/_gateway/assets/index-CZJWKbag.css": {
+        "status": 200,
+        "bytes": 91842
+      }
+    },
+    "api_endpoints": {
+      "/_gateway/api/status": 200,
+      "/_gateway/api/cache/stats": 200,
+      "/_gateway/api/cache/entries?limit=5": 200,
+      "/_gateway/api/alerts/events?limit=5": 200,
+      "/_gateway/api/alerts/state": 200,
+      "/_gateway/api/doctor/last": 200,
+      "/_gateway/api/arena/runs": 200,
+      "/_gateway/api/forecast": 200,
+      "/_gateway/api/llm/slo?hours=24": 200
+    }
+  },
+  "checks": {
+    "bypass_echo_ok": true,
+    "scalar_key_exhausted_fired_and_resolved": true,
+    "doctor_score_gt_zero": true,
+    "doctor_no_live_gemini": true,
+    "cache_miss_hit_sem_ok": true,
+    "cache_stream_and_delete_ok": true,
+    "alerts_test_and_no_leaks": true,
+    "doctor_no_secret_leak": true,
+    "arena_completed_and_isolated": true,
+    "ui_assets_api_all_200": true
+  },
+  "failures": []
+}

@@ -90,6 +90,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<LiveLogHub>) {
         metrics.clone(),
         live_logs.clone(),
     );
+    let alerts = open_gateway::alerts::AlertManager::new(&cfg, storage.clone());
     let state = AppState {
         proxy,
         metrics,
@@ -106,6 +107,8 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<LiveLogHub>) {
         live_logs: live_logs.clone(),
         capture,
         oauth,
+        alerts,
+        doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
     };
     let app = build_inner_router(state, &cfg);

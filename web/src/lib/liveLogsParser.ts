@@ -36,6 +36,7 @@ export interface LiveRequestRow {
   status: number | null;
   total_tokens: number;
   cost_usd: number;
+  saved_cost_usd?: number;
   latency_ms: number | null;
   error: string | null;
   captured?: boolean;
@@ -202,6 +203,7 @@ export function mergeLiveLogEvent(
       status: ev.status,
       total_tokens: ev.total_tokens,
       cost_usd: ev.cost_usd,
+      saved_cost_usd: ev.saved_cost_usd,
       latency_ms: ev.latency_ms,
       error: ev.error,
       captured: ev.captured,
@@ -223,6 +225,7 @@ export function mergeLiveLogEvent(
     status: ev.status,
     total_tokens: ev.total_tokens,
     cost_usd: ev.cost_usd,
+    saved_cost_usd: ev.saved_cost_usd,
     latency_ms: ev.latency_ms,
     error: ev.error,
     captured: ev.captured,

@@ -121,12 +121,52 @@ export interface GatewayTargetConfig {
   enabled: boolean;
 }
 
+export interface ResponseCacheConfig {
+  enabled: boolean;
+  ttl_secs: number;
+  semantic: boolean;
+  embedding_gateway?: string | null;
+  embedding_combo?: string | null;
+  similarity_threshold: number;
+  max_entries: number;
+  allow_nonzero_temperature: boolean;
+}
+
+export interface ResponseCacheCounters {
+  hits: number;
+  misses: number;
+  tokens_saved: number;
+  saved_cost_usd: number;
+  hit_rate: number;
+}
+
+export interface ResponseCacheStats extends ResponseCacheCounters {
+  gateway: string;
+  combo: string;
+  entries: number;
+  last_24h: ResponseCacheCounters;
+}
+
+export interface ResponseCacheEntry {
+  key: string;
+  gateway: string;
+  combo: string;
+  created_at: number;
+  expires_at: number;
+  hits: number;
+  last_hit_at: number | null;
+  prompt_preview: string;
+  total_tokens: number;
+  cost_usd: number;
+}
+
 export interface GatewayComboConfig {
   id: string;
   aliases?: string[];
   strategy: LlmRoutingStrategy;
   targets: GatewayTargetConfig[];
   auto?: ComboAutoConfig | null;
+  cache?: ResponseCacheConfig | null;
   vision_fallback_model?: string | null;
   audio_fallback_model?: string | null;
   vision_bridge_prompt?: string | null;
@@ -430,12 +470,103 @@ export interface GatewayConfig {
   oauth?: OAuthGlobalConfig;
   oauth_pools?: Record<string, OAuthPoolConfig>;
   gateways?: Record<string, GatewayGroupConfig>;
+  alerts?: AlertsConfig;
   model_list_ttl_hours?: number;
   migration_warnings?: string[];
   llm: LlmConfig;
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
   capture?: CaptureConfig;
+  budget?: BudgetConfig;
+}
+
+export type BudgetScopeKind = 'virtual_key' | 'combo' | 'gateway';
+
+export interface BudgetScopeConfig {
+  kind: BudgetScopeKind;
+  id: string;
+  monthly_usd: number;
+  warn_pct?: number;
+}
+
+export interface BudgetConfig {
+  monthly_usd?: number | null;
+  warn_pct?: number;
+  scopes?: BudgetScopeConfig[];
+}
+
+export type BudgetState = 'ok' | 'warn' | 'over' | 'exceeded';
+
+export interface BudgetStatus {
+  scope: string;
+  id: string;
+  label: string;
+  monthly_usd: number;
+  warn_pct: number;
+  mtd_usd: number;
+  projected_usd: number;
+  mtd_pct: number;
+  projected_pct: number;
+  state: BudgetState;
+  estimated_cross_date: string | null;
+}
+
+export interface ForecastDailyPoint {
+  day: string;
+  day_of_month: number;
+  actual_daily_usd: number | null;
+  actual_cumulative_usd: number | null;
+  projected_daily_usd: number | null;
+  projected_cumulative_usd: number | null;
+  band_low_usd: number | null;
+  band_high_usd: number | null;
+}
+
+export interface ForecastBreakdownRow {
+  id: string;
+  label: string;
+  mtd_usd: number;
+  projected_usd: number;
+  saved_cost_usd: number;
+  requests: number;
+  last_7d_usd: number;
+  prev_7d_usd: number;
+  change_pct: number | null;
+}
+
+export interface ForecastResponse {
+  month: string;
+  timezone: string;
+  as_of_day: string;
+  totals: {
+    mtd_usd: number;
+    projected_usd: number;
+    band_low_usd: number;
+    band_high_usd: number;
+    blended_daily_rate_usd: number;
+    mtd_daily_avg_usd: number;
+    last_7d_daily_avg_usd: number;
+    prev_month_last_7d_daily_avg_usd: number;
+    stddev_14d_usd: number;
+    saved_cost_mtd_usd: number;
+    requests_mtd: number;
+    elapsed_days: number;
+    remaining_days: number;
+    days_in_month: number;
+    low_confidence: boolean;
+    used_prev_month_fallback: boolean;
+  };
+  series: ForecastDailyPoint[];
+  breakdowns: {
+    gateways: ForecastBreakdownRow[];
+    combos: ForecastBreakdownRow[];
+    providers: ForecastBreakdownRow[];
+    virtual_keys: ForecastBreakdownRow[];
+  };
+  budgets: {
+    global: BudgetStatus | null;
+    scopes: BudgetStatus[];
+  };
 }
 
 export interface PathStats {
@@ -722,6 +853,7 @@ export interface UsageLogRow {
   total_tokens: number;
   reported_prompt_tokens: number;
   reported_total_tokens: number;
+  saved_cost_usd?: number;
   prompt_cache: PromptCacheUsage | null;
   cost_usd: number;
   latency_ms: number;
@@ -854,6 +986,7 @@ export type LiveLogEvent =
       completion_tokens: number;
       total_tokens: number;
       cost_usd: number;
+      saved_cost_usd?: number;
       latency_ms: number;
       error: string | null;
       captured?: boolean;
@@ -1351,4 +1484,178 @@ export interface ComboSloThresholdInput {
   success_target_pct: number;
   p95_target_ms: number | null;
   min_samples: number;
+}
+
+export type AlertChannelKind = 'telegram' | 'webhook';
+
+export interface AlertChannelConfig {
+  id: string;
+  kind: AlertChannelKind;
+  bot_token?: string | null;
+  chat_id?: string | null;
+  url?: string | null;
+  telegram_api_base?: string | null;
+  enabled: boolean;
+}
+
+export type AlertRuleKind =
+  | 'combo_slo_breach'
+  | 'provider_keys_exhausted'
+  | 'oauth_refresh_failed'
+  | 'quota_threshold'
+  | 'gateway_error_rate';
+
+export interface AlertRuleConfig {
+  kind: AlertRuleKind;
+  channels: string[];
+  enabled: boolean;
+  threshold_pct?: number | null;
+  error_rate?: number | null;
+  min_requests?: number | null;
+  window_secs?: number | null;
+}
+
+export interface AlertsConfig {
+  enabled: boolean;
+  check_interval_secs: number;
+  cooldown_secs: number;
+  channels: AlertChannelConfig[];
+  rules: AlertRuleConfig[];
+}
+
+export interface ActiveAlertState {
+  alert_key: string;
+  kind: AlertRuleKind;
+  subject: string;
+  message: string;
+  details: Record<string, unknown>;
+  fired_at: string;
+  last_notified_at: string;
+}
+
+export interface AlertEventRow {
+  id: number;
+  at: string;
+  kind: string;
+  subject: string;
+  status: string;
+  message: string;
+  channels: string[];
+  delivery_result: string;
+}
+
+export interface AlertTestResult {
+  ok: boolean;
+  results: {
+    channel_id: string;
+    kind: string;
+    ok: boolean;
+    status_code?: number | null;
+    error?: string | null;
+  }[];
+}
+
+export type DoctorSeverity = 'ok' | 'warn' | 'error';
+
+export interface DoctorFinding {
+  id: string;
+  severity: DoctorSeverity;
+  area: string;
+  subject: string;
+  title: string;
+  detail: string;
+  fix: string;
+  ui_path: string;
+}
+
+export interface DoctorSummary {
+  ok: number;
+  warn: number;
+  error: number;
+}
+
+export interface DoctorReport {
+  started_at: string;
+  duration_ms: number;
+  score: number;
+  summary: DoctorSummary;
+  findings: DoctorFinding[];
+}
+
+export interface ArenaTarget {
+  gateway: string;
+  combo: string;
+}
+
+export interface ArenaCaptureFilter {
+  session_id?: string;
+  gateway?: string;
+  combo?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface StartArenaRun {
+  baseline: ArenaTarget;
+  candidate: ArenaTarget;
+  judge: ArenaTarget;
+  source: { type: 'prompts'; prompts: string[] } | { type: 'captures'; filter: ArenaCaptureFilter };
+  n: number;
+  concurrency: number;
+}
+
+export interface ArenaSummary {
+  completed: number;
+  judged: number;
+  wins: number;
+  ties: number;
+  losses: number;
+  unjudged: number;
+  win_rate: number;
+  tie_rate: number;
+  loss_rate: number;
+  comparable: number;
+  baseline_avg_latency_ms: number | null;
+  candidate_avg_latency_ms: number | null;
+  baseline_cost_per_request_usd: number | null;
+  candidate_cost_per_request_usd: number | null;
+  judge_cost_usd: number;
+  savings_pct: number | null;
+  verdict: string;
+}
+
+export interface ArenaRun {
+  id: string;
+  created_at: string;
+  status: 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted';
+  baseline: ArenaTarget;
+  candidate: ArenaTarget;
+  judge: ArenaTarget;
+  source: { type: 'prompts' } | ({ type: 'captures' } & ArenaCaptureFilter);
+  n: number;
+  concurrency: number;
+  summary: ArenaSummary;
+}
+
+export interface ArenaItem {
+  idx: number;
+  prompt_preview: string;
+  baseline_answer: string | null;
+  candidate_answer: string | null;
+  winner: 'baseline' | 'candidate' | 'tie' | null;
+  reason: string | null;
+  baseline_latency_ms: number | null;
+  candidate_latency_ms: number | null;
+  judge_latency_ms: number | null;
+  baseline_cost_usd: number | null;
+  candidate_cost_usd: number | null;
+  judge_cost_usd: number | null;
+  baseline_error: string | null;
+  candidate_error: string | null;
+  judge_error: string | null;
+}
+
+export interface ArenaRunDetail extends ArenaRun {
+  items: ArenaItem[];
 }

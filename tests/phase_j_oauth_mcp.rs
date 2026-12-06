@@ -107,6 +107,8 @@ fn build_app(
         live_logs,
         capture,
         oauth: oauth.clone(),
+        alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
+        doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
     };
     (build_inner_router(state, &cfg), storage, oauth, mcp)

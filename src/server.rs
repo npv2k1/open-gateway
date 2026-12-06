@@ -53,6 +53,8 @@ pub struct LiveGateway {
     storage_slot: RwLock<(String, Arc<Storage>)>,
     capture: Arc<crate::capture::CaptureService>,
     oauth: Arc<crate::oauth::OAuthManager>,
+    alerts: Arc<crate::alerts::AlertManager>,
+    doctor: Arc<crate::doctor::DoctorService>,
     active_router: RwLock<Router>,
     last_applied_toml: RwLock<Option<String>>,
     restart_tx: watch::Sender<bool>,
@@ -76,13 +78,16 @@ impl LiveGateway {
             metrics.clone(),
         );
         let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let alerts = crate::alerts::AlertManager::new(&initial_config, storage.clone());
         let oauth = crate::oauth::OAuthManager::new(
             &initial_config,
             storage.clone(),
             metrics.clone(),
             live_logs,
         );
+        oauth.set_alerts(alerts.clone());
         oauth.start_background_refresh();
+        alerts.start_background_tasks();
         let listener_addr = (
             initial_config.server.host.clone(),
             initial_config.server.port,
@@ -96,6 +101,8 @@ impl LiveGateway {
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
             capture,
             oauth,
+            alerts,
+            doctor: Arc::new(crate::doctor::DoctorService::new()),
             active_router: RwLock::new(Router::new()),
             last_applied_toml: RwLock::new(initial_toml),
             restart_tx,
@@ -269,6 +276,8 @@ impl LiveGateway {
             self.capture.clone(),
             Some(self.oauth.clone()),
         ));
+        self.alerts
+            .update_runtime(&config, gateways.clone(), llm.clone());
 
         let server = config.get_server();
         let server_routes: Vec<_> = config
@@ -339,6 +348,8 @@ impl LiveGateway {
             live_logs,
             capture: self.capture.clone(),
             oauth: self.oauth.clone(),
+            alerts: self.alerts.clone(),
+            doctor: self.doctor.clone(),
             live: Some(self.clone()),
         };
 

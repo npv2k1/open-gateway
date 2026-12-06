@@ -3,6 +3,7 @@
 //!
 //! Measurement rules (published to the dashboard through [`SloMethod`]):
 //! - One sample per request: the final usage log row of each `request_id` in the window.
+//!   Prompt Arena runs and response-cache hits are excluded from upstream health samples.
 //!   Failed provider attempts that were followed by a fallback live in
 //!   `llm_provider_attempts`, never in this count, so a fallback is not a user-facing error.
 //! - A sample succeeds when its final HTTP status is 2xx and no error was recorded
@@ -140,7 +141,7 @@ pub struct SloMethod {
 }
 
 pub const SLO_METHOD: SloMethod = SloMethod {
-    sample: "One sample per request: the final usage log row of each request_id. Fallback attempts are not samples.",
+    sample: "One sample per upstream-backed request: its final usage log row. Arena runs, response-cache hits, and individual fallback attempts are excluded.",
     success: "Final HTTP status 2xx with no recorded error (a stream that fails after the 200 header is a failure).",
     combo: "requested_model equals the combo id or one of its aliases.",
     p95: "Nearest-rank over end-to-end latency of all samples: sorted ascending, value at rank ceil(0.95 × n).",
@@ -357,10 +358,13 @@ impl Storage {
             "SELECT l.requested_model, l.status_code, l.error_message, l.latency_ms, l.fallback_count
              FROM llm_usage_logs l
              WHERE l.timestamp >= ?1 AND l.timestamp < ?2
+               AND l.request_id NOT GLOB '{arena_prefix}*'
+               AND (l.resolved_provider != 'cache' OR l.saved_cost_usd IS NULL)
                AND l.requested_model IN ({}){}
                AND l.id = (SELECT MAX(d.id) FROM llm_usage_logs d WHERE d.request_id = l.request_id)",
             placeholders.join(", "),
-            gw_clause
+            gw_clause,
+            arena_prefix = crate::arena::REQUEST_PREFIX,
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {

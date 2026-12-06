@@ -130,6 +130,7 @@ fn ensure_group<'a>(
             description: None,
             providers: IndexMap::new(),
             combos: Vec::new(),
+            implicit_default: false,
         })
 }
 
@@ -485,6 +486,7 @@ fn migrate_pipeline_to_group(
     normalize_target_priorities(&mut targets);
 
     group.combos.push(GatewayComboConfig {
+        cache: None,
         id: pipeline.id.clone(),
         aliases: Vec::new(),
         strategy: pipeline.strategy,
@@ -651,6 +653,7 @@ impl GatewayConfig {
                     };
 
                     dec_group.combos.push(GatewayComboConfig {
+                        cache: None,
                         id: classifier_id.clone(),
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
@@ -710,6 +713,7 @@ impl GatewayConfig {
                         if !inline_strong.is_empty() {
                             let id = "auto-strong".to_string();
                             llm_combos.push(GatewayComboConfig {
+                                cache: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -738,6 +742,7 @@ impl GatewayConfig {
                         if !inline_fast.is_empty() {
                             let id = "auto-fast".to_string();
                             llm_combos.push(GatewayComboConfig {
+                                cache: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -756,6 +761,7 @@ impl GatewayConfig {
                         }
                     }
                     llm_combos.push(GatewayComboConfig {
+                        cache: None,
                         id: "auto".to_string(),
                         aliases: am.aliases.clone(),
                         strategy: LlmRoutingStrategy::Auto,
@@ -1037,11 +1043,13 @@ fn ensure_default_live_gateway(
 
     let live_provider = find_gemini_provider_for_live(gateways, legacy_llm_providers);
     let live_group = ensure_group(gateways, "live", GatewayKind::Live, enabled_default, true);
+    live_group.implicit_default = true;
     live_group.description = Some("Realtime Gemini Live gateway".to_string());
     live_group
         .providers
         .insert("gemini".to_string(), live_provider);
     live_group.combos.push(GatewayComboConfig {
+        cache: None,
         id: "gemini-live".to_string(),
         aliases: Vec::new(),
         strategy: LlmRoutingStrategy::Priority,

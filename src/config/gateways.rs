@@ -632,6 +632,34 @@ impl GatewayTargetConfig {
 
 /// Combo / virtual model configured inside a Gateway Group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponseCacheConfig {
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub semantic: bool,
+    pub embedding_gateway: Option<String>,
+    pub embedding_combo: Option<String>,
+    pub similarity_threshold: f64,
+    pub max_entries: u32,
+    pub allow_nonzero_temperature: bool,
+}
+
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: 3600,
+            semantic: false,
+            embedding_gateway: None,
+            embedding_combo: None,
+            similarity_threshold: 0.95,
+            max_entries: 5000,
+            allow_nonzero_temperature: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayComboConfig {
     pub id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -642,6 +670,8 @@ pub struct GatewayComboConfig {
     pub targets: Vec<GatewayTargetConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ComboAutoConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<ResponseCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,6 +698,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             strategy: m.strategy,
             targets: m.targets.iter().map(GatewayTargetConfig::from).collect(),
             auto: m.auto.clone(),
+            cache: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
             vision_bridge_prompt: m.vision_bridge_prompt.clone(),
@@ -723,6 +754,9 @@ pub struct GatewayGroupConfig {
     pub providers: IndexMap<String, GatewayProviderConfig>,
     #[serde(default)]
     pub combos: Vec<GatewayComboConfig>,
+    /// Set when normalization supplies a group absent from the input config.
+    #[serde(skip)]
+    pub(crate) implicit_default: bool,
 }
 
 impl Default for GatewayGroupConfig {
@@ -736,6 +770,7 @@ impl Default for GatewayGroupConfig {
             description: None,
             providers: IndexMap::new(),
             combos: Vec::new(),
+            implicit_default: false,
         }
     }
 }

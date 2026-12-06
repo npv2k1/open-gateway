@@ -1,11 +1,12 @@
-import { Activity, Play, Route } from 'lucide-react';
+import { Activity, Play, Route, Swords } from 'lucide-react';
 import { buildHref, isModifiedEvent } from '../lib/router';
 import type { GatewayConfig, UiStatus } from '../types';
+import { PromptArenaPage } from './PromptArenaPage';
 import { PlaygroundPage } from './PlaygroundPage';
 import { RequestSimulatorPage } from './RequestSimulatorPage';
 import { RoutePreviewPage } from './RoutePreviewPage';
 
-export type TestSubTab = 'chat' | 'simulate' | 'route-preview';
+export type TestSubTab = 'chat' | 'simulate' | 'route-preview' | 'arena';
 
 const TEST_TABS: {
   id: TestSubTab;
@@ -15,10 +16,11 @@ const TEST_TABS: {
   { id: 'chat', label: 'Playground', icon: Play },
   { id: 'simulate', label: 'Request Simulator', icon: Activity },
   { id: 'route-preview', label: 'Routing Preview', icon: Route },
+  { id: 'arena', label: 'Arena', icon: Swords },
 ];
 
 function parseTestSubTab(raw?: string): TestSubTab {
-  if (raw === 'simulate' || raw === 'route-preview') return raw;
+  if (raw === 'simulate' || raw === 'route-preview' || raw === 'arena') return raw;
   return 'chat';
 }
 
@@ -108,6 +110,7 @@ export function TestHubPage({
           onToast={onToast}
         />
       )}
+      {activeSubTab === 'arena' && <PromptArenaPage draft={draft} dirty={dirty} onToast={onToast} />}
       {activeSubTab === 'simulate' && <RequestSimulatorPage />}
       {activeSubTab === 'route-preview' && (
         <RoutePreviewPage

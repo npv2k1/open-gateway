@@ -12,10 +12,14 @@ export type NavTab =
   | 'key-pools'
   | 'oauth-pools'
   | 'playground'
+  | 'doctor'
   | 'usage'
+  | 'response-cache'
   | 'captures'
   | 'combo-slo'
+  | 'forecast'
   | 'flow-graph'
+  | 'alerts'
   | 'mcp'
   | 'sandbox-providers'
   | 'sandboxes'
@@ -32,10 +36,14 @@ export const TAB_PATHS: Record<NavTab, string> = {
   'key-pools': '/access/key-pools',
   'oauth-pools': '/access/oauth-pools',
   playground: '/playground',
+  doctor: '/observe/doctor',
   usage: '/observe/usage',
+  'response-cache': '/observe/cache',
   captures: '/observe/captures',
   'combo-slo': '/observe/slo',
+  forecast: '/observe/forecast',
   'flow-graph': '/observe/flow',
+  alerts: '/observe/alerts',
   mcp: '/mcp',
   'sandbox-providers': '/sandbox/providers',
   sandboxes: '/sandbox/instances',
@@ -83,9 +91,12 @@ const LEGACY_PATH_ALIASES: Record<string, LegacyAliasTarget> = {
   '/oauth-pools': { tab: 'oauth-pools' },
   '/simulator': { tab: 'playground', query: { tab: 'simulate' } },
   '/route-preview': { tab: 'playground', query: { tab: 'route-preview' } },
+  '/doctor': { tab: 'doctor' },
   '/usage': { tab: 'usage' },
   '/combo-slo': { tab: 'combo-slo' },
+  '/forecast': { tab: 'forecast' },
   '/flow-graph': { tab: 'flow-graph' },
+  '/alerts': { tab: 'alerts' },
   '/sandbox-providers': { tab: 'sandbox-providers' },
   '/sandboxes': { tab: 'sandboxes' },
   '/sandbox-playground': { tab: 'sandbox-playground' },

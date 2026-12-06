@@ -41,6 +41,12 @@ pub struct ResolvedProviderKey {
 }
 
 impl ResolvedProviderKey {
+    fn health_index(&self) -> Option<usize> {
+        // A resolved scalar key occupies the first health slot for its provider.
+        self.key_index
+            .or_else(|| (self.pool.is_none() && self.secret.is_some()).then_some(0))
+    }
+
     pub fn from_oauth(tok: &crate::oauth::ResolvedOAuthToken) -> Self {
         Self {
             key_index: None,
@@ -345,7 +351,7 @@ impl ProviderKeyBalancer {
 
     pub fn record_key_success(&self, provider: &str, key: &ResolvedProviderKey) {
         let scope = Self::key_scope(provider, key);
-        self.record_success(&scope, key.key_index);
+        self.record_success(&scope, key.health_index());
     }
 
     pub fn record_key_failure(
@@ -357,7 +363,7 @@ impl ProviderKeyBalancer {
         cooldown_secs: u64,
     ) {
         let scope = Self::key_scope(provider, key);
-        self.record_failure(&scope, key.key_index, status, error, cooldown_secs);
+        self.record_failure(&scope, key.health_index(), status, error, cooldown_secs);
     }
 
     pub fn record_success(&self, provider: &str, key_index: Option<usize>) {
@@ -434,7 +440,42 @@ impl ProviderKeyBalancer {
 
         for p_name in provider_names {
             let p_cfg = &config.providers[p_name];
-            for (idx, k) in p_cfg.api_keys.iter().enumerate() {
+            let inline_keys = p_cfg.api_keys.iter().enumerate().map(|(idx, key)| {
+                (
+                    idx,
+                    key.key.as_str(),
+                    key_label(idx, key),
+                    key.weight,
+                    key.enabled,
+                    key.limits,
+                )
+            });
+            let scalar_key = p_cfg
+                .api_key
+                .as_deref()
+                .filter(|_| {
+                    p_cfg.api_keys.is_empty()
+                        && p_cfg.oauth_pool.is_none()
+                        && !p_cfg
+                            .api_key_pool
+                            .as_ref()
+                            .and_then(|name| pools.get(name))
+                            .is_some_and(|pool| {
+                                pool.entries()
+                                    .any(|(_, entry)| resolve_env_value(&entry.key).is_some())
+                            })
+                })
+                .map(|key| {
+                    (
+                        0,
+                        key,
+                        "key#1".to_string(),
+                        1,
+                        resolve_env_value(key).is_some(),
+                        p_cfg.api_key_limits,
+                    )
+                });
+            for (idx, key, label, weight, enabled, limits) in inline_keys.chain(scalar_key) {
                 let st = states.as_ref().and_then(|s| s.get(&(p_name.clone(), idx)));
                 let remaining = st
                     .and_then(|s| s.cooldown_until)
@@ -442,15 +483,19 @@ impl ProviderKeyBalancer {
                     .map(|d| d.as_secs().max(1))
                     .unwrap_or(0);
 
-                let quota =
-                    quota_snapshot(storage, &format!("provider:{p_name}"), &k.key, k.limits);
+                let quota = quota_snapshot(storage, &format!("provider:{p_name}"), key, limits);
                 let exhausted = quota.1.iter().any(|counter| counter.exhausted);
-                let label = key_label(idx, k);
                 let total_requests = st.map(|s| s.total_requests).unwrap_or(0);
                 let total_failures = st.map(|s| s.total_failures).unwrap_or(0);
+                // Scalar quota alerts use the snapshot label, while upstream attempts log "default".
+                let attempt_label = if p_cfg.api_keys.is_empty() {
+                    "default"
+                } else {
+                    label.as_str()
+                };
                 let stat = stats_24h
                     .iter()
-                    .find(|row| row.provider == *p_name && row.key_label == label);
+                    .find(|row| row.provider == *p_name && row.key_label == attempt_label);
                 let attempts_24h = stat.map(|s| s.attempts.max(s.requests)).unwrap_or(0);
                 let failures_24h = stat.map(|s| s.error_count).unwrap_or(0);
                 let error_rate = if attempts_24h > 0 {
@@ -468,9 +513,9 @@ impl ProviderKeyBalancer {
                     provider: p_name.clone(),
                     key_index: idx,
                     label,
-                    key_hint: mask_hint(&k.key),
-                    weight: k.weight,
-                    enabled: k.enabled,
+                    key_hint: mask_hint(key),
+                    weight,
+                    enabled,
                     healthy: remaining == 0 && !exhausted,
                     cooldown_remaining_secs: remaining,
                     consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
@@ -483,33 +528,6 @@ impl ProviderKeyBalancer {
                     last_status: st.and_then(|s| s.last_status),
                     last_error: st.and_then(|s| s.last_error.clone()),
                 });
-            }
-            if p_cfg.api_keys.is_empty()
-                && p_cfg.api_key_pool.is_none()
-                && !p_cfg.api_key_limits.is_empty()
-            {
-                if let Some(key) = p_cfg.api_key.as_deref() {
-                    let quota = quota_snapshot(
-                        storage,
-                        &format!("provider:{p_name}"),
-                        key,
-                        p_cfg.api_key_limits,
-                    );
-                    let stat = stats_24h
-                        .iter()
-                        .find(|row| row.provider == *p_name && row.key_label == "default");
-                    let attempts_24h = stat.map(|s| s.attempts.max(s.requests)).unwrap_or(0);
-                    let failures_24h = stat.map(|s| s.error_count).unwrap_or(0);
-                    let mut snap = quota_only_health(p_name, None, 0, key, quota);
-                    snap.attempts_24h = attempts_24h;
-                    snap.failures_24h = failures_24h;
-                    snap.error_rate = if attempts_24h > 0 {
-                        failures_24h as f64 / attempts_24h as f64
-                    } else {
-                        0.0
-                    };
-                    out.push(snap);
-                }
             }
         }
         let mut pool_names: Vec<&String> = pools.keys().collect();
@@ -624,37 +642,6 @@ fn quota_snapshot(
         .upstream_quota_counters(&quota.id, limits)
         .unwrap_or_default();
     (Some(quota.id), counters)
-}
-
-fn quota_only_health(
-    provider: &str,
-    pool: Option<String>,
-    index: usize,
-    raw: &str,
-    (quota_id, quota_counters): (Option<String>, Vec<UpstreamQuotaCounter>),
-) -> ProviderKeyHealthSnapshot {
-    ProviderKeyHealthSnapshot {
-        provider: provider.to_string(),
-        key_index: index,
-        pool,
-        label: format!("key#{}", index + 1),
-        key_hint: mask_hint(raw),
-        weight: 1,
-        enabled: true,
-        healthy: !quota_counters.iter().any(|counter| counter.exhausted),
-        quota_id,
-        quota_counters,
-        cooldown_remaining_secs: 0,
-        consecutive_failures: 0,
-        total_requests: 0,
-        total_failures: 0,
-        attempts_24h: 0,
-        failures_24h: 0,
-        error_rate: 0.0,
-        is_most_failing: false,
-        last_status: None,
-        last_error: None,
-    }
 }
 
 pub(super) struct KeyProbeTarget {
@@ -776,7 +763,7 @@ fn key_label(idx: usize, k: &ProviderApiKeyConfig) -> String {
         .unwrap_or_else(|| format!("key#{}", idx + 1))
 }
 
-fn mask_hint(raw: &str) -> String {
+pub(crate) fn mask_hint(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('$') {
         return trimmed.to_string();
@@ -784,7 +771,7 @@ fn mask_hint(raw: &str) -> String {
     mask_key(trimmed)
 }
 
-fn mask_key(raw: &str) -> String {
+pub(crate) fn mask_key(raw: &str) -> String {
     let chars: Vec<_> = raw.trim().chars().collect();
     if chars.len() <= 8 {
         return "••••".to_string();

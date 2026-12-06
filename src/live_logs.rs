@@ -74,6 +74,8 @@ pub enum LiveLogEvent {
         completion_tokens: u64,
         total_tokens: u64,
         cost_usd: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_cost_usd: Option<f64>,
         latency_ms: f64,
         error: Option<String>,
         #[serde(default)]

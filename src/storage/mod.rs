@@ -1,15 +1,21 @@
 //! SQLite persistence layer for Virtual API Keys and LLM usage logs
 
+pub mod alerts;
+pub(crate) mod arena;
 pub mod captures;
 mod combo_slo;
+pub mod forecast;
 pub mod oauth;
+pub mod response_cache;
 mod thought_signatures;
 mod upstream_quota;
+pub use alerts::{AlertEventRow, GatewayErrorRateStat, NewAlertEvent};
 pub use combo_slo::{
     compute_combo_slo, nearest_rank_percentile, resolve_slo_window, ComboDef, ComboSloQuery,
     ComboSloReport, ComboSloResponse, ComboSloThreshold, ComboSloThresholdInput, SloSample,
     SloStatus, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
 };
+pub use forecast::{DailyCostRow, DimensionDailyCostRow, ForecastDimension};
 pub use oauth::{
     OAuthAuditEntry, OAuthConnectionRow, OAuthConnectionSecret, OAuthConnectionSummary,
     OAUTH_STATE_ACTIVE, OAUTH_STATE_ERROR, OAUTH_STATE_EXPIRING, OAUTH_STATE_NEEDS_REAUTH,
@@ -206,6 +212,8 @@ pub struct UsageLogRow {
     pub reported_prompt_tokens: u64,
     pub reported_total_tokens: u64,
     pub cost_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_cost_usd: Option<f64>,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -576,6 +584,7 @@ impl Storage {
     }
 
     fn init_conn(conn: Connection, db_path: Option<&str>) -> anyhow::Result<Self> {
+        response_cache::init(&conn)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -761,6 +770,18 @@ impl Storage {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_gemini_thought_sig_created ON gemini_thought_signatures(created_at);
+
+            CREATE TABLE IF NOT EXISTS alert_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                channels TEXT NOT NULL,
+                delivery_result TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_alert_events_at ON alert_events(at DESC, id DESC);
             ",
         )?;
 
@@ -781,6 +802,7 @@ impl Storage {
             ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
+            ("llm_usage_logs", "saved_cost_usd", "REAL"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
         ] {
@@ -811,6 +833,8 @@ impl Storage {
             ",
         )?;
 
+        arena::init(&conn)?;
+
         let reservation_lock = if let Some(path) = db_path {
             let mut lock_path = std::fs::canonicalize(path)?.into_os_string();
             lock_path.push(".reservations.lock");
@@ -824,6 +848,10 @@ impl Storage {
                 Ok(()) => {
                     // No process can own a live request. Reclaim holds abandoned by a crash.
                     conn.execute("DELETE FROM llm_budget_reservations", [])?;
+                    conn.execute(
+                        "UPDATE arena_runs SET status = 'interrupted' WHERE status = 'running'",
+                        [],
+                    )?;
                     lock.unlock()?;
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -1245,6 +1273,14 @@ impl Storage {
     }
 
     pub fn insert_usage_log(&self, entry: &NewUsageLog) -> anyhow::Result<i64> {
+        self.insert_usage_log_with_savings(entry, None)
+    }
+
+    pub(crate) fn insert_usage_log_with_savings(
+        &self,
+        entry: &NewUsageLog,
+        saved_cost_usd: Option<f64>,
+    ) -> anyhow::Result<i64> {
         let conn = self
             .conn
             .lock()
@@ -1257,8 +1293,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -1281,6 +1317,7 @@ impl Storage {
                 entry.ttft_ms,
                 entry.error_message,
                 entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
+                saved_cost_usd,
             ],
         )?;
 
@@ -1446,7 +1483,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1)
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1500,7 +1537,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1)
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1543,6 +1580,7 @@ impl Storage {
             ttft_ms: row.get(17)?,
             error_message: row.get(18)?,
             capture_id: row.get(24)?,
+            saved_cost_usd: row.get(25)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))
