@@ -46,12 +46,14 @@ pub fn detect_modalities(ingress: IngressFormat, req: &Value) -> RequestModaliti
                                             .get("media_type")
                                             .and_then(Value::as_str)
                                             .unwrap_or("image/png");
-                                        let data = src.get("data").and_then(Value::as_str).unwrap_or("");
+                                        let data =
+                                            src.get("data").and_then(Value::as_str).unwrap_or("");
                                         out.images.push(json!({
                                             "type": "image_url",
                                             "image_url": {"url": format!("data:{};base64,{}", mime, data)}
                                         }));
-                                    } else if let Some(url) = src.get("url").and_then(Value::as_str) {
+                                    } else if let Some(url) = src.get("url").and_then(Value::as_str)
+                                    {
                                         out.images.push(json!({
                                             "type": "image_url",
                                             "image_url": {"url": url}
@@ -71,7 +73,8 @@ pub fn detect_modalities(ingress: IngressFormat, req: &Value) -> RequestModaliti
                                         .and_then(Value::as_str)
                                         .unwrap_or("audio/wav");
                                     let fmt = mime.split('/').nth(1).unwrap_or("wav");
-                                    let data = src.get("data").and_then(Value::as_str).unwrap_or("");
+                                    let data =
+                                        src.get("data").and_then(Value::as_str).unwrap_or("");
                                     out.audios.push(json!({
                                         "type": "input_audio",
                                         "input_audio": {"data": data, "format": fmt}
@@ -211,10 +214,16 @@ pub fn rewrite_request_with_bridge_context(
 
     let mut bridge_sections: Vec<String> = Vec::new();
     if let Some(vc) = vision_context.filter(|s| !s.trim().is_empty()) {
-        bridge_sections.push(format!("[Vision Analysis from Fallback Model]:\n{}", vc.trim()));
+        bridge_sections.push(format!(
+            "[Vision Analysis from Fallback Model]:\n{}",
+            vc.trim()
+        ));
     }
     if let Some(ac) = audio_context.filter(|s| !s.trim().is_empty()) {
-        bridge_sections.push(format!("[Audio Transcript from Fallback Model]:\n{}", ac.trim()));
+        bridge_sections.push(format!(
+            "[Audio Transcript from Fallback Model]:\n{}",
+            ac.trim()
+        ));
     }
 
     if !bridge_sections.is_empty() {

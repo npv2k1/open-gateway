@@ -36,7 +36,10 @@ impl Storage {
             return Ok(());
         }
 
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
         conn.execute(
             "INSERT INTO gemini_thought_signatures (call_id, signature, created_at)
              VALUES (?1, ?2, ?3)
@@ -75,7 +78,10 @@ impl Storage {
             return Ok(None);
         }
 
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Lock error: {}", e))?;
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT signature, created_at FROM gemini_thought_signatures WHERE call_id = ?1",
@@ -114,7 +120,10 @@ mod tests {
             .put_thought_signature_at("call_a", "sig_alpha", base_ts, 3)
             .unwrap();
         assert_eq!(
-            storage.get_thought_signature_at("call_a", base_ts + 60).unwrap().as_deref(),
+            storage
+                .get_thought_signature_at("call_a", base_ts + 60)
+                .unwrap()
+                .as_deref(),
             Some("sig_alpha")
         );
 
@@ -138,15 +147,23 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.get_thought_signature_at("call_1", base_ts + 35).unwrap(),
+            storage
+                .get_thought_signature_at("call_1", base_ts + 35)
+                .unwrap(),
             None
         );
         assert_eq!(
-            storage.get_thought_signature_at("call_2", base_ts + 35).unwrap().as_deref(),
+            storage
+                .get_thought_signature_at("call_2", base_ts + 35)
+                .unwrap()
+                .as_deref(),
             Some("sig_2")
         );
         assert_eq!(
-            storage.get_thought_signature_at("call_3", base_ts + 35).unwrap().as_deref(),
+            storage
+                .get_thought_signature_at("call_3", base_ts + 35)
+                .unwrap()
+                .as_deref(),
             Some("sig_3")
         );
     }

@@ -32,7 +32,12 @@ impl ApiKeySelector {
     /// Create a new API key selector from a pool configuration
     pub fn new(pool: &ApiKeyPool) -> Self {
         let keys: Vec<ApiKeyConfig> = pool.keys.iter().filter(|k| k.enabled).cloned().collect();
-        let indices = pool.keys.iter().enumerate().filter_map(|(index, key)| key.enabled.then_some(index)).collect();
+        let indices = pool
+            .keys
+            .iter()
+            .enumerate()
+            .filter_map(|(index, key)| key.enabled.then_some(index))
+            .collect();
         let total_weight: u32 = keys.iter().map(|k| k.weight).sum();
 
         Self {
@@ -100,7 +105,10 @@ impl ApiKeySelector {
     pub(crate) fn ordered_entries(&self) -> Vec<(usize, &ApiKeyConfig)> {
         let first = self.get_key();
         let mut entries: Vec<_> = self.entries().collect();
-        if let Some(index) = entries.iter().position(|(_, key)| Some(key.key.as_str()) == first) {
+        if let Some(index) = entries
+            .iter()
+            .position(|(_, key)| Some(key.key.as_str()) == first)
+        {
             entries.rotate_left(index);
         }
         entries

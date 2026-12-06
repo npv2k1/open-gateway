@@ -56,7 +56,8 @@ impl ComboSloThreshold {
         if combo.is_empty() || combo.len() > 256 {
             return Err("combo must be 1-256 characters".into());
         }
-        if !self.success_target_pct.is_finite() || !(0.0..=100.0).contains(&self.success_target_pct) {
+        if !self.success_target_pct.is_finite() || !(0.0..=100.0).contains(&self.success_target_pct)
+        {
             return Err("success_target_pct must be between 0 and 100".into());
         }
         if let Some(ms) = self.p95_target_ms {
@@ -223,9 +224,15 @@ pub fn compute_combo_slo(
         .enumerate()
         .map(|(index, combo)| {
             let threshold = match by_combo.get(combo.id.as_str()) {
-                Some(t) => AppliedThreshold { threshold: (*t).clone(), source: "combo" },
+                Some(t) => AppliedThreshold {
+                    threshold: (*t).clone(),
+                    source: "combo",
+                },
                 None => AppliedThreshold {
-                    threshold: ComboSloThreshold { combo: combo.id.clone(), ..default.clone() },
+                    threshold: ComboSloThreshold {
+                        combo: combo.id.clone(),
+                        ..default.clone()
+                    },
                     source: "default",
                 },
             };
@@ -240,12 +247,18 @@ pub fn compute_combo_slo(
                 if success_rate_pct.unwrap_or(0.0) < threshold.threshold.success_target_pct {
                     breaches.push("success_rate");
                 }
-                if let (Some(limit), Some(p95)) = (threshold.threshold.p95_target_ms, p95_latency_ms) {
+                if let (Some(limit), Some(p95)) =
+                    (threshold.threshold.p95_target_ms, p95_latency_ms)
+                {
                     if p95 > limit {
                         breaches.push("p95_latency");
                     }
                 }
-                if breaches.is_empty() { SloStatus::Ok } else { SloStatus::Breach }
+                if breaches.is_empty() {
+                    SloStatus::Ok
+                } else {
+                    SloStatus::Breach
+                }
             };
 
             ComboSloReport {
@@ -271,10 +284,18 @@ pub fn resolve_slo_window(query: &ComboSloQuery) -> Result<(String, String), Usa
         Some(raw) => parse_utc_bound(raw).map_err(UsageQueryError::InvalidFilter)?,
         None => parse_utc_bound(&now.to_rfc3339()).map_err(UsageQueryError::InvalidFilter)?,
     };
-    let from = match query.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let from = match query
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => parse_utc_bound(raw).map_err(UsageQueryError::InvalidFilter)?,
         None => {
-            let hours = query.hours.unwrap_or(24).clamp(1, SLO_MAX_WINDOW_HOURS as u32);
+            let hours = query
+                .hours
+                .unwrap_or(24)
+                .clamp(1, SLO_MAX_WINDOW_HOURS as u32);
             let to_dt = chrono::DateTime::parse_from_rfc3339(&to)
                 .map_err(|e| UsageQueryError::InvalidFilter(e.to_string()))?;
             parse_utc_bound(&(to_dt - chrono::Duration::hours(hours as i64)).to_rfc3339())
@@ -285,7 +306,9 @@ pub fn resolve_slo_window(query: &ComboSloQuery) -> Result<(String, String), Usa
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(&from).map(|f| t - f))
         .map_err(|e| UsageQueryError::InvalidFilter(e.to_string()))?;
     if span <= chrono::Duration::zero() {
-        return Err(UsageQueryError::InvalidFilter("`from` must be earlier than `to`".into()));
+        return Err(UsageQueryError::InvalidFilter(
+            "`from` must be earlier than `to`".into(),
+        ));
     }
     if span > chrono::Duration::hours(SLO_MAX_WINDOW_HOURS) {
         return Err(UsageQueryError::InvalidFilter(format!(
@@ -426,11 +449,19 @@ mod tests {
     use super::*;
 
     fn sample(model: &str, success: bool, latency_ms: f64, fallback_count: u32) -> SloSample {
-        SloSample { requested_model: model.into(), success, latency_ms, fallback_count }
+        SloSample {
+            requested_model: model.into(),
+            success,
+            latency_ms,
+            fallback_count,
+        }
     }
 
     fn combo(id: &str, aliases: &[&str]) -> ComboDef {
-        ComboDef { id: id.into(), aliases: aliases.iter().map(|a| a.to_string()).collect() }
+        ComboDef {
+            id: id.into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        }
     }
 
     fn threshold(combo: &str, pct: f64, p95: Option<f64>, min: u32) -> ComboSloThreshold {
@@ -467,12 +498,17 @@ mod tests {
         assert_eq!(report[0].successes, 1);
         assert_eq!(report[0].success_rate_pct, Some(50.0));
         assert_eq!(report[0].threshold.source, "default");
-        assert_eq!(report[0].threshold.threshold.success_target_pct, BUILTIN_SUCCESS_TARGET_PCT);
+        assert_eq!(
+            report[0].threshold.threshold.success_target_pct,
+            BUILTIN_SUCCESS_TARGET_PCT
+        );
     }
 
     #[test]
     fn status_distinguishes_ok_breach_and_insufficient_data() {
-        let mut samples: Vec<SloSample> = (0..10).map(|i| sample("a", true, 100.0 + i as f64, 0)).collect();
+        let mut samples: Vec<SloSample> = (0..10)
+            .map(|i| sample("a", true, 100.0 + i as f64, 0))
+            .collect();
         samples.extend((0..10).map(|_| sample("b", true, 900.0, 0)));
         samples.extend((0..3).map(|_| sample("c", false, 10.0, 0)));
         let thresholds = vec![
@@ -481,7 +517,12 @@ mod tests {
         ];
         let report = compute_combo_slo(
             &samples,
-            &[combo("a", &[]), combo("b", &[]), combo("c", &[]), combo("d", &[])],
+            &[
+                combo("a", &[]),
+                combo("b", &[]),
+                combo("c", &[]),
+                combo("d", &[]),
+            ],
             &thresholds,
         );
         assert_eq!(report[0].status, SloStatus::Ok);
@@ -506,7 +547,14 @@ mod tests {
         assert!(threshold(" ", 99.0, None, 1).validate().is_err());
     }
 
-    fn log(storage: &Storage, request_id: &str, model: &str, status: u16, latency_ms: f64, error: Option<&str>) {
+    fn log(
+        storage: &Storage,
+        request_id: &str,
+        model: &str,
+        status: u16,
+        latency_ms: f64,
+        error: Option<&str>,
+    ) {
         storage
             .insert_usage_log(&crate::storage::NewUsageLog {
                 request_id: request_id.into(),
@@ -538,11 +586,19 @@ mod tests {
             .conn
             .lock()
             .unwrap()
-            .execute("UPDATE llm_usage_logs SET timestamp = ?1 WHERE request_id = ?2", params![ts, request_id])
+            .execute(
+                "UPDATE llm_usage_logs SET timestamp = ?1 WHERE request_id = ?2",
+                params![ts, request_id],
+            )
             .unwrap();
     }
 
-    fn report_for(storage: &Storage, from: &str, to: &str, combos: &[ComboDef]) -> Vec<ComboSloReport> {
+    fn report_for(
+        storage: &Storage,
+        from: &str,
+        to: &str,
+        combos: &[ComboDef],
+    ) -> Vec<ComboSloReport> {
         let (from, to) = resolve_slo_window(&ComboSloQuery {
             from: Some(from.into()),
             to: Some(to.into()),
@@ -553,8 +609,14 @@ mod tests {
             .iter()
             .flat_map(|c| std::iter::once(c.id.clone()).chain(c.aliases.iter().cloned()))
             .collect();
-        let samples = storage.combo_slo_samples(&from, &to, &models, None).unwrap();
-        compute_combo_slo(&samples, combos, &storage.list_combo_slo_thresholds().unwrap())
+        let samples = storage
+            .combo_slo_samples(&from, &to, &models, None)
+            .unwrap();
+        compute_combo_slo(
+            &samples,
+            combos,
+            &storage.list_combo_slo_thresholds().unwrap(),
+        )
     }
 
     #[test]
@@ -564,11 +626,22 @@ mod tests {
         for i in 1..=20 {
             let id = format!("a1-{i}");
             log(&storage, &id, "alpha", 200, i as f64 * 10.0, None);
-            set_timestamp(&storage, &id, &format!("2026-11-01T{:02}:00:00+00:00", i % 24));
+            set_timestamp(
+                &storage,
+                &id,
+                &format!("2026-11-01T{:02}:00:00+00:00", i % 24),
+            );
         }
         for i in 0..10 {
             let id = format!("a2-{i}");
-            log(&storage, &id, if i % 2 == 0 { "alpha" } else { "alpha-alias" }, if i < 2 { 502 } else { 200 }, 1000.0 + i as f64 * 100.0, None);
+            log(
+                &storage,
+                &id,
+                if i % 2 == 0 { "alpha" } else { "alpha-alias" },
+                if i < 2 { 502 } else { 200 },
+                1000.0 + i as f64 * 100.0,
+                None,
+            );
             set_timestamp(&storage, &id, &format!("2026-11-02T{:02}:30:00+00:00", i));
         }
         // Combo "beta": 5 samples on day 1.
@@ -581,19 +654,32 @@ mod tests {
 
         // Day 1 only: alpha = 20 samples, p95 = rank ceil(19) = 190 ms.
         let day1 = report_for(&storage, "2026-11-01", "2026-11-02", &combos);
-        assert_eq!((day1[0].samples, day1[0].p95_latency_ms, day1[0].success_rate_pct), (20, Some(190.0), Some(100.0)));
+        assert_eq!(
+            (
+                day1[0].samples,
+                day1[0].p95_latency_ms,
+                day1[0].success_rate_pct
+            ),
+            (20, Some(190.0), Some(100.0))
+        );
         // beta: 5 samples, p95 = rank ceil(4.75) = 5 → 50 ms.
         assert_eq!((day1[1].samples, day1[1].p95_latency_ms), (5, Some(50.0)));
 
         // Day 2 only: alpha = 10 samples (id + alias), 2 failures, p95 = rank 10 → 1900 ms.
         let day2 = report_for(&storage, "2026-11-02", "2026-11-03", &combos);
-        assert_eq!((day2[0].samples, day2[0].failures, day2[0].p95_latency_ms), (10, 2, Some(1900.0)));
+        assert_eq!(
+            (day2[0].samples, day2[0].failures, day2[0].p95_latency_ms),
+            (10, 2, Some(1900.0))
+        );
         assert_eq!(day2[0].success_rate_pct, Some(80.0));
         assert_eq!(day2[1].samples, 0);
 
         // Both days: alpha = 30 samples, p95 = rank ceil(28.5) = 29 → second-largest = 1800 ms.
         let both = report_for(&storage, "2026-11-01", "2026-11-03", &combos);
-        assert_eq!((both[0].samples, both[0].p95_latency_ms), (30, Some(1800.0)));
+        assert_eq!(
+            (both[0].samples, both[0].p95_latency_ms),
+            (30, Some(1800.0))
+        );
 
         // `to` is exclusive: a request exactly at the bound is excluded.
         let edge = report_for(&storage, "2026-11-02T00:00", "2026-11-02T00:30", &combos);
@@ -609,7 +695,14 @@ mod tests {
         log(&storage, "dup", "alpha", 503, 100.0, Some("first"));
         log(&storage, "dup", "alpha", 200, 300.0, None);
         // A streamed 200 that broke mid-stream is a failure.
-        log(&storage, "broken-stream", "alpha", 200, 50.0, Some("Provider stream error"));
+        log(
+            &storage,
+            "broken-stream",
+            "alpha",
+            200,
+            50.0,
+            Some("Provider stream error"),
+        );
         // Auto-routing decision rows and other models never count.
         log(&storage, "decision", "auto/decision", 200, 5.0, None);
         let combos = vec![combo("alpha", &[])];
@@ -629,13 +722,23 @@ mod tests {
     #[test]
     fn window_validation() {
         let bad = |from: &str, to: &str| {
-            resolve_slo_window(&ComboSloQuery { from: Some(from.into()), to: Some(to.into()), ..Default::default() }).is_err()
+            resolve_slo_window(&ComboSloQuery {
+                from: Some(from.into()),
+                to: Some(to.into()),
+                ..Default::default()
+            })
+            .is_err()
         };
         assert!(bad("2026-11-02", "2026-11-01"));
         assert!(bad("2026-01-01", "2026-12-01"));
         assert!(bad("yesterday", "2026-12-01"));
-        let (from, to) = resolve_slo_window(&ComboSloQuery { hours: Some(6), ..Default::default() }).unwrap();
-        let span = chrono::DateTime::parse_from_rfc3339(&to).unwrap() - chrono::DateTime::parse_from_rfc3339(&from).unwrap();
+        let (from, to) = resolve_slo_window(&ComboSloQuery {
+            hours: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+        let span = chrono::DateTime::parse_from_rfc3339(&to).unwrap()
+            - chrono::DateTime::parse_from_rfc3339(&from).unwrap();
         assert_eq!(span, chrono::Duration::hours(6));
     }
 
@@ -645,15 +748,28 @@ mod tests {
         let path = dir.join("gw.db");
         {
             let storage = Storage::open(path.to_str().unwrap()).unwrap();
-            storage.upsert_combo_slo_threshold(&threshold("*", 98.0, None, 10)).unwrap();
-            storage.upsert_combo_slo_threshold(&threshold("alpha", 99.5, Some(1200.0), 50)).unwrap();
-            storage.upsert_combo_slo_threshold(&threshold("alpha", 99.9, Some(800.0), 30)).unwrap();
+            storage
+                .upsert_combo_slo_threshold(&threshold("*", 98.0, None, 10))
+                .unwrap();
+            storage
+                .upsert_combo_slo_threshold(&threshold("alpha", 99.5, Some(1200.0), 50))
+                .unwrap();
+            storage
+                .upsert_combo_slo_threshold(&threshold("alpha", 99.9, Some(800.0), 30))
+                .unwrap();
         }
         let storage = Storage::open(path.to_str().unwrap()).unwrap();
         let rows = storage.list_combo_slo_thresholds().unwrap();
         assert_eq!(rows.len(), 2);
         let alpha = rows.iter().find(|t| t.combo == "alpha").unwrap();
-        assert_eq!((alpha.success_target_pct, alpha.p95_target_ms, alpha.min_samples), (99.9, Some(800.0), 30));
+        assert_eq!(
+            (
+                alpha.success_target_pct,
+                alpha.p95_target_ms,
+                alpha.min_samples
+            ),
+            (99.9, Some(800.0), 30)
+        );
         let report = compute_combo_slo(&[], &[combo("alpha", &[]), combo("beta", &[])], &rows);
         assert_eq!(report[0].threshold.source, "combo");
         assert_eq!(report[1].threshold.source, "default");

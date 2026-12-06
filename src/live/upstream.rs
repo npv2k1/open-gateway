@@ -88,7 +88,8 @@ pub fn rewrite_setup_message(
     let compression = target_cfg
         .map(GatewayTargetConfig::effective_context_compression)
         .unwrap_or_default();
-    if compression == LiveContextCompression::Auto && !setup.contains_key("contextWindowCompression")
+    if compression == LiveContextCompression::Auto
+        && !setup.contains_key("contextWindowCompression")
     {
         setup.insert(
             "contextWindowCompression".to_string(),
@@ -141,11 +142,13 @@ pub async fn connect_and_setup(
     setup_text: &str,
     timeout: Duration,
 ) -> Result<(UpstreamWsStream, UpstreamWsMsg), UpstreamSetupError> {
-    let mut req = ws_url.into_client_request().map_err(|e| UpstreamSetupError {
-        close_code: 1011,
-        reason: sanitize_close_reason(&format!("Invalid upstream WS URL: {}", e)),
-        status_code: Some(502),
-    })?;
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| UpstreamSetupError {
+            close_code: 1011,
+            reason: sanitize_close_reason(&format!("Invalid upstream WS URL: {}", e)),
+            status_code: Some(502),
+        })?;
 
     for (k, v) in extra_headers {
         if let (Ok(name), Ok(val)) = (
@@ -194,13 +197,13 @@ pub async fn connect_and_setup(
                 status_code: Some(504),
             });
         }
-        let next = tokio::time::timeout(rem, ws.next()).await.map_err(|_| {
-            UpstreamSetupError {
+        let next = tokio::time::timeout(rem, ws.next())
+            .await
+            .map_err(|_| UpstreamSetupError {
                 close_code: 1011,
                 reason: "Upstream setupComplete timeout".to_string(),
                 status_code: Some(504),
-            }
-        })?;
+            })?;
 
         match next {
             Some(Ok(UpstreamWsMsg::Ping(p))) => {
@@ -253,7 +256,10 @@ pub async fn connect_and_setup(
             Some(Err(e)) => {
                 return Err(UpstreamSetupError {
                     close_code: 1011,
-                    reason: sanitize_close_reason(&format!("Upstream WS error during setup: {}", e)),
+                    reason: sanitize_close_reason(&format!(
+                        "Upstream WS error during setup: {}",
+                        e
+                    )),
                     status_code: Some(502),
                 });
             }

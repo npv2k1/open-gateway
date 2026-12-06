@@ -1,15 +1,17 @@
 //! Gateway Groups runtime registry and per-kind HTTP/WebSocket routing.
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::{GatewayConfig, GatewayGroupConfig, GatewayKind, LiveGatewayConfig, LlmConfig, TaskGatewayConfig};
+use crate::config::{
+    GatewayConfig, GatewayGroupConfig, GatewayKind, LiveGatewayConfig, LlmConfig, TaskGatewayConfig,
+};
 use crate::live::routes::{dispatch_live_ws, LiveWsQuery};
 use crate::live::LiveSessionTracker;
 use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
 use crate::llm::{
     gemini_model_and_action, handle_chat_completions_with_path, handle_decisions_with_path,
-    handle_embeddings_with_path, handle_gemini_with, handle_messages_with_path,
-    handle_models_with, LlmRouter,
+    handle_embeddings_with_path, handle_gemini_with, handle_messages_with_path, handle_models_with,
+    LlmRouter,
 };
 use crate::metrics::GatewayMetrics;
 use crate::storage::Storage;
@@ -143,8 +145,7 @@ impl GatewayRegistry {
             let llm = Arc::new(llm_router);
             let tasks = match group.kind {
                 GatewayKind::Stt | GatewayKind::Tts | GatewayKind::Image | GatewayKind::Rerank => {
-                    let task_cfg =
-                        TaskGatewayConfig::from_gateway_group(id, group, &config.tasks);
+                    let task_cfg = TaskGatewayConfig::from_gateway_group(id, group, &config.tasks);
                     let mut tg = TaskGateway::new_for_gateway(
                         id.clone(),
                         group,
@@ -160,7 +161,10 @@ impl GatewayRegistry {
                     }
                     Some(Arc::new(tg))
                 }
-                GatewayKind::Llm | GatewayKind::Embedding | GatewayKind::Decision | GatewayKind::Live => None,
+                GatewayKind::Llm
+                | GatewayKind::Embedding
+                | GatewayKind::Decision
+                | GatewayKind::Live => None,
             };
             groups.insert(
                 id.clone(),
@@ -310,7 +314,8 @@ fn attach_decision_deprecation_headers(
         .map(|rt| join_prefix(&rt.config.effective_path(&rt.id), "/decisions"))
         .unwrap_or_else(|| "/decision/v1/decisions".to_string());
     headers.insert("Deprecation", HeaderValue::from_static("true"));
-    if let Ok(link_val) = HeaderValue::from_str(&format!("<{successor}>; rel=\"successor-version\""))
+    if let Ok(link_val) =
+        HeaderValue::from_str(&format!("<{successor}>; rel=\"successor-version\""))
     {
         headers.insert("Link", link_val);
     }
@@ -528,7 +533,8 @@ struct LegacyTaskQuery {
 fn attach_task_deprecation_headers(headers: &mut HeaderMap, successor: Option<&str>) {
     headers.insert("Deprecation", HeaderValue::from_static("true"));
     if let Some(target) = successor {
-        if let Ok(link_val) = HeaderValue::from_str(&format!("<{}>; rel=\"successor-version\"", target))
+        if let Ok(link_val) =
+            HeaderValue::from_str(&format!("<{}>; rel=\"successor-version\"", target))
         {
             headers.insert("Link", link_val);
         }
@@ -673,7 +679,14 @@ async fn dispatch_legacy_task_run(
         let successor = canonical_successor_for_group(&rt.id, &rt.config);
         let mut resp = if let Some(ref tasks) = rt.tasks {
             tasks
-                .execute_task_with_path(&task_id, Some(ingress_path), &headers, &state, parsed, want_raw)
+                .execute_task_with_path(
+                    &task_id,
+                    Some(ingress_path),
+                    &headers,
+                    &state,
+                    parsed,
+                    want_raw,
+                )
                 .await
         } else {
             let mut body_val = parsed;
@@ -710,13 +723,11 @@ async fn dispatch_legacy_task_run(
                     )
                     .await
                 }
-                _ => {
-                    openai_error_response(
-                        StatusCode::NOT_FOUND,
-                        "invalid_request_error",
-                        &format!("Unknown or disabled task pipeline '{}'", task_id),
-                    )
-                }
+                _ => openai_error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &format!("Unknown or disabled task pipeline '{}'", task_id),
+                ),
             }
         };
         attach_task_deprecation_headers(resp.headers_mut(), Some(&successor));
@@ -725,7 +736,14 @@ async fn dispatch_legacy_task_run(
 
     let mut resp = state
         .tasks
-        .execute_task_with_path(&task_id, Some(ingress_path), &headers, &state, parsed, want_raw)
+        .execute_task_with_path(
+            &task_id,
+            Some(ingress_path),
+            &headers,
+            &state,
+            parsed,
+            want_raw,
+        )
         .await;
     attach_task_deprecation_headers(resp.headers_mut(), None);
     resp
@@ -795,8 +813,17 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &chat_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
-                                dispatch_chat_completions(state, Some(gid.clone()), uri, headers, body)
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
+                                dispatch_chat_completions(
+                                    state,
+                                    Some(gid.clone()),
+                                    uri,
+                                    headers,
+                                    body,
+                                )
                             },
                         ),
                     );
@@ -809,7 +836,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                         app = app.route(
                             &msg_path,
                             post(
-                                move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                                move |State(state): State<AppState>,
+                                      uri: axum::http::Uri,
+                                      headers: HeaderMap,
+                                      body: axum::body::Bytes| {
                                     dispatch_messages(state, Some(gid.clone()), uri, headers, body)
                                 },
                             ),
@@ -823,7 +853,9 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &gem_path,
                         any(
-                            move |State(state): State<AppState>, Path(model_action): Path<String>, req: Request| {
+                            move |State(state): State<AppState>,
+                                  Path(model_action): Path<String>,
+                                  req: Request| {
                                 dispatch_gemini(state, Some(gid.clone()), model_action, req)
                             },
                         ),
@@ -837,7 +869,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &emb_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_embeddings(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -851,7 +886,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &dec_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_decisions(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -865,7 +903,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &stt_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_stt(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -896,7 +937,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &tts_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_tts(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -910,7 +954,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &img_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_image(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -924,7 +971,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                     app = app.route(
                         &rerank_path,
                         post(
-                            move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                            move |State(state): State<AppState>,
+                                  uri: axum::http::Uri,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
                                 dispatch_rerank(state, Some(gid.clone()), uri, headers, body)
                             },
                         ),
@@ -998,7 +1048,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_chat,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_chat_completions(state, None, uri, headers, body)
                 },
             ),
@@ -1010,7 +1063,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_msg,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_messages(state, None, uri, headers, body)
                 },
             ),
@@ -1022,7 +1078,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_emb,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_embeddings(state, None, uri, headers, body)
                 },
             ),
@@ -1034,7 +1093,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_dec,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_decisions(state, None, uri, headers, body)
                 },
             ),
@@ -1052,7 +1114,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
             app = app.route(
                 &p,
                 post(
-                    move |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                    move |State(state): State<AppState>,
+                          uri: axum::http::Uri,
+                          headers: HeaderMap,
+                          body: axum::body::Bytes| {
                         dispatch_legacy_decision_alias(state, legacy_label, uri, headers, body)
                     },
                 ),
@@ -1065,7 +1130,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_stt,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_stt(state, None, uri, headers, body)
                 },
             ),
@@ -1092,7 +1160,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_tts,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_tts(state, None, uri, headers, body)
                 },
             ),
@@ -1104,7 +1175,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_img,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_image(state, None, uri, headers, body)
                 },
             ),
@@ -1116,7 +1190,10 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         app = app.route(
             &v1_rerank,
             post(
-                |State(state): State<AppState>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                |State(state): State<AppState>,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| {
                     dispatch_rerank(state, None, uri, headers, body)
                 },
             ),
@@ -1214,29 +1291,28 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         if path == join_prefix(&prefix, "/models") {
             return true;
         }
-        let matched = match group.kind {
-            GatewayKind::Llm => {
-                path == join_prefix(&prefix, "/chat/completions")
-                    || (group.effective_ingress().iter().any(|i| i == "anthropic")
-                        && path == join_prefix(&prefix, "/messages"))
-                    || matches_gemini_action(&prefix, path)
-            }
-            GatewayKind::Embedding => path == join_prefix(&prefix, "/embeddings"),
-            GatewayKind::Decision => path == join_prefix(&prefix, "/decisions"),
-            GatewayKind::Stt => {
-                path == join_prefix(&prefix, "/audio/transcriptions")
-                    || path == join_prefix(&prefix, "/audio/stream")
-            }
-            GatewayKind::Tts => path == join_prefix(&prefix, "/audio/speech"),
-            GatewayKind::Image => path == join_prefix(&prefix, "/images/generations"),
-            GatewayKind::Rerank => path == join_prefix(&prefix, "/rerank"),
-            GatewayKind::Live => {
-                path == join_prefix(
+        let matched =
+            match group.kind {
+                GatewayKind::Llm => {
+                    path == join_prefix(&prefix, "/chat/completions")
+                        || (group.effective_ingress().iter().any(|i| i == "anthropic")
+                            && path == join_prefix(&prefix, "/messages"))
+                        || matches_gemini_action(&prefix, path)
+                }
+                GatewayKind::Embedding => path == join_prefix(&prefix, "/embeddings"),
+                GatewayKind::Decision => path == join_prefix(&prefix, "/decisions"),
+                GatewayKind::Stt => {
+                    path == join_prefix(&prefix, "/audio/transcriptions")
+                        || path == join_prefix(&prefix, "/audio/stream")
+                }
+                GatewayKind::Tts => path == join_prefix(&prefix, "/audio/speech"),
+                GatewayKind::Image => path == join_prefix(&prefix, "/images/generations"),
+                GatewayKind::Rerank => path == join_prefix(&prefix, "/rerank"),
+                GatewayKind::Live => path == join_prefix(
                     &prefix,
                     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-                ) || path == join_prefix(&prefix, "/realtime")
-            }
-        };
+                ) || path == join_prefix(&prefix, "/realtime"),
+            };
         if matched {
             return true;
         }

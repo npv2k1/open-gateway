@@ -57,8 +57,12 @@ impl UpstreamKeyLimits {
             self.asd,
             self.max_tokens,
         ]
-            .into_iter().flatten().all(|limit| limit <= 9_007_199_254_740_991)
-            && self.max_budget_usd.is_none_or(|limit| limit.is_finite() && limit >= 0.0)
+        .into_iter()
+        .flatten()
+        .all(|limit| limit <= 9_007_199_254_740_991)
+            && self
+                .max_budget_usd
+                .is_none_or(|limit| limit.is_finite() && limit >= 0.0)
     }
 }
 
@@ -698,23 +702,30 @@ impl LlmConfig {
         let model_id = model.strip_prefix("models/").unwrap_or(model);
         !model_id.trim().is_empty()
             && model.trim() == model
-            && self.providers.get(provider).is_some_and(|provider| match provider.format {
-                ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef => false,
-                ProviderFormat::Gemini => {
-                    !crate::llm::catalog::is_gemini_decision_model(model)
-                        && !model_id.starts_with("gemini-embedding")
-                        && !model_id.starts_with("text-embedding")
-                }
-                _ => true,
-            })
+            && self
+                .providers
+                .get(provider)
+                .is_some_and(|provider| match provider.format {
+                    ProviderFormat::Jev
+                    | ProviderFormat::GeminiDecision
+                    | ProviderFormat::CloudflareClef => false,
+                    ProviderFormat::Gemini => {
+                        !crate::llm::catalog::is_gemini_decision_model(model)
+                            && !model_id.starts_with("gemini-embedding")
+                            && !model_id.starts_with("text-embedding")
+                    }
+                    _ => true,
+                })
     }
 
     fn has_auto_chat_combo(&self, id: &str) -> bool {
-        id != "auto" && self.models.iter().any(|combo| {
-            combo.id == id && combo.targets.iter().any(|target| {
-                target.enabled && self.is_auto_chat_target(&target.provider, &target.model)
+        id != "auto"
+            && self.models.iter().any(|combo| {
+                combo.id == id
+                    && combo.targets.iter().any(|target| {
+                        target.enabled && self.is_auto_chat_target(&target.provider, &target.model)
+                    })
             })
-        })
     }
 
     /// Mount prefix without a trailing slash (e.g., "/v1")
@@ -1088,11 +1099,7 @@ fn default_capture_redact_headers() -> Vec<String> {
 }
 
 fn default_capture_redact_patterns() -> Vec<String> {
-    vec![
-        "email".to_string(),
-        "phone".to_string(),
-        "card".to_string(),
-    ]
+    vec!["email".to_string(), "phone".to_string(), "card".to_string()]
 }
 
 /// Rule matching which requests to capture when `[capture]` is enabled
@@ -1477,11 +1484,18 @@ impl GatewayConfig {
     }
 
     /// Find the default enabled gateway group for a given kind.
-    pub fn default_gateway_for_kind(&self, kind: GatewayKind) -> Option<(&str, &GatewayGroupConfig)> {
+    pub fn default_gateway_for_kind(
+        &self,
+        kind: GatewayKind,
+    ) -> Option<(&str, &GatewayGroupConfig)> {
         self.gateways
             .iter()
             .find(|(_, g)| g.enabled && g.kind == kind && g.default)
-            .or_else(|| self.gateways.iter().find(|(_, g)| g.enabled && g.kind == kind))
+            .or_else(|| {
+                self.gateways
+                    .iter()
+                    .find(|(_, g)| g.enabled && g.kind == kind)
+            })
             .map(|(id, g)| (id.as_str(), g))
     }
 
@@ -1566,7 +1580,9 @@ impl GatewayConfig {
         // Check that all routes reference valid API key pools / OAuth pools
         for route in &self.routes {
             for plugin in &route.plugins {
-                plugin.validate().map_err(|err| anyhow::anyhow!("Route '{}': {}", route.path, err))?;
+                plugin
+                    .validate()
+                    .map_err(|err| anyhow::anyhow!("Route '{}': {}", route.path, err))?;
             }
             if let Some(pool_name) = &route.api_key_pool {
                 if !self.api_key_pools.contains_key(pool_name) {
@@ -1582,7 +1598,10 @@ impl GatewayConfig {
                 route.oauth_pool.as_deref(),
                 false,
                 false,
-                route.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                route
+                    .api_key_pool
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 false,
             )?;
         }
@@ -1635,7 +1654,11 @@ impl GatewayConfig {
             }
             if !matches!(trimmed, "email" | "phone" | "card") {
                 if let Err(e) = regex::Regex::new(trimmed) {
-                    anyhow::bail!("Invalid regex in capture.redact_patterns ('{}'): {}", pat, e);
+                    anyhow::bail!(
+                        "Invalid regex in capture.redact_patterns ('{}'): {}",
+                        pat,
+                        e
+                    );
                 }
             }
         }
@@ -1690,7 +1713,9 @@ impl GatewayConfig {
         }
 
         for (name, provider) in &self.llm.providers {
-            if !provider.api_key_limits.validate() || !provider.api_keys.iter().all(|key| key.limits.validate()) {
+            if !provider.api_key_limits.validate()
+                || !provider.api_keys.iter().all(|key| key.limits.validate())
+            {
                 anyhow::bail!("Invalid upstream key quota for provider '{}'", name);
             }
             let url = provider.base_url.trim();
@@ -1713,9 +1738,15 @@ impl GatewayConfig {
             self.validate_oauth_pool_ref(
                 &format!("LLM provider '{}'", name),
                 provider.oauth_pool.as_deref(),
-                provider.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                provider
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 !provider.api_keys.is_empty(),
-                provider.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                provider
+                    .api_key_pool
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 false,
             )?;
             if !provider.api_keys.is_empty() {
@@ -1777,22 +1808,44 @@ impl GatewayConfig {
         }
 
         if let Some(auto) = &self.llm.auto_routing {
-            if !self.llm.providers.get(&auto.decision_provider)
-                .is_some_and(|provider| matches!(provider.format, ProviderFormat::Gemini | ProviderFormat::GeminiDecision))
+            if !self
+                .llm
+                .providers
+                .get(&auto.decision_provider)
+                .is_some_and(|provider| {
+                    matches!(
+                        provider.format,
+                        ProviderFormat::Gemini | ProviderFormat::GeminiDecision
+                    )
+                })
             {
-                anyhow::bail!("LLM auto_routing.decision_provider must name a configured Gemini provider");
+                anyhow::bail!(
+                    "LLM auto_routing.decision_provider must name a configured Gemini provider"
+                );
             }
-            if !(0.5..=1.0).contains(&auto.fast_threshold) || !(1..=10_000).contains(&auto.timeout_ms) {
+            if !(0.5..=1.0).contains(&auto.fast_threshold)
+                || !(1..=10_000).contains(&auto.timeout_ms)
+            {
                 anyhow::bail!("LLM auto_routing requires fast_threshold in [0.5, 1.0] and timeout_ms in [1, 10000]");
             }
-            let model = self.llm.models.iter().find(|model| model.id == "auto")
-                .ok_or_else(|| anyhow::anyhow!("LLM auto_routing requires a virtual model with id 'auto'"))?;
-            if self.llm.models.iter().any(|other| other.id != "auto" && other.aliases.iter().any(|alias| alias == "auto")) {
+            let model = self
+                .llm
+                .models
+                .iter()
+                .find(|model| model.id == "auto")
+                .ok_or_else(|| {
+                    anyhow::anyhow!("LLM auto_routing requires a virtual model with id 'auto'")
+                })?;
+            if self.llm.models.iter().any(|other| {
+                other.id != "auto" && other.aliases.iter().any(|alias| alias == "auto")
+            }) {
                 anyhow::bail!("LLM auto_routing reserves the model ID 'auto'");
             }
             if model.targets.iter().any(|target| {
                 !matches!(target.priority, 1 | 2)
-                    || !self.llm.is_auto_chat_target(&target.provider, &target.model)
+                    || !self
+                        .llm
+                        .is_auto_chat_target(&target.provider, &target.model)
             }) {
                 anyhow::bail!("LLM auto model inline targets must be chat targets in tier 1 (strong) or tier 2 (fast)");
             }
@@ -1802,7 +1855,10 @@ impl GatewayConfig {
                         anyhow::bail!("LLM auto_routing.{tier}_combo must name an existing chat combo other than 'auto'");
                     }
                 } else if (priority == 1 || auto.strategy == AutoRoutingStrategy::Difficulty)
-                    && !model.targets.iter().any(|target| target.priority == priority)
+                    && !model
+                        .targets
+                        .iter()
+                        .any(|target| target.priority == priority)
                 {
                     anyhow::bail!("LLM auto model requires an inline chat target or a combo for the {tier} tier");
                 }
@@ -1812,7 +1868,8 @@ impl GatewayConfig {
                     anyhow::bail!("LLM custom auto routing requires 1 to 20 rules");
                 }
                 for (index, rule) in auto.rules.iter().enumerate() {
-                    if rule.condition.trim().is_empty() || rule.condition.len() > 1024
+                    if rule.condition.trim().is_empty()
+                        || rule.condition.len() > 1024
                         || !self.llm.has_auto_chat_combo(&rule.combo)
                     {
                         anyhow::bail!("LLM auto routing rule {} requires a condition (up to 1024 bytes) and a chat combo other than 'auto'", index + 1);
@@ -1853,9 +1910,15 @@ impl GatewayConfig {
             self.validate_oauth_pool_ref(
                 &format!("MCP server '{}'", name),
                 server.oauth_pool.as_deref(),
-                server.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                server
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 !server.api_keys.is_empty(),
-                server.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                server
+                    .api_key_pool
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 true,
             )?;
             if !server.api_keys.is_empty() {
@@ -1945,9 +2008,15 @@ impl GatewayConfig {
                 self.validate_oauth_pool_ref(
                     &format!("Task '{}' target[{}]", pipeline.id, idx),
                     target.oauth_pool.as_deref(),
-                    target.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    target
+                        .api_key
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                     !target.api_keys.is_empty(),
-                    target.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    target
+                        .api_key_pool
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                     false,
                 )?;
                 for (k_idx, k) in target.api_keys.iter().enumerate() {
@@ -1971,13 +2040,22 @@ impl GatewayConfig {
     fn validate_gateways(&self) -> anyhow::Result<()> {
         let mut used_paths: HashMap<String, String> = HashMap::new();
         if self.health.enabled {
-            used_paths.insert(self.health.path.trim_end_matches('/').to_string(), "health".into());
+            used_paths.insert(
+                self.health.path.trim_end_matches('/').to_string(),
+                "health".into(),
+            );
         }
         if self.metrics.enabled {
-            used_paths.insert(self.metrics.path.trim_end_matches('/').to_string(), "metrics".into());
+            used_paths.insert(
+                self.metrics.path.trim_end_matches('/').to_string(),
+                "metrics".into(),
+            );
         }
         if self.admin.enabled {
-            used_paths.insert(self.admin.path.trim_end_matches('/').to_string(), "admin".into());
+            used_paths.insert(
+                self.admin.path.trim_end_matches('/').to_string(),
+                "admin".into(),
+            );
         }
         if self.ui.enabled {
             used_paths.insert(self.ui.base_path(), "ui".into());
@@ -1987,7 +2065,11 @@ impl GatewayConfig {
         }
         for r in &self.routes {
             if r.enabled {
-                let p = r.path.trim_end_matches('/').trim_end_matches("/*").to_string();
+                let p = r
+                    .path
+                    .trim_end_matches('/')
+                    .trim_end_matches("/*")
+                    .to_string();
                 if !p.is_empty() {
                     used_paths.insert(p, format!("route:{}", r.path));
                 }
@@ -2016,7 +2098,9 @@ impl GatewayConfig {
                 );
             }
             if group.enabled {
-                if let Some(conflict) = used_paths.insert(eff_path.clone(), format!("gateway:{}", group_id)) {
+                if let Some(conflict) =
+                    used_paths.insert(eff_path.clone(), format!("gateway:{}", group_id))
+                {
                     anyhow::bail!(
                         "Gateway '{}' path '{}' conflicts with '{}'",
                         group_id,
@@ -2026,9 +2110,7 @@ impl GatewayConfig {
                 }
             }
 
-            if group.kind != GatewayKind::Llm
-                && group.ingress.iter().any(|i| i == "anthropic")
-            {
+            if group.kind != GatewayKind::Llm && group.ingress.iter().any(|i| i == "anthropic") {
                 anyhow::bail!(
                     "Gateway '{}' (kind '{}') cannot enable 'anthropic' ingress (allowed for 'llm' only)",
                     group_id,
@@ -2181,9 +2263,13 @@ impl GatewayConfig {
                 self.validate_oauth_pool_ref(
                     &format!("Gateway '{}' provider '{}'", group_id, prov_name),
                     prov.oauth_pool.as_deref(),
-                    prov.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    prov.api_key
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                     !prov.api_keys.is_empty(),
-                    prov.api_key_pool.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    prov.api_key_pool
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                     false,
                 )?;
                 for (k_idx, k) in prov.api_keys.iter().enumerate() {
@@ -2196,7 +2282,10 @@ impl GatewayConfig {
                         );
                     }
                 }
-                if prov.enabled && !prov.api_keys.is_empty() && !prov.api_keys.iter().any(|k| k.enabled) {
+                if prov.enabled
+                    && !prov.api_keys.is_empty()
+                    && !prov.api_keys.iter().any(|k| k.enabled)
+                {
                     anyhow::bail!(
                         "Gateway '{}' provider '{}' has api_keys configured but none are enabled",
                         group_id,
@@ -2212,7 +2301,11 @@ impl GatewayConfig {
                     anyhow::bail!("Gateway '{}' combo id cannot be empty", group_id);
                 }
                 if !seen_names.insert(cid.to_string()) {
-                    anyhow::bail!("Gateway '{}' has duplicate combo id/alias '{}'", group_id, cid);
+                    anyhow::bail!(
+                        "Gateway '{}' has duplicate combo id/alias '{}'",
+                        group_id,
+                        cid
+                    );
                 }
                 for alias in &combo.aliases {
                     let a = alias.trim();

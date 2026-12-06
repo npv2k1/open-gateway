@@ -163,7 +163,10 @@ transparent_resume = true
     assert_eq!(target.max_concurrent_sessions, Some(10));
     assert_eq!(target.audio_input_cost_per_million, Some(3.0));
     assert_eq!(target.default_voice.as_deref(), Some("Aoede"));
-    assert_eq!(target.effective_context_compression(), LiveContextCompression::Auto);
+    assert_eq!(
+        target.effective_context_compression(),
+        LiveContextCompression::Auto
+    );
     assert!(target.effective_transparent_resume());
 
     // 2. Reject invalid provider format in live group
@@ -244,8 +247,14 @@ audio_input_cost_per_million = -0.1
     let init_cfg = GatewayConfig::from_file(&init_path).unwrap();
     assert_eq!(init_cfg.gateways["live"].kind, GatewayKind::Live);
     assert_eq!(init_cfg.gateways["live"].combos[0].id, "gemini-live");
-    assert_eq!(init_cfg.gateways["live"].combos[0].targets[0].model, "gemini-4-live");
-    assert_eq!(init_cfg.gateways["live"].combos[0].targets[1].model, "gemini-3.8-live");
+    assert_eq!(
+        init_cfg.gateways["live"].combos[0].targets[0].model,
+        "gemini-4-live"
+    );
+    assert_eq!(
+        init_cfg.gateways["live"].combos[0].targets[1].model,
+        "gemini-3.8-live"
+    );
 
     // 6. prod_sanitized.toml migration creates [gateways.live] reusing gemini pool
     let prod_raw = include_str!("fixtures/prod_sanitized.toml");
@@ -575,7 +584,9 @@ priority = 2
 
     // 5. Upstream close propagates to client
     ws_fo
-        .send(WsMsg::Text(json!({ "clientContent": "close-from-upstream" }).to_string()))
+        .send(WsMsg::Text(
+            json!({ "clientContent": "close-from-upstream" }).to_string(),
+        ))
         .await
         .unwrap();
     let close_msg = tokio::time::timeout(Duration::from_secs(2), ws_fo.next())
@@ -611,7 +622,8 @@ format = "gemini"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 api_key_pool = "gem_pool"
 "#;
-    let cfg = GatewayConfig::parse(toml).expect("gateways config without [gateways.live] must parse");
+    let cfg =
+        GatewayConfig::parse(toml).expect("gateways config without [gateways.live] must parse");
     let live = cfg
         .gateways
         .get("live")
@@ -638,9 +650,7 @@ async fn live_session_writes_usage_log_deducts_spend_and_enforces_budget() {
             ws.on_upgrade(move |mut socket| async move {
                 let _ = socket.recv().await;
                 let _ = socket
-                    .send(AxumWsMsg::Text(
-                        json!({ "setupComplete": {} }).to_string(),
-                    ))
+                    .send(AxumWsMsg::Text(json!({ "setupComplete": {} }).to_string()))
                     .await;
                 let _ = socket
                     .send(AxumWsMsg::Text(
@@ -713,9 +723,12 @@ output_cost_per_million = 2.0
         })
         .unwrap();
 
-    let (mut ws, _) = connect_async(format!("ws://{gw_addr}/live/v1/realtime?key={}", vk.raw_key))
-        .await
-        .unwrap();
+    let (mut ws, _) = connect_async(format!(
+        "ws://{gw_addr}/live/v1/realtime?key={}",
+        vk.raw_key
+    ))
+    .await
+    .unwrap();
     ws.send(WsMsg::Text(
         json!({ "setup": { "model": "gemini-live" } }).to_string(),
     ))
@@ -767,8 +780,11 @@ output_cost_per_million = 2.0
     assert!((updated_vk.spend_usd - 0.002).abs() < 1e-9);
 
     // 3. Subsequent live WS connect with exhausted budget is rejected with 429 before upgrade
-    let err = connect_async(format!("ws://{gw_addr}/live/v1/realtime?key={}", vk.raw_key))
-        .await
-        .expect_err("over-budget virtual key must be rejected");
+    let err = connect_async(format!(
+        "ws://{gw_addr}/live/v1/realtime?key={}",
+        vk.raw_key
+    ))
+    .await
+    .expect_err("over-budget virtual key must be rejected");
     assert!(format!("{err:?}").contains("429"));
 }

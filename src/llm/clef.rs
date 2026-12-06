@@ -88,7 +88,10 @@ pub fn build_clef_upstream_url(
 
     if base.ends_with("/ai") {
         // Handle edge case where caller wrote ".../v4" vs ".../accounts/{id}/ai"
-        let prefix = base.strip_suffix("/ai").unwrap_or(base).trim_end_matches('/');
+        let prefix = base
+            .strip_suffix("/ai")
+            .unwrap_or(base)
+            .trim_end_matches('/');
         Ok(format!("{}/accounts/{}/ai/run/{}", prefix, acct, url_model))
     } else {
         Ok(format!("{}/accounts/{}/ai/run/{}", base, acct, url_model))
@@ -207,10 +210,7 @@ impl std::fmt::Display for ClefResponseError {
 impl std::error::Error for ClefResponseError {}
 
 fn is_retryable_clef_error(code: Option<i64>, msg: &str) -> bool {
-    if matches!(
-        code,
-        Some(429 | 500..=599 | 3036 | 3040 | 4006 | 5007)
-    ) {
+    if matches!(code, Some(429 | 500..=599 | 3036 | 3040 | 4006 | 5007)) {
         return true;
     }
     let lower = msg.to_ascii_lowercase();

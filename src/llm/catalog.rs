@@ -746,7 +746,10 @@ pub(crate) fn lookup_model_pricing(
     base_url: &str,
     model_id: &str,
 ) -> Option<(f64, f64)> {
-    let bare = model_id.trim().strip_prefix("models/").unwrap_or(model_id.trim());
+    let bare = model_id
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(model_id.trim());
     if bare.is_empty() {
         return None;
     }
@@ -803,7 +806,9 @@ mod tests {
     fn gemini_catalog_uses_the_current_embedding_model() {
         let models = catalog_models_for_provider("gemini", "");
         assert!(models.iter().any(|model| model == GEMINI_EMBEDDING_MODEL));
-        assert!(!models.iter().any(|model| model == RETIRED_GEMINI_EMBEDDING_MODEL));
+        assert!(!models
+            .iter()
+            .any(|model| model == RETIRED_GEMINI_EMBEDDING_MODEL));
     }
 
     #[test]

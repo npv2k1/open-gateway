@@ -126,10 +126,9 @@ impl LiveGateway {
             let live = live.clone();
             async move {
                 let mut router = live.current_router();
-                let _ = poll_fn(|cx| {
-                    <Router as Service<Request<Body>>>::poll_ready(&mut router, cx)
-                })
-                .await;
+                let _ =
+                    poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(&mut router, cx))
+                        .await;
                 match Service::<Request<Body>>::call(&mut router, req).await {
                     Ok(resp) => resp,
                     Err(infallible) => match infallible {},
@@ -163,7 +162,10 @@ impl LiveGateway {
         let new_router = self.build_router_for_config(new_config, storage.clone());
 
         before_publish()?;
-        *self.storage_slot.write().expect("storage_slot lock poisoned") = (db_path, storage);
+        *self
+            .storage_slot
+            .write()
+            .expect("storage_slot lock poisoned") = (db_path, storage);
 
         *self
             .active_router
@@ -200,7 +202,8 @@ impl LiveGateway {
             }
         }
         let cfg = GatewayConfig::parse(&contents)?;
-        self.apply_config_locked(cfg, Some(&contents), || Ok(())).map(Some)
+        self.apply_config_locked(cfg, Some(&contents), || Ok(()))
+            .map(Some)
     }
 
     fn get_or_open_storage(&self, db_path: &str) -> anyhow::Result<Arc<Storage>> {
@@ -216,7 +219,11 @@ impl LiveGateway {
         Ok(Arc::new(Storage::open(db_path)?))
     }
 
-    fn build_router_for_config(self: &Arc<Self>, config: GatewayConfig, storage: Arc<Storage>) -> Router {
+    fn build_router_for_config(
+        self: &Arc<Self>,
+        config: GatewayConfig,
+        storage: Arc<Storage>,
+    ) -> Router {
         let api_key_selectors: HashMap<String, crate::api_key::SharedApiKeySelector> = config
             .api_key_pools
             .iter()
@@ -278,19 +285,35 @@ impl LiveGateway {
         );
 
         info!("Gateway router compiled:");
-        info!("  Routes: {}, API key pools: {}", config.routes.len(), config.api_key_pools.len());
+        info!(
+            "  Routes: {}, API key pools: {}",
+            config.routes.len(),
+            config.api_key_pools.len()
+        );
         info!(
             "  LLM Router: {} ({} provider(s), {} model(s), db={})",
-            if config.llm.enabled { "enabled" } else { "disabled" },
+            if config.llm.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
             config.llm.providers.len(),
             config.llm.models.len(),
             config.llm.db_path
         );
         info!(
             "  MCP Gateway: {} ({} server(s)), Task Gateway: {} ({} pipeline(s))",
-            if config.mcp.enabled { "enabled" } else { "disabled" },
+            if config.mcp.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
             config.mcp.servers.len(),
-            if config.tasks.enabled { "enabled" } else { "disabled" },
+            if config.tasks.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
             config.tasks.pipelines.len()
         );
         if config.master_access_token.enabled {
@@ -333,8 +356,14 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
         app = app
             .route(&config.admin.path, get(get_config_handler))
             .route(&config.admin.path, post(update_config_handler))
-            .route(&format!("{}/preview", config.admin.path.trim_end_matches('/')), post(preview_config_handler))
-            .route(&format!("{}/route-preview", config.admin.path.trim_end_matches('/')), post(route_preview_handler));
+            .route(
+                &format!("{}/preview", config.admin.path.trim_end_matches('/')),
+                post(preview_config_handler),
+            )
+            .route(
+                &format!("{}/route-preview", config.admin.path.trim_end_matches('/')),
+                post(route_preview_handler),
+            );
     }
 
     app = crate::gateways::add_gateway_routes(app, config);
@@ -489,7 +518,9 @@ pub async fn watch_config_file(
                                         info!("Config file change hot-swapped in-place");
                                     }
                                     Ok(Some(ReloadOutcome::ListenerRestartScheduled)) => {
-                                        info!("Config file changed listener address, restarting...");
+                                        info!(
+                                            "Config file changed listener address, restarting..."
+                                        );
                                     }
                                     Ok(None) => {
                                         // Duplicate watcher event for contents already applied via API

@@ -87,12 +87,8 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         storage.clone(),
         metrics.clone(),
     );
-    let oauth = open_gateway::oauth::OAuthManager::new(
-        &cfg,
-        storage.clone(),
-        metrics.clone(),
-        hub.clone(),
-    );
+    let oauth =
+        open_gateway::oauth::OAuthManager::new(&cfg, storage.clone(), metrics.clone(), hub.clone());
     let state = AppState {
         proxy,
         metrics,
@@ -146,7 +142,10 @@ async fn test_provider_models_sqlite_cache_ttl_refresh_and_error_fallback() {
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     if fail.load(Ordering::SeqCst) {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" })));
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "boom" })),
+                        );
                     }
                     let body = payload.lock().unwrap().clone();
                     (StatusCode::OK, Json(body))
@@ -201,12 +200,20 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         .await
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
-    let b1: Value = serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b1["source"], "live");
     assert_eq!(b1["stale"], false);
     assert_eq!(models_hits.load(Ordering::SeqCst), 1);
     assert_eq!(b1["metadata"]["gpt-4o-mini"]["context_window"], 128000);
-    assert!((b1["metadata"]["gpt-4o-mini"]["input_cost_per_million"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+    assert!(
+        (b1["metadata"]["gpt-4o-mini"]["input_cost_per_million"]
+            .as_f64()
+            .unwrap()
+            - 0.15)
+            .abs()
+            < 1e-6
+    );
 
     // 2. Warm read hits SQLite cache (upstream hit count unchanged)
     let r2 = app
@@ -237,7 +244,8 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         .await
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
-    let b3: Value = serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b3: Value =
+        serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(models_hits.load(Ordering::SeqCst), 2);
     assert_eq!(b3["models"], json!(["gpt-4.1", "gpt-4o-mini"]));
     assert!(b3["error"].as_str().unwrap().contains("HTTP 500"));
@@ -248,7 +256,10 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         "object": "list",
         "data": [{ "id": "gpt-4.1-mini", "context_length": 200000 }]
     });
-    let mut cached = storage.get_provider_models_cache("llm", "up").unwrap().unwrap();
+    let mut cached = storage
+        .get_provider_models_cache("llm", "up")
+        .unwrap()
+        .unwrap();
     cached.fetched_at -= 7200; // older than 1h TTL
     storage.upsert_provider_models_cache(&cached).unwrap();
 
@@ -264,16 +275,23 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         .await
         .unwrap();
     assert_eq!(r4.status(), StatusCode::OK);
-    let b4: Value = serde_json::from_slice(&r4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b4: Value =
+        serde_json::from_slice(&r4.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b4["stale"], true);
     assert_eq!(b4["models"], json!(["gpt-4.1", "gpt-4o-mini"]));
 
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    let updated = storage.get_provider_models_cache("llm", "up").unwrap().unwrap();
+    let updated = storage
+        .get_provider_models_cache("llm", "up")
+        .unwrap()
+        .unwrap();
     assert_eq!(updated.models, vec!["gpt-4.1-mini".to_string()]);
 
     // 5. base_url hash mismatch invalidates cache and re-fetches
-    let mut mismatched = storage.get_provider_models_cache("llm", "up").unwrap().unwrap();
+    let mut mismatched = storage
+        .get_provider_models_cache("llm", "up")
+        .unwrap()
+        .unwrap();
     mismatched.base_url_hash = "different-hash".to_string();
     mismatched.models = vec!["old-stale-url-model".to_string()];
     storage.upsert_provider_models_cache(&mismatched).unwrap();
@@ -288,7 +306,8 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         )
         .await
         .unwrap();
-    let b5: Value = serde_json::from_slice(&r5.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b5: Value =
+        serde_json::from_slice(&r5.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b5["stale"], false);
     assert_eq!(b5["models"], json!(["gpt-4.1-mini"]));
 }
@@ -354,7 +373,10 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
     // Connect SSE stream filtered to gateway=llm
     let client = reqwest::Client::new();
     let sse_resp = client
-        .get(format!("http://{}/_gateway/api/logs/stream?gateway=llm", addr))
+        .get(format!(
+            "http://{}/_gateway/api/logs/stream?gateway=llm",
+            addr
+        ))
         .header("authorization", master)
         .send()
         .await
@@ -396,9 +418,17 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
         }
     }
 
-    assert!(received.contains("event: request_started"), "got: {}", received);
+    assert!(
+        received.contains("event: request_started"),
+        "got: {}",
+        received
+    );
     assert!(received.contains("event: attempt"), "got: {}", received);
-    assert!(received.contains("event: request_finished"), "got: {}", received);
+    assert!(
+        received.contains("event: request_finished"),
+        "got: {}",
+        received
+    );
     assert!(!received.contains("TOP_SECRET_PROMPT_BODY"));
     assert!(!received.contains("TOP_SECRET_RESPONSE_BODY"));
     assert!(!received.contains("sk-super-secret-live-key"));
@@ -433,7 +463,11 @@ targets = [{{ provider = "up", model = "gpt-4o-mini" }}]
             }
         }
     }
-    assert!(lag_buf.contains("event: lagged"), "expected lagged event, got: {}", lag_buf);
+    assert!(
+        lag_buf.contains("event: lagged"),
+        "expected lagged event, got: {}",
+        lag_buf
+    );
 }
 
 #[tokio::test]
@@ -504,7 +538,8 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
                 .header("authorization", "Bearer wrong-token")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] }).to_string(),
+                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -516,7 +551,13 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
         .unwrap()
         .unwrap();
     match ev1 {
-        LiveLogEvent::RequestFinished { status, combo, provider, error, .. } => {
+        LiveLogEvent::RequestFinished {
+            status,
+            combo,
+            provider,
+            error,
+            ..
+        } => {
             assert_eq!(status, 401);
             assert_eq!(combo, "c1");
             assert_eq!(provider, "");
@@ -547,7 +588,13 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
         .unwrap()
         .unwrap();
     match ev2 {
-        LiveLogEvent::RequestFinished { status, combo, provider, error, .. } => {
+        LiveLogEvent::RequestFinished {
+            status,
+            combo,
+            provider,
+            error,
+            ..
+        } => {
             assert_eq!(status, 404);
             assert_eq!(combo, "missing-model");
             assert_eq!(provider, "");
@@ -566,7 +613,8 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
                 .header("authorization", format!("Bearer {}", vk.raw_key))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] }).to_string(),
+                    json!({ "model": "c1", "messages": [{"role":"user","content":"hi"}] })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -578,7 +626,12 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
         .unwrap()
         .unwrap();
     match ev3 {
-        LiveLogEvent::RequestFinished { status, provider, error, .. } => {
+        LiveLogEvent::RequestFinished {
+            status,
+            provider,
+            error,
+            ..
+        } => {
             assert_eq!(status, 403);
             assert_eq!(provider, "");
             assert!(error.unwrap_or_default().contains("not permitted"));
@@ -606,7 +659,13 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
         .unwrap()
         .unwrap();
     match ev4 {
-        LiveLogEvent::RequestFinished { status, gateway, combo, provider, .. } => {
+        LiveLogEvent::RequestFinished {
+            status,
+            gateway,
+            combo,
+            provider,
+            ..
+        } => {
             assert_eq!(status, 403);
             assert_eq!(gateway, "stt");
             assert_eq!(combo, "asr-1");

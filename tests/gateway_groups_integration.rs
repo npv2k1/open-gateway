@@ -430,11 +430,12 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         .await
         .unwrap();
     assert_eq!(chat_resp.status(), StatusCode::OK);
-    let chat_json: Value = serde_json::from_slice(
-        &chat_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
-    assert_eq!(chat_json["choices"][0]["message"]["content"], "reply:fast-model");
+    let chat_json: Value =
+        serde_json::from_slice(&chat_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        "reply:fast-model"
+    );
 
     let msg_resp = app
         .clone()
@@ -665,7 +666,12 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
             )
             .await
             .unwrap();
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "expected 403 on {}", denied_uri);
+        assert_eq!(
+            denied.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 on {}",
+            denied_uri
+        );
     }
 
     let denied_stt = app
@@ -736,13 +742,14 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         .await
         .unwrap();
     assert_eq!(status_resp.status(), StatusCode::OK);
-    let status_json: Value = serde_json::from_slice(
-        &status_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let status_json: Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let gw_list = status_json["gateways"].as_array().unwrap();
     assert_eq!(gw_list.len(), 9);
-    assert!(gw_list.iter().any(|g| g["id"] == "live" && g["kind"] == "live"));
+    assert!(gw_list
+        .iter()
+        .any(|g| g["id"] == "live" && g["kind"] == "live"));
     let fast_gw = gw_list.iter().find(|g| g["id"] == "llm-fast").unwrap();
     assert_eq!(fast_gw["requests_24h"], 1);
 
@@ -757,10 +764,8 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
         .await
         .unwrap();
     assert_eq!(slo_resp.status(), StatusCode::OK);
-    let slo_json: Value = serde_json::from_slice(
-        &slo_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let slo_json: Value =
+        serde_json::from_slice(&slo_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let combos = slo_json["combos"].as_array().unwrap();
     assert_eq!(combos.len(), 1);
     assert_eq!(combos[0]["combo"], "fast-only");
@@ -787,13 +792,41 @@ async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
     let toml_str = toml::to_string(&doc).unwrap();
     let (app, _) = build_app_from_toml(&toml_str);
     let checks = [
-        ("llm", "/llm/v1/chat/completions", json!({"model": "any", "messages": [{"role": "user", "content": "hi"}]})),
-        ("embedding", "/embedding/v1/embeddings", json!({"model": "any", "input": "hi"})),
-        ("decision", "/decision/v1/decisions", json!({"model": "any", "input": "hi", "questions": {"q": {"type": "choice", "instructions": "Pick one", "criteria": {"a": "A", "b": "B"}}}})),
-        ("stt", "/stt/v1/audio/transcriptions", json!({"model": "any", "audio_base64": "QQ==", "format": "wav"})),
-        ("tts", "/tts/v1/audio/speech", json!({"model": "any", "text": "hello"})),
-        ("image", "/image/v1/images/generations", json!({"model": "any", "prompt": "cat"})),
-        ("rerank", "/rerank/v1/rerank", json!({"model": "any", "query": "q", "documents": ["d1"]})),
+        (
+            "llm",
+            "/llm/v1/chat/completions",
+            json!({"model": "any", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "embedding",
+            "/embedding/v1/embeddings",
+            json!({"model": "any", "input": "hi"}),
+        ),
+        (
+            "decision",
+            "/decision/v1/decisions",
+            json!({"model": "any", "input": "hi", "questions": {"q": {"type": "choice", "instructions": "Pick one", "criteria": {"a": "A", "b": "B"}}}}),
+        ),
+        (
+            "stt",
+            "/stt/v1/audio/transcriptions",
+            json!({"model": "any", "audio_base64": "QQ==", "format": "wav"}),
+        ),
+        (
+            "tts",
+            "/tts/v1/audio/speech",
+            json!({"model": "any", "text": "hello"}),
+        ),
+        (
+            "image",
+            "/image/v1/images/generations",
+            json!({"model": "any", "prompt": "cat"}),
+        ),
+        (
+            "rerank",
+            "/rerank/v1/rerank",
+            json!({"model": "any", "query": "q", "documents": ["d1"]}),
+        ),
     ];
     for (gw_id, uri, payload) in checks {
         let resp = app
@@ -809,9 +842,24 @@ async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "gateway {gw_id} should return 404, not 500");
-        let body_txt = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "gateway {gw_id} should return 404, not 500"
+        );
+        let body_txt = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
         let expected = format!("Gateway '{}' has no combos configured", gw_id);
-        assert!(body_txt.contains(&expected), "for {gw_id}, expected '{expected}', got: {body_txt}");
+        assert!(
+            body_txt.contains(&expected),
+            "for {gw_id}, expected '{expected}', got: {body_txt}"
+        );
     }
 }

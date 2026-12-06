@@ -9,12 +9,12 @@ pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
-use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::config::{
     ApiKeyStrategy, GatewayConfig, GatewayGroupConfig, LlmConfig, LlmRoutingStrategy,
     ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig,
     TaskTargetConfig, TaskType,
 };
+use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::llm::jev::normalize_jev_response;
 use crate::llm::key_balancer::{QuotaKey, ResolvedProviderKey};
 use crate::llm::resolve_env_value;
@@ -513,7 +513,9 @@ fn classify_upstream_http_error(status: u16, err_body: &str) -> AdapterFailureKi
             "deactivated",
             "expired",
         ];
-        if KEY_OR_ACCOUNT_MARKERS.iter().any(|m| lower.contains(m)) || lower.contains("unauthorized") {
+        if KEY_OR_ACCOUNT_MARKERS.iter().any(|m| lower.contains(m))
+            || lower.contains("unauthorized")
+        {
             return AdapterFailureKind::RetryKeyAndTarget;
         }
     }
@@ -728,7 +730,9 @@ impl TaskGateway {
     }
 
     pub(crate) fn unit_cost(&self, pipeline_id: &str, target_idx: usize) -> Option<f64> {
-        self.unit_costs.get(&(pipeline_id.to_string(), target_idx)).copied()
+        self.unit_costs
+            .get(&(pipeline_id.to_string(), target_idx))
+            .copied()
     }
 
     pub fn health_snapshot(&self) -> Vec<TaskTargetHealthSnapshot> {
@@ -849,7 +853,9 @@ impl TaskGateway {
         }
 
         match pipeline.strategy {
-            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => healthy.sort_by_key(|(_, t)| t.priority),
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+                healthy.sort_by_key(|(_, t)| t.priority)
+            }
             LlmRoutingStrategy::RoundRobin => {
                 if !healthy.is_empty() {
                     let offset = self
@@ -910,13 +916,15 @@ impl TaskGateway {
                     active_llm.api_key_selectors(),
                 )
             };
-            let base = target
-                .url
-                .clone()
-                .unwrap_or_else(|| prov.base_url.clone());
+            let base = target.url.clone().unwrap_or_else(|| prov.base_url.clone());
             let mut hdrs = prov.headers.clone();
             hdrs.extend(target.headers.clone());
-            return Ok((base, hdrs, keys, target.timeout_seconds.or(prov.timeout_seconds)));
+            return Ok((
+                base,
+                hdrs,
+                keys,
+                target.timeout_seconds.or(prov.timeout_seconds),
+            ));
         }
 
         let base = target
@@ -940,7 +948,8 @@ impl TaskGateway {
         target: &TaskTargetConfig,
         state: &AppState,
     ) -> anyhow::Result<ResolvedTargetConn> {
-        let mut conn = self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)?;
+        let mut conn =
+            self.resolve_target_base_and_keys(task_id, target_idx, target, &state.llm)?;
         let oauth_pool = if let Some(ref p) = target.oauth_pool {
             Some(p.clone())
         } else if target.api_keys.is_empty()
@@ -1061,10 +1070,9 @@ impl TaskGateway {
                 let mut seen = Vec::new();
                 for (index, entry) in sel.ordered_entries() {
                     if let Some(sec) = resolve_env_value(&entry.key) {
-                        if !seen
-                            .iter()
-                            .any(|s: &ResolvedProviderKey| s.secret.as_deref() == Some(sec.as_str()))
-                        {
+                        if !seen.iter().any(|s: &ResolvedProviderKey| {
+                            s.secret.as_deref() == Some(sec.as_str())
+                        }) {
                             seen.push(ResolvedProviderKey {
                                 quota: QuotaKey::configured(&scope, &sec, entry.limits),
                                 key_index: Some(index),
@@ -1143,16 +1151,10 @@ impl TaskGateway {
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
             let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
-            let msg = self.no_pipeline_message(&format!(
-                "Unknown or disabled task pipeline '{}'",
-                task_id
-            ));
+            let msg = self
+                .no_pipeline_message(&format!("Unknown or disabled task pipeline '{}'", task_id));
             self.emit_early_rejection(&early_id, task_id, StatusCode::NOT_FOUND, &msg, 0.0);
-            return openai_error_response(
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                &msg,
-            );
+            return openai_error_response(StatusCode::NOT_FOUND, "invalid_request_error", &msg);
         };
 
         match self
@@ -1250,10 +1252,8 @@ impl TaskGateway {
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
-            let msg = self.no_pipeline_message(&format!(
-                "Unknown or disabled task pipeline '{}'",
-                task_id
-            ));
+            let msg = self
+                .no_pipeline_message(&format!("Unknown or disabled task pipeline '{}'", task_id));
             self.emit_early_rejection(
                 &request_id,
                 task_id,
@@ -1261,11 +1261,7 @@ impl TaskGateway {
                 &msg,
                 started_at.elapsed().as_secs_f64() * 1000.0,
             );
-            return Err((
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                msg,
-            ));
+            return Err((StatusCode::NOT_FOUND, "invalid_request_error", msg));
         };
 
         if let Some(vk) = client.virtual_key() {
@@ -1286,11 +1282,7 @@ impl TaskGateway {
                     &msg,
                     started_at.elapsed().as_secs_f64() * 1000.0,
                 );
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    msg,
-                ));
+                return Err((StatusCode::FORBIDDEN, "permission_error", msg));
             }
             if !vk.allowed_models.is_empty()
                 && !vk
@@ -1298,7 +1290,10 @@ impl TaskGateway {
                     .iter()
                     .any(|m| m == "*" || m == task_id || m == &pipeline.id)
             {
-                let msg = format!("Virtual key '{}' is not permitted for task '{}'", vk.name, task_id);
+                let msg = format!(
+                    "Virtual key '{}' is not permitted for task '{}'",
+                    vk.name, task_id
+                );
                 self.emit_early_rejection(
                     &request_id,
                     &pipeline.id,
@@ -1306,11 +1301,7 @@ impl TaskGateway {
                     &msg,
                     started_at.elapsed().as_secs_f64() * 1000.0,
                 );
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    msg,
-                ));
+                return Err((StatusCode::FORBIDDEN, "permission_error", msg));
             }
         }
 
@@ -1346,7 +1337,10 @@ impl TaskGateway {
             return Err((
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                format!("Task '{}' has no enabled targets with enabled providers", task_id),
+                format!(
+                    "Task '{}' has no enabled targets with enabled providers",
+                    task_id
+                ),
             ));
         }
 
@@ -1388,10 +1382,7 @@ impl TaskGateway {
                 }
             };
 
-            let provider_label = target
-                .provider
-                .clone()
-                .unwrap_or_else(|| base_url.clone());
+            let provider_label = target.provider.clone().unwrap_or_else(|| base_url.clone());
             let timeout = Duration::from_secs(
                 timeout_override
                     .unwrap_or(self.config.default_timeout_seconds)
@@ -1432,9 +1423,7 @@ impl TaskGateway {
                         target.endpoint_path.as_deref().unwrap_or("")
                     );
                     let hdr_json = serde_json::to_string(&crate::capture::redact::redact_headers(
-                        static_headers
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                        static_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                         collector.redact_headers_config(),
                     ))
                     .unwrap_or_else(|_| "{}".to_string());
@@ -1823,8 +1812,7 @@ impl TaskGateway {
                 if raw_pref {
                     let mut r = (StatusCode::OK, bytes).into_response();
                     if let Ok(ct) = HeaderValue::from_str(&content_type) {
-                        r.headers_mut()
-                            .insert(axum::http::header::CONTENT_TYPE, ct);
+                        r.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct);
                     }
                     r
                 } else {
@@ -2098,11 +2086,15 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for TTS task".into(), AdapterFailureKind::ClientInvalid))?;
-                let voice =
-                    resolve_mapped_param("voice", input, target, Some("alloy")).unwrap();
-                let format =
-                    resolve_mapped_param("format", input, target, Some("mp3")).unwrap();
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'text' for TTS task".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
+                let voice = resolve_mapped_param("voice", input, target, Some("alloy")).unwrap();
+                let format = resolve_mapped_param("format", input, target, Some("mp3")).unwrap();
                 let url = append_query_key(format!("{}/audio/speech", base));
                 let mut payload = json!({
                     "model": target.model,
@@ -2117,8 +2109,12 @@ impl TaskGateway {
                 {
                     payload["speed"] = json!(sp);
                 }
-                let req = apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                    .json(&payload);
+                let req = apply_headers(default_auth(
+                    self.client.post(&url),
+                    "Authorization",
+                    "Bearer ",
+                ))
+                .json(&payload);
                 read_binary_response(req, &format, &format!("audio/{}", format)).await
             }
 
@@ -2127,12 +2123,17 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for ElevenLabs TTS".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'text' for ElevenLabs TTS".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let voice_id =
                     resolve_mapped_param("voice", input, target, Some("21m00Tcm4TlvDq8ikWAM"))
                         .unwrap();
-                let format =
-                    resolve_mapped_param("format", input, target, Some("mp3")).unwrap();
+                let format = resolve_mapped_param("format", input, target, Some("mp3")).unwrap();
                 let path = if base.contains("/v1") {
                     format!("{}/text-to-speech/{}", base, voice_id)
                 } else {
@@ -2156,9 +2157,14 @@ impl TaskGateway {
                     .get("text")
                     .or_else(|| input.get("input"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'text' for Gemini TTS".into(), AdapterFailureKind::ClientInvalid))?;
-                let voice =
-                    resolve_mapped_param("voice", input, target, Some("Kore")).unwrap();
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'text' for Gemini TTS".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
+                let voice = resolve_mapped_param("voice", input, target, Some("Kore")).unwrap();
                 let path = if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models/{}:generateContent", base, target.model)
                 } else {
@@ -2197,7 +2203,13 @@ impl TaskGateway {
                         .unwrap_or("audio/wav");
                     let raw = base64::engine::general_purpose::STANDARD
                         .decode(b64)
-                        .map_err(|e| (Some(502), format!("Invalid base64 from Gemini TTS: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
+                        .map_err(|e| {
+                            (
+                                Some(502),
+                                format!("Invalid base64 from Gemini TTS: {}", e),
+                                AdapterFailureKind::RetryKeyAndTarget,
+                            )
+                        })?;
                     let fmt = mime.split('/').nth(1).unwrap_or("wav").to_string();
                     Ok((
                         sc,
@@ -2217,10 +2229,22 @@ impl TaskGateway {
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for STT task".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'audio_base64' for STT task".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let raw_audio = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), AdapterFailureKind::ClientInvalid))?;
+                    .map_err(|e| {
+                        (
+                            Some(400),
+                            format!("Invalid audio_base64: {}", e),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
                 let model = if target.model.trim().is_empty() {
                     if is_groq {
@@ -2239,7 +2263,9 @@ impl TaskGateway {
                     fields.push(("prompt", p.to_string()));
                 }
                 let default_resp_fmt = if is_groq { Some("verbose_json") } else { None };
-                if let Some(rf) = resolve_mapped_param("response_format", input, target, default_resp_fmt) {
+                if let Some(rf) =
+                    resolve_mapped_param("response_format", input, target, default_resp_fmt)
+                {
                     fields.push(("response_format", rf));
                 }
                 if let Some(temp) = resolve_mapped_param("temperature", input, target, None) {
@@ -2259,12 +2285,16 @@ impl TaskGateway {
                     base
                 };
                 let url = append_query_key(format!("{}/audio/transcriptions", effective_base));
-                let req = apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                    .header(
-                        "Content-Type",
-                        format!("multipart/form-data; boundary={}", boundary),
-                    )
-                    .body(body);
+                let req = apply_headers(default_auth(
+                    self.client.post(&url),
+                    "Authorization",
+                    "Bearer ",
+                ))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(body);
                 let (sc, json_resp) = send_json_upstream(req).await?;
                 let duration = json_resp
                     .get("duration")
@@ -2296,19 +2326,35 @@ impl TaskGateway {
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Deepgram STT".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'audio_base64' for Deepgram STT".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let raw_audio = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| (Some(400), format!("Invalid audio_base64: {}", e), AdapterFailureKind::ClientInvalid))?;
+                    .map_err(|e| {
+                        (
+                            Some(400),
+                            format!("Invalid audio_base64: {}", e),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
                 let mut url = format!("{}/listen?model={}", base, target.model);
                 if let Some(lang) = resolve_mapped_param("language", input, target, None) {
                     url.push_str(&format!("&language={}", lang));
                 }
                 url = append_query_key(url);
-                let req = apply_headers(default_auth(self.client.post(&url), "Authorization", "Token "))
-                    .header("Content-Type", format!("audio/{}", fmt))
-                    .body(raw_audio);
+                let req = apply_headers(default_auth(
+                    self.client.post(&url),
+                    "Authorization",
+                    "Token ",
+                ))
+                .header("Content-Type", format!("audio/{}", fmt))
+                .body(raw_audio);
                 let (sc, json_resp) = send_json_upstream(req).await?;
                 let transcript = json_resp
                     .pointer("/results/channels/0/alternatives/0/transcript")
@@ -2333,16 +2379,21 @@ impl TaskGateway {
                 let b64 = input
                     .get("audio_base64")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'audio_base64' for Gemini STT".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'audio_base64' for Gemini STT".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let fmt = resolve_mapped_param("format", input, target, Some("wav")).unwrap();
                 let model = if target.model.trim().is_empty() {
                     "gemini-2.5-flash"
                 } else {
                     target.model.trim()
                 };
-                let mut instruction = String::from(
-                    "Transcribe this audio accurately. Output only the transcript.",
-                );
+                let mut instruction =
+                    String::from("Transcribe this audio accurately. Output only the transcript.");
                 if let Some(lang) = resolve_mapped_param("language", input, target, None)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -2465,7 +2516,12 @@ impl TaskGateway {
                         "languageCodes": [lang],
                         "model": v2_model,
                     });
-                    if target.static_params.get("enable_automatic_punctuation").and_then(Value::as_bool) != Some(false) {
+                    if target
+                        .static_params
+                        .get("enable_automatic_punctuation")
+                        .and_then(Value::as_bool)
+                        != Some(false)
+                    {
                         cfg["features"] = json!({ "enableAutomaticPunctuation": true });
                     }
                     (
@@ -2515,10 +2571,7 @@ impl TaskGateway {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        cfg.insert(
-                            "speechContexts".into(),
-                            json!([{ "phrases": [prompt] }]),
-                        );
+                        cfg.insert("speechContexts".into(), json!([{ "phrases": [prompt] }]));
                     }
                     (
                         append_query_key(full_url),
@@ -2563,25 +2616,26 @@ impl TaskGateway {
                     .and_then(Value::as_str)
                     .map(|s| json!(s))
                     .unwrap_or_else(|| json!(lang));
-                let duration = parse_gcloud_duration_secs(json_resp.pointer("/metadata/totalBilledTime"))
-                    .or_else(|| {
-                        json_resp
-                            .get("results")
-                            .and_then(Value::as_array)
-                            .and_then(|results| {
-                                results
-                                    .iter()
-                                    .filter_map(|r| {
-                                        parse_gcloud_duration_secs(
-                                            r.get("resultEndTime")
-                                                .or_else(|| r.get("resultEndOffset")),
-                                        )
-                                    })
-                                    .reduce(f64::max)
-                            })
-                    })
-                    .map(|d| json!(d))
-                    .unwrap_or(Value::Null);
+                let duration =
+                    parse_gcloud_duration_secs(json_resp.pointer("/metadata/totalBilledTime"))
+                        .or_else(|| {
+                            json_resp
+                                .get("results")
+                                .and_then(Value::as_array)
+                                .and_then(|results| {
+                                    results
+                                        .iter()
+                                        .filter_map(|r| {
+                                            parse_gcloud_duration_secs(
+                                                r.get("resultEndTime")
+                                                    .or_else(|| r.get("resultEndOffset")),
+                                            )
+                                        })
+                                        .reduce(f64::max)
+                                })
+                        })
+                        .map(|d| json!(d))
+                        .unwrap_or(Value::Null);
 
                 Ok((
                     sc,
@@ -2605,7 +2659,13 @@ impl TaskGateway {
                     .get("prompt")
                     .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'prompt' for image task".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'prompt' for image task".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let size = resolve_mapped_param("size", input, target, Some("1024x1024")).unwrap();
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(1);
                 let url = append_query_key(format!("{}/images/generations", base));
@@ -2616,8 +2676,12 @@ impl TaskGateway {
                     "n": n,
                 });
                 let (sc, json_resp) = send_json_upstream(
-                    apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                        .json(&payload),
+                    apply_headers(default_auth(
+                        self.client.post(&url),
+                        "Authorization",
+                        "Bearer ",
+                    ))
+                    .json(&payload),
                 )
                 .await?;
                 let images: Vec<Value> = json_resp
@@ -2642,7 +2706,13 @@ impl TaskGateway {
                     .get("prompt")
                     .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| (Some(400), "Missing 'prompt' for Gemini image task".into(), AdapterFailureKind::ClientInvalid))?;
+                    .ok_or_else(|| {
+                        (
+                            Some(400),
+                            "Missing 'prompt' for Gemini image task".into(),
+                            AdapterFailureKind::ClientInvalid,
+                        )
+                    })?;
                 let path = if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models/{}:predict", base, target.model)
                 } else {
@@ -2683,8 +2753,12 @@ impl TaskGateway {
                 }
                 let url = append_query_key(format!("{}/embeddings", base));
                 let (sc, json_resp) = send_json_upstream(
-                    apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                        .json(&payload),
+                    apply_headers(default_auth(
+                        self.client.post(&url),
+                        "Authorization",
+                        "Bearer ",
+                    ))
+                    .json(&payload),
                 )
                 .await?;
                 let vectors: Vec<Value> = json_resp
@@ -2743,7 +2817,8 @@ impl TaskGateway {
                         .json(&payload),
                 )
                 .await?;
-                let (oa_norm, usage) = gemini_embedding_to_openai(&json_resp, &target.model, None, estimated);
+                let (oa_norm, usage) =
+                    gemini_embedding_to_openai(&json_resp, &target.model, None, estimated);
                 let vectors: Vec<Value> = oa_norm
                     .get("data")
                     .and_then(Value::as_array)
@@ -2777,8 +2852,12 @@ impl TaskGateway {
                 }
                 let url = append_query_key(format!("{}/rerank", base));
                 let (sc, json_resp) = send_json_upstream(
-                    apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                        .json(&payload),
+                    apply_headers(default_auth(
+                        self.client.post(&url),
+                        "Authorization",
+                        "Bearer ",
+                    ))
+                    .json(&payload),
                 )
                 .await?;
                 let results = json_resp
@@ -2795,8 +2874,12 @@ impl TaskGateway {
                 }
                 let url = append_query_key(crate::llm::jev::build_jev_upstream_url(base));
                 let (sc, json_resp) = send_json_upstream(
-                    apply_headers(default_auth(self.client.post(&url), "Authorization", "Bearer "))
-                        .json(&payload),
+                    apply_headers(default_auth(
+                        self.client.post(&url),
+                        "Authorization",
+                        "Bearer ",
+                    ))
+                    .json(&payload),
                 )
                 .await?;
                 let (norm, _) = normalize_jev_response(&json_resp, &target.model);
@@ -2827,8 +2910,11 @@ impl TaskGateway {
                 let method = reqwest::Method::from_bytes(method_str.as_bytes())
                     .unwrap_or(reqwest::Method::POST);
 
-                let mut req =
-                    apply_headers(default_auth(self.client.request(method, &url), "Authorization", "Bearer "));
+                let mut req = apply_headers(default_auth(
+                    self.client.request(method, &url),
+                    "Authorization",
+                    "Bearer ",
+                ));
                 if let Some(ref tpl) = target.request_template {
                     let rendered = render_json_template(tpl, input, target);
                     req = req.json(&rendered);
@@ -2878,7 +2964,13 @@ impl TaskGateway {
                     let bytes = resp
                         .bytes()
                         .await
-                        .map_err(|e| (Some(sc), e.to_string(), AdapterFailureKind::RetryKeyAndTarget))?
+                        .map_err(|e| {
+                            (
+                                Some(sc),
+                                e.to_string(),
+                                AdapterFailureKind::RetryKeyAndTarget,
+                            )
+                        })?
                         .to_vec();
                     let fmt = ct
                         .split('/')
@@ -2896,10 +2988,13 @@ impl TaskGateway {
                     ));
                 }
 
-                let parsed: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| (Some(sc), format!("Invalid JSON response: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
+                let parsed: Value = resp.json().await.map_err(|e| {
+                    (
+                        Some(sc),
+                        format!("Invalid JSON response: {}", e),
+                        AdapterFailureKind::RetryKeyAndTarget,
+                    )
+                })?;
                 if target.response_map.is_empty() {
                     return Ok((sc, AdapterResult::Json(parsed)));
                 }
@@ -2931,10 +3026,13 @@ async fn send_json_upstream(
             classify_upstream_http_error(sc, &err_txt),
         ));
     }
-    let parsed: Value = resp
-        .json()
-        .await
-        .map_err(|e| (Some(sc), format!("Upstream returned invalid JSON: {}", e), AdapterFailureKind::RetryKeyAndTarget))?;
+    let parsed: Value = resp.json().await.map_err(|e| {
+        (
+            Some(sc),
+            format!("Upstream returned invalid JSON: {}", e),
+            AdapterFailureKind::RetryKeyAndTarget,
+        )
+    })?;
     Ok((sc, parsed))
 }
 
@@ -2965,7 +3063,13 @@ async fn read_binary_response(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| (Some(sc), format!("Failed reading binary upstream body: {}", e), AdapterFailureKind::RetryKeyAndTarget))?
+        .map_err(|e| {
+            (
+                Some(sc),
+                format!("Failed reading binary upstream body: {}", e),
+                AdapterFailureKind::RetryKeyAndTarget,
+            )
+        })?
         .to_vec();
     Ok((
         sc,
@@ -3102,9 +3206,8 @@ struct TaskQuery {
 }
 
 async fn list_tasks_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((status, err_type, msg)) = state
-        .llm
-        .authenticate(&headers, &state.master_access_token)
+    if let Err((status, err_type, msg)) =
+        state.llm.authenticate(&headers, &state.master_access_token)
     {
         return openai_error_response(status, err_type, &msg);
     }
@@ -3154,7 +3257,10 @@ async fn run_task_handler(
         .map(|a| a.contains("audio/") || a.contains("image/") || a.contains("octet-stream"))
         .unwrap_or(false);
     let want_raw = q.raw.unwrap_or(false) || accept_raw;
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     state
         .tasks
         .execute_task_with_path(&task_id, Some(path), &headers, &state, parsed, want_raw)
@@ -3264,7 +3370,10 @@ async fn openai_speech_shorthand(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     execute_speech_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }
 
@@ -3349,7 +3458,10 @@ async fn openai_transcription_shorthand(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     execute_transcription_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body)
         .await
 }
@@ -3393,7 +3505,10 @@ async fn openai_images_shorthand(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     execute_images_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }
 
@@ -3436,6 +3551,9 @@ async fn rerank_shorthand(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path());
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
     execute_rerank_shorthand_with_path(&state.tasks, &state, Some(path), &headers, body).await
 }

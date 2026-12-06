@@ -340,27 +340,54 @@ mod tests {
             tpd: Some(100),
             ..Default::default()
         };
-        let t1 = db.admit_upstream_key("llm-k", tpd_limits, day_start).unwrap().unwrap();
+        let t1 = db
+            .admit_upstream_key("llm-k", tpd_limits, day_start)
+            .unwrap()
+            .unwrap();
         db.settle_upstream_key(t1, 100, None).unwrap();
-        assert!(db.admit_upstream_key("llm-k", tpd_limits, day_start + 3600).unwrap().is_none());
-        assert!(db.admit_upstream_key("llm-k", tpd_limits, day_start + 86400).unwrap().is_some());
+        assert!(db
+            .admit_upstream_key("llm-k", tpd_limits, day_start + 3600)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .admit_upstream_key("llm-k", tpd_limits, day_start + 86400)
+            .unwrap()
+            .is_some());
 
         let audio_limits = UpstreamKeyLimits {
             ash: Some(60),
             asd: Some(100),
             ..Default::default()
         };
-        let a1 = db.admit_upstream_key("stt-k", audio_limits, day_start).unwrap().unwrap();
-        db.settle_upstream_key_with_audio(a1, 0, 60.0, None).unwrap();
+        let a1 = db
+            .admit_upstream_key("stt-k", audio_limits, day_start)
+            .unwrap()
+            .unwrap();
+        db.settle_upstream_key_with_audio(a1, 0, 60.0, None)
+            .unwrap();
         // ASH exhausted in same hour
-        assert!(db.admit_upstream_key("stt-k", audio_limits, day_start + 60).unwrap().is_none());
+        assert!(db
+            .admit_upstream_key("stt-k", audio_limits, day_start + 60)
+            .unwrap()
+            .is_none());
         // Next hour clears ASH, ASD still has 40s left
-        let a2 = db.admit_upstream_key("stt-k", audio_limits, day_start + 3600).unwrap().unwrap();
-        db.settle_upstream_key_with_audio(a2, 0, 45.0, None).unwrap();
+        let a2 = db
+            .admit_upstream_key("stt-k", audio_limits, day_start + 3600)
+            .unwrap()
+            .unwrap();
+        db.settle_upstream_key_with_audio(a2, 0, 45.0, None)
+            .unwrap();
         // ASD now 105 >= 100 -> blocked even in the following hour
-        assert!(db.admit_upstream_key("stt-k", audio_limits, day_start + 7200).unwrap().is_none());
+        assert!(db
+            .admit_upstream_key("stt-k", audio_limits, day_start + 7200)
+            .unwrap()
+            .is_none());
         // Resetting ASD allows admission again in the new hour
-        db.reset_upstream_quota("stt-k", UpstreamCounter::Asd).unwrap();
-        assert!(db.admit_upstream_key("stt-k", audio_limits, day_start + 7200).unwrap().is_some());
+        db.reset_upstream_quota("stt-k", UpstreamCounter::Asd)
+            .unwrap();
+        assert!(db
+            .admit_upstream_key("stt-k", audio_limits, day_start + 7200)
+            .unwrap()
+            .is_some());
     }
 }

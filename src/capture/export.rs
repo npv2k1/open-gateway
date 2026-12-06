@@ -25,10 +25,7 @@ fn shell_single_quote(s: &str) -> String {
 /// Build a reproducible `curl` command from the client ingress request.
 /// Replaces credentials with `$OPEN_GATEWAY_KEY` and never emits upstream keys.
 pub fn export_curl(detail: &CaptureDetail, base_url: &str) -> String {
-    let ingress_req = detail
-        .parts
-        .iter()
-        .find(|p| p.kind == "ingress_request");
+    let ingress_req = detail.parts.iter().find(|p| p.kind == "ingress_request");
 
     let Some(req) = ingress_req else {
         return format!(
@@ -47,7 +44,11 @@ pub fn export_curl(detail: &CaptureDetail, base_url: &str) -> String {
         format!("{}{}", base_url.trim_end_matches('/'), raw_path)
     };
 
-    let mut lines = vec![format!("curl -X {} {}", method, shell_single_quote(&full_url))];
+    let mut lines = vec![format!(
+        "curl -X {} {}",
+        method,
+        shell_single_quote(&full_url)
+    )];
     lines.push("  -H \"Authorization: Bearer $OPEN_GATEWAY_KEY\"".to_string());
 
     let mut has_ct = false;
@@ -75,7 +76,10 @@ pub fn export_curl(detail: &CaptureDetail, base_url: &str) -> String {
                 if val == "[REDACTED]" {
                     continue;
                 }
-                lines.push(format!("  -H {}", shell_single_quote(&format!("{}: {}", k, val))));
+                lines.push(format!(
+                    "  -H {}",
+                    shell_single_quote(&format!("{}: {}", k, val))
+                ));
             }
         }
     }
@@ -119,9 +123,7 @@ pub fn export_har(detail: &CaptureDetail, base_url: &str) -> Value {
     let method = ingress_req
         .and_then(|r| r.provider.as_deref())
         .unwrap_or("POST");
-    let path = ingress_req
-        .and_then(|r| r.model.as_deref())
-        .unwrap_or("/");
+    let path = ingress_req.and_then(|r| r.model.as_deref()).unwrap_or("/");
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
 
     json!({

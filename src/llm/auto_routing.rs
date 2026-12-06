@@ -38,10 +38,9 @@ impl LlmRouter {
                     return Err("The auto model has no enabled strong-tier target");
                 }
                 let fast_available = auto_cfg.fast_combo.is_some()
-                    || route
-                        .targets
-                        .iter()
-                        .any(|target| target.priority == 2 && !self.selector.is_cooling_down(target));
+                    || route.targets.iter().any(|target| {
+                        target.priority == 2 && !self.selector.is_cooling_down(target)
+                    });
 
                 let mut out = if !fast_available {
                     "strong-fast-unavailable"
@@ -52,7 +51,12 @@ impl LlmRouter {
                     {
                         Ok((choice, score)) => {
                             confidence = Some(score);
-                            route_choice_values(auto_cfg.shadow, auto_cfg.fast_threshold, &choice, score)
+                            route_choice_values(
+                                auto_cfg.shadow,
+                                auto_cfg.fast_threshold,
+                                &choice,
+                                score,
+                            )
                         }
                         Err(reason) => reason,
                     }

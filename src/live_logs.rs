@@ -10,7 +10,11 @@ pub fn mask_key_label(label: Option<&str>) -> Option<String> {
     }
     for prefix in ["sk-", "AIza", "gsk_", "xai-", "anthropic-"] {
         if raw.starts_with(prefix) && raw.len() > prefix.len() + 6 {
-            return Some(format!("{}…{}", &raw[..prefix.len() + 2], &raw[raw.len() - 4..]));
+            return Some(format!(
+                "{}…{}",
+                &raw[..prefix.len() + 2],
+                &raw[raw.len() - 4..]
+            ));
         }
     }
     Some(raw.to_string())

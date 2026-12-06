@@ -15,8 +15,8 @@ pub use oauth::{
     OAUTH_STATE_ACTIVE, OAUTH_STATE_ERROR, OAUTH_STATE_EXPIRING, OAUTH_STATE_NEEDS_REAUTH,
     OAUTH_STATE_REFRESHING, OAUTH_STATE_REVOKED,
 };
-pub use upstream_quota::{UpstreamCounter, UpstreamQuotaCounter};
 pub(crate) use upstream_quota::UpstreamQuotaTicket;
+pub use upstream_quota::{UpstreamCounter, UpstreamQuotaCounter};
 
 use crate::llm::types::PromptCacheAccounting;
 use anyhow::Context;
@@ -225,7 +225,10 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
     }
     match v.as_str() {
         "never" | "allow" | "always" => Ok(v),
-        _ => anyhow::bail!("Invalid capture policy '{}' (expected 'never', 'allow', or 'always')", v),
+        _ => anyhow::bail!(
+            "Invalid capture policy '{}' (expected 'never', 'allow', or 'always')",
+            v
+        ),
     }
 }
 
@@ -299,9 +302,14 @@ pub fn parse_utc_bound(raw: &str) -> Result<String, String> {
     let v = raw.trim();
     let dt: DateTime<Utc> = if let Ok(dt) = DateTime::parse_from_rfc3339(v) {
         dt.with_timezone(&Utc)
-    } else if let Some(naive) = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"]
-        .iter()
-        .find_map(|fmt| NaiveDateTime::parse_from_str(v, fmt).ok())
+    } else if let Some(naive) = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+    ]
+    .iter()
+    .find_map(|fmt| NaiveDateTime::parse_from_str(v, fmt).ok())
     {
         naive.and_utc()
     } else if let Ok(d) = NaiveDate::parse_from_str(v, "%Y-%m-%d") {
@@ -349,8 +357,10 @@ const REPORTED_INPUT_SQL: &str = "
         json_extract(prompt_cache_json, '$.cache_read_input_tokens') +
         json_extract(prompt_cache_json, '$.cache_write_input_tokens'), 0))";
 const EMBEDDING_COND_SQL: &str = "ingress_format IN ('openai_embeddings', 'task_embedding')";
-const CACHE_READ_SUM_SQL: &str = "SUM(json_extract(prompt_cache_json, '$.cache_read_input_tokens'))";
-const CACHE_WRITE_SUM_SQL: &str = "SUM(json_extract(prompt_cache_json, '$.cache_write_input_tokens'))";
+const CACHE_READ_SUM_SQL: &str =
+    "SUM(json_extract(prompt_cache_json, '$.cache_read_input_tokens'))";
+const CACHE_WRITE_SUM_SQL: &str =
+    "SUM(json_extract(prompt_cache_json, '$.cache_write_input_tokens'))";
 
 fn reported_total_sql() -> String {
     format!(
@@ -397,7 +407,8 @@ pub fn usage_logs_to_csv(rows: &[UsageLogRow]) -> String {
 }
 
 fn optional_token_count(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
-    row.get::<_, Option<i64>>(column).map(|count| count.map(|count| count.max(0) as u64))
+    row.get::<_, Option<i64>>(column)
+        .map(|count| count.map(|count| count.max(0) as u64))
 }
 
 fn csv_number(value: Option<impl ToString>) -> String {
@@ -757,8 +768,16 @@ impl Storage {
         let migration =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         for (table, column, col_type) in [
-            ("virtual_keys", "allowed_gateways", "TEXT NOT NULL DEFAULT '[]'"),
-            ("virtual_keys", "capture_policy", "TEXT NOT NULL DEFAULT 'allow'"),
+            (
+                "virtual_keys",
+                "allowed_gateways",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "virtual_keys",
+                "capture_policy",
+                "TEXT NOT NULL DEFAULT 'allow'",
+            ),
             ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
@@ -795,7 +814,12 @@ impl Storage {
         let reservation_lock = if let Some(path) = db_path {
             let mut lock_path = std::fs::canonicalize(path)?.into_os_string();
             lock_path.push(".reservations.lock");
-            let lock = File::options().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+            let lock = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
             match lock.try_lock() {
                 Ok(()) => {
                     // No process can own a live request. Reclaim holds abandoned by a crash.
@@ -837,7 +861,8 @@ impl Storage {
         let allowed_gw_raw: String = row.get(13)?;
         let metadata_raw: String = row.get(10)?;
         let allowed_models: Vec<String> = serde_json::from_str(&allowed_raw).unwrap_or_default();
-        let allowed_gateways: Vec<String> = serde_json::from_str(&allowed_gw_raw).unwrap_or_default();
+        let allowed_gateways: Vec<String> =
+            serde_json::from_str(&allowed_gw_raw).unwrap_or_default();
         let metadata: serde_json::Value =
             serde_json::from_str(&metadata_raw).unwrap_or_else(|_| serde_json::json!({}));
 
@@ -847,7 +872,9 @@ impl Storage {
             key_prefix: row.get(2)?,
             allowed_models,
             allowed_gateways,
-            capture: row.get::<_, String>(14).unwrap_or_else(|_| "allow".to_string()),
+            capture: row
+                .get::<_, String>(14)
+                .unwrap_or_else(|_| "allow".to_string()),
             max_budget_usd: row.get(4)?,
             spend_usd: row.get(5)?,
             rpm_limit: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
@@ -954,7 +981,10 @@ impl Storage {
     }
 
     /// Look up a virtual key by its raw secret string
-    pub fn get_virtual_key_by_raw(&self, raw_key: &str) -> anyhow::Result<Option<VirtualKeyRecord>> {
+    pub fn get_virtual_key_by_raw(
+        &self,
+        raw_key: &str,
+    ) -> anyhow::Result<Option<VirtualKeyRecord>> {
         let hash = Self::hash_virtual_key(raw_key);
         let conn = self
             .conn
@@ -1079,9 +1109,20 @@ impl Storage {
     }
 
     /// A single SQLite statement serializes admission across connections and processes.
-    pub(crate) fn reserve_budget(&self, request_id: &str, key_id: &str, amount: f64) -> anyhow::Result<bool> {
-        anyhow::ensure!(amount.is_finite() && amount >= 0.0, "Invalid budget estimate");
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+    pub(crate) fn reserve_budget(
+        &self,
+        request_id: &str,
+        key_id: &str,
+        amount: f64,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            amount.is_finite() && amount >= 0.0,
+            "Invalid budget estimate"
+        );
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
         let inserted = conn.execute(
             "INSERT INTO llm_budget_reservations(request_id, virtual_key_id, amount_usd)
              SELECT ?1, id, ?3 FROM virtual_keys
@@ -1095,7 +1136,10 @@ impl Storage {
 
     /// Charge reported usage and release the hold together. Replays have no effect.
     pub(crate) fn settle_budget(&self, request_id: &str, cost_usd: f64) -> anyhow::Result<()> {
-        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if cost_usd > 0.0 {
             tx.execute(
@@ -1104,7 +1148,10 @@ impl Storage {
                 params![request_id, cost_usd, chrono::Utc::now().to_rfc3339()],
             )?;
         }
-        tx.execute("DELETE FROM llm_budget_reservations WHERE request_id = ?1", [request_id])?;
+        tx.execute(
+            "DELETE FROM llm_budget_reservations WHERE request_id = ?1",
+            [request_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1131,8 +1178,7 @@ impl Storage {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM virtual_keys", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM virtual_keys", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
     }
 
@@ -1161,7 +1207,10 @@ impl Storage {
         Ok(())
     }
 
-    pub fn query_provider_attempts(&self, request_id: &str) -> anyhow::Result<Vec<NewProviderAttempt>> {
+    pub fn query_provider_attempts(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<Vec<NewProviderAttempt>> {
         let conn = self
             .conn
             .lock()
@@ -1186,8 +1235,11 @@ impl Storage {
     }
 
     /// Insert a completed or failed LLM request usage log
-    pub(crate) fn shop_usage(&self, id: &str) -> anyhow::Result<Option<(i64,i64,bool)>> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("Storage unavailable"))?;
+    pub(crate) fn shop_usage(&self, id: &str) -> anyhow::Result<Option<(i64, i64, bool)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Storage unavailable"))?;
         Ok(conn.query_row("SELECT prompt_tokens,completion_tokens,(status_code>=400 OR error_message IS NOT NULL) FROM llm_usage_logs WHERE request_id=?1 ORDER BY id DESC LIMIT 1", [id],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?)
     }
@@ -1242,12 +1294,22 @@ impl Storage {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some(gw) = filter.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(gw) = filter
+            .gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             values.push(rusqlite::types::Value::Text(gw.to_string()));
             clauses.push(format!("gateway = ?{}", values.len()));
         }
 
-        if let Some(model) = filter.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(model) = filter
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             values.push(rusqlite::types::Value::Text(model.to_string()));
             clauses.push(format!("requested_model = ?{}", values.len()));
         }
@@ -1322,12 +1384,22 @@ impl Storage {
             ));
         }
 
-        if let Some(from) = filter.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(from) = filter
+            .from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let bound = parse_utc_bound(from).map_err(UsageQueryError::InvalidFilter)?;
             values.push(rusqlite::types::Value::Text(bound));
             clauses.push(format!("timestamp >= ?{}", values.len()));
         }
-        if let Some(to) = filter.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(to) = filter
+            .to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let bound = parse_utc_bound(to).map_err(UsageQueryError::InvalidFilter)?;
             values.push(rusqlite::types::Value::Text(bound));
             clauses.push(format!("timestamp < ?{}", values.len()));
@@ -1342,11 +1414,13 @@ impl Storage {
     }
 
     /// Query paginated usage logs with optional filters
-    pub fn query_usage_logs(&self, filter: &UsageLogFilter) -> Result<UsageLogPage, UsageQueryError> {
+    pub fn query_usage_logs(
+        &self,
+        filter: &UsageLogFilter,
+    ) -> Result<UsageLogPage, UsageQueryError> {
         let limit = filter.limit.unwrap_or(50).clamp(1, 500);
         let offset = filter.offset.unwrap_or(0);
         let (where_sql, values) = Self::usage_where(filter)?;
-
 
         let conn = self
             .conn
@@ -1354,11 +1428,10 @@ impl Storage {
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
 
         let count_sql = format!("SELECT COUNT(*) FROM llm_usage_logs {}", where_sql);
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(values.iter()),
-            |r| r.get(0),
-        )?;
+        let total: i64 =
+            conn.query_row(&count_sql, rusqlite::params_from_iter(values.iter()), |r| {
+                r.get(0)
+            })?;
 
         let mut query_values = values;
         query_values.push(rusqlite::types::Value::Integer(limit as i64));
@@ -1411,11 +1484,10 @@ impl Storage {
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
 
         let count_sql = format!("SELECT COUNT(*) FROM llm_usage_logs {}", where_sql);
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(values.iter()),
-            |r| r.get(0),
-        )?;
+        let total: i64 =
+            conn.query_row(&count_sql, rusqlite::params_from_iter(values.iter()), |r| {
+                r.get(0)
+            })?;
         let total = total.max(0) as u64;
         if total > USAGE_EXPORT_MAX_ROWS {
             return Err(UsageQueryError::TooManyRows(total));
@@ -1434,7 +1506,10 @@ impl Storage {
             where_sql, reported_total = reported_total_sql()
         );
         let mut stmt = conn.prepare(&select_sql)?;
-        let iter = stmt.query_map(rusqlite::params_from_iter(values.iter()), Self::map_usage_row)?;
+        let iter = stmt.query_map(
+            rusqlite::params_from_iter(values.iter()),
+            Self::map_usage_row,
+        )?;
         let mut rows = Vec::with_capacity(total as usize);
         for r in iter {
             rows.push(r?);
@@ -1482,7 +1557,10 @@ impl Storage {
         })
     }
 
-    fn query_upstream_key_stats(conn: &Connection, since: &str) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
+    fn query_upstream_key_stats(
+        conn: &Connection,
+        since: &str,
+    ) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
         use std::collections::HashMap;
 
         #[derive(Default)]
@@ -1538,7 +1616,17 @@ impl Storage {
             ))
         })?;
         for row in att_rows {
-            let (provider, klabel, attempts, att_err, rl_err, auth_err, srv_err, lat_sum, last_err_ts) = row?;
+            let (
+                provider,
+                klabel,
+                attempts,
+                att_err,
+                rl_err,
+                auth_err,
+                srv_err,
+                lat_sum,
+                last_err_ts,
+            ) = row?;
             let entry = map.entry((provider, klabel)).or_default();
             entry.attempts = attempts;
             entry.attempt_errors = att_err;
@@ -1639,7 +1727,11 @@ impl Storage {
             .into_iter()
             .map(|((provider, key_label), acc)| {
                 let error_count = acc.attempt_errors.max(acc.request_errors);
-                let denom = if acc.attempts > 0 { acc.attempts } else { acc.requests };
+                let denom = if acc.attempts > 0 {
+                    acc.attempts
+                } else {
+                    acc.requests
+                };
                 let error_rate = if denom > 0 {
                     error_count as f64 / denom as f64
                 } else {
@@ -1692,8 +1784,16 @@ impl Storage {
                 .cmp(&ra.error_count)
                 .then_with(|| rb.error_rate.total_cmp(&ra.error_rate))
                 .then_with(|| {
-                    let da = if ra.attempts > 0 { ra.attempts } else { ra.requests };
-                    let db = if rb.attempts > 0 { rb.attempts } else { rb.requests };
+                    let da = if ra.attempts > 0 {
+                        ra.attempts
+                    } else {
+                        ra.requests
+                    };
+                    let db = if rb.attempts > 0 {
+                        rb.attempts
+                    } else {
+                        rb.requests
+                    };
                     db.cmp(&da)
                 })
                 .then_with(|| ra.provider.cmp(&rb.provider))
@@ -1711,8 +1811,16 @@ impl Storage {
                 .then_with(|| b.error_rate.total_cmp(&a.error_rate))
                 .then_with(|| b.total_tokens.cmp(&a.total_tokens))
                 .then_with(|| {
-                    let da = if a.attempts > 0 { a.attempts } else { a.requests };
-                    let db = if b.attempts > 0 { b.attempts } else { b.requests };
+                    let da = if a.attempts > 0 {
+                        a.attempts
+                    } else {
+                        a.requests
+                    };
+                    let db = if b.attempts > 0 {
+                        b.attempts
+                    } else {
+                        b.requests
+                    };
                     db.cmp(&da)
                 })
                 .then_with(|| a.provider.cmp(&b.provider))
@@ -1723,9 +1831,13 @@ impl Storage {
     }
 
     /// Return aggregated upstream key statistics & error ranking for the last `hours` hours
-    pub fn get_upstream_key_failure_stats(&self, hours: u32) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
+    pub fn get_upstream_key_failure_stats(
+        &self,
+        hours: u32,
+    ) -> anyhow::Result<Vec<UpstreamKeyUsageRow>> {
         let window_hours = hours.clamp(1, 24 * 90);
-        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let since =
+            (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
         let conn = self
             .conn
             .lock()
@@ -1734,11 +1846,15 @@ impl Storage {
     }
 
     /// Query time-series buckets scoped by account, provider, or upstream key label
-    pub fn get_usage_timeseries(&self, filter: &UsageTimeSeriesFilter) -> anyhow::Result<UsageTimeSeries> {
+    pub fn get_usage_timeseries(
+        &self,
+        filter: &UsageTimeSeriesFilter,
+    ) -> anyhow::Result<UsageTimeSeries> {
         use std::collections::BTreeMap;
 
         let window_hours = filter.hours.unwrap_or(24).clamp(1, 24 * 90);
-        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let since =
+            (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
         let bucket_len = if window_hours <= 48 { 13 } else { 10 };
         let reported_total = reported_total_sql();
 
@@ -1747,17 +1863,34 @@ impl Storage {
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
 
-        let key_filter = filter.key_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let provider_filter = filter.provider.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let account_filter = filter.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let gateway_filter = filter.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let key_filter = filter
+            .key_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let provider_filter = filter
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let account_filter = filter
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let gateway_filter = filter
+            .gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         if let Some(klabel) = key_filter {
             let mut map: BTreeMap<String, TimeSeriesBucket> = BTreeMap::new();
 
             // 1. Attempts per bucket (includes failed attempts before fallback)
             let mut att_clauses = vec!["COALESCE(a.timestamp, l.timestamp) >= ?1".to_string()];
-            let mut att_vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(since.clone())];
+            let mut att_vals: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(since.clone())];
             if klabel == "(untracked)" {
                 att_clauses.push("(a.key_label IS NULL OR a.key_label = '')".to_string());
             } else {
@@ -1785,34 +1918,39 @@ impl Storage {
                 att_clauses.join(" AND ")
             );
             let mut att_stmt = conn.prepare(&att_sql)?;
-            let att_rows = att_stmt.query_map(rusqlite::params_from_iter(att_vals.iter()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                ))
-            })?;
+            let att_rows =
+                att_stmt.query_map(rusqlite::params_from_iter(att_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                })?;
             for row in att_rows {
                 let (bucket, reqs, errs) = row?;
-                let entry = map.entry(bucket.clone()).or_insert_with(|| TimeSeriesBucket {
-                    bucket,
-                    requests: 0,
-                    errors: 0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    embedding_tokens: 0,
-                    tokens: 0,
-                    cost_usd: 0.0,
-                });
+                let entry = map
+                    .entry(bucket.clone())
+                    .or_insert_with(|| TimeSeriesBucket {
+                        bucket,
+                        requests: 0,
+                        errors: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        embedding_tokens: 0,
+                        tokens: 0,
+                        cost_usd: 0.0,
+                    });
                 entry.requests = reqs;
                 entry.errors = errs;
             }
 
             // 2. Token / cost / fallback request metrics from llm_usage_logs
             let mut log_clauses = vec!["timestamp >= ?1".to_string()];
-            let mut log_vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(since)];
+            let mut log_vals: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(since)];
             if klabel == "(untracked)" {
-                log_clauses.push("(upstream_key_label IS NULL OR upstream_key_label = '')".to_string());
+                log_clauses
+                    .push("(upstream_key_label IS NULL OR upstream_key_label = '')".to_string());
             } else {
                 log_vals.push(rusqlite::types::Value::Text(klabel.to_string()));
                 log_clauses.push(format!("upstream_key_label = ?{}", log_vals.len()));
@@ -1842,30 +1980,33 @@ impl Storage {
                 log_clauses.join(" AND ")
             );
             let mut log_stmt = conn.prepare(&log_sql)?;
-            let log_rows = log_stmt.query_map(rusqlite::params_from_iter(log_vals.iter()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                    r.get::<_, i64>(3)?.max(0) as u64,
-                    r.get::<_, i64>(4)?.max(0) as u64,
-                    r.get::<_, i64>(5)?.max(0) as u64,
-                    r.get::<_, i64>(6)?.max(0) as u64,
-                    r.get::<_, f64>(7)?,
-                ))
-            })?;
+            let log_rows =
+                log_stmt.query_map(rusqlite::params_from_iter(log_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, i64>(3)?.max(0) as u64,
+                        r.get::<_, i64>(4)?.max(0) as u64,
+                        r.get::<_, i64>(5)?.max(0) as u64,
+                        r.get::<_, i64>(6)?.max(0) as u64,
+                        r.get::<_, f64>(7)?,
+                    ))
+                })?;
             for row in log_rows {
                 let (bucket, reqs, errs, ptok, ctok, etok, ttok, cost) = row?;
-                let entry = map.entry(bucket.clone()).or_insert_with(|| TimeSeriesBucket {
-                    bucket,
-                    requests: 0,
-                    errors: 0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    embedding_tokens: 0,
-                    tokens: 0,
-                    cost_usd: 0.0,
-                });
+                let entry = map
+                    .entry(bucket.clone())
+                    .or_insert_with(|| TimeSeriesBucket {
+                        bucket,
+                        requests: 0,
+                        errors: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        embedding_tokens: 0,
+                        tokens: 0,
+                        cost_usd: 0.0,
+                    });
                 if entry.requests == 0 {
                     entry.requests = reqs;
                 }
@@ -1949,7 +2090,8 @@ impl Storage {
         hours: u32,
     ) -> anyhow::Result<std::collections::HashMap<String, (u64, u64)>> {
         let window_hours = hours.clamp(1, 24 * 90);
-        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let since =
+            (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
         let conn = self
             .conn
             .lock()
@@ -1980,7 +2122,8 @@ impl Storage {
     /// Aggregate usage summary over the last `hours` hours
     pub fn get_usage_summary(&self, hours: u32) -> anyhow::Result<UsageSummary> {
         let window_hours = hours.clamp(1, 24 * 90);
-        let since = (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
+        let since =
+            (chrono::Utc::now() - chrono::Duration::hours(window_hours as i64)).to_rfc3339();
 
         let conn = self
             .conn
@@ -2295,8 +2438,24 @@ mod tests {
     fn usage_reports_count_cache_tokens_once_and_keep_unknown_counts_blank() {
         let storage = Storage::open_in_memory().unwrap();
         let now = chrono::Utc::now().to_rfc3339();
-        insert_at(&storage, &now, "openai-cached", "openai-model", 200, 80, 0.01);
-        insert_at(&storage, &now, "claude-cached", "claude-model", 200, 60, 0.01);
+        insert_at(
+            &storage,
+            &now,
+            "openai-cached",
+            "openai-model",
+            200,
+            80,
+            0.01,
+        );
+        insert_at(
+            &storage,
+            &now,
+            "claude-cached",
+            "claude-model",
+            200,
+            60,
+            0.01,
+        );
         insert_at(&storage, &now, "legacy", "legacy-model", 200, 10, 0.01);
         {
             let conn = storage.conn.lock().unwrap();
@@ -2321,22 +2480,51 @@ mod tests {
         assert_eq!(summary.total_tokens, 210);
         assert_eq!(summary.cache_read_input_tokens, Some(65));
         assert_eq!(summary.cache_write_input_tokens, Some(15));
-        assert_eq!(summary.timeseries.iter().map(|bucket| bucket.tokens).sum::<u64>(), 210);
-        let claude = summary.by_model.iter().find(|row| row.model == "claude-model").unwrap();
+        assert_eq!(
+            summary
+                .timeseries
+                .iter()
+                .map(|bucket| bucket.tokens)
+                .sum::<u64>(),
+            210
+        );
+        let claude = summary
+            .by_model
+            .iter()
+            .find(|row| row.model == "claude-model")
+            .unwrap();
         assert_eq!(claude.total_tokens, 120);
         assert_eq!(claude.cache_read_input_tokens, Some(50));
-        let openai = summary.by_provider.iter().find(|row| row.provider == "openai").unwrap();
+        let openai = summary
+            .by_provider
+            .iter()
+            .find(|row| row.provider == "openai")
+            .unwrap();
         assert_eq!(openai.total_tokens, 80);
         assert_eq!(openai.cache_write_input_tokens, Some(5));
-        assert!(summary.by_model.iter().find(|row| row.model == "legacy-model").unwrap().cache_read_input_tokens.is_none());
+        assert!(summary
+            .by_model
+            .iter()
+            .find(|row| row.model == "legacy-model")
+            .unwrap()
+            .cache_read_input_tokens
+            .is_none());
 
-        let page = storage.query_usage_logs(&UsageLogFilter::default()).unwrap();
-        let row = page.rows.iter().find(|row| row.request_id == "claude-cached").unwrap();
+        let page = storage
+            .query_usage_logs(&UsageLogFilter::default())
+            .unwrap();
+        let row = page
+            .rows
+            .iter()
+            .find(|row| row.request_id == "claude-cached")
+            .unwrap();
         assert_eq!(row.prompt_tokens, 30);
         assert_eq!(row.reported_prompt_tokens, 90);
         assert_eq!(row.reported_total_tokens, 120);
 
-        let rows = storage.export_usage_logs(&UsageLogFilter::default()).unwrap();
+        let rows = storage
+            .export_usage_logs(&UsageLogFilter::default())
+            .unwrap();
         let csv = parse_csv(&usage_logs_to_csv(&rows));
         let csv_row = csv.iter().find(|row| row[1] == "claude-cached").unwrap();
         assert_eq!(&csv_row[6..9], ["90", "30", "120"]);
@@ -2390,16 +2578,26 @@ mod tests {
         let db = dir.path().join("budget.db");
         let path = db.to_str().unwrap();
         let first = Storage::open(path).unwrap();
-        let key = first.create_virtual_key(serde_json::from_value(serde_json::json!({
-            "name": "bounded", "max_budget_usd": 1.0
-        })).unwrap()).unwrap().record.id;
+        let key = first
+            .create_virtual_key(
+                serde_json::from_value(serde_json::json!({
+                    "name": "bounded", "max_budget_usd": 1.0
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .record
+            .id;
 
         assert!(first.reserve_budget("r1", &key, 0.75).unwrap());
         let reloaded = Storage::open(path).unwrap();
         assert!(!reloaded.reserve_budget("r2", &key, 0.5).unwrap());
         reloaded.settle_budget("r1", 0.25).unwrap();
         first.settle_budget("r1", 0.25).unwrap();
-        assert_eq!(first.get_virtual_key(&key).unwrap().unwrap().spend_usd, 0.25);
+        assert_eq!(
+            first.get_virtual_key(&key).unwrap().unwrap().spend_usd,
+            0.25
+        );
         assert!(reloaded.reserve_budget("abandoned", &key, 0.75).unwrap());
         drop(first);
         drop(reloaded);
@@ -2447,9 +2645,7 @@ mod tests {
             .is_none());
 
         // Record spend
-        storage
-            .record_virtual_key_spend(&found.id, 1.25)
-            .unwrap();
+        storage.record_virtual_key_spend(&found.id, 1.25).unwrap();
         let updated = storage.get_virtual_key(&found.id).unwrap().unwrap();
         assert!((updated.spend_usd - 1.25).abs() < 1e-9);
         assert!(updated.last_used_at.is_some());
@@ -2480,7 +2676,11 @@ mod tests {
         // Reset spend & delete
         assert!(storage.reset_virtual_key_spend(&found.id).unwrap());
         assert_eq!(
-            storage.get_virtual_key(&found.id).unwrap().unwrap().spend_usd,
+            storage
+                .get_virtual_key(&found.id)
+                .unwrap()
+                .unwrap()
+                .spend_usd,
             0.0
         );
         assert!(storage.delete_virtual_key(&found.id).unwrap());
@@ -2560,14 +2760,31 @@ mod tests {
         assert!(!summary.timeseries.is_empty());
     }
 
-    fn insert_at(storage: &Storage, ts: &str, req: &str, model: &str, status: u16, tokens: u64, cost: f64) {
+    fn insert_at(
+        storage: &Storage,
+        ts: &str,
+        req: &str,
+        model: &str,
+        status: u16,
+        tokens: u64,
+        cost: f64,
+    ) {
         let conn = storage.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO llm_usage_logs (request_id, timestamp, ingress_format, requested_model,
                 resolved_provider, resolved_model, status_code, prompt_tokens, completion_tokens,
                 total_tokens, cost_usd, latency_ms)
              VALUES (?1, ?2, 'openai', ?3, 'prov', ?3, ?4, ?5, ?6, ?7, ?8, 10.0)",
-            params![req, ts, model, status as i64, (tokens / 2) as i64, (tokens - tokens / 2) as i64, tokens as i64, cost],
+            params![
+                req,
+                ts,
+                model,
+                status as i64,
+                (tokens / 2) as i64,
+                (tokens - tokens / 2) as i64,
+                tokens as i64,
+                cost
+            ],
         )
         .unwrap();
     }
@@ -2603,7 +2820,10 @@ mod tests {
                 }
             }
         }
-        assert!(field.is_empty() && row.is_empty(), "CSV must end with a newline");
+        assert!(
+            field.is_empty() && row.is_empty(),
+            "CSV must end with a newline"
+        );
         rows
     }
 
@@ -2613,20 +2833,80 @@ mod tests {
         // 60 matching 2xx rows inside [10:00, 11:00) UTC, the first exactly on the lower bound.
         for i in 0..60u64 {
             let ts = format!("2026-11-01T10:{:02}:00.5{:02}+00:00", i, i);
-            let ts = if i == 0 { "2026-11-01T10:00:00+00:00".to_string() } else { ts };
-            insert_at(&storage, &ts, &format!("ok-{i}"), "gpt-x", 200, 10 + i, 0.001 * (i + 1) as f64);
+            let ts = if i == 0 {
+                "2026-11-01T10:00:00+00:00".to_string()
+            } else {
+                ts
+            };
+            insert_at(
+                &storage,
+                &ts,
+                &format!("ok-{i}"),
+                "gpt-x",
+                200,
+                10 + i,
+                0.001 * (i + 1) as f64,
+            );
         }
         // Last nanosecond before the upper bound: included.
-        insert_at(&storage, "2026-11-01T10:59:59.999999999+00:00", "edge-in", "gpt-x", 201, 7, 0.5);
+        insert_at(
+            &storage,
+            "2026-11-01T10:59:59.999999999+00:00",
+            "edge-in",
+            "gpt-x",
+            201,
+            7,
+            0.5,
+        );
         // Exactly on the upper bound (exclusive): excluded.
-        insert_at(&storage, "2026-11-01T11:00:00+00:00", "edge-out", "gpt-x", 200, 1000, 9.0);
+        insert_at(
+            &storage,
+            "2026-11-01T11:00:00+00:00",
+            "edge-out",
+            "gpt-x",
+            200,
+            1000,
+            9.0,
+        );
         // Before the lower bound: excluded.
-        insert_at(&storage, "2026-11-01T09:59:59.999+00:00", "early", "gpt-x", 200, 1000, 9.0);
+        insert_at(
+            &storage,
+            "2026-11-01T09:59:59.999+00:00",
+            "early",
+            "gpt-x",
+            200,
+            1000,
+            9.0,
+        );
         // Inside the window but other statuses.
-        insert_at(&storage, "2026-11-01T10:30:00+00:00", "bad-4", "gpt-x", 429, 3, 0.0);
-        insert_at(&storage, "2026-11-01T10:31:00+00:00", "bad-5", "gpt-x", 503, 4, 0.0);
+        insert_at(
+            &storage,
+            "2026-11-01T10:30:00+00:00",
+            "bad-4",
+            "gpt-x",
+            429,
+            3,
+            0.0,
+        );
+        insert_at(
+            &storage,
+            "2026-11-01T10:31:00+00:00",
+            "bad-5",
+            "gpt-x",
+            503,
+            4,
+            0.0,
+        );
         // Inside the window, other model (keyword filter).
-        insert_at(&storage, "2026-11-01T10:32:00+00:00", "other", "claude-y", 200, 5, 0.25);
+        insert_at(
+            &storage,
+            "2026-11-01T10:32:00+00:00",
+            "other",
+            "claude-y",
+            200,
+            5,
+            0.25,
+        );
 
         let base = UsageLogFilter {
             from: Some("2026-11-01T10:00".to_string()),
@@ -2651,8 +2931,14 @@ mod tests {
         let parsed = parse_csv(&csv);
         assert_eq!(parsed[0].join(","), USAGE_CSV_HEADER);
         assert_eq!(parsed.len(), 62);
-        let tokens: u64 = parsed[1..].iter().map(|r| r[8].parse::<u64>().unwrap()).sum();
-        let cost: f64 = parsed[1..].iter().map(|r| r[9].parse::<f64>().unwrap()).sum();
+        let tokens: u64 = parsed[1..]
+            .iter()
+            .map(|r| r[8].parse::<u64>().unwrap())
+            .sum();
+        let cost: f64 = parsed[1..]
+            .iter()
+            .map(|r| r[9].parse::<f64>().unwrap())
+            .sum();
         let expected_tokens: u64 = (0..60u64).map(|i| 10 + i).sum::<u64>() + 7;
         let expected_cost: f64 = (0..60u64).map(|i| 0.001 * (i + 1) as f64).sum::<f64>() + 0.5;
         assert_eq!(tokens, expected_tokens);
@@ -2662,7 +2948,10 @@ mod tests {
         // Status filters select disjoint sets inside the same window.
         let only = |sc: &str| {
             storage
-                .export_usage_logs(&UsageLogFilter { status_class: Some(sc.to_string()), ..base.clone() })
+                .export_usage_logs(&UsageLogFilter {
+                    status_class: Some(sc.to_string()),
+                    ..base.clone()
+                })
                 .unwrap()
                 .into_iter()
                 .map(|r| r.request_id)
@@ -2676,11 +2965,37 @@ mod tests {
     #[test]
     fn test_export_csv_escaping_and_empty_result() {
         let storage = Storage::open_in_memory().unwrap();
-        insert_at(&storage, "2026-11-01T10:00:00+00:00", "r1", "acme, \"turbo\" v2", 200, 2, 0.1);
-        insert_at(&storage, "2026-11-01T10:01:00+00:00", "r2", "=HYPERLINK(\"x\")", 200, 2, 0.1);
-        insert_at(&storage, "2026-11-01T10:02:00+00:00", "r3", "mô-hình\nhai dòng", 200, 2, 0.1);
+        insert_at(
+            &storage,
+            "2026-11-01T10:00:00+00:00",
+            "r1",
+            "acme, \"turbo\" v2",
+            200,
+            2,
+            0.1,
+        );
+        insert_at(
+            &storage,
+            "2026-11-01T10:01:00+00:00",
+            "r2",
+            "=HYPERLINK(\"x\")",
+            200,
+            2,
+            0.1,
+        );
+        insert_at(
+            &storage,
+            "2026-11-01T10:02:00+00:00",
+            "r3",
+            "mô-hình\nhai dòng",
+            200,
+            2,
+            0.1,
+        );
 
-        let rows = storage.export_usage_logs(&UsageLogFilter::default()).unwrap();
+        let rows = storage
+            .export_usage_logs(&UsageLogFilter::default())
+            .unwrap();
         let csv = usage_logs_to_csv(&rows);
         let parsed = parse_csv(&csv);
         assert_eq!(parsed.len(), 4);
@@ -2691,21 +3006,36 @@ mod tests {
         assert_eq!(parsed[3][2], "mô-hình\nhai dòng");
 
         let empty = storage
-            .export_usage_logs(&UsageLogFilter { search: Some("no-such-model".into()), ..Default::default() })
+            .export_usage_logs(&UsageLogFilter {
+                search: Some("no-such-model".into()),
+                ..Default::default()
+            })
             .unwrap();
         assert!(empty.is_empty());
-        assert_eq!(usage_logs_to_csv(&empty), format!("{}\r\n", USAGE_CSV_HEADER));
+        assert_eq!(
+            usage_logs_to_csv(&empty),
+            format!("{}\r\n", USAGE_CSV_HEADER)
+        );
     }
 
     #[test]
     fn test_usage_filter_rejects_bad_time() {
         let storage = Storage::open_in_memory().unwrap();
         let err = storage
-            .export_usage_logs(&UsageLogFilter { from: Some("yesterday".into()), ..Default::default() })
+            .export_usage_logs(&UsageLogFilter {
+                from: Some("yesterday".into()),
+                ..Default::default()
+            })
             .unwrap_err();
         assert!(matches!(err, UsageQueryError::InvalidFilter(_)));
-        assert_eq!(parse_utc_bound("2026-11-01").unwrap(), "2026-11-01T00:00:00+00:00");
-        assert_eq!(parse_utc_bound("2026-11-01T07:00:00-03:00").unwrap(), "2026-11-01T10:00:00+00:00");
+        assert_eq!(
+            parse_utc_bound("2026-11-01").unwrap(),
+            "2026-11-01T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_utc_bound("2026-11-01T07:00:00-03:00").unwrap(),
+            "2026-11-01T10:00:00+00:00"
+        );
     }
 
     #[test]
@@ -2903,9 +3233,17 @@ mod tests {
         assert_eq!(summary.embedding_tokens, 84);
         assert_eq!(summary.embedding_requests, 1);
         assert_eq!(summary.by_account.len(), 3);
-        let mem_acct = summary.by_account.iter().find(|a| a.account_name == "memory").unwrap();
+        let mem_acct = summary
+            .by_account
+            .iter()
+            .find(|a| a.account_name == "memory")
+            .unwrap();
         assert_eq!(mem_acct.embedding_tokens, 84);
-        let acct1 = summary.by_account.iter().find(|a| a.account_name == "acct-1").unwrap();
+        let acct1 = summary
+            .by_account
+            .iter()
+            .find(|a| a.account_name == "acct-1")
+            .unwrap();
         assert_eq!(acct1.requests, 2);
         assert_eq!(acct1.errors, 1);
 

@@ -49,7 +49,14 @@ async fn spawn_mock_upstream(app: Router) -> String {
     format!("http://{}", addr)
 }
 
-fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>, Arc<CaptureService>, Arc<GatewayMetrics>) {
+fn build_app_from_toml(
+    toml: &str,
+) -> (
+    Router,
+    Arc<Storage>,
+    Arc<CaptureService>,
+    Arc<GatewayMetrics>,
+) {
     let cfg = GatewayConfig::parse(toml).expect("test TOML should parse cleanly");
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let metrics = Arc::new(GatewayMetrics::new());
@@ -91,7 +98,11 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<Storage>, Arc<CaptureService>
         capture.clone(),
     ));
     let (reload_tx, _) = watch::channel(false);
-    let proxy = Arc::new(ProxyService::new(vec![], metrics.clone(), Duration::from_secs(10)));
+    let proxy = Arc::new(ProxyService::new(
+        vec![],
+        metrics.clone(),
+        Duration::from_secs(10),
+    ));
     let oauth = open_gateway::oauth::OAuthManager::new(
         &cfg,
         storage.clone(),
@@ -133,7 +144,10 @@ async fn wait_for_capture_count(storage: &Storage, min_count: usize) {
 async fn test_redaction_truncation_and_zstd_roundtrip() {
     let mut cfg = CaptureConfig::default();
     cfg.redact_headers = vec![];
-    cfg.redact_json_paths = vec!["$.metadata.secret".to_string(), "$.users[*].token".to_string()];
+    cfg.redact_json_paths = vec![
+        "$.metadata.secret".to_string(),
+        "$.users[*].token".to_string(),
+    ];
     cfg.redact_patterns = vec![
         "email".to_string(),
         "phone".to_string(),
@@ -232,7 +246,7 @@ async fn test_bounded_queue_drops_nonblocking_and_updates_metric() {
 
     let prom = metrics.prometheus_output();
     assert!(
-        prom.contains("capture_dropped_total 2") || prom.contains("capture_dropped_total{") ,
+        prom.contains("capture_dropped_total 2") || prom.contains("capture_dropped_total{"),
         "expected capture_dropped_total = 2 in:\n{}",
         prom
     );
@@ -280,11 +294,23 @@ sample_rate = 0.0
 
     // only_errors skips 200 and keeps 500
     let mut c_ok = svc.begin_request("r_ok", "llm", "err-combo", None, Some("allow"), &hdrs_none);
-    c_ok.record_ingress_request("POST", "/v1/chat/completions", &hdrs_none, b"{}", "application/json");
+    c_ok.record_ingress_request(
+        "POST",
+        "/v1/chat/completions",
+        &hdrs_none,
+        b"{}",
+        "application/json",
+    );
     assert!(c_ok.finish(&svc, 200, 10.0, 0).is_none());
 
     let mut c_err = svc.begin_request("r_err", "llm", "err-combo", None, Some("allow"), &hdrs_none);
-    c_err.record_ingress_request("POST", "/v1/chat/completions", &hdrs_none, b"{}", "application/json");
+    c_err.record_ingress_request(
+        "POST",
+        "/v1/chat/completions",
+        &hdrs_none,
+        b"{}",
+        "application/json",
+    );
     assert!(c_err.finish(&svc, 500, 10.0, 0).is_some());
 
     // VK capture = "never" overrides x-og-capture: 1 and active session
@@ -302,17 +328,36 @@ sample_rate = 0.0
     assert!(svc.is_capturing());
     assert_eq!(svc.active_session_count(), 1);
 
-    let c_never = svc.begin_request("r_never", "llm", "any-combo", Some("vk-1"), Some("never"), &hdrs_debug);
+    let c_never = svc.begin_request(
+        "r_never",
+        "llm",
+        "any-combo",
+        Some("vk-1"),
+        Some("never"),
+        &hdrs_debug,
+    );
     assert!(!c_never.is_active());
 
     // Session max_requests = 2 exhaustion
     let mut s1 = svc.begin_request("r_s1", "llm", "any-combo", None, Some("allow"), &hdrs_none);
-    s1.record_ingress_request("POST", "/v1/chat/completions", &hdrs_none, b"{}", "application/json");
+    s1.record_ingress_request(
+        "POST",
+        "/v1/chat/completions",
+        &hdrs_none,
+        b"{}",
+        "application/json",
+    );
     assert!(s1.finish(&svc, 200, 5.0, 0).is_some());
     assert_eq!(svc.active_session_count(), 1);
 
     let mut s2 = svc.begin_request("r_s2", "llm", "any-combo", None, Some("allow"), &hdrs_none);
-    s2.record_ingress_request("POST", "/v1/chat/completions", &hdrs_none, b"{}", "application/json");
+    s2.record_ingress_request(
+        "POST",
+        "/v1/chat/completions",
+        &hdrs_none,
+        b"{}",
+        "application/json",
+    );
     assert!(s2.finish(&svc, 200, 5.0, 0).is_some());
     assert_eq!(svc.active_session_count(), 0);
     // Config capture.enabled = true remains active even after session exhaustion
@@ -517,10 +562,9 @@ strategy = "priority"
         )
         .await
         .unwrap();
-    let status_json: Value = serde_json::from_slice(
-        &status_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let status_json: Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(status_json["capturing"], json!(true));
     assert_eq!(status_json["active_capture_sessions"], json!(1));
 
@@ -611,7 +655,11 @@ strategy = "priority"
             }
         }
     }
-    assert!(found_finished, "expected request_finished SSE with capture_id, got:\n{}", sse_buf);
+    assert!(
+        found_finished,
+        "expected request_finished SSE with capture_id, got:\n{}",
+        sse_buf
+    );
     assert!(!sse_buf.contains("UNIQUE_PROMPT_SECRET_CHECK"));
     assert!(!sse_buf.contains("ok fallback reply"));
 
@@ -629,10 +677,8 @@ strategy = "priority"
         .await
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
-    let list_json: Value = serde_json::from_slice(
-        &list_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let cap_id = list_json["items"][0]["id"].as_str().unwrap().to_string();
 
     let detail_resp = app
@@ -706,7 +752,10 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/_gateway/api/captures/{}/export?format=curl", cap_id))
+                .uri(&format!(
+                    "/_gateway/api/captures/{}/export?format=curl",
+                    cap_id
+                ))
                 .header("Authorization", "Bearer master-secret-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -724,9 +773,21 @@ strategy = "priority"
             .to_vec(),
     )
     .unwrap();
-    assert!(curl_txt.contains("$OPEN_GATEWAY_KEY"), "curl output:\n{}", curl_txt);
-    assert!(curl_txt.contains("/llm/v1/chat/completions"), "curl output:\n{}", curl_txt);
-    assert!(!curl_txt.contains("supersecret"), "curl output leaked query secret:\n{}", curl_txt);
+    assert!(
+        curl_txt.contains("$OPEN_GATEWAY_KEY"),
+        "curl output:\n{}",
+        curl_txt
+    );
+    assert!(
+        curl_txt.contains("/llm/v1/chat/completions"),
+        "curl output:\n{}",
+        curl_txt
+    );
+    assert!(
+        !curl_txt.contains("supersecret"),
+        "curl output leaked query secret:\n{}",
+        curl_txt
+    );
     assert!(!curl_txt.contains("UPSTREAM_OK_SECRET_ABC"));
     assert!(!curl_txt.contains("master-secret-token"));
 
@@ -736,17 +797,18 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/_gateway/api/captures/{}/export?format=har", cap_id))
+                .uri(&format!(
+                    "/_gateway/api/captures/{}/export?format=har",
+                    cap_id
+                ))
                 .header("Authorization", "Bearer master-secret-token")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let har_json: Value = serde_json::from_slice(
-        &har_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let har_json: Value =
+        serde_json::from_slice(&har_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(har_json["log"]["version"], json!("1.2"));
 
     let jsonl_resp = app
@@ -779,7 +841,10 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(&format!("/_gateway/api/captures/{}/replay?target=combo", cap_id))
+                .uri(&format!(
+                    "/_gateway/api/captures/{}/replay?target=combo",
+                    cap_id
+                ))
                 .header("Authorization", "Bearer master-secret-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -787,10 +852,9 @@ strategy = "priority"
         .await
         .unwrap();
     assert_eq!(replay_resp.status(), StatusCode::OK);
-    let replay_json: Value = serde_json::from_slice(
-        &replay_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let replay_json: Value =
+        serde_json::from_slice(&replay_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(replay_json["status"], json!(200));
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -799,7 +863,10 @@ strategy = "priority"
         .unwrap()
         .items
         .len();
-    assert_eq!(count_after_replay, 1, "replay without x-og-capture must not create new capture");
+    assert_eq!(
+        count_after_replay, 1,
+        "replay without x-og-capture must not create new capture"
+    );
 
     // Delete single capture & confirm gone
     let del_resp = app

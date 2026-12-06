@@ -150,7 +150,11 @@ pub fn estimate_live_session_cost_usd(
             + stats.video_input_tokens as f64 * video_in_price
             + stats.text_input_tokens.saturating_add(rem) as f64 * base_in
     } else {
-        let eff_in = if base_in > 0.0 { base_in } else { audio_in_price };
+        let eff_in = if base_in > 0.0 {
+            base_in
+        } else {
+            audio_in_price
+        };
         stats.input_tokens as f64 * eff_in
     };
 
@@ -164,7 +168,11 @@ pub fn estimate_live_session_cost_usd(
         stats.audio_output_tokens as f64 * audio_out_price
             + stats.text_output_tokens.saturating_add(rem) as f64 * base_out
     } else {
-        let eff_out = if base_out > 0.0 { base_out } else { audio_out_price };
+        let eff_out = if base_out > 0.0 {
+            base_out
+        } else {
+            audio_out_price
+        };
         stats.output_tokens as f64 * eff_out
     };
 
@@ -280,7 +288,10 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
         Ok(v) if v.get("setup").is_some_and(Value::is_object) => v,
         _ => {
             let _ = client_ws
-                .send(close_msg_axum(1008, "First message must contain 'setup' object"))
+                .send(close_msg_axum(
+                    1008,
+                    "First message must contain 'setup' object",
+                ))
                 .await;
             return;
         }
@@ -291,7 +302,10 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let requested_combo = raw_model.strip_prefix("models/").unwrap_or(raw_model).trim();
+    let requested_combo = raw_model
+        .strip_prefix("models/")
+        .unwrap_or(raw_model)
+        .trim();
     if requested_combo.is_empty() {
         let _ = client_ws
             .send(close_msg_axum(1008, "Missing required 'setup.model'"))
@@ -434,10 +448,14 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                 }
                 build_gemini_live_ws_url(&provider_cfg.base_url, "")
             } else {
-                build_gemini_live_ws_url(&provider_cfg.base_url, key.secret.as_deref().unwrap_or(""))
+                build_gemini_live_ws_url(
+                    &provider_cfg.base_url,
+                    key.secret.as_deref().unwrap_or(""),
+                )
             };
 
-            match connect_and_setup(&ws_url, &extra_headers, &setup_payload_str, setup_timeout).await
+            match connect_and_setup(&ws_url, &extra_headers, &setup_payload_str, setup_timeout)
+                .await
             {
                 Ok((up_ws, setup_complete_msg)) => {
                     ctx.runtime
@@ -737,16 +755,19 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
     drop(to_client_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
 
-    let total_tokens = tap_stats
-        .total_tokens
-        .max(tap_stats.input_tokens.saturating_add(tap_stats.output_tokens));
+    let total_tokens = tap_stats.total_tokens.max(
+        tap_stats
+            .input_tokens
+            .saturating_add(tap_stats.output_tokens),
+    );
     let usage = UsageInfo {
         prompt_tokens: tap_stats.input_tokens,
         completion_tokens: tap_stats.output_tokens,
         total_tokens,
         ..UsageInfo::default()
     };
-    let cost_usd = estimate_live_session_cost_usd(&tap_stats, &chosen_target, chosen_target_cfg.as_ref());
+    let cost_usd =
+        estimate_live_session_cost_usd(&tap_stats, &chosen_target, chosen_target_cfg.as_ref());
     ctx.runtime.llm.record_live_session_usage(
         &ctx.client,
         quota_charge,

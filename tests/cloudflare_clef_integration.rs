@@ -7,17 +7,9 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use open_gateway::{
-    api_key::create_selector,
-    gateways::GatewayRegistry,
-    health::HealthChecker,
-    live_logs::LiveLogHub,
-    llm::LlmRouter,
-    mcp::McpGateway,
-    metrics::GatewayMetrics,
-    proxy::ProxyService,
-    server::build_inner_router,
-    storage::Storage,
-    tasks::TaskGateway,
+    api_key::create_selector, gateways::GatewayRegistry, health::HealthChecker,
+    live_logs::LiveLogHub, llm::LlmRouter, mcp::McpGateway, metrics::GatewayMetrics,
+    proxy::ProxyService, server::build_inner_router, storage::Storage, tasks::TaskGateway,
     AppState, GatewayConfig,
 };
 use serde_json::{json, Value};
@@ -306,7 +298,10 @@ input_cost_per_million = 0.10
         assert_eq!(last.2["model"], "clef-flash");
         assert!(last.2.get("metadata").is_none());
         if expected_acct == "acct_alpha_1111" {
-            assert_eq!(last.2["images"], json!(["data:image/png;base64,iVBORw0KGgo="]));
+            assert_eq!(
+                last.2["images"],
+                json!(["data:image/png;base64,iVBORw0KGgo="])
+            );
         }
     }
 
@@ -391,7 +386,8 @@ account_id = "acct_provider_only"
 label = "cf-defaulted"
 key = "tok-1"
 "#;
-    let cfg = GatewayConfig::parse(with_provider_acct).expect("should validate with provider.account_id");
+    let cfg =
+        GatewayConfig::parse(with_provider_acct).expect("should validate with provider.account_id");
     let serialized = toml::to_string_pretty(&cfg).unwrap();
     // Provider has account_id once, key block must NOT have account_id emitted
     assert_eq!(serialized.matches("account_id =").count(), 1);
@@ -424,7 +420,9 @@ label = "cf-a"
 key = "tok-a"
 account_id = "acct_key_a"
 "#;
-    let err_inline = GatewayConfig::parse(conflict_inline).unwrap_err().to_string();
+    let err_inline = GatewayConfig::parse(conflict_inline)
+        .unwrap_err()
+        .to_string();
     assert!(err_inline.contains("/accounts/"));
     assert!(err_inline.contains("multi-account"));
 
@@ -562,7 +560,15 @@ priority = 1
     // Validation error from acct_1 returns 400 immediately without failing over to acct_2
     let resp = app.clone().oneshot(make_req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body_txt = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let body_txt = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(body_txt.contains("Invalid schema in request"));
     assert_eq!(*calls.lock().await, vec!["acct_1".to_string()]);
 

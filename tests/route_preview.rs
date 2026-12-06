@@ -69,9 +69,14 @@ fn gateway(dir: &Path, config: &GatewayConfig) -> Router {
     let text = toml::to_string(config).unwrap();
     let path = dir.join("config.toml");
     fs::write(&path, &text).unwrap();
-    LiveGateway::new(path.to_str().unwrap().into(), config.clone(), Some(text), watch::channel(false).0)
-        .unwrap()
-        .outer_router()
+    LiveGateway::new(
+        path.to_str().unwrap().into(),
+        config.clone(),
+        Some(text),
+        watch::channel(false).0,
+    )
+    .unwrap()
+    .outer_router()
 }
 
 async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -83,22 +88,36 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
     let response = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())),
+    )
 }
 
 async fn usage_total(app: &Router) -> u64 {
-    call(app, Method::GET, "/_gateway/api/llm/logs", None).await.1["total"].as_u64().unwrap()
+    call(app, Method::GET, "/_gateway/api/llm/logs", None)
+        .await
+        .1["total"]
+        .as_u64()
+        .unwrap()
 }
 
 async fn health(app: &Router) -> Vec<(String, String, bool, u64, u64)> {
     let (_, body) = call(app, Method::GET, "/_gateway/api/llm/health", None).await;
-    body.as_array().unwrap().iter().map(|t| (
-        t["provider"].as_str().unwrap().into(),
-        t["target_model"].as_str().unwrap().into(),
-        t["healthy"].as_bool().unwrap(),
-        t["consecutive_failures"].as_u64().unwrap(),
-        t["total_requests"].as_u64().unwrap(),
-    )).collect()
+    body.as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["provider"].as_str().unwrap().into(),
+                t["target_model"].as_str().unwrap().into(),
+                t["healthy"].as_bool().unwrap(),
+                t["consecutive_failures"].as_u64().unwrap(),
+                t["total_requests"].as_u64().unwrap(),
+            )
+        })
+        .collect()
 }
 
 fn tools_request() -> Value {
@@ -106,7 +125,12 @@ fn tools_request() -> Value {
 }
 
 fn target<'a>(preview: &'a Value, provider: &str) -> &'a Value {
-    preview["targets"].as_array().unwrap().iter().find(|t| t["provider"] == provider).unwrap()
+    preview["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["provider"] == provider)
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -128,25 +152,40 @@ async fn route_preview_explains_targets_without_side_effects() {
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // Real traffic: alpha fails (enters cooldown), beta serves the request.
-    let (status, _) = call(&app, Method::POST, "/v1/chat/completions", Some(json!({
-        "model": "combo", "messages": [{"role": "user", "content": "hi"}]
-    }))).await;
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "combo", "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let mut usage_before = 0;
     for _ in 0..50 {
         usage_before = usage_total(&app).await;
-        if usage_before > 0 { break; }
+        if usage_before > 0 {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(usage_before > 0);
     let hits_before = hits.load(Ordering::SeqCst);
     let health_before = health(&app).await;
-    assert!(health_before.iter().any(|(p, _, healthy, _, _)| p == "alpha" && !healthy));
+    assert!(health_before
+        .iter()
+        .any(|(p, _, healthy, _, _)| p == "alpha" && !healthy));
     let (_, config_before) = call(&app, Method::GET, "/control", None).await;
 
     // 1. Tools request on the active config: alpha eligible, beta excluded with a reason.
-    let (status, preview) = call(&app, Method::POST, "/control/route-preview",
-        Some(json!({"source": "active", "request": tools_request()}))).await;
+    let (status, preview) = call(
+        &app,
+        Method::POST,
+        "/control/route-preview",
+        Some(json!({"source": "active", "request": tools_request()})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["source"], "active");
     assert_eq!(preview["resolved_model"], "combo");
@@ -159,7 +198,11 @@ async fn route_preview_explains_targets_without_side_effects() {
     assert_eq!(beta["order"], Value::Null);
     assert_eq!(beta["reasons"][0]["code"], "tools_unsupported");
     // Cooldown is runtime state; the result says so.
-    assert!(preview["uncertainties"].as_array().unwrap().iter().any(|u| u["kind"] == "cooldown"));
+    assert!(preview["uncertainties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["kind"] == "cooldown"));
 
     // 2. Same request on a draft that swaps the targets.
     let mut draft = json!(active);
@@ -167,18 +210,37 @@ async fn route_preview_explains_targets_without_side_effects() {
         {"provider": "alpha", "model": "tool-model", "priority": 1, "enabled": false},
         {"provider": "beta", "model": "plain-model-v2", "priority": 1, "supports_tools": true}
     ]);
-    let (status, drafted) = call(&app, Method::POST, "/control/route-preview",
-        Some(json!({"source": "draft", "config": draft, "request": tools_request()}))).await;
+    let (status, drafted) = call(
+        &app,
+        Method::POST,
+        "/control/route-preview",
+        Some(json!({"source": "draft", "config": draft, "request": tools_request()})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{drafted}");
     assert_eq!(drafted["source"], "draft");
-    assert_eq!(target(&drafted, "alpha")["reasons"][0]["code"], "target_disabled");
+    assert_eq!(
+        target(&drafted, "alpha")["reasons"][0]["code"],
+        "target_disabled"
+    );
     let beta = target(&drafted, "beta");
-    assert_eq!((beta["eligible"].clone(), beta["order"].clone(), beta["model"].clone()),
-        (json!(true), json!(1), json!("plain-model-v2")));
+    assert_eq!(
+        (
+            beta["eligible"].clone(),
+            beta["order"].clone(),
+            beta["model"].clone()
+        ),
+        (json!(true), json!(1), json!("plain-model-v2"))
+    );
 
     // The running configuration is unchanged after both previews.
-    let (_, again) = call(&app, Method::POST, "/control/route-preview",
-        Some(json!({"source": "active", "request": tools_request()}))).await;
+    let (_, again) = call(
+        &app,
+        Method::POST,
+        "/control/route-preview",
+        Some(json!({"source": "active", "request": tools_request()})),
+    )
+    .await;
     assert_eq!(again, preview);
     let (_, config_after) = call(&app, Method::GET, "/control", None).await;
     assert_eq!(config_after, config_before);
@@ -193,15 +255,30 @@ async fn route_preview_explains_targets_without_side_effects() {
     let mut weighted = json!(active);
     weighted["llm"]["models"][0]["strategy"] = json!("weighted");
     weighted["llm"]["models"][0]["targets"][0]["model"] = json!("fresh-model");
-    let (_, random) = call(&app, Method::POST, "/control/route-preview", Some(json!({
-        "source": "draft", "config": weighted,
-        "request": {"model": "combo", "ingress": "openai", "tools": false}
-    }))).await;
+    let (_, random) = call(
+        &app,
+        Method::POST,
+        "/control/route-preview",
+        Some(json!({
+            "source": "draft", "config": weighted,
+            "request": {"model": "combo", "ingress": "openai", "tools": false}
+        })),
+    )
+    .await;
     assert_eq!(random["deterministic"], false);
-    assert!(random["uncertainties"].as_array().unwrap().iter().any(|u| u["kind"] == "random"));
+    assert!(random["uncertainties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["kind"] == "random"));
 
     // Bad input is rejected.
-    let (status, _) = call(&app, Method::POST, "/control/route-preview",
-        Some(json!({"source": "draft", "request": tools_request()}))).await;
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/control/route-preview",
+        Some(json!({"source": "draft", "request": tools_request()})),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

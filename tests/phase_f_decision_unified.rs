@@ -238,7 +238,11 @@ targets = [
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{removed} must be removed");
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{removed} must be removed"
+        );
     }
 
     // 2. Mixed combo: Jev fails 500 -> falls back to gemini_decision (200) and returns canonical shape
@@ -458,12 +462,23 @@ targets = [
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-    let err_raw = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(err_raw.contains("Model did not return valid JSON"), "got: {err_raw}");
+    let err_raw =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        err_raw.contains("Model did not return valid JSON"),
+        "got: {err_raw}"
+    );
     assert!(err_raw.contains("[REDACTED:email]"), "got: {err_raw}");
-    assert!(!err_raw.contains("alice@example.com"), "PII leaked in preview: {err_raw}");
+    assert!(
+        !err_raw.contains("alice@example.com"),
+        "PII leaked in preview: {err_raw}"
+    );
 
-    let captured_req = seen_gemini_req.lock().await.clone().expect("gemini upstream hit");
+    let captured_req = seen_gemini_req
+        .lock()
+        .await
+        .clone()
+        .expect("gemini upstream hit");
     assert_eq!(
         captured_req["generationConfig"]["responseMimeType"],
         "application/json"

@@ -47,10 +47,7 @@ pub struct ResolvedOAuthToken {
 }
 
 impl ResolvedOAuthToken {
-    pub fn apply_to_reqwest(
-        &self,
-        mut req: reqwest::RequestBuilder,
-    ) -> reqwest::RequestBuilder {
+    pub fn apply_to_reqwest(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let val = format!("{}{}", self.header_prefix, self.access_token);
         req = req.header(self.header_name.as_str(), val);
         for (k, v) in &self.extra_headers {
@@ -223,7 +220,14 @@ fn now_iso() -> String {
 }
 
 fn short_conn_label(pool_id: &str, conn_id: &str, preview: &str) -> String {
-    let suffix: String = conn_id.chars().rev().take(6).collect::<String>().chars().rev().collect();
+    let suffix: String = conn_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     if preview.is_empty() {
         format!("oauth:{}/{}", pool_id, suffix)
     } else {
@@ -309,17 +313,14 @@ impl OAuthManager {
     }
 
     pub fn public_base_url(&self) -> Option<String> {
-        self.runtime
-            .read()
-            .ok()
-            .and_then(|r| {
-                r.global
-                    .public_base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.trim_end_matches('/').to_string())
-            })
+        self.runtime.read().ok().and_then(|r| {
+            r.global
+                .public_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('/').to_string())
+        })
     }
 
     pub fn redirect_uri(&self) -> Option<String> {
@@ -342,10 +343,7 @@ impl OAuthManager {
     }
 
     fn connection_lock(&self, connection_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = self
-            .refresh_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(connection_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -363,7 +361,10 @@ impl OAuthManager {
     }
 
     pub fn list_pools_summary(&self, config: &GatewayConfig) -> Vec<OAuthPoolSummary> {
-        let conns = self.storage.list_oauth_connections(None).unwrap_or_default();
+        let conns = self
+            .storage
+            .list_oauth_connections(None)
+            .unwrap_or_default();
         let redirect_uri = self.redirect_uri();
 
         config
@@ -411,10 +412,7 @@ impl OAuthManager {
                             kind: "route".to_string(),
                             id: r.path.clone(),
                             gateway: None,
-                            label: format!(
-                                "Route: {}",
-                                r.name.as_deref().unwrap_or(&r.path)
-                            ),
+                            label: format!("Route: {}", r.name.as_deref().unwrap_or(&r.path)),
                         });
                     }
                 }
@@ -462,11 +460,18 @@ impl OAuthManager {
             .collect()
     }
 
-    pub fn list_connections(&self, pool_id: Option<&str>) -> anyhow::Result<Vec<OAuthConnectionSummary>> {
+    pub fn list_connections(
+        &self,
+        pool_id: Option<&str>,
+    ) -> anyhow::Result<Vec<OAuthConnectionSummary>> {
         self.storage.list_oauth_connections(pool_id)
     }
 
-    pub fn list_audit(&self, pool_id: Option<&str>, limit: usize) -> anyhow::Result<Vec<OAuthAuditEntry>> {
+    pub fn list_audit(
+        &self,
+        pool_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<OAuthAuditEntry>> {
         self.storage.list_oauth_audit(pool_id, limit)
     }
 
@@ -492,8 +497,12 @@ impl OAuthManager {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("Static token connection requires access_token"))?;
-                let exp = req.expires_at.or_else(|| req.expires_in.map(|ttl| now + ttl));
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Static token connection requires access_token")
+                    })?;
+                let exp = req
+                    .expires_at
+                    .or_else(|| req.expires_in.map(|ttl| now + ttl));
                 let sec = OAuthConnectionSecret {
                     access_token: raw.to_string(),
                     refresh_token: req.refresh_token.clone(),
@@ -518,7 +527,10 @@ impl OAuthManager {
                     .map(str::to_string)
                     .or(eff.token_url)
                     .ok_or_else(|| {
-                        anyhow::anyhow!("OAuth pool '{}' requires token_url for client_credentials", pool_id)
+                        anyhow::anyhow!(
+                            "OAuth pool '{}' requires token_url for client_credentials",
+                            pool_id
+                        )
                     })?;
                 let client_id = req
                     .client_id
@@ -528,7 +540,10 @@ impl OAuthManager {
                     .map(str::to_string)
                     .or(eff.client_id)
                     .ok_or_else(|| {
-                        anyhow::anyhow!("OAuth pool '{}' requires client_id for client_credentials", pool_id)
+                        anyhow::anyhow!(
+                            "OAuth pool '{}' requires client_id for client_credentials",
+                            pool_id
+                        )
                     })?;
                 let client_secret = req
                     .client_secret
@@ -580,7 +595,9 @@ impl OAuthManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("Google Service Account connection requires service_account_json")
+                        anyhow::anyhow!(
+                            "Google Service Account connection requires service_account_json"
+                        )
                     })?;
                 let creds = jwt::parse_service_account_json(sa_raw)?;
                 let scopes = req.scopes.unwrap_or_else(|| eff.scopes.clone());
@@ -638,7 +655,10 @@ impl OAuthManager {
             id: conn_id.clone(),
             pool_id: pool_id.to_string(),
             owner: req.owner,
-            label: req.label.or_else(|| email.clone()).or_else(|| subject.clone()),
+            label: req
+                .label
+                .or_else(|| email.clone())
+                .or_else(|| subject.clone()),
             subject,
             email,
             scopes,
@@ -669,7 +689,10 @@ impl OAuthManager {
         Ok(OAuthConnectionSummary::from(&row))
     }
 
-    pub async fn acquire_pool_candidates(&self, pool_id: &str) -> anyhow::Result<Vec<ResolvedOAuthToken>> {
+    pub async fn acquire_pool_candidates(
+        &self,
+        pool_id: &str,
+    ) -> anyhow::Result<Vec<ResolvedOAuthToken>> {
         let pool = self
             .get_pool(pool_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown OAuth pool '{}'", pool_id))?;
@@ -681,10 +704,16 @@ impl OAuthManager {
             // Single-flight so concurrent first requests create one connection.
             let lock = self.connection_lock(&format!("auto:{pool_id}"));
             let _guard = lock.lock().await;
-            if self.storage.list_oauth_connection_rows(Some(pool_id))?.is_empty() {
+            if self
+                .storage
+                .list_oauth_connection_rows(Some(pool_id))?
+                .is_empty()
+            {
                 self.create_connection(pool_id, CreateOAuthConnectionRequest::default(), "auto")
                     .await
-                    .map_err(|e| anyhow::anyhow!("OAuth pool '{}' could not connect: {}", pool_id, e))?;
+                    .map_err(|e| {
+                        anyhow::anyhow!("OAuth pool '{}' could not connect: {}", pool_id, e)
+                    })?;
             }
             rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
         }
@@ -705,7 +734,10 @@ impl OAuthManager {
             let proactive = should_proactively_refresh(&row, now);
 
             if (expired || proactive) && pool.grant != OAuthGrantType::StaticToken {
-                match self.refresh_connection_inner(&row.id, None, None, false).await {
+                match self
+                    .refresh_connection_inner(&row.id, None, None, false)
+                    .await
+                {
                     Ok((updated_row, updated_sec)) => {
                         usable.push((updated_row, updated_sec));
                         continue;
@@ -732,7 +764,10 @@ impl OAuthManager {
             }
 
             let cipher = self.cipher()?;
-            let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id))?;
+            let plain = cipher.decrypt(
+                &row.secret_ciphertext,
+                &connection_aad(&row.pool_id, &row.id),
+            )?;
             let sec: OAuthConnectionSecret = serde_json::from_slice(&plain)?;
             usable.push((row, sec));
         }
@@ -828,7 +863,10 @@ impl OAuthManager {
             .ok_or_else(|| anyhow::anyhow!("Unknown OAuth pool '{}'", row.pool_id))?;
         let eff = resolve_effective_pool(&pool);
         let cipher = self.cipher()?;
-        let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id))?;
+        let plain = cipher.decrypt(
+            &row.secret_ciphertext,
+            &connection_aad(&row.pool_id, &row.id),
+        )?;
         let mut secret: OAuthConnectionSecret = serde_json::from_slice(&plain)?;
         let now = now_unix();
 
@@ -837,7 +875,10 @@ impl OAuthManager {
             if secret.access_token != prev && row.state == OAUTH_STATE_ACTIVE {
                 return Ok((row, secret));
             }
-        } else if !force && row.state == OAUTH_STATE_ACTIVE && !should_proactively_refresh(&row, now) {
+        } else if !force
+            && row.state == OAUTH_STATE_ACTIVE
+            && !should_proactively_refresh(&row, now)
+        {
             return Ok((row, secret));
         }
 
@@ -861,9 +902,10 @@ impl OAuthManager {
                 }
             }
             OAuthGrantType::GoogleServiceAccount => {
-                let sa_raw = secret.service_account_json.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("Stored service account credentials missing")
-                })?;
+                let sa_raw = secret
+                    .service_account_json
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Stored service account credentials missing"))?;
                 let creds = jwt::parse_service_account_json(sa_raw)?;
                 let token_url = eff
                     .token_url
@@ -875,19 +917,23 @@ impl OAuthManager {
                 } else {
                     row.scopes.clone()
                 };
-                let assertion =
-                    jwt::build_service_account_jwt_assertion(&creds, &scopes, Some(&token_url), now)?;
+                let assertion = jwt::build_service_account_jwt_assertion(
+                    &creds,
+                    &scopes,
+                    Some(&token_url),
+                    now,
+                )?;
                 self.exchange_jwt_assertion(&token_url, &assertion).await
             }
             OAuthGrantType::ClientCredentials => {
-                let token_url = secret
-                    .token_url
-                    .clone()
-                    .or(eff.token_url)
-                    .ok_or_else(|| anyhow::anyhow!("Missing token_url for client_credentials"))?;
+                let token_url =
+                    secret.token_url.clone().or(eff.token_url).ok_or_else(|| {
+                        anyhow::anyhow!("Missing token_url for client_credentials")
+                    })?;
                 let client_id = resolve_opt_env(secret.client_id.clone().or(eff.client_id))
                     .ok_or_else(|| anyhow::anyhow!("Missing client_id for client_credentials"))?;
-                let client_secret = resolve_opt_env(secret.client_secret.clone().or(eff.client_secret));
+                let client_secret =
+                    resolve_opt_env(secret.client_secret.clone().or(eff.client_secret));
                 let scopes = if row.scopes.is_empty() {
                     eff.scopes.clone()
                 } else {
@@ -906,8 +952,11 @@ impl OAuthManager {
                 let refresh_tok = match secret.refresh_token.clone() {
                     Some(rt) if !rt.trim().is_empty() => rt,
                     _ => {
-                        return self
-                            .handle_invalid_grant(&row, "No refresh_token available; reconnect required", actor);
+                        return self.handle_invalid_grant(
+                            &row,
+                            "No refresh_token available; reconnect required",
+                            actor,
+                        );
                     }
                 };
                 let token_url = secret
@@ -1039,7 +1088,8 @@ impl OAuthManager {
             Some(reason),
             &ts,
         );
-        self.metrics.record_oauth_refresh(&row.pool_id, "invalid_grant");
+        self.metrics
+            .record_oauth_refresh(&row.pool_id, "invalid_grant");
         self.sync_metrics();
         self.live_logs.emit(LiveLogEvent::OAuthNeedsReauth {
             timestamp: ts.clone(),
@@ -1055,7 +1105,11 @@ impl OAuthManager {
             Some(&row.id),
             Some(reason),
         );
-        anyhow::bail!("OAuth connection {} requires re-authorization: {}", row.id, reason)
+        anyhow::bail!(
+            "OAuth connection {} requires re-authorization: {}",
+            row.id,
+            reason
+        )
     }
 
     pub fn set_connection_enabled(
@@ -1085,7 +1139,11 @@ impl OAuthManager {
         Ok(updated)
     }
 
-    pub async fn delete_connection(&self, connection_id: &str, actor: &str) -> anyhow::Result<bool> {
+    pub async fn delete_connection(
+        &self,
+        connection_id: &str,
+        actor: &str,
+    ) -> anyhow::Result<bool> {
         let row = self.storage.get_oauth_connection_row(connection_id)?;
         let ts = now_iso();
         if let Some(ref r) = row {
@@ -1093,12 +1151,13 @@ impl OAuthManager {
             if let Some(pool) = self.get_pool(&r.pool_id) {
                 let eff = resolve_effective_pool(&pool);
                 if let Ok(cipher) = self.cipher() {
-                    if let Ok(plain) = cipher.decrypt(&r.secret_ciphertext, &connection_aad(&r.pool_id, &r.id)) {
+                    if let Ok(plain) =
+                        cipher.decrypt(&r.secret_ciphertext, &connection_aad(&r.pool_id, &r.id))
+                    {
                         if let Ok(sec) = serde_json::from_slice::<OAuthConnectionSecret>(&plain) {
                             let revoke_url = sec.revoke_url.or(eff.revoke_url);
                             if let Some(url) = revoke_url {
-                                let token_to_revoke =
-                                    sec.refresh_token.unwrap_or(sec.access_token);
+                                let token_to_revoke = sec.refresh_token.unwrap_or(sec.access_token);
                                 let client_id =
                                     resolve_opt_env(sec.dcr_client_id.or(eff.client_id));
                                 let client_secret =
@@ -1148,8 +1207,16 @@ impl OAuthManager {
         if pool.grant == OAuthGrantType::McpDiscovery {
             let mcp_url = eff.resource.clone().or_else(|| {
                 let cipher = self.cipher().ok()?;
-                let row = self.storage.get_oauth_connection_row(&tok.connection_id).ok()??;
-                let plain = cipher.decrypt(&row.secret_ciphertext, &connection_aad(&row.pool_id, &row.id)).ok()?;
+                let row = self
+                    .storage
+                    .get_oauth_connection_row(&tok.connection_id)
+                    .ok()??;
+                let plain = cipher
+                    .decrypt(
+                        &row.secret_ciphertext,
+                        &connection_aad(&row.pool_id, &row.id),
+                    )
+                    .ok()?;
                 let sec = serde_json::from_slice::<OAuthConnectionSecret>(&plain).ok()?;
                 sec.resource
             });
@@ -1172,9 +1239,10 @@ impl OAuthManager {
                         let ok = resp.status().is_success();
                         let body_txt = resp.text().await.unwrap_or_default();
                         let msg = if ok {
-                            let count = serde_json::from_str::<Value>(&body_txt)
-                                .ok()
-                                .and_then(|v| v.get("result")?.get("tools")?.as_array().map(|a| a.len()));
+                            let count =
+                                serde_json::from_str::<Value>(&body_txt).ok().and_then(|v| {
+                                    v.get("result")?.get("tools")?.as_array().map(|a| a.len())
+                                });
                             match count {
                                 Some(n) => format!("MCP tools/list succeeded ({} tool(s))", n),
                                 None => format!("MCP tools/list succeeded (HTTP {})", st),
@@ -1309,7 +1377,10 @@ impl OAuthManager {
             }
             OAuthGrantType::McpDiscovery => {
                 let mcp_url = eff.resource.clone().ok_or_else(|| {
-                    anyhow::anyhow!("OAuth pool '{}' with grant=mcp_discovery requires resource URL", pool_id)
+                    anyhow::anyhow!(
+                        "OAuth pool '{}' with grant=mcp_discovery requires resource URL",
+                        pool_id
+                    )
                 })?;
                 let mut auth_u = eff.authorize_url.clone();
                 let mut tok_u = eff.token_url.clone();
@@ -1322,7 +1393,8 @@ impl OAuthManager {
                 if auth_u.is_none() || tok_u.is_none() {
                     let probe = discovery::probe_mcp_oauth(&self.client, &mcp_url).await;
                     if let Some(err) = probe.error.clone() {
-                        if probe.authorization_endpoint.is_none() || probe.token_endpoint.is_none() {
+                        if probe.authorization_endpoint.is_none() || probe.token_endpoint.is_none()
+                        {
                             anyhow::bail!("MCP OAuth discovery failed for '{}': {}", mcp_url, err);
                         }
                     }
@@ -1374,16 +1446,7 @@ impl OAuthManager {
                 };
 
                 (
-                    auth_u,
-                    tok_u,
-                    rev_u,
-                    ui_u,
-                    cid,
-                    csec,
-                    dcr_cid,
-                    dcr_csec,
-                    res_val,
-                    scopes,
+                    auth_u, tok_u, rev_u, ui_u, cid, csec, dcr_cid, dcr_csec, res_val, scopes,
                 )
             }
             _ => {
@@ -1460,7 +1523,11 @@ impl OAuthManager {
     }
 
     /// Atomically consume a single-use OAuth state, exchange the code with PKCE verifier, and store the encrypted connection.
-    pub async fn complete_callback(&self, code: &str, state: &str) -> anyhow::Result<CallbackResult> {
+    pub async fn complete_callback(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> anyhow::Result<CallbackResult> {
         let code = code.trim();
         let state = state.trim();
         if code.is_empty() {
@@ -1533,15 +1600,22 @@ impl OAuthManager {
                             .get("email")
                             .and_then(Value::as_str)
                             .map(str::to_string);
-                        subject = info
-                            .get("sub")
-                            .or_else(|| info.get("id"))
-                            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
+                        subject = info.get("sub").or_else(|| info.get("id")).and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        });
                         if account_label.is_none() {
                             account_label = email
                                 .clone()
-                                .or_else(|| info.get("login").and_then(Value::as_str).map(str::to_string))
-                                .or_else(|| info.get("name").and_then(Value::as_str).map(str::to_string))
+                                .or_else(|| {
+                                    info.get("login")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                })
+                                .or_else(|| {
+                                    info.get("name").and_then(Value::as_str).map(str::to_string)
+                                })
                                 .or_else(|| subject.clone());
                         }
                     }
@@ -1608,7 +1682,10 @@ impl OAuthManager {
             Some(&detail_str),
         );
         self.sync_metrics();
-        info!("Connected OAuth account '{}' into pool '{}'", row.id, pending.pool_id);
+        info!(
+            "Connected OAuth account '{}' into pool '{}'",
+            row.id, pending.pool_id
+        );
 
         Ok(CallbackResult {
             ok: true,
@@ -1653,7 +1730,9 @@ impl OAuthManager {
                 continue;
             }
             if should_proactively_refresh(&row, now) {
-                let _ = self.refresh_connection_inner(&row.id, None, None, false).await;
+                let _ = self
+                    .refresh_connection_inner(&row.id, None, None, false)
+                    .await;
             }
         }
         Ok(())
@@ -1689,7 +1768,10 @@ impl OAuthManager {
         assertion: &str,
     ) -> Result<OAuthTokenEndpointResp, RefreshFailure> {
         let form = vec![
-            ("grant_type".to_string(), jwt::GOOGLE_JWT_GRANT_TYPE.to_string()),
+            (
+                "grant_type".to_string(),
+                jwt::GOOGLE_JWT_GRANT_TYPE.to_string(),
+            ),
             ("assertion".to_string(), assertion.to_string()),
         ];
         self.post_token_form(token_url, &form).await

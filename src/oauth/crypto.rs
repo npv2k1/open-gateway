@@ -182,7 +182,10 @@ mod tests {
 
     #[test]
     fn mask_token_preview_hides_middle() {
-        assert_eq!(mask_token_preview("ya29.a0AfH6SMC_long_secret_abcd"), "ya29…abcd");
+        assert_eq!(
+            mask_token_preview("ya29.a0AfH6SMC_long_secret_abcd"),
+            "ya29…abcd"
+        );
         assert_eq!(mask_token_preview("short"), "sh…rt");
         assert_eq!(mask_token_preview("abc"), "****");
     }

@@ -265,8 +265,13 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
         if config.llm.auto_routing.as_ref().is_some_and(|routing| {
             providers.contains(&routing.decision_provider)
                 || [routing.fast_combo.as_ref(), routing.strong_combo.as_ref()]
-                    .into_iter().flatten().any(|id| models.contains(id))
-                || routing.rules.iter().any(|rule| models.contains(&rule.combo))
+                    .into_iter()
+                    .flatten()
+                    .any(|id| models.contains(id))
+                || routing
+                    .rules
+                    .iter()
+                    .any(|rule| models.contains(&rule.combo))
         }) {
             models.insert("auto".into());
         }

@@ -127,7 +127,9 @@ pub(super) fn spawn_sse_stream(
         }
 
         if stream_err.is_none() {
-            stream_err = finalize_stream(provider_fmt, &ctx, &mut state, &tx).await.err();
+            stream_err = finalize_stream(provider_fmt, &ctx, &mut state, &tx)
+                .await
+                .err();
         }
 
         attempt.finish(match stream_err.as_deref() {
@@ -170,8 +172,14 @@ pub(super) fn spawn_sse_stream(
         }
 
         let stream_err = stream_err
-            .or_else(|| (tx.drain_for_usage && tx.sender.is_closed()).then(|| "Client disconnected".into()))
-            .or_else(|| state.provider_reported_error.then(|| "Provider stream error".into()));
+            .or_else(|| {
+                (tx.drain_for_usage && tx.sender.is_closed()).then(|| "Client disconnected".into())
+            })
+            .or_else(|| {
+                state
+                    .provider_reported_error
+                    .then(|| "Provider stream error".into())
+            });
         let failed = stream_err.is_some();
         let final_status = if failed && ctx.status_code < 400 {
             502
@@ -254,7 +262,9 @@ pub(super) fn spawn_sse_stream(
             ttft_ms: state.ttft_ms,
             error_message: stream_err,
         });
-        if let Some(h) = hold { h.finish(usage,failed).await; }
+        if let Some(h) = hold {
+            h.finish(usage, failed).await;
+        }
     });
 
     Body::from_stream(ReceiverStream::new(rx))
@@ -295,7 +305,11 @@ impl StreamState {
             .unwrap_or(0);
         Self {
             provider_reported_error: false,
-            stream_id: format!("og-{}-{}", now_ms, &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            stream_id: format!(
+                "og-{}-{}",
+                now_ms,
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
             requested_model,
             usage: UsageInfo::default(),
             ttft_ms: None,
@@ -403,10 +417,7 @@ struct StreamOutput {
     tee: Option<Arc<std::sync::Mutex<StreamCaptureTee>>>,
 }
 
-async fn send_sse(
-    tx: &StreamOutput,
-    payload: String,
-) -> Result<(), String> {
+async fn send_sse(tx: &StreamOutput, payload: String) -> Result<(), String> {
     if let Some(ref tee) = tx.tee {
         if let Ok(mut g) = tee.lock() {
             g.push_sse_payload(&payload);
@@ -554,7 +565,10 @@ async fn process_sse_line(
         }
 
         (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
-        | (_, ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef) => Ok(()),
+        | (
+            _,
+            ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef,
+        ) => Ok(()),
     }
 }
 
@@ -1111,7 +1125,8 @@ async fn emit_openai_chunk_as_anthropic(
                             "index": state.anthropic_active_block_index,
                             "delta": { "type": "input_json_delta", "partial_json": args }
                         });
-                        send_sse(tx, format!("event: content_block_delta\ndata: {}\n\n", bd)).await?;
+                        send_sse(tx, format!("event: content_block_delta\ndata: {}\n\n", bd))
+                            .await?;
                     }
                 }
             }
@@ -1130,10 +1145,7 @@ async fn emit_openai_chunk_as_anthropic(
     Ok(())
 }
 
-async fn emit_anthropic_end(
-    state: &mut StreamState,
-    tx: &StreamOutput,
-) -> Result<(), String> {
+async fn emit_anthropic_end(state: &mut StreamState, tx: &StreamOutput) -> Result<(), String> {
     if state.anthropic_finished {
         return Ok(());
     }
@@ -1194,15 +1206,24 @@ mod tests {
         let chunks1 = gemini_event_to_openai_chunks(&ev1, started, &mut state, Some(&storage));
         assert_eq!(chunks1.len(), 1);
         assert_eq!(chunks1[0]["choices"][0]["delta"]["role"], "assistant");
-        assert_eq!(chunks1[0]["choices"][0]["delta"]["content"], "Let me check. ");
+        assert_eq!(
+            chunks1[0]["choices"][0]["delta"]["content"],
+            "Let me check. "
+        );
         let tc0 = &chunks1[0]["choices"][0]["delta"]["tool_calls"][0];
         let call_id_0 = tc0["id"].as_str().unwrap().to_string();
         assert!(call_id_0.starts_with("call_"));
         assert_eq!(tc0["index"], 0);
         assert_eq!(tc0["function"]["name"], "read_file");
-        assert_eq!(tc0["extra_content"]["google"]["thought_signature"], "sig_stream_1");
         assert_eq!(
-            storage.get_thought_signature(&call_id_0).unwrap().as_deref(),
+            tc0["extra_content"]["google"]["thought_signature"],
+            "sig_stream_1"
+        );
+        assert_eq!(
+            storage
+                .get_thought_signature(&call_id_0)
+                .unwrap()
+                .as_deref(),
             Some("sig_stream_1")
         );
 

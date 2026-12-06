@@ -1,10 +1,13 @@
 //! Per-provider multi-key load balancing and per-key cooldown/failover
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::{ApiKeyPool, ApiKeyStrategy, LlmConfig, LlmProviderConfig, ProviderApiKeyConfig, UpstreamKeyLimits};
+use crate::config::{
+    ApiKeyPool, ApiKeyStrategy, LlmConfig, LlmProviderConfig, ProviderApiKeyConfig,
+    UpstreamKeyLimits,
+};
 use crate::llm::resolve_env_value;
-use rand::Rng;
 use crate::storage::{Storage, UpstreamQuotaCounter};
+use rand::Rng;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -217,7 +220,10 @@ impl ProviderKeyBalancer {
                     label: key_label(idx, k),
                     quota: QuotaKey::configured(&scope, &secret, k.limits),
                     secret: Some(secret),
-                    account_id: resolve_account_id(k.account_id.as_deref(), provider_account_id.as_deref()),
+                    account_id: resolve_account_id(
+                        k.account_id.as_deref(),
+                        provider_account_id.as_deref(),
+                    ),
                     header_name: None,
                     query_param_name: None,
                     oauth_connection_id: None,
@@ -226,19 +232,26 @@ impl ProviderKeyBalancer {
                 })
                 .collect();
 
-            out.extend(cooled.into_iter().map(|(idx, k, secret, _)| ResolvedProviderKey {
-                key_index: Some(idx),
-                pool: None,
-                label: key_label(idx, k),
-                quota: QuotaKey::configured(&scope, &secret, k.limits),
-                secret: Some(secret),
-                account_id: resolve_account_id(k.account_id.as_deref(), provider_account_id.as_deref()),
-                header_name: None,
-                query_param_name: None,
-                oauth_connection_id: None,
-                oauth_header_prefix: None,
-                oauth_extra_headers: HashMap::new(),
-            }));
+            out.extend(
+                cooled
+                    .into_iter()
+                    .map(|(idx, k, secret, _)| ResolvedProviderKey {
+                        key_index: Some(idx),
+                        pool: None,
+                        label: key_label(idx, k),
+                        quota: QuotaKey::configured(&scope, &secret, k.limits),
+                        secret: Some(secret),
+                        account_id: resolve_account_id(
+                            k.account_id.as_deref(),
+                            provider_account_id.as_deref(),
+                        ),
+                        header_name: None,
+                        query_param_name: None,
+                        oauth_connection_id: None,
+                        oauth_header_prefix: None,
+                        oauth_extra_headers: HashMap::new(),
+                    }),
+            );
 
             return out;
         }
@@ -299,9 +312,13 @@ impl ProviderKeyBalancer {
         // Priority 3: single `api_key` or keyless
         let secret = provider.api_key.as_deref().and_then(resolve_env_value);
         vec![ResolvedProviderKey {
-            quota: secret.as_deref().and_then(|secret| QuotaKey::configured(
-                &format!("provider:{provider_name}"), secret, provider.api_key_limits,
-            )),
+            quota: secret.as_deref().and_then(|secret| {
+                QuotaKey::configured(
+                    &format!("provider:{provider_name}"),
+                    secret,
+                    provider.api_key_limits,
+                )
+            }),
             key_index: None,
             pool: None,
             label: if secret.is_some() {
@@ -407,7 +424,9 @@ impl ProviderKeyBalancer {
     ) -> Vec<ProviderKeyHealthSnapshot> {
         let now = Instant::now();
         let states = self.states.read().ok();
-        let stats_24h = storage.get_upstream_key_failure_stats(24).unwrap_or_default();
+        let stats_24h = storage
+            .get_upstream_key_failure_stats(24)
+            .unwrap_or_default();
         let mut out = Vec::new();
 
         let mut provider_names: Vec<&String> = config.providers.keys().collect();
@@ -423,7 +442,8 @@ impl ProviderKeyBalancer {
                     .map(|d| d.as_secs().max(1))
                     .unwrap_or(0);
 
-                let quota = quota_snapshot(storage, &format!("provider:{p_name}"), &k.key, k.limits);
+                let quota =
+                    quota_snapshot(storage, &format!("provider:{p_name}"), &k.key, k.limits);
                 let exhausted = quota.1.iter().any(|counter| counter.exhausted);
                 let label = key_label(idx, k);
                 let total_requests = st.map(|s| s.total_requests).unwrap_or(0);
@@ -464,9 +484,17 @@ impl ProviderKeyBalancer {
                     last_error: st.and_then(|s| s.last_error.clone()),
                 });
             }
-            if p_cfg.api_keys.is_empty() && p_cfg.api_key_pool.is_none() && !p_cfg.api_key_limits.is_empty() {
+            if p_cfg.api_keys.is_empty()
+                && p_cfg.api_key_pool.is_none()
+                && !p_cfg.api_key_limits.is_empty()
+            {
                 if let Some(key) = p_cfg.api_key.as_deref() {
-                    let quota = quota_snapshot(storage, &format!("provider:{p_name}"), key, p_cfg.api_key_limits);
+                    let quota = quota_snapshot(
+                        storage,
+                        &format!("provider:{p_name}"),
+                        key,
+                        p_cfg.api_key_limits,
+                    );
                     let stat = stats_24h
                         .iter()
                         .find(|row| row.provider == *p_name && row.key_label == "default");
@@ -488,7 +516,11 @@ impl ProviderKeyBalancer {
         pool_names.sort();
         for name in pool_names {
             let pool = &pools[name];
-            if !config.providers.values().any(|provider| provider.api_key_pool.as_ref() == Some(name)) {
+            if !config
+                .providers
+                .values()
+                .any(|provider| provider.api_key_pool.as_ref() == Some(name))
+            {
                 continue;
             }
             let scope = format!("pool:{name}");
@@ -577,28 +609,51 @@ impl ProviderKeyBalancer {
     }
 }
 
-fn quota_snapshot(storage: &Storage, scope: &str, key: &str, limits: UpstreamKeyLimits) -> (Option<String>, Vec<UpstreamQuotaCounter>) {
-    let Some(quota) = resolve_env_value(key).and_then(|secret| QuotaKey::configured(scope, &secret, limits)) else {
+fn quota_snapshot(
+    storage: &Storage,
+    scope: &str,
+    key: &str,
+    limits: UpstreamKeyLimits,
+) -> (Option<String>, Vec<UpstreamQuotaCounter>) {
+    let Some(quota) =
+        resolve_env_value(key).and_then(|secret| QuotaKey::configured(scope, &secret, limits))
+    else {
         return (None, Vec::new());
     };
-    let counters = storage.upstream_quota_counters(&quota.id, limits).unwrap_or_default();
+    let counters = storage
+        .upstream_quota_counters(&quota.id, limits)
+        .unwrap_or_default();
     (Some(quota.id), counters)
 }
 
 fn quota_only_health(
-    provider: &str, pool: Option<String>, index: usize, raw: &str,
+    provider: &str,
+    pool: Option<String>,
+    index: usize,
+    raw: &str,
     (quota_id, quota_counters): (Option<String>, Vec<UpstreamQuotaCounter>),
 ) -> ProviderKeyHealthSnapshot {
     ProviderKeyHealthSnapshot {
-        provider: provider.to_string(), key_index: index, pool,
-        label: format!("key#{}", index + 1), key_hint: mask_hint(raw),
-        weight: 1, enabled: true,
+        provider: provider.to_string(),
+        key_index: index,
+        pool,
+        label: format!("key#{}", index + 1),
+        key_hint: mask_hint(raw),
+        weight: 1,
+        enabled: true,
         healthy: !quota_counters.iter().any(|counter| counter.exhausted),
-        quota_id, quota_counters,
-        cooldown_remaining_secs: 0, consecutive_failures: 0,
-        total_requests: 0, total_failures: 0,
-        attempts_24h: 0, failures_24h: 0, error_rate: 0.0, is_most_failing: false,
-        last_status: None, last_error: None,
+        quota_id,
+        quota_counters,
+        cooldown_remaining_secs: 0,
+        consecutive_failures: 0,
+        total_requests: 0,
+        total_failures: 0,
+        attempts_24h: 0,
+        failures_24h: 0,
+        error_rate: 0.0,
+        is_most_failing: false,
+        last_status: None,
+        last_error: None,
     }
 }
 
@@ -614,7 +669,12 @@ pub(super) fn diagnostic_keys(
     pools: &HashMap<String, ApiKeyPool>,
 ) -> Vec<KeyProbeTarget> {
     let provider_acct = resolve_account_id(provider.account_id.as_deref(), None);
-    let make = |index, label: String, raw: Option<&str>, key_acct: Option<&str>, enabled, pool: Option<&ApiKeyPool>| {
+    let make = |index,
+                label: String,
+                raw: Option<&str>,
+                key_acct: Option<&str>,
+                enabled,
+                pool: Option<&ApiKeyPool>| {
         let secret = raw.and_then(resolve_env_value);
         let missing_credential = raw.is_some() && secret.is_none();
         KeyProbeTarget {

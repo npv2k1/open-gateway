@@ -36,17 +36,26 @@ pub(crate) static CONFIG_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 fn current_config(state: &AppState) -> Result<GatewayConfig, Response> {
     match std::fs::read_to_string(&state.config_path) {
-        Ok(contents) => GatewayConfig::parse(&contents)
-            .map_err(|_| (StatusCode::CONFLICT, "The configuration on disk is invalid").into_response()),
+        Ok(contents) => GatewayConfig::parse(&contents).map_err(|_| {
+            (StatusCode::CONFLICT, "The configuration on disk is invalid").into_response()
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(state.config.clone()),
-        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Unable to read configuration").into_response()),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to read configuration",
+        )
+            .into_response()),
     }
 }
 
 fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
     if let Some(expected) = headers.get(header::IF_MATCH) {
         if expected.as_bytes() != preview::revision(current).as_bytes() {
-            return Err((StatusCode::CONFLICT, "Configuration changed. Reload and review your edits.").into_response());
+            return Err((
+                StatusCode::CONFLICT,
+                "Configuration changed. Reload and review your edits.",
+            )
+                .into_response());
         }
     }
     Ok(())
@@ -69,13 +78,20 @@ pub async fn preview_config_handler(
     candidate: Result<Json<GatewayConfig>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(mut candidate)) = candidate else {
-        return (StatusCode::BAD_REQUEST, "Invalid configuration JSON or field type").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid configuration JSON or field type",
+        )
+            .into_response();
     };
     candidate.normalize_gateways();
     if let Err(e) = candidate.validate() {
         // Validation messages for upstream URLs can contain embedded credentials.
         let message = e.to_string();
-        let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
+        let safe = message
+            .split(", got '")
+            .next()
+            .unwrap_or("Invalid configuration");
         return (StatusCode::BAD_REQUEST, safe.to_owned()).into_response();
     }
     let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,7 +129,11 @@ pub async fn route_preview_handler(
     body: Result<Json<RoutePreviewRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
-        return (StatusCode::BAD_REQUEST, "Invalid route preview JSON or field type").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid route preview JSON or field type",
+        )
+            .into_response();
     };
     let draft = match (body.source, body.config) {
         (RoutePreviewSource::Active, _) => None,
@@ -124,7 +144,10 @@ pub async fn route_preview_handler(
             config.normalize_gateways();
             if let Err(e) = config.validate() {
                 let message = e.to_string();
-                let safe = message.split(", got '").next().unwrap_or("Invalid configuration");
+                let safe = message
+                    .split(", got '")
+                    .next()
+                    .unwrap_or("Invalid configuration");
                 return (StatusCode::BAD_REQUEST, safe.to_owned()).into_response();
             }
             Some(config)
@@ -174,9 +197,17 @@ pub async fn route_preview_handler(
                     )
                         .into_response();
                 };
-                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+                (
+                    "active",
+                    Some(rt.llm.config().clone()),
+                    Some(rt.llm.selector()),
+                )
             } else if let Some(rt) = state.gateways.default_for_kind(GatewayKind::Llm) {
-                ("active", Some(rt.llm.config().clone()), Some(rt.llm.selector()))
+                (
+                    "active",
+                    Some(rt.llm.config().clone()),
+                    Some(rt.llm.selector()),
+                )
             } else {
                 ("active", None, Some(state.llm.selector()))
             }
@@ -297,7 +328,9 @@ pub(crate) async fn persist_and_apply_config(
                     .into_response();
             }
             Ok(ReloadOutcome::ListenerRestartScheduled) => {
-                info!("Configuration updated via API; listener restart scheduled for new host/port");
+                info!(
+                    "Configuration updated via API; listener restart scheduled for new host/port"
+                );
                 return (
                     StatusCode::OK,
                     Json(json!({
@@ -373,8 +406,7 @@ pub async fn master_access_token_guard(
     // and the Master Access Token).
     let path = req.uri().path();
     if !state.master_access_token.enabled
-        || (req.method() == axum::http::Method::GET
-            && crate::ui::is_ui_asset(&state.config, path))
+        || (req.method() == axum::http::Method::GET && crate::ui::is_ui_asset(&state.config, path))
         || crate::llm::is_llm_path(&state.config, path)
         || crate::gateways::is_gateway_path(&state.config, path)
         || crate::mcp::is_mcp_path(&state.config, path)
