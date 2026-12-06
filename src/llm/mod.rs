@@ -19,6 +19,7 @@ pub(crate) mod native_tools;
 mod response_cache;
 pub mod route_preview;
 pub mod selector;
+pub(crate) mod split;
 pub mod streaming;
 pub mod translate;
 pub mod types;
@@ -1308,7 +1309,7 @@ impl LlmRouter {
         let request_id = shop_hold
             .as_ref()
             .map(|h| h.id.clone())
-            .unwrap_or_else(crate::arena::request_id);
+            .unwrap_or_else(|| split::child_request_id().unwrap_or_else(crate::arena::request_id));
 
         let requested_model = req_body
             .get("model")
@@ -1353,9 +1354,12 @@ impl LlmRouter {
             }
         };
 
-        if let Err((status, err_type, msg)) =
+        let model_access = if split::is_child() {
+            Ok(())
+        } else {
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
-        {
+        };
+        if let Err((status, err_type, msg)) = model_access {
             self.emit_early_rejection(
                 &request_id,
                 &route.virtual_model_id,
@@ -1417,8 +1421,41 @@ impl LlmRouter {
                     )
                 })
             });
+        let split_route_can_use_native_tools = route
+            .split
+            .as_ref()
+            .filter(|_| route.strategy == crate::config::LlmRoutingStrategy::Split)
+            .is_some_and(|split| {
+                let merge_combo = match split.merge {
+                    crate::config::gateways::SplitMerge::Join => Some(split.worker.as_str()),
+                    crate::config::gateways::SplitMerge::Aggregate => split.aggregator.as_deref(),
+                };
+                self.config
+                    .models
+                    .iter()
+                    .filter(|combo| {
+                        combo.enabled
+                            && (merge_combo == Some(combo.id.as_str())
+                                || (split.max_subtasks > 1
+                                    && (combo.id == split.planner || combo.id == split.worker)))
+                    })
+                    .any(|combo| {
+                        combo
+                            .targets
+                            .iter()
+                            .filter(|target| target.enabled)
+                            .any(|target| {
+                                target_can_use_native_tools(
+                                    &target.provider,
+                                    &target.model,
+                                    target.native_tools.as_deref(),
+                                )
+                            })
+                    })
+            });
         let may_use_native_tools = native_tools::has_request_tools(&req_body)
             || auto_route_can_use_native_tools
+            || split_route_can_use_native_tools
             || route.targets.iter().any(|target| {
                 target_can_use_native_tools(
                     &target.provider,
@@ -1428,6 +1465,7 @@ impl LlmRouter {
             });
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
             && !may_use_native_tools
+            && !split::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
@@ -1451,6 +1489,7 @@ impl LlmRouter {
                 0,
                 None,
             );
+            split::attach_headers(response.headers_mut(), &hit.completion["split"]);
             let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
             let capture_id = if collector.is_active() {
                 collector.record_ingress_response(
@@ -1499,6 +1538,73 @@ impl LlmRouter {
             response_cache::flag_miss(&mut response, cache_missed);
             response
         };
+
+        if route.strategy == crate::config::LlmRoutingStrategy::Split {
+            if ingress != IngressFormat::OpenAi
+                || !allow_modality_bridge
+                || split::is_child()
+                || shop_hold.is_some()
+            {
+                if let Some(hold) = shop_hold.take() {
+                    hold.finish(UsageInfo::default(), true).await;
+                }
+                let message = "Split is available on OpenAI chat completions for gateway callers";
+                self.emit_early_rejection(
+                    &request_id,
+                    &requested_model,
+                    StatusCode::BAD_REQUEST,
+                    message,
+                    0.0,
+                );
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    message,
+                );
+            }
+            let Some(config) = route.split else {
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "Split combo is missing its configuration",
+                );
+            };
+            if !req_body["messages"].is_array() {
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "Split requires a messages array",
+                );
+            }
+            let mut response = self
+                .execute_split(
+                    split::SplitRequest {
+                        config,
+                        request: req_body,
+                        client,
+                        request_id: request_id.clone(),
+                        combo: route.virtual_model_id.clone(),
+                        model: requested_model,
+                        started: started_at,
+                        collector,
+                        cache: cache_write,
+                    },
+                    stream,
+                )
+                .await;
+            attach_gateway_headers(
+                response.headers_mut(),
+                &request_id,
+                "split",
+                &route.virtual_model_id,
+                0,
+                None,
+            );
+            return with_miss(response);
+        }
 
         let is_combo_auto =
             route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();

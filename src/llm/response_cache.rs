@@ -407,7 +407,7 @@ fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
             );
         }
     }
-    if include_usage {
+    if include_usage && !completion["split"].is_object() {
         let zero_usage = json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0});
         emit(
             json!([]),
@@ -418,6 +418,14 @@ fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
                     .unwrap_or(&zero_usage),
             ),
         );
+    }
+    if let Some(split) = completion.get("split").filter(|value| value.is_object()) {
+        let info = json!({
+            "id": completion["id"], "object": "chat.completion.chunk",
+            "created": completion["created"], "model": completion["model"], "choices": [],
+            "split": split, "usage": completion["usage"],
+        });
+        output.push_str(&format!("data: {info}\n\n"));
     }
     output.push_str("data: [DONE]\n\n");
     output

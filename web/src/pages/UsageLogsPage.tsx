@@ -1,3 +1,5 @@
+import { SplitUsageGroup } from '../components/SplitStages';
+import { groupSplitRows } from '../lib/splitLogs';
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
@@ -1103,7 +1105,7 @@ export function UsageLogsPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {(logs?.rows || []).map((r) => (
+              {groupSplitRows(logs?.rows || []).map((r) => (
                 <tr
                   key={r.id}
                   onClick={() => setSelected(r)}
@@ -1116,6 +1118,7 @@ export function UsageLogsPage({
                     <FormatBadge format={r.ingress_format} />
                   </td>
                   <td className="px-4 py-2.5 font-mono">
+                    {r.split_parent_id && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id}>↳</span>}
                     <span className="font-medium">{r.requested_model}</span>
                     <span className="text-slate-400"> → </span>
                     <span className="text-slate-600 dark:text-slate-300">
@@ -1238,6 +1241,12 @@ export function UsageLogsPage({
               <dt className="text-slate-400">Requested Model</dt>
               <dd className="font-mono mt-0.5">{selected.requested_model}</dd>
             </div>
+            {selected.split_parent_id && (
+              <div>
+                <dt className="text-slate-400">Split parent</dt>
+                <dd className="break-all font-mono">{selected.split_parent_id}</dd>
+              </div>
+            )}
             <div>
               <dt className="text-slate-400">Resolved Target</dt>
               <dd className="font-mono mt-0.5">
@@ -1281,6 +1290,12 @@ export function UsageLogsPage({
               </div>
             )}
           </dl>
+        )}
+        {selected && (selected.split_parent_id || selected.resolved_provider === 'split') && (
+          <SplitUsageGroup
+            key={selected.split_parent_id ?? selected.request_id}
+            parentId={selected.split_parent_id ?? selected.request_id}
+          />
         )}
         {selected && <ProviderAttempts key={selected.request_id} requestId={selected.request_id} />}
       </Drawer>

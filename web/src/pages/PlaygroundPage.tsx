@@ -1,4 +1,6 @@
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
+import { SplitStages } from '../components/SplitStages';
+import type { SplitReport } from '../types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -103,6 +105,7 @@ function readCitations(annotations: unknown): SourceCitation[] {
 
 interface ChatMsg {
   citations?: SourceCitation[];
+  split?: SplitReport;
   role: 'user' | 'assistant';
   content: string;
   imageDataUrl?: string;
@@ -880,11 +883,14 @@ export function PlaygroundPage({
 
       if (!res.ok) {
         const errText = await res.text();
+        let failure: { split?: SplitReport; error?: { message?: string } } | undefined;
+        try { failure = JSON.parse(errText); } catch { /* Plain-text gateway errors. */ }
         setMessages((prev) => {
           const copy = [...prev];
           copy[copy.length - 1] = {
             role: 'assistant',
-            content: `Error HTTP ${res.status}: ${errText}`,
+            content: `Error HTTP ${res.status}: ${failure?.error?.message ?? errText}`,
+            split: failure?.split,
           };
           return copy;
         });
@@ -899,6 +905,7 @@ export function PlaygroundPage({
         let buffer = '';
         let acc = '';
         const sources = new Map<string, SourceCitation>();
+        let split: SplitReport | undefined;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -913,6 +920,7 @@ export function PlaygroundPage({
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload);
+              if (parsed.split) split = parsed.split;
               let piece = '';
               let citations: SourceCitation[] = [];
               if (format === 'openai') {
@@ -945,10 +953,12 @@ export function PlaygroundPage({
                   };
                 }
               }
-              if (piece || citations.length) {
+              if (piece || citations.length || parsed.split || parsed.error) {
                 if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
-                acc += piece;
-                const current = { role: 'assistant' as const, content: acc, citations: [...sources.values()] };
+                acc += piece || (parsed.error ? `
+${parsed.error.message ?? 'Split request failed'}` : '');
+                if (typeof parsed.error?.code === 'number') meta.status = parsed.error.code;
+                const current: ChatMsg = { role: 'assistant', content: acc, citations: [...sources.values()], split };
                 setMessages((prev) => {
                   const copy = [...prev];
                   copy[copy.length - 1] = current;
@@ -990,6 +1000,7 @@ export function PlaygroundPage({
           copy[copy.length - 1] = {
             role: 'assistant',
             content: reply,
+            split: json.split,
             citations: format === 'openai' ? readCitations(json?.choices?.[0]?.message?.annotations) : [],
           };
           return copy;
@@ -2422,6 +2433,7 @@ export function PlaygroundPage({
                           ))}
                         </ul>
                       )}
+                      {m.split && <SplitStages report={m.split} />}
                     </div>
                     {m.role === 'user' && (
                       <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">

@@ -903,7 +903,7 @@ impl TaskGateway {
         }
 
         match pipeline.strategy {
-            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split => {
                 healthy.sort_by_key(|(_, t)| t.priority)
             }
             LlmRoutingStrategy::RoundRobin => {

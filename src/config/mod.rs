@@ -410,6 +410,8 @@ pub enum LlmRoutingStrategy {
     Random,
     /// Classifier-driven automatic routing across combos (LLM kind only)
     Auto,
+    /// Decompose a chat request into parallel subtasks.
+    Split,
 }
 
 /// Inline API key entry for an LLM provider
@@ -558,6 +560,8 @@ pub struct LlmModelConfig {
     /// Combo-scoped auto-routing settings when `strategy == auto`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::config::gateways::ComboAutoConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<crate::config::gateways::ComboSplitConfig>,
     /// Optional description
     #[serde(default)]
     pub description: Option<String>,
@@ -2566,6 +2570,56 @@ impl GatewayConfig {
                     }
                 }
 
+                if combo.strategy == LlmRoutingStrategy::Split {
+                    anyhow::ensure!(
+                        group.kind == GatewayKind::Llm,
+                        "Gateway '{group_id}' combo '{cid}' uses split outside an LLM gateway"
+                    );
+                    let split = combo.split.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Gateway '{group_id}' combo '{cid}' requires a [split] block"
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        (1..=32).contains(&split.max_subtasks)
+                            && (1..=32).contains(&split.max_parallel)
+                            && (1..=3600).contains(&split.timeout_secs)
+                            && split
+                                .subtask_max_tokens
+                                .is_none_or(|limit| (1..=1_000_000).contains(&limit)),
+                        "Gateway '{group_id}' combo '{cid}' has invalid split limits"
+                    );
+                    let aggregator = match split.merge {
+                        crate::config::gateways::SplitMerge::Aggregate => Some(split.aggregator.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("Gateway '{group_id}' combo '{cid}' split aggregate requires an aggregator")
+                        })?),
+                        crate::config::gateways::SplitMerge::Join => None,
+                    };
+                    for stage in [
+                        Some(split.planner.as_str()),
+                        Some(split.worker.as_str()),
+                        aggregator,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let stage_combo = group.combos.iter().find(|candidate| candidate.id == stage && candidate.enabled)
+                            .ok_or_else(|| anyhow::anyhow!("Gateway '{group_id}' combo '{cid}' split references unknown or disabled combo '{stage}'"))?;
+                        anyhow::ensure!(
+                            !matches!(stage_combo.strategy, LlmRoutingStrategy::Split | LlmRoutingStrategy::Auto),
+                            "Gateway '{group_id}' combo '{cid}' split cannot reference split or auto combo '{stage}' (cycle prevention)"
+                        );
+                        anyhow::ensure!(
+                            stage_combo.targets.iter().any(|target| target.enabled && group.providers.get(&target.provider).is_some_and(|provider| {
+                                let format = provider.format.to_provider_format();
+                                provider.enabled && matches!(format, ProviderFormat::Openai | ProviderFormat::Anthropic | ProviderFormat::Gemini)
+                                    && !crate::llm::catalog::is_gemini_decision_model(&target.model)
+                            })),
+                            "Gateway '{group_id}' combo '{cid}' split stage '{stage}' requires an enabled chat target"
+                        );
+                    }
+                }
+
                 if combo.strategy == LlmRoutingStrategy::Auto {
                     if group.kind != GatewayKind::Llm {
                         anyhow::bail!(
@@ -2628,9 +2682,12 @@ impl GatewayConfig {
                                 ref_combo
                             )
                         })?;
-                        if target_combo.strategy == LlmRoutingStrategy::Auto {
+                        if matches!(
+                            target_combo.strategy,
+                            LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split
+                        ) {
                             anyhow::bail!(
-                                "Gateway '{}' combo '{}' auto cannot target another 'auto' combo '{}' (cycle prevention)",
+                                "Gateway '{}' combo '{}' auto cannot target an 'auto' or 'split' combo '{}' (cycle prevention)",
                                 group_id,
                                 combo.id,
                                 ref_combo

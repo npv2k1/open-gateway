@@ -1441,6 +1441,7 @@ targets = [{{ provider = "mock", model = "mock-decision", input_cost_per_million
     );
     let usage = storage
         .query_usage_logs(&UsageLogFilter {
+            split_parent_id: None,
             search: Some(format!("req_arena_{id}")),
             ..Default::default()
         })
@@ -1920,4 +1921,508 @@ targets = [{{ provider = "google", model = "mock-chat", native_tools = ["url_con
     assert_eq!(usage.rows.iter().filter(|row| row.grounded).count(), 2);
     assert!(usage.rows.iter().any(|row| row.grounded && row.stream));
     assert!(usage.rows.iter().any(|row| row.grounded && !row.stream));
+}
+
+#[tokio::test]
+async fn split_pipeline_joins_and_aggregates_with_linked_accounting() {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::{
+        sync::Notify,
+        time::{sleep, timeout},
+    };
+
+    #[derive(Default)]
+    struct MockState {
+        running: AtomicUsize,
+        peak: AtomicUsize,
+        retry: AtomicUsize,
+        failed: AtomicUsize,
+        release_early: Notify,
+    }
+
+    async fn run_mock(state: Arc<MockState>, request: Value) -> axum::response::Response {
+        let model = request["model"].as_str().unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let first_user = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        let response_content = match model {
+            "planner" => {
+                assert_eq!(request["response_format"]["type"], "json_object");
+                if first_user.contains("deadline-test") {
+                    sleep(Duration::from_secs(3)).await;
+                }
+                if first_user.contains("bad-plan") {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"error":{"message":"planner declined"}})),
+                    )
+                        .into_response();
+                }
+                json!({
+                    "mode":"split", "merge_instructions":"Include all completed sections",
+                    "subtasks":[
+                        {"id":"A","title":"Alpha","prompt":"write A"},
+                        {"id":"B","title":"Beta","prompt":"write B"},
+                        {"id":"C","title":"Gamma","prompt":"write C"}
+                    ]
+                })
+                .to_string()
+            }
+            "worker" => {
+                assert_eq!(messages[0]["content"], "Keep the original system message");
+                assert_eq!(request["temperature"], 0);
+                assert_eq!(request["max_tokens"], 3);
+                assert_ne!(request["stream"], true);
+                let active = state.running.fetch_add(1, Ordering::SeqCst) + 1;
+                state.peak.fetch_max(active, Ordering::SeqCst);
+                let title = if last.contains("Title: Alpha") {
+                    "Alpha"
+                } else if last.contains("Title: Beta") {
+                    "Beta"
+                } else {
+                    "Gamma"
+                };
+                if first_user.contains("join") {
+                    assert!(last.contains("Write ONLY section"));
+                    assert!(
+                        last.contains("1. Alpha")
+                            && last.contains("2. Beta")
+                            && last.contains("3. Gamma")
+                    );
+                }
+                if first_user == "join-early" && title != "Alpha" {
+                    state.release_early.notified().await;
+                } else {
+                    sleep(Duration::from_millis(if title == "Alpha" {
+                        55
+                    } else {
+                        15
+                    }))
+                    .await;
+                }
+                state.running.fetch_sub(1, Ordering::SeqCst);
+                let fail = if first_user == "all-fail" {
+                    true
+                } else if first_user == "aggregate" && title == "Beta" {
+                    state.retry.fetch_add(1, Ordering::SeqCst) == 0
+                } else if first_user == "aggregate" && title == "Gamma" {
+                    state.failed.fetch_add(1, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                };
+                if fail {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"error":{"message":"worker declined"}})),
+                    )
+                        .into_response();
+                }
+                format!("{title} section text")
+            }
+            "aggregator" => {
+                if first_user == "aggregate" {
+                    assert!(last.contains("Include all completed sections"));
+                    assert!(
+                        last.contains("Alpha section text") && last.contains("Beta section text")
+                    );
+                    assert!(last.contains("\"status\":\"failed\""));
+                }
+                if request["stream"] == true {
+                    let first = json!({"id":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":"Aggregate streamed"},"finish_reason":null}]});
+                    let last = json!({"id":"mock","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}});
+                    let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+                    return ([("content-type", "text/event-stream")], body).into_response();
+                }
+                if first_user == "bad-plan" {
+                    assert_eq!(messages.len(), 2);
+                    "Direct fallback".into()
+                } else {
+                    "Merged answer".into()
+                }
+            }
+            other => panic!("Unexpected stage {other}"),
+        };
+        Json(json!({
+            "choices":[{"index":0,"message":{"role":"assistant","content":response_content},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+        })).into_response()
+    }
+
+    let state = Arc::new(MockState::default());
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let state = state.clone();
+            move |Json(request): Json<Value>| run_mock(state.clone(), request)
+        }),
+    );
+    let mut bound = None;
+    for port in 18800..=18899 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            bound = Some(listener);
+            break;
+        }
+    }
+    let listener = bound.expect("split mock listener");
+    let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream_app).await.unwrap() });
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[gateways.llm]
+kind = "llm"
+path = "/split/v1"
+
+[gateways.llm.providers.mock]
+format = "openai"
+base_url = "{upstream}"
+
+[[gateways.llm.combos]]
+id = "plan"
+targets = [{{provider="mock",model="planner",input_cost_per_million=1,output_cost_per_million=1}}]
+[[gateways.llm.combos]]
+id = "work"
+cache = {{enabled = true}}
+targets = [{{provider="mock",model="worker",input_cost_per_million=1,output_cost_per_million=1}}]
+[[gateways.llm.combos]]
+id = "merge"
+targets = [{{provider="mock",model="aggregator",input_cost_per_million=1,output_cost_per_million=1}}]
+
+[[gateways.llm.combos]]
+id = "aggregate"
+strategy = "split"
+split = {{planner="plan",worker="work",merge="aggregate",aggregator="merge",max_parallel=2,subtask_max_tokens=3,timeout_secs=12}}
+
+[[gateways.llm.combos]]
+id = "join"
+strategy = "split"
+split = {{planner="plan",worker="work",merge="join",max_parallel=2,subtask_max_tokens=3,timeout_secs=12}}
+cache = {{enabled = true}}
+
+[[gateways.llm.combos]]
+id = "deadline"
+strategy = "split"
+split = {{planner="plan",worker="work",merge="join",timeout_secs=1}}
+"#
+    ));
+    let send = |combo: &str, text: &str, streaming: bool| {
+        app.clone().oneshot(
+            Request::builder().method(Method::POST).uri("/split/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({
+                    "model":combo,"stream":streaming,"temperature":0,
+                    "messages":[{"role":"system","content":"Keep the original system message"},{"role":"user","content":text}]
+                }).to_string())).unwrap(),
+        )
+    };
+    let read = |response: axum::response::Response| async move {
+        serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+    };
+
+    let aggregate = send("aggregate", "aggregate", false).await.unwrap();
+    assert_eq!(aggregate.status(), StatusCode::OK);
+    assert_eq!(aggregate.headers()["x-og-split-subtasks"], "3");
+    let parent_id = aggregate.headers()["x-open-gateway-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let aggregate = read(aggregate).await;
+    assert_eq!(
+        aggregate["choices"][0]["message"]["content"],
+        "Merged answer"
+    );
+    assert_eq!(aggregate["split"]["subtasks"][1]["attempts"], 2);
+    assert_eq!(aggregate["split"]["subtasks"][2]["status"], "failed");
+    assert_eq!(aggregate["usage"]["total_tokens"], 20);
+    assert!(aggregate["split"]["cost_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(state.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(state.failed.load(Ordering::SeqCst), 2);
+    assert_eq!(state.retry.load(Ordering::SeqCst), 2);
+
+    let logs = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
+    assert_eq!(
+        logs.rows
+            .iter()
+            .filter(|row| row.split_parent_id.as_deref() == Some(&parent_id))
+            .count(),
+        7
+    );
+    assert!(logs
+        .rows
+        .iter()
+        .any(|row| row.request_id == parent_id && row.split_parent_id.is_none()));
+    let samples = storage
+        .combo_slo_samples(
+            "2000",
+            "9999",
+            &[
+                "aggregate".into(),
+                "plan".into(),
+                "work".into(),
+                "merge".into(),
+            ],
+            None,
+        )
+        .unwrap();
+    assert_eq!(samples.len(), 1);
+    let errors = storage.gateway_error_rate_stats(300).unwrap();
+    assert_eq!((errors[0].total_requests, errors[0].error_requests), (1, 0));
+
+    let join = send("join", "join", false).await.unwrap();
+    assert_eq!(join.headers()["x-og-cache"], "miss");
+    let join = read(join).await;
+    assert_eq!(
+        join["choices"][0]["message"]["content"],
+        "Alpha section text\n\nBeta section text\n\nGamma section text"
+    );
+    assert_eq!(join["usage"]["completion_tokens"], 12);
+    let cached = send("join", "join", false).await.unwrap();
+    assert_eq!(cached.headers()["x-og-cache"], "hit");
+    assert_eq!(cached.headers()["x-og-split-subtasks"], "3");
+    assert_eq!(read(cached).await["split"]["merge"], "join");
+
+    let direct = send("aggregate", "bad-plan", false).await.unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    let direct = read(direct).await;
+    assert_eq!(direct["split"]["mode"], "direct");
+    assert_eq!(
+        direct["choices"][0]["message"]["content"],
+        "Direct fallback"
+    );
+
+    let failed = send("aggregate", "all-fail", false).await.unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    assert!(read(failed).await["split"]["subtasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|task| task["status"] == "failed"));
+
+    let early = send("join", "join-early", true).await.unwrap();
+    assert_eq!(early.headers()["x-og-split-plan-ms"], "pending");
+    let mut body = early.into_body().into_data_stream();
+    let mut events = String::new();
+    timeout(Duration::from_secs(5), async {
+        while !events.contains("Alpha section text") {
+            let bytes = body.next().await.unwrap().unwrap();
+            events.push_str(std::str::from_utf8(&bytes).unwrap());
+        }
+    })
+    .await
+    .expect("the first section must arrive before other workers are released");
+    assert!(events.contains(": split in progress"));
+    assert!(!events.contains("Beta section text"));
+    // Beta is already blocked. Gamma will get scheduled once Alpha or Beta completes.
+    state.release_early.notify_waiters();
+    state.release_early.notify_one();
+    while let Some(frame) = timeout(Duration::from_secs(5), body.next()).await.unwrap() {
+        events.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+    }
+    assert!(events.find("Beta section text").unwrap() < events.find("Gamma section text").unwrap());
+    assert!(events.contains("\"work_ms\"") && events.ends_with("data: [DONE]\n\n"));
+
+    let out = send("aggregate", "stream-aggregate", true)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let out = String::from_utf8(out.to_vec()).unwrap();
+    assert!(
+        out.contains("Aggregate streamed")
+            && out.contains("\"merge_ms\"")
+            && out.ends_with("data: [DONE]\n\n")
+    );
+    let deadline = send("deadline", "deadline-test", false).await.unwrap();
+    assert_eq!(deadline.status(), StatusCode::GATEWAY_TIMEOUT);
+    let deadline = read(deadline).await;
+    assert!(deadline["split"]["plan_ms"].as_u64().unwrap() >= 900);
+    let children = storage
+        .query_usage_logs(&UsageLogFilter {
+            split_parent_id: Some(deadline["id"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(children.rows.len(), 1);
+    assert_eq!(children.rows[0].status_code, 504);
+    assert_eq!(children.rows[0].requested_model, "plan");
+}
+
+#[tokio::test]
+async fn split_native_stages_ground_children_and_keep_parent_cache_fresh() {
+    use axum::extract::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        "/v1beta/models/:action",
+        post({
+            let worker_calls = worker_calls.clone();
+            move |Path(action): Path<String>, Json(request): Json<Value>| {
+                let worker_calls = worker_calls.clone();
+                async move {
+                    let mut result = json!({
+                        "candidates": [{"content":{"parts":[]},"finishReason":"STOP"}],
+                        "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}
+                    });
+                    let candidate = &mut result["candidates"][0];
+                    match action.as_str() {
+                        "planner:generateContent" => {
+                            assert!(request.get("tools").is_none());
+                            candidate["content"]["parts"] = json!([{"text":json!({
+                                "mode":"split",
+                                "subtasks":[
+                                    {"id":"one","title":"One","prompt":"Write the first section"},
+                                    {"id":"two","title":"Two","prompt":"Write the second section"}
+                                ]
+                            }).to_string()}]);
+                        }
+                        "grounded-worker:generateContent" | "metadata-worker:generateContent" => {
+                            worker_calls.fetch_add(1, Ordering::SeqCst);
+                            if action.starts_with("grounded-worker") {
+                                assert_eq!(request["tools"], json!([{"googleSearch":{}}]));
+                            } else {
+                                assert!(request.get("tools").is_none());
+                            }
+                            candidate["content"]["parts"] = json!([{"text":"Grounded section"}]);
+                            candidate["groundingMetadata"] = json!({
+                                "webSearchQueries":["mock query"],
+                                "groundingChunks":[{"web":{"uri":"https://example.org/source","title":"Mock source"}}]
+                            });
+                        }
+                        _ => panic!("Unexpected Gemini action: {action}"),
+                    }
+                    Json(result)
+                }
+            }
+        }),
+    );
+    let mut listener = None;
+    for port in 18800..=18899 {
+        if let Ok(bound) = TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(bound);
+            break;
+        }
+    }
+    let listener = listener.expect("a loopback mock port must be available");
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[gateways.llm]
+kind = "llm"
+path = "/split-native/v1"
+
+[gateways.llm.providers.mock]
+format = "gemini"
+base_url = "{upstream}"
+api_key = "mock-split-native-key"
+native_tools = ["google_search"]
+
+[[gateways.llm.combos]]
+id = "planner"
+targets = [{{provider="mock",model="planner",native_tools=[]}}]
+
+[[gateways.llm.combos]]
+id = "grounded-worker"
+targets = [{{provider="mock",model="grounded-worker"}}]
+cache = {{enabled = true}}
+
+[[gateways.llm.combos]]
+id = "metadata-worker"
+targets = [{{provider="mock",model="metadata-worker",native_tools=[]}}]
+cache = {{enabled = true}}
+
+[[gateways.llm.combos]]
+id = "split-grounded"
+strategy = "split"
+split = {{planner="planner",worker="grounded-worker",merge="join",max_parallel=2}}
+cache = {{enabled = true}}
+
+[[gateways.llm.combos]]
+id = "split-metadata"
+strategy = "split"
+split = {{planner="planner",worker="metadata-worker",merge="join",max_parallel=2}}
+cache = {{enabled = true}}
+"#
+    ));
+
+    for (combo, cache_header) in [("split-grounded", None), ("split-metadata", Some("miss"))] {
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/split-native/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model":combo,"temperature":0,
+                                "messages":[{"role":"user","content":"Write a two-part answer"}]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-og-cache")
+                    .and_then(|value| value.to_str().ok()),
+                cache_header
+            );
+            let parent = response.headers()["x-open-gateway-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                body["choices"][0]["message"]["content"],
+                "Grounded section\n\nGrounded section"
+            );
+            assert_eq!(body["usage"]["total_tokens"], 15);
+            let children = storage
+                .query_usage_logs(&UsageLogFilter {
+                    split_parent_id: Some(parent),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(children.rows.len(), 3);
+            assert_eq!(children.rows.iter().filter(|row| row.grounded).count(), 2);
+            assert!(children
+                .rows
+                .iter()
+                .filter(|row| row.grounded)
+                .all(|row| row.requested_model.ends_with("-worker")));
+        }
+    }
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 8);
+    let logs = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
+    assert!(logs
+        .rows
+        .iter()
+        .filter(|row| row.split_parent_id.is_none())
+        .all(|row| !row.grounded));
 }
