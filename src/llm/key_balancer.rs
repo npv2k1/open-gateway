@@ -22,6 +22,8 @@ pub struct ResolvedProviderKey {
     pub label: String,
     /// Actual secret to inject (resolved from literal, `$ENV_VAR`, or OAuth token)
     pub secret: Option<String>,
+    /// Optional resolved account ID (key.account_id -> provider.account_id)
+    pub account_id: Option<String>,
     /// Optional header name override from `api_key_pool` or `oauth_pool`
     pub header_name: Option<String>,
     /// Optional query parameter override from `api_key_pool`
@@ -42,6 +44,7 @@ impl ResolvedProviderKey {
             pool: Some(tok.pool_id.clone()),
             label: tok.label.clone(),
             secret: Some(tok.access_token.clone()),
+            account_id: None,
             header_name: Some(tok.header_name.clone()),
             query_param_name: None,
             quota: None,
@@ -134,6 +137,8 @@ impl ProviderKeyBalancer {
         provider: &LlmProviderConfig,
         pools: &HashMap<String, SharedApiKeySelector>,
     ) -> Vec<ResolvedProviderKey> {
+        let provider_account_id = resolve_account_id(provider.account_id.as_deref(), None);
+
         // Priority 1: inline `api_keys` on the provider
         if !provider.api_keys.is_empty() {
             let scope = format!("provider:{provider_name}");
@@ -169,6 +174,7 @@ impl ProviderKeyBalancer {
                     pool: None,
                     label: "unresolved".to_string(),
                     secret: None,
+                    account_id: provider_account_id.clone(),
                     header_name: None,
                     query_param_name: None,
                     quota: None,
@@ -211,6 +217,7 @@ impl ProviderKeyBalancer {
                     label: key_label(idx, k),
                     quota: QuotaKey::configured(&scope, &secret, k.limits),
                     secret: Some(secret),
+                    account_id: resolve_account_id(k.account_id.as_deref(), provider_account_id.as_deref()),
                     header_name: None,
                     query_param_name: None,
                     oauth_connection_id: None,
@@ -225,6 +232,7 @@ impl ProviderKeyBalancer {
                 label: key_label(idx, k),
                 quota: QuotaKey::configured(&scope, &secret, k.limits),
                 secret: Some(secret),
+                account_id: resolve_account_id(k.account_id.as_deref(), provider_account_id.as_deref()),
                 header_name: None,
                 query_param_name: None,
                 oauth_connection_id: None,
@@ -243,20 +251,25 @@ impl ProviderKeyBalancer {
                 let states = self.states.read().ok();
                 let mut healthy: Vec<ResolvedProviderKey> = Vec::new();
                 let mut cooled: Vec<(Instant, ResolvedProviderKey)> = Vec::new();
-                let mut seen_secrets: Vec<String> = Vec::new();
+                let mut seen_pairs: Vec<(String, Option<String>)> = Vec::new();
 
                 for (index, entry) in sel.ordered_entries() {
                     if let Some(secret) = resolve_env_value(&entry.key) {
-                        if seen_secrets.iter().any(|s| s == &secret) {
+                        let acct = resolve_account_id(
+                            entry.account_id.as_deref(),
+                            provider_account_id.as_deref(),
+                        );
+                        if seen_pairs.iter().any(|(s, a)| s == &secret && a == &acct) {
                             continue;
                         }
-                        seen_secrets.push(secret.clone());
+                        seen_pairs.push((secret.clone(), acct.clone()));
                         let key = ResolvedProviderKey {
                             key_index: Some(index),
                             pool: Some(pool_name.clone()),
                             label: format!("pool:{pool_name}/{}", index + 1),
                             quota: QuotaKey::configured(&scope, &secret, entry.limits),
                             secret: Some(secret),
+                            account_id: acct,
                             header_name: Some(sel.header_name.clone()),
                             query_param_name: sel.query_param_name.clone(),
                             oauth_connection_id: None,
@@ -297,6 +310,7 @@ impl ProviderKeyBalancer {
                 "keyless".to_string()
             },
             secret,
+            account_id: provider_account_id,
             header_name: None,
             query_param_name: None,
             oauth_connection_id: None,
@@ -599,7 +613,8 @@ pub(super) fn diagnostic_keys(
     provider: &LlmProviderConfig,
     pools: &HashMap<String, ApiKeyPool>,
 ) -> Vec<KeyProbeTarget> {
-    let make = |index, label: String, raw: Option<&str>, enabled, pool: Option<&ApiKeyPool>| {
+    let provider_acct = resolve_account_id(provider.account_id.as_deref(), None);
+    let make = |index, label: String, raw: Option<&str>, key_acct: Option<&str>, enabled, pool: Option<&ApiKeyPool>| {
         let secret = raw.and_then(resolve_env_value);
         let missing_credential = raw.is_some() && secret.is_none();
         KeyProbeTarget {
@@ -614,6 +629,7 @@ pub(super) fn diagnostic_keys(
                 pool: None,
                 label,
                 secret,
+                account_id: resolve_account_id(key_acct, provider_acct.as_deref()),
                 header_name: pool.map(|pool| pool.header_name.clone()),
                 query_param_name: pool.and_then(|pool| pool.query_param_name.clone()),
                 quota: None,
@@ -635,6 +651,7 @@ pub(super) fn diagnostic_keys(
                     index,
                     key_label(index, key),
                     Some(&key.key),
+                    key.account_id.as_deref(),
                     key.enabled,
                     None,
                 )
@@ -653,6 +670,7 @@ pub(super) fn diagnostic_keys(
                             index,
                             format!("{name} #{}", index + 1),
                             Some(&key.key),
+                            key.account_id.as_deref(),
                             key.enabled,
                             Some(pool),
                         )
@@ -670,9 +688,23 @@ pub(super) fn diagnostic_keys(
         0,
         label.into(),
         provider.api_key.as_deref(),
+        None,
         true,
         None,
     )]
+}
+
+fn resolve_account_id(key_acct: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    key_acct
+        .and_then(resolve_env_value)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback
+                .and_then(resolve_env_value)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn key_label(idx: usize, k: &ProviderApiKeyConfig) -> String {
@@ -736,12 +768,14 @@ mod tests {
             LlmProviderConfig {
                 format: ProviderFormat::Openai,
                 base_url: "https://api.openai.com/v1".to_string(),
+                account_id: None,
                 api_key: None,
                 api_key_limits: Default::default(),
                 api_keys: vec![
                     ProviderApiKeyConfig {
                         label: Some("k1".into()),
                         key: "sk-key-one-1111".into(),
+                        account_id: None,
                         limits: Default::default(),
                         weight: 1,
                         enabled: true,
@@ -749,6 +783,7 @@ mod tests {
                     ProviderApiKeyConfig {
                         label: Some("k2".into()),
                         key: "sk-key-two-2222".into(),
+                        account_id: None,
                         limits: Default::default(),
                         weight: 3,
                         enabled: true,
@@ -756,6 +791,7 @@ mod tests {
                     ProviderApiKeyConfig {
                         label: Some("k3-off".into()),
                         key: "sk-key-three".into(),
+                        account_id: None,
                         limits: Default::default(),
                         weight: 1,
                         enabled: false,

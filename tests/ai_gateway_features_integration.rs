@@ -123,6 +123,7 @@ fn base_provider(format: ProviderFormat, base_url: String) -> LlmProviderConfig 
     LlmProviderConfig {
         format,
         base_url,
+        account_id: None,
         api_key: Some("sk-test".into()),
         api_key_limits: Default::default(),
         api_keys: vec![],
@@ -527,8 +528,8 @@ async fn test_jev_native_and_llm_fallback_emulation() {
         "model": "jev-router",
         "state": { "msg": "Charged twice!" },
         "questions": {
-            "topic": { "type": "choice", "criteria": { "billing": "Payments", "tech": "Bug" } },
-            "urgent": { "type": "noul" }
+            "topic": { "type": "choice", "instructions": "Classify topic", "criteria": { "billing": "Payments", "tech": "Bug" } },
+            "urgent": { "type": "noul", "instructions": "Needs immediate attention?" }
         }
     });
 
@@ -666,6 +667,7 @@ async fn test_mcp_gateway_multi_key_lb_and_tool_aggregation() {
                 ProviderApiKeyConfig {
                     label: Some("gh-1".into()),
                     key: "mcp-key-1".into(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: true,
@@ -673,6 +675,7 @@ async fn test_mcp_gateway_multi_key_lb_and_tool_aggregation() {
                 ProviderApiKeyConfig {
                     label: Some("gh-2".into()),
                     key: "mcp-key-2".into(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: true,
@@ -1574,12 +1577,14 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("bad-key".into()),
                     key: "bad-secret".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
@@ -1587,6 +1592,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                 ProviderApiKeyConfig {
                     label: Some("good-key".into()),
                     key: "good-secret".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
@@ -1606,6 +1612,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -1626,12 +1633,14 @@ async fn test_most_failing_key_and_scoped_timeseries() {
             keys: vec![
                 open_gateway::config::ApiKeyConfig {
                     key: "pool-bad-secret".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
                 },
                 open_gateway::config::ApiKeyConfig {
                     key: "pool-good-secret".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
@@ -1946,6 +1955,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: Some("llm-key".into()),
             api_key_limits: UpstreamKeyLimits {
                 rpm: Some(30),
@@ -1969,12 +1979,14 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("stt-key-1".into()),
                     key: "stt-secret-1".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: UpstreamKeyLimits {
@@ -1988,6 +2000,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
                 ProviderApiKeyConfig {
                     label: Some("stt-key-2".into()),
                     key: "stt-secret-2".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: UpstreamKeyLimits {
@@ -2165,12 +2178,14 @@ async fn test_groq_llm_tpd_quota_failover() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("groq-free-1".into()),
                     key: "groq-secret-1".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: UpstreamKeyLimits {
@@ -2184,6 +2199,7 @@ async fn test_groq_llm_tpd_quota_failover() {
                 ProviderApiKeyConfig {
                     label: Some("groq-free-2".into()),
                     key: "groq-secret-2".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: UpstreamKeyLimits {
@@ -2403,6 +2419,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: Some("gsk_test_1".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -2420,6 +2437,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         LlmProviderConfig {
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
+            account_id: None,
             api_key: Some("AIzaTestGemini".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -2437,6 +2455,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
         LlmProviderConfig {
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
+            account_id: None,
             api_key: Some("AIzaTestGcloud".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -2707,6 +2726,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: Some("gsk_test_1".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -2724,6 +2744,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
         LlmProviderConfig {
             format: ProviderFormat::Gemini,
             base_url: mock_url.clone(),
+            account_id: None,
             api_key: Some("AIzaTestGemini".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -2924,6 +2945,7 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
         LlmProviderConfig {
             format: ProviderFormat::Gemini,
             base_url: mock_url,
+            account_id: None,
             api_key: Some("AIzaLiveKey".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],
@@ -3090,12 +3112,14 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/openai/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("key-1".into()),
                     key: "gsk_1".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
@@ -3103,6 +3127,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
                 ProviderApiKeyConfig {
                     label: Some("key-2".into()),
                     key: "gsk_2".into(),
+                    account_id: None,
                     weight: 1,
                     enabled: true,
                     limits: Default::default(),
@@ -3122,6 +3147,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         LlmProviderConfig {
             format: ProviderFormat::Gemini,
             base_url: mock_url,
+            account_id: None,
             api_key: Some("AIzaOk".into()),
             api_key_limits: Default::default(),
             api_keys: vec![],

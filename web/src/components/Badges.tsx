@@ -42,6 +42,7 @@ export function FormatBadge({ format }: { format: string }) {
     anthropic: 'amber',
     gemini: 'blue',
     jev: 'cyan',
+    cloudflare_clef: 'amber',
     openai_embeddings: 'purple',
     jev_systemone: 'cyan',
   };

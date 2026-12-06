@@ -143,18 +143,21 @@ mod tests {
             keys: vec![
                 ApiKeyConfig {
                     key: "key1".to_string(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: true,
                 },
                 ApiKeyConfig {
                     key: "key2".to_string(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 2,
                     enabled: true,
                 },
                 ApiKeyConfig {
                     key: "key3".to_string(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: false, // disabled

@@ -1664,6 +1664,7 @@ mod tests {
                     ProviderApiKeyConfig {
                         label: Some("m1".into()),
                         key: "tok-11111111".into(),
+                        account_id: None,
                         limits: Default::default(),
                         weight: 1,
                         enabled: true,
@@ -1671,6 +1672,7 @@ mod tests {
                     ProviderApiKeyConfig {
                         label: Some("m2".into()),
                         key: "tok-22222222".into(),
+                        account_id: None,
                         limits: Default::default(),
                         weight: 1,
                         enabled: true,

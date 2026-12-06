@@ -405,7 +405,7 @@ pub fn builtin_task_presets() -> Vec<TaskPreset> {
                 "state": { "message": "API returned 502 during checkout!" },
                 "questions": {
                     "is_incident": { "type": "noul", "instructions": "Is this a production outage?" },
-                    "severity": { "type": "score", "criteria": ["low", "medium", "high"] }
+                    "severity": { "type": "score", "instructions": "Rate the severity of this incident.", "criteria": ["low", "medium", "high"] }
                 }
             }),
         },
@@ -1044,6 +1044,7 @@ impl TaskGateway {
                             .map(str::to_string)
                             .unwrap_or_else(|| format!("key#{}", i + 1)),
                         secret: Some(sec),
+                        account_id: k.account_id.as_deref().and_then(resolve_env_value),
                         header_name: None,
                         query_param_name: None,
                         oauth_connection_id: None,
@@ -1070,6 +1071,7 @@ impl TaskGateway {
                                 pool: Some(pool_name.to_string()),
                                 label: format!("pool:{}/{}", pool_name, index + 1),
                                 secret: Some(sec),
+                                account_id: entry.account_id.as_deref().and_then(resolve_env_value),
                                 header_name: Some(sel.header_name.clone()),
                                 query_param_name: sel.query_param_name.clone(),
                                 oauth_connection_id: None,
@@ -1096,6 +1098,7 @@ impl TaskGateway {
                 "keyless".into()
             },
             secret: sec,
+            account_id: None,
             header_name: None,
             query_param_name: None,
             oauth_connection_id: None,

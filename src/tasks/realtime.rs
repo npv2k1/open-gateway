@@ -248,37 +248,7 @@ pub fn encode_wav_pcm16_bytes(pcm16_le: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Build the Gemini Live `BidiGenerateContent` WebSocket URL.
-pub fn build_gemini_live_ws_url(base_url: &str, api_key: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{}", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{}", rest)
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
-        trimmed.to_string()
-    } else {
-        "wss://generativelanguage.googleapis.com".to_string()
-    };
-
-    let endpoint = if ws_base.contains("/ws/") || ws_base.contains("BidiGenerateContent") {
-        ws_base
-    } else {
-        format!(
-            "{}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-            ws_base
-        )
-    };
-
-    if api_key.trim().is_empty() {
-        return endpoint;
-    }
-    let encoded =
-        percent_encoding::utf8_percent_encode(api_key.trim(), percent_encoding::NON_ALPHANUMERIC)
-            .to_string();
-    let sep = if endpoint.contains('?') { '&' } else { '?' };
-    format!("{}{}key={}", endpoint, sep, encoded)
-}
+pub use crate::live::upstream::build_gemini_live_ws_url;
 
 /// Build Deepgram realtime streaming `/v1/listen` WebSocket URL.
 pub fn build_deepgram_live_ws_url(

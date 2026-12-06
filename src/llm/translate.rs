@@ -1492,6 +1492,9 @@ pub fn translate_chat_request_with_storage(
         (IngressFormat::OpenAi, ProviderFormat::Jev) => {
             anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
         }
+        (IngressFormat::OpenAi, ProviderFormat::CloudflareClef) => {
+            anyhow::bail!("Provider uses Cloudflare Clef format; send structured decisions to /decisions")
+        }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
@@ -1511,6 +1514,9 @@ pub fn translate_chat_request_with_storage(
         }
         (IngressFormat::Anthropic, ProviderFormat::Jev) => {
             anyhow::bail!("Provider uses Jev System One format; send structured decisions to /decisions")
+        }
+        (IngressFormat::Anthropic, ProviderFormat::CloudflareClef) => {
+            anyhow::bail!("Provider uses Cloudflare Clef format; send structured decisions to /decisions")
         }
     }
 }
@@ -1551,7 +1557,7 @@ pub fn translate_chat_response_with_storage(
             (resp.clone(), gemini_decision_usage(resp))
         }
         (IngressFormat::Gemini, _) => (resp.clone(), gemini_usage(resp, UsageInfo::default())),
-        (IngressFormat::OpenAi, ProviderFormat::Openai | ProviderFormat::Jev) => {
+        (IngressFormat::OpenAi, ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef) => {
             let mut out = resp.clone();
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("model".to_string(), json!(requested_model));
@@ -1573,7 +1579,7 @@ pub fn translate_chat_response_with_storage(
             let usage = anthropic_usage(&out["usage"], UsageInfo::default());
             (out, usage)
         }
-        (IngressFormat::Anthropic, ProviderFormat::Openai | ProviderFormat::Jev) => {
+        (IngressFormat::Anthropic, ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef) => {
             openai_resp_to_anthropic(resp, requested_model)
         }
         (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {

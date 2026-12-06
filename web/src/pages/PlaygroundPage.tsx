@@ -25,6 +25,13 @@ import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
 import {
+  DEFAULT_DECISION_QUESTIONS,
+  buildDecisionQuestionsPayload,
+  createDefaultDecisionQuestion,
+  type DecisionQuestionDraft,
+  type DecisionQuestionType,
+} from '../lib/decisionQuestions';
+import {
   buildSidebarGatewayItems,
   defaultVirtualGroup,
   GATEWAY_KIND_META,
@@ -244,17 +251,11 @@ export function PlaygroundPage({
   const [rerankDocs, setRerankDocs] = useState(
     'Open Gateway is fast.\nRedis is an in-memory cache.',
   );
-  const [decisionQuestions, setDecisionQuestions] = useState<
-    { key: string; type: 'choice' | 'score' | 'noul'; criteria: string }[]
-  >([
-    {
-      key: 'route',
-      type: 'choice',
-      criteria: '{"billing":"Payments & refunds","tech":"Technical bug"}',
-    },
-    { key: 'risk', type: 'score', criteria: 'Rate risk from 0 to 1' },
-    { key: 'urgent', type: 'noul', criteria: 'Needs immediate attention?' },
-  ]);
+  const [decisionQuestions, setDecisionQuestions] = useState<DecisionQuestionDraft[]>(
+    DEFAULT_DECISION_QUESTIONS,
+  );
+  const [decisionImages, setDecisionImages] = useState<string[]>([]);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
   const [decisionAnswers, setDecisionAnswers] = useState<{
     provider?: string;
     provider_model?: string;
@@ -296,6 +297,8 @@ export function PlaygroundPage({
     setEmbedResult(null);
     setKindResultText('');
     setDecisionAnswers(null);
+    setDecisionImages([]);
+    setDecisionError(null);
   }, [activeGatewayId, combos, providerEntries]);
 
   useEffect(() => {
@@ -565,7 +568,7 @@ export function PlaygroundPage({
         ? {
             model: targetModel,
             input: 'The customer received a mug with a cracked handle.',
-            questions: { connectivity: { type: 'noul', criteria: 'Did the mug arrive damaged?' } },
+            questions: { connectivity: { type: 'noul', instructions: 'Did the mug arrive damaged?' } },
           }
         : buildChatPayload(
             targetModel,
@@ -948,6 +951,7 @@ export function PlaygroundPage({
     setKindResultText('');
     setKindImageUrls([]);
     setDecisionAnswers(null);
+    setDecisionError(null);
     if (kindAudioUrl) {
       URL.revokeObjectURL(kindAudioUrl);
       setKindAudioUrl(null);
@@ -993,17 +997,13 @@ export function PlaygroundPage({
         } catch {
           parsedInput = kindPrompt;
         }
-        const questionsObj: Record<string, unknown> = {};
-        for (const q of decisionQuestions) {
-          const k = q.key.trim();
-          if (!k) continue;
-          let criteriaVal: unknown = q.criteria;
-          try {
-            criteriaVal = JSON.parse(q.criteria);
-          } catch {
-            criteriaVal = q.criteria;
-          }
-          questionsObj[k] = { type: q.type, criteria: criteriaVal };
+        let questionsObj: Record<string, Record<string, unknown>>;
+        try {
+          questionsObj = buildDecisionQuestionsPayload(decisionQuestions);
+        } catch (err) {
+          const msg = (err as Error).message;
+          setDecisionError(msg);
+          throw err;
         }
         res = await fetch(endpoint, {
           method: 'POST',
@@ -1012,6 +1012,7 @@ export function PlaygroundPage({
             model: modelToUse,
             input: parsedInput,
             questions: questionsObj,
+            ...(decisionImages.length > 0 ? { images: decisionImages } : {}),
           }),
         });
       } else {
@@ -1124,6 +1125,34 @@ export function PlaygroundPage({
     );
   };
 
+  // Live realtime WebSocket kind placeholder (interactive browser Live Playground is Phase F)
+  if (groupKind === 'live') {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
+    const wsBase = `${origin}${basePath}`.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+    return (
+      <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+        {renderGroupSelector()}
+        <div>
+          <h3 className="font-semibold text-sm">{groupKindMeta.label}</h3>
+          <p className="text-slate-500 mt-0.5">
+            Bidirectional WebSocket passthrough for <span className="font-mono font-semibold">{activeGatewayId}</span>. Interactive browser audio/video Live Playground is scheduled for Phase F.
+          </p>
+        </div>
+        <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5 font-mono text-[11px]">
+          <div>WS Endpoint: {wsBase}/realtime?key=YOUR_KEY</div>
+          <div>Bidi Path: {wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=YOUR_KEY</div>
+        </div>
+        {combos.length === 0 ? (
+          renderMissingComboBanner()
+        ) : (
+          <div className="text-slate-500">
+            Configured combos: {combos.map((c) => c.id).join(', ')}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   // Non-LLM & non-Embedding kinds (or Embedding dedicated UI vs LLM Playground Embedding tab)
   if (groupKind !== 'llm' && groupKind !== 'embedding') {
     const kindEndpoint = resolvePlaygroundEndpoint(groupKind, basePath);
@@ -1221,16 +1250,10 @@ export function PlaygroundPage({
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setDecisionQuestions((qs) => [
-                      ...qs,
-                      {
-                        key: `q${qs.length + 1}`,
-                        type: 'choice',
-                        criteria: '{"a":"Option A","b":"Option B"}',
-                      },
-                    ])
-                  }
+                  onClick={() => {
+                    setDecisionError(null);
+                    setDecisionQuestions((qs) => [...qs, createDefaultDecisionQuestion(qs.length + 1)]);
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700"
                 >
                   <Plus className="w-3 h-3" /> Add Question
@@ -1245,24 +1268,26 @@ export function PlaygroundPage({
                     <input
                       value={q.key}
                       placeholder="question key"
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        setDecisionError(null);
                         setDecisionQuestions((qs) =>
                           qs.map((item, idx) => (idx === qi ? { ...item, key: e.target.value } : item)),
-                        )
-                      }
+                        );
+                      }}
                       className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     />
                     <select
                       value={q.type}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        setDecisionError(null);
                         setDecisionQuestions((qs) =>
                           qs.map((item, idx) =>
                             idx === qi
-                              ? { ...item, type: e.target.value as 'choice' | 'score' | 'noul' }
+                              ? { ...item, type: e.target.value as DecisionQuestionType }
                               : item,
                           ),
-                        )
-                      }
+                        );
+                      }}
                       className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     >
                       <option value="choice">choice</option>
@@ -1271,28 +1296,148 @@ export function PlaygroundPage({
                     </select>
                     <button
                       type="button"
-                      onClick={() =>
-                        setDecisionQuestions((qs) => qs.filter((_, idx) => idx !== qi))
-                      }
+                      onClick={() => {
+                        setDecisionError(null);
+                        setDecisionQuestions((qs) => qs.filter((_, idx) => idx !== qi));
+                      }}
                       className="p-1 text-red-500"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <input
-                    value={q.criteria}
-                    placeholder="criteria JSON or prompt"
-                    onChange={(e) =>
-                      setDecisionQuestions((qs) =>
-                        qs.map((item, idx) =>
-                          idx === qi ? { ...item, criteria: e.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
+                  <label className="block space-y-1">
+                    <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      instructions (required)
+                    </span>
+                    <input
+                      value={q.instructions}
+                      placeholder="What should the model evaluate?"
+                      onChange={(e) => {
+                        setDecisionError(null);
+                        const val = e.target.value;
+                        setDecisionQuestions((qs) =>
+                          qs.map((item, idx) =>
+                            idx === qi ? { ...item, instructions: val } : item,
+                          ),
+                        );
+                      }}
+                      className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                  </label>
+                  {q.type === 'choice' && (
+                    <label className="block space-y-1">
+                      <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        criteria JSON (2..255 options)
+                      </span>
+                      <input
+                        value={q.criteria}
+                        placeholder='{"billing":"Payments","tech":"Technical"}'
+                        onChange={(e) => {
+                          setDecisionError(null);
+                          const val = e.target.value;
+                          setDecisionQuestions((qs) =>
+                            qs.map((item, idx) =>
+                              idx === qi ? { ...item, criteria: val } : item,
+                            ),
+                          );
+                        }}
+                        className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                  )}
+                  {q.type === 'score' && (
+                    <label className="block space-y-1">
+                      <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        levels (one per line, lowest first, min 2)
+                      </span>
+                      <textarea
+                        rows={3}
+                        value={q.levels}
+                        placeholder={'low\nmedium\nhigh'}
+                        onChange={(e) => {
+                          setDecisionError(null);
+                          const val = e.target.value;
+                          setDecisionQuestions((qs) =>
+                            qs.map((item, idx) =>
+                              idx === qi ? { ...item, levels: val } : item,
+                            ),
+                          );
+                        }}
+                        className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                  )}
                 </div>
               ))}
+              {decisionError && (
+                <p className="text-xs text-red-600 dark:text-red-400">{decisionError}</p>
+              )}
+              {(() => {
+                const modelForCheck = selectedCombo || combos[0]?.id || '';
+                const comboObj = combos.find(
+                  (c) => c.id === modelForCheck || c.aliases?.includes(modelForCheck),
+                );
+                const supportsClefImages = comboObj?.targets.some(
+                  (t) => t.enabled && activeGroup.providers[t.provider]?.format === 'cloudflare_clef',
+                );
+                if (!supportsClefImages) return null;
+                return (
+                  <div className="pt-1 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-600 dark:text-slate-300">
+                        Images for Clef (optional, max 4)
+                      </span>
+                      <span className="text-[11px] text-slate-400">{decisionImages.length}/4</span>
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      multiple
+                      disabled={decisionImages.length >= 4}
+                      onChange={async (e) => {
+                        const files = Array.from(e.target.files || []).slice(
+                          0,
+                          4 - decisionImages.length,
+                        );
+                        e.target.value = '';
+                        const readDataUrl = (file: File) =>
+                          new Promise<string>((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = () => resolve(String(reader.result || ''));
+                            reader.onerror = () => reject(new Error('Failed to read image'));
+                            reader.readAsDataURL(file);
+                          });
+                        const urls = await Promise.all(files.map(readDataUrl));
+                        setDecisionImages((prev) => [...prev, ...urls.filter(Boolean)].slice(0, 4));
+                      }}
+                      className="w-full text-xs"
+                    />
+                    {decisionImages.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {decisionImages.map((src, idx) => (
+                          <div key={idx} className="relative">
+                            <img
+                              src={src}
+                              alt={`Decision attachment ${idx + 1}`}
+                              className="w-14 h-14 object-cover rounded border border-slate-300 dark:border-slate-700"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Remove image ${idx + 1}`}
+                              onClick={() =>
+                                setDecisionImages((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-red-600 text-white"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
 

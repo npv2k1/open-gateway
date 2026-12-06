@@ -231,6 +231,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             base_url: format!("{}/v1", tier1_url),
             api_key: Some("k1".into()),
             api_key_limits: Default::default(),
+            account_id: None,
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -248,6 +249,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             base_url: tier2_url,
             api_key: Some("k2".into()),
             api_key_limits: Default::default(),
+            account_id: None,
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -265,6 +267,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             base_url: format!("{}/v1", oa_ok_url),
             api_key: Some("k3".into()),
             api_key_limits: Default::default(),
+            account_id: None,
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -282,6 +285,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
             base_url: gemini_url,
             api_key: Some("k4".into()),
             api_key_limits: Default::default(),
+            account_id: None,
             api_keys: vec![],
             key_strategy: Default::default(),
             api_key_pool: None,
@@ -743,12 +747,14 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![
                 ProviderApiKeyConfig {
                     label: Some("acct-a".into()),
                     key: "sk-multi-1".into(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: true,
@@ -756,6 +762,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
                 ProviderApiKeyConfig {
                     label: Some("acct-b".into()),
                     key: "sk-multi-2".into(),
+                    account_id: None,
                     limits: Default::default(),
                     weight: 1,
                     enabled: true,
@@ -938,11 +945,13 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
         LlmProviderConfig {
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", slow_mock_url),
+            account_id: None,
             api_key: None,
             api_key_limits: Default::default(),
             api_keys: vec![ProviderApiKeyConfig {
                 label: Some("k1".into()),
                 key: "sk-test".into(),
+                account_id: None,
                 limits: Default::default(),
                 weight: 1,
                 enabled: true,

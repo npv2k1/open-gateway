@@ -53,8 +53,8 @@ pub fn request_exclusion(
     has_tools: bool,
 ) -> Option<Exclusion> {
     let format = config.providers.get(provider).map(|p| p.format);
-    if format == Some(ProviderFormat::Jev) {
-        return exclusion("jev_provider", "Jev providers serve /decisions only, not chat");
+    if matches!(format, Some(ProviderFormat::Jev | ProviderFormat::CloudflareClef)) {
+        return exclusion("jev_provider", "Decision-only providers serve /decisions only, not chat");
     }
     let is_gemini = format == Some(ProviderFormat::Gemini);
     let is_decision_model = format == Some(ProviderFormat::GeminiDecision)

@@ -67,6 +67,9 @@ impl UpstreamKeyLimits {
 pub struct ApiKeyConfig {
     /// The API key value
     pub key: String,
+    /// Optional account ID associated with this key (e.g. Cloudflare account ID)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// Weight for weighted selection (default: 1)
     #[serde(default = "default_weight")]
     pub weight: u32,
@@ -380,6 +383,8 @@ pub enum ProviderFormat {
     GeminiDecision,
     /// TypeSafe AI Jev System One structured decision API (`/v1/systemone`)
     Jev,
+    /// Cloudflare Workers AI Clef structured decision models (`/accounts/{account_id}/ai/run/@cf/cloudflare/...`)
+    CloudflareClef,
 }
 
 /// Routing strategy across a virtual model's target deployments
@@ -407,6 +412,9 @@ pub struct ProviderApiKeyConfig {
     pub label: Option<String>,
     /// Literal API key or `$ENV_VAR` / `${ENV_VAR}` reference
     pub key: String,
+    /// Optional account ID associated with this key (supports `$ENV_VAR` / `${ENV_VAR}`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// Relative weight when `key_strategy = "weight"`
     #[serde(default = "default_weight")]
     pub weight: u32,
@@ -424,7 +432,11 @@ pub struct LlmProviderConfig {
     #[serde(default)]
     pub format: ProviderFormat,
     /// Base URL (e.g., "https://api.openai.com/v1" or "https://api.anthropic.com")
+    #[serde(default)]
     pub base_url: String,
+    /// Optional default account ID (used when a key does not specify its own `account_id`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// Single API key (optional if `api_keys` or `api_key_pool` is used, or keyless local server like Ollama)
     #[serde(default)]
     pub api_key: Option<String>,
@@ -687,7 +699,7 @@ impl LlmConfig {
         !model_id.trim().is_empty()
             && model.trim() == model
             && self.providers.get(provider).is_some_and(|provider| match provider.format {
-                ProviderFormat::Jev | ProviderFormat::GeminiDecision => false,
+                ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef => false,
                 ProviderFormat::Gemini => {
                     !crate::llm::catalog::is_gemini_decision_model(model)
                         && !model_id.starts_with("gemini-embedding")
@@ -1304,6 +1316,60 @@ impl Default for OAuthPoolConfig {
     }
 }
 
+fn default_live_max_sessions() -> u32 {
+    64
+}
+
+fn default_live_max_sessions_per_key() -> u32 {
+    16
+}
+
+fn default_live_setup_timeout_seconds() -> u64 {
+    10
+}
+
+fn default_live_idle_timeout_seconds() -> u64 {
+    300
+}
+
+fn default_live_max_frame_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_live_queue_capacity() -> usize {
+    128
+}
+
+/// Global settings for `live` WebSocket gateway groups (`[live]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveGatewayConfig {
+    #[serde(default = "default_live_max_sessions")]
+    pub max_sessions: u32,
+    #[serde(default = "default_live_max_sessions_per_key")]
+    pub max_sessions_per_key: u32,
+    #[serde(default = "default_live_setup_timeout_seconds")]
+    pub setup_timeout_seconds: u64,
+    #[serde(default = "default_live_idle_timeout_seconds")]
+    pub idle_timeout_seconds: u64,
+    #[serde(default = "default_live_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+    #[serde(default = "default_live_queue_capacity")]
+    pub queue_capacity: usize,
+}
+
+impl Default for LiveGatewayConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: default_live_max_sessions(),
+            max_sessions_per_key: default_live_max_sessions_per_key(),
+            setup_timeout_seconds: default_live_setup_timeout_seconds(),
+            idle_timeout_seconds: default_live_idle_timeout_seconds(),
+            max_frame_bytes: default_live_max_frame_bytes(),
+            queue_capacity: default_live_queue_capacity(),
+        }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -1361,6 +1427,9 @@ pub struct GatewayConfig {
     /// OAuth credential pools (`[oauth_pools.<id>]`)
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub oauth_pools: IndexMap<String, OAuthPoolConfig>,
+    /// Global live realtime WebSocket gateway settings (`[live]`)
+    #[serde(default)]
+    pub live: LiveGatewayConfig,
 }
 
 impl Default for GatewayConfig {
@@ -1384,6 +1453,7 @@ impl Default for GatewayConfig {
             capture: CaptureConfig::default(),
             oauth: OAuthGlobalConfig::default(),
             oauth_pools: IndexMap::new(),
+            live: LiveGatewayConfig::default(),
         }
     }
 }
@@ -1986,7 +2056,14 @@ impl GatewayConfig {
                     );
                 }
                 let url = prov.base_url.trim();
-                if !url.starts_with("http://") && !url.starts_with("https://") {
+                let allow_empty_url = (prov.format == GatewayProviderFormat::CloudflareClef
+                    || group.kind == GatewayKind::Live)
+                    && url.is_empty();
+                let valid_scheme = url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || (group.kind == GatewayKind::Live
+                        && (url.starts_with("ws://") || url.starts_with("wss://")));
+                if !allow_empty_url && !valid_scheme {
                     anyhow::bail!(
                         "Gateway '{}' provider '{}' base_url must start with http:// or https://, got '{}'",
                         group_id,
@@ -2001,6 +2078,103 @@ impl GatewayConfig {
                             group_id,
                             prov_name,
                             pool_name
+                        );
+                    }
+                }
+                if prov.format == GatewayProviderFormat::CloudflareClef
+                    && url.contains("/accounts/")
+                {
+                    let has_inline_acct = prov.api_keys.iter().any(|k| {
+                        k.enabled
+                            && k.account_id
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    let has_pool_acct = prov
+                        .api_key_pool
+                        .as_deref()
+                        .and_then(|pool_name| self.api_key_pools.get(pool_name))
+                        .is_some_and(|pool| {
+                            pool.keys.iter().any(|k| {
+                                k.enabled
+                                    && k.account_id
+                                        .as_deref()
+                                        .is_some_and(|s| !s.trim().is_empty())
+                            })
+                        });
+                    if has_inline_acct || has_pool_acct {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' has '/accounts/' in base_url while keys specify 'account_id' — embedding an account in base_url overrides per-key multi-account routing; use base_url = \"https://api.cloudflare.com/client/v4\" (or leave empty) instead",
+                            group_id,
+                            prov_name
+                        );
+                    }
+                }
+                if prov.format == GatewayProviderFormat::CloudflareClef
+                    && !url.contains("/accounts/")
+                {
+                    let provider_acct = prov
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if !prov.api_keys.is_empty() {
+                        for (k_idx, k) in prov.api_keys.iter().enumerate() {
+                            if !k.enabled {
+                                continue;
+                            }
+                            let has_acct = k
+                                .account_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or(provider_acct)
+                                .is_some();
+                            if !has_acct {
+                                let label = k
+                                    .label
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("key#{}", k_idx + 1));
+                                anyhow::bail!(
+                                    "Gateway '{}' provider '{}' key '{}' is missing 'account_id' (set on key or provider)",
+                                    group_id,
+                                    prov_name,
+                                    label
+                                );
+                            }
+                        }
+                    } else if let Some(pool_name) = &prov.api_key_pool {
+                        if let Some(pool) = self.api_key_pools.get(pool_name) {
+                            for (k_idx, k) in pool.keys.iter().enumerate() {
+                                if !k.enabled {
+                                    continue;
+                                }
+                                let has_acct = k
+                                    .account_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or(provider_acct)
+                                    .is_some();
+                                if !has_acct {
+                                    anyhow::bail!(
+                                        "Gateway '{}' provider '{}' pool '{}' key #{} is missing 'account_id' (set on pool key or provider)",
+                                        group_id,
+                                        prov_name,
+                                        pool_name,
+                                        k_idx + 1
+                                    );
+                                }
+                            }
+                        }
+                    } else if prov.enabled && provider_acct.is_none() {
+                        anyhow::bail!(
+                            "Gateway '{}' provider '{}' requires 'account_id' (or '/accounts/{{id}}' in base_url)",
+                            group_id,
+                            prov_name
                         );
                     }
                 }
@@ -2062,6 +2236,33 @@ impl GatewayConfig {
                             combo.id,
                             target.provider
                         );
+                    }
+                    if target.max_concurrent_sessions == Some(0) {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' target '{}/{}' max_concurrent_sessions must be >= 1",
+                            group_id,
+                            combo.id,
+                            target.provider,
+                            target.model
+                        );
+                    }
+                    for cost_opt in [
+                        target.audio_input_cost_per_million,
+                        target.audio_output_cost_per_million,
+                        target.video_input_cost_per_million,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !cost_opt.is_finite() || cost_opt < 0.0 {
+                            anyhow::bail!(
+                                "Gateway '{}' combo '{}' target '{}/{}' has invalid negative or non-finite modality cost",
+                                group_id,
+                                combo.id,
+                                target.provider,
+                                target.model
+                            );
+                        }
                     }
                 }
 

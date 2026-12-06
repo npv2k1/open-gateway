@@ -22,6 +22,7 @@ pub enum GatewayKind {
     Tts,
     Image,
     Rerank,
+    Live,
 }
 
 impl GatewayKind {
@@ -34,6 +35,7 @@ impl GatewayKind {
             Self::Tts => "tts",
             Self::Image => "image",
             Self::Rerank => "rerank",
+            Self::Live => "live",
         }
     }
 
@@ -44,6 +46,7 @@ impl GatewayKind {
             Self::Decision => vec!["decisions".to_string()],
             Self::Stt | Self::Tts | Self::Image => vec!["openai".to_string()],
             Self::Rerank => vec!["rerank".to_string()],
+            Self::Live => vec!["gemini_live".to_string()],
         }
     }
 
@@ -52,7 +55,16 @@ impl GatewayKind {
         match self {
             Self::Llm => &[Openai, Anthropic, Gemini],
             Self::Embedding => &[Openai, Gemini, OpenaiEmbedding, GeminiEmbedding, Template],
-            Self::Decision => &[GeminiDecision, Gemini, Jev, JevSystemone, Openai, Anthropic, Template],
+            Self::Decision => &[
+                GeminiDecision,
+                Gemini,
+                Jev,
+                JevSystemone,
+                CloudflareClef,
+                Openai,
+                Anthropic,
+                Template,
+            ],
             Self::Stt => &[
                 Openai,
                 Gemini,
@@ -68,6 +80,7 @@ impl GatewayKind {
             Self::Tts => &[Openai, Gemini, OpenaiTts, ElevenlabsTts, GeminiTts, Template],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
             Self::Rerank => &[CohereRerank, JinaRerank, Template],
+            Self::Live => &[Gemini],
         }
     }
 }
@@ -82,6 +95,7 @@ pub enum GatewayProviderFormat {
     Gemini,
     GeminiDecision,
     Jev,
+    CloudflareClef,
     OpenaiTts,
     ElevenlabsTts,
     GeminiTts,
@@ -114,6 +128,7 @@ impl GatewayProviderFormat {
             ProviderFormat::Gemini => Self::Gemini,
             ProviderFormat::GeminiDecision => Self::GeminiDecision,
             ProviderFormat::Jev => Self::Jev,
+            ProviderFormat::CloudflareClef => Self::CloudflareClef,
         }
     }
 
@@ -152,6 +167,7 @@ impl GatewayProviderFormat {
             | Self::GeminiEmbedding => ProviderFormat::Gemini,
             Self::GeminiDecision => ProviderFormat::GeminiDecision,
             Self::Jev | Self::JevSystemone => ProviderFormat::Jev,
+            Self::CloudflareClef => ProviderFormat::CloudflareClef,
             _ => ProviderFormat::Openai,
         }
     }
@@ -189,7 +205,7 @@ impl GatewayProviderFormat {
             Self::GeminiEmbedding => TaskAdapter::GeminiEmbedding,
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
-            Self::Anthropic | Self::GeminiDecision | Self::Template => TaskAdapter::Template,
+            Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => TaskAdapter::Template,
         }
     }
 
@@ -200,6 +216,7 @@ impl GatewayProviderFormat {
             Self::Gemini => "gemini",
             Self::GeminiDecision => "gemini_decision",
             Self::Jev => "jev",
+            Self::CloudflareClef => "cloudflare_clef",
             Self::OpenaiTts => "openai_tts",
             Self::ElevenlabsTts => "elevenlabs_tts",
             Self::GeminiTts => "gemini_tts",
@@ -227,7 +244,10 @@ impl GatewayProviderFormat {
 pub struct GatewayProviderConfig {
     #[serde(default)]
     pub format: GatewayProviderFormat,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "UpstreamKeyLimits::is_empty")]
@@ -259,6 +279,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
         Self {
             format: GatewayProviderFormat::from_provider_format(p.format),
             base_url: p.base_url.clone(),
+            account_id: p.account_id.clone(),
             api_key: p.api_key.clone(),
             api_key_limits: p.api_key_limits,
             api_keys: p.api_keys.clone(),
@@ -280,6 +301,7 @@ impl GatewayProviderConfig {
         LlmProviderConfig {
             format: self.format.to_provider_format(),
             base_url: self.base_url.clone(),
+            account_id: self.account_id.clone(),
             api_key: self.api_key.clone(),
             api_key_limits: self.api_key_limits,
             api_keys: self.api_keys.clone(),
@@ -345,6 +367,15 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Context window compression mode for `live` gateway targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveContextCompression {
+    #[default]
+    Auto,
+    Off,
+}
+
 /// Target deployment inside a Gateway Group combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayTargetConfig {
@@ -386,6 +417,20 @@ pub struct GatewayTargetConfig {
     pub output_mode: TaskOutputMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input_cost_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_cost_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_input_cost_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_compression: Option<LiveContextCompression>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_resume: Option<bool>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -413,12 +458,26 @@ impl From<&LlmModelTarget> for GatewayTargetConfig {
             response_map: HashMap::new(),
             output_mode: TaskOutputMode::default(),
             timeout_seconds: None,
+            max_concurrent_sessions: None,
+            audio_input_cost_per_million: None,
+            audio_output_cost_per_million: None,
+            video_input_cost_per_million: None,
+            default_voice: None,
+            context_compression: None,
+            transparent_resume: None,
             enabled: t.enabled,
         }
     }
 }
 
 impl GatewayTargetConfig {
+    pub fn effective_transparent_resume(&self) -> bool {
+        self.transparent_resume.unwrap_or(true)
+    }
+
+    pub fn effective_context_compression(&self) -> LiveContextCompression {
+        self.context_compression.unwrap_or_default()
+    }
     pub fn to_llm_target(&self) -> LlmModelTarget {
         LlmModelTarget {
             provider: self.provider.clone(),
@@ -575,7 +634,7 @@ impl GatewayKind {
             Self::Embedding => TaskType::Embedding,
             Self::Rerank => TaskType::Rerank,
             Self::Decision => TaskType::JevDecision,
-            Self::Llm => TaskType::Custom,
+            Self::Llm | Self::Live => TaskType::Custom,
         }
     }
 }

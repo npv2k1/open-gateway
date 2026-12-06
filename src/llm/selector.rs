@@ -453,6 +453,7 @@ mod tests {
             LlmProviderConfig {
                 format: ProviderFormat::Openai,
                 base_url: "https://p1.example.com/v1".to_string(),
+                account_id: None,
                 api_key: Some("k1".to_string()),
                 api_key_limits: Default::default(),
                 api_keys: vec![],
@@ -470,6 +471,7 @@ mod tests {
             LlmProviderConfig {
                 format: ProviderFormat::Anthropic,
                 base_url: "https://p2.example.com".to_string(),
+                account_id: None,
                 api_key: Some("k2".to_string()),
                 api_key_limits: Default::default(),
                 api_keys: vec![],

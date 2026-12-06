@@ -1,4 +1,4 @@
-export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev';
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef';
 export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
@@ -10,7 +10,8 @@ export type GatewayKind =
   | 'stt'
   | 'tts'
   | 'image'
-  | 'rerank';
+  | 'rerank'
+  | 'live';
 
 export type GatewayProviderFormat =
   | 'openai'
@@ -18,6 +19,7 @@ export type GatewayProviderFormat =
   | 'gemini'
   | 'gemini_decision'
   | 'jev'
+  | 'cloudflare_clef'
   | 'openai_tts'
   | 'elevenlabs_tts'
   | 'gemini_tts'
@@ -40,6 +42,7 @@ export type GatewayProviderFormat =
 export interface GatewayProviderConfig {
   format: GatewayProviderFormat;
   base_url: string;
+  account_id?: string | null;
   api_key?: string | null;
   api_key_limits?: UpstreamKeyLimits;
   api_keys?: ProviderApiKeyConfig[];
@@ -89,6 +92,13 @@ export interface GatewayTargetConfig {
   response_map?: Record<string, string>;
   output_mode?: TaskOutputMode;
   timeout_seconds?: number | null;
+  max_concurrent_sessions?: number | null;
+  audio_input_cost_per_million?: number | null;
+  audio_output_cost_per_million?: number | null;
+  video_input_cost_per_million?: number | null;
+  default_voice?: string | null;
+  context_compression?: 'auto' | 'off' | null;
+  transparent_resume?: boolean | null;
   enabled: boolean;
 }
 
@@ -185,6 +195,7 @@ export interface ProviderApiKeyConfig {
   limits?: UpstreamKeyLimits;
   label: string | null;
   key: string;
+  account_id?: string | null;
   weight: number;
   enabled: boolean;
 }
@@ -193,6 +204,7 @@ export interface LlmProviderConfig {
   api_key_limits?: UpstreamKeyLimits;
   format: ProviderFormat;
   base_url: string;
+  account_id?: string | null;
   api_key: string | null;
   api_keys: ProviderApiKeyConfig[];
   key_strategy: ApiKeyStrategy;
@@ -356,6 +368,7 @@ export interface RouteConfig {
 export interface ApiKeyConfig {
   limits?: UpstreamKeyLimits;
   key: string;
+  account_id?: string | null;
   weight: number;
   enabled: boolean;
 }

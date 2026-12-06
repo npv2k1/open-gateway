@@ -51,10 +51,29 @@ pub fn normalize_decision_input(req: &Value) -> Value {
                 json!({
                     "decision": {
                         "type": "choice",
+                        "instructions": "Choose the option that best matches the input.",
                         "criteria": criteria,
                     }
                 }),
             );
+        }
+    }
+
+    if let Some(questions) = obj.get_mut("questions").and_then(Value::as_object_mut) {
+        for q_spec in questions.values_mut() {
+            let Some(q_obj) = q_spec.as_object_mut() else {
+                continue;
+            };
+            if let Some(criteria_str) = q_obj.get("criteria").and_then(Value::as_str).map(str::to_string) {
+                q_obj.remove("criteria");
+                let has_instructions = q_obj
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty());
+                if !has_instructions && !criteria_str.trim().is_empty() {
+                    q_obj.insert("instructions".to_string(), Value::String(criteria_str));
+                }
+            }
         }
     }
 
@@ -90,7 +109,10 @@ pub fn validate_decision_request(req: &Value) -> anyhow::Result<Value> {
     }
 
     for (q_name, q_spec) in questions {
-        let q_type = q_spec.get("type").and_then(Value::as_str).unwrap_or("");
+        let q_obj = q_spec
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Question '{}' must be a JSON object", q_name))?;
+        let q_type = q_obj.get("type").and_then(Value::as_str).unwrap_or("");
         if !matches!(q_type, "choice" | "score" | "noul") {
             anyhow::bail!(
                 "Question '{}' has invalid type '{}' (expected 'choice', 'score', or 'noul')",
@@ -98,24 +120,123 @@ pub fn validate_decision_request(req: &Value) -> anyhow::Result<Value> {
                 q_type
             );
         }
-        if q_type == "choice" {
-            let has_criteria = q_spec.get("criteria").or_else(|| q_spec.get("options")).is_some_and(
-                |c| match c {
-                    Value::Object(m) => !m.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    _ => false,
-                },
+        let has_instructions = q_obj
+            .get("instructions")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_instructions {
+            anyhow::bail!(
+                "Question '{}' is missing required non-empty 'instructions'",
+                q_name
             );
-            if !has_criteria {
+        }
+        if q_type == "choice" {
+            let criteria_len = q_obj
+                .get("criteria")
+                .or_else(|| q_obj.get("options"))
+                .and_then(Value::as_object)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if !(2..=255).contains(&criteria_len) {
                 anyhow::bail!(
-                    "Question '{}' has type 'choice' and requires non-empty 'criteria' or 'options'",
+                    "Question '{}' has type 'choice' and requires 'criteria' object with 2 to 255 options",
+                    q_name
+                );
+            }
+        } else if q_type == "score" {
+            let levels_len = q_obj
+                .get("criteria")
+                .or_else(|| q_obj.get("levels"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if !(2..=255).contains(&levels_len) {
+                anyhow::bail!(
+                    "Question '{}' has type 'score' and requires 'criteria' array with 2 to 255 levels",
                     q_name
                 );
             }
         }
     }
 
+    if let Some(images_val) = obj.get("images") {
+        if !images_val.is_null() {
+            let images = images_val.as_array().ok_or_else(|| {
+                anyhow::anyhow!("Field 'images' must be an array of at most 4 image entries")
+            })?;
+            if images.len() > 4 {
+                anyhow::bail!("Field 'images' supports at most 4 images, got {}", images.len());
+            }
+            for (idx, item) in images.iter().enumerate() {
+                validate_decision_image(idx, item)?;
+            }
+        }
+    }
+
     Ok(normalized)
+}
+
+fn validate_decision_image(idx: usize, item: &Value) -> anyhow::Result<()> {
+    const ALLOWED_MIME: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+    match item {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let Some(rest) = trimmed.strip_prefix("data:") else {
+                anyhow::bail!(
+                    "images[{}] must be a data:image/(png|jpeg|webp);base64,... URL or {{content_type, base64}} object (remote URLs are not allowed)",
+                    idx
+                );
+            };
+            let Some((mime, b64)) = rest.split_once(";base64,") else {
+                anyhow::bail!("images[{}] data URL must include ';base64,'", idx);
+            };
+            if !ALLOWED_MIME.contains(&mime) || b64.trim().is_empty() {
+                anyhow::bail!(
+                    "images[{}] must use image/png, image/jpeg, or image/webp with non-empty base64",
+                    idx
+                );
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            let ct = map
+                .get("content_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let b64 = map
+                .get("base64")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !ALLOWED_MIME.contains(&ct) || b64.is_empty() {
+                anyhow::bail!(
+                    "images[{}] object requires content_type (image/png|image/jpeg|image/webp) and non-empty base64",
+                    idx
+                );
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "images[{}] must be a base64 data URL string or {{content_type, base64}} object",
+            idx
+        ),
+    }
+}
+
+/// Prepare canonical `questions` for Gemini Decision upstream (`noul` rejects `criteria` keys like `true`/`false`).
+pub fn prepare_gemini_decision_questions(questions: &Value) -> Value {
+    let mut out = questions.clone();
+    if let Some(q_map) = out.as_object_mut() {
+        for q_spec in q_map.values_mut() {
+            if let Some(q_obj) = q_spec.as_object_mut() {
+                if q_obj.get("type").and_then(Value::as_str) == Some("noul") {
+                    q_obj.remove("criteria");
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Build canonical `/decisions` response payload.
@@ -243,19 +364,21 @@ pub fn normalize_jev_response(raw: &Value, requested_model: &str) -> (Value, Usa
 /// Convert a canonical decision request (`input` or `state`) into an OpenAI-format JSON-mode chat request
 /// so generative LLMs can act as decision providers cleanly.
 pub fn decision_request_to_llm_chat(req: &Value, target_model: &str) -> Value {
-    let input_val = req
+    let normalized = normalize_decision_input(req);
+    let input_val = normalized
         .get("input")
-        .or_else(|| req.get("state"))
+        .or_else(|| normalized.get("state"))
         .unwrap_or(&Value::Null);
     let state_json = serde_json::to_string_pretty(input_val).unwrap_or_else(|_| "null".into());
     let questions_json =
-        serde_json::to_string_pretty(req.get("questions").unwrap_or(&Value::Null))
+        serde_json::to_string_pretty(normalized.get("questions").unwrap_or(&Value::Null))
             .unwrap_or_else(|_| "{}".into());
 
     let sys = concat!(
         "You are a structured decision & classifier engine. ",
         "Given INPUT and QUESTIONS, output ONLY a single valid JSON object (no prose, no markdown fences) ",
         "mapping each question key to its typed answer:\n",
+        "Follow each question's \"instructions\" (and \"criteria\"/\"levels\" when provided).\n",
         "- For type=\"choice\": {\"type\":\"choice\",\"choice\":\"<label>\",\"probabilities\":{<label>:<0..1>},\"confidence\":<0..1>}\n",
         "- For type=\"score\": {\"type\":\"score\",\"score\":<number or level>,\"legend\":<optional criteria>,\"confidence\":<0..1>}\n",
         "- For type=\"noul\": {\"type\":\"noul\",\"noul\":<0..1 probability of true>}\n",
@@ -423,15 +546,16 @@ mod tests {
             "model": "clf",
             "state": { "text": "Refund please" },
             "questions": {
-                "route": { "type": "choice", "criteria": { "billing": "Billing", "tech": "Tech" } },
-                "risk": { "type": "score", "criteria": "0..1" },
-                "urgent": { "type": "noul" }
+                "route": { "type": "choice", "instructions": "Which team?", "criteria": { "billing": "Billing", "tech": "Tech" } },
+                "risk": { "type": "score", "instructions": "Rate risk", "criteria": ["low", "high"] },
+                "urgent": { "type": "noul", "instructions": "Needs immediate attention?" }
             }
         });
         let norm = validate_decision_request(&state_req).unwrap();
         assert_eq!(norm["input"]["text"], "Refund please");
+        assert_eq!(norm["questions"]["risk"]["instructions"], "Rate risk");
 
-        // legacy options -> questions.decision
+        // legacy options -> questions.decision (with default instructions)
         let options_req = json!({
             "model": "clf",
             "input": "Hello",
@@ -439,22 +563,134 @@ mod tests {
         });
         let norm_opt = validate_decision_request(&options_req).unwrap();
         assert_eq!(norm_opt["questions"]["decision"]["type"], "choice");
+        assert_eq!(
+            norm_opt["questions"]["decision"]["instructions"],
+            "Choose the option that best matches the input."
+        );
         assert_eq!(norm_opt["questions"]["decision"]["criteria"]["fast"], "fast");
 
         // choice without criteria/options must fail
         let bad_choice = json!({
             "model": "clf",
             "input": "Hi",
-            "questions": { "q1": { "type": "choice" } }
+            "questions": { "q1": { "type": "choice", "instructions": "Pick one" } }
         });
         assert!(validate_decision_request(&bad_choice).is_err());
+
+        // choice with fewer than 2 options must fail
+        let one_choice = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "q1": { "type": "choice", "instructions": "Pick one", "criteria": { "only": "Only one" } } }
+        });
+        assert!(validate_decision_request(&one_choice).is_err());
+
+        // score without criteria array >= 2 must fail
+        let missing_score_criteria = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "risk": { "type": "score", "instructions": "Rate risk" } }
+        });
+        assert!(validate_decision_request(&missing_score_criteria).is_err());
+
+        let one_level_score = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "risk": { "type": "score", "instructions": "Rate risk", "criteria": ["only"] } }
+        });
+        assert!(validate_decision_request(&one_level_score).is_err());
+
+        // missing instructions must fail and name the question for all types
+        for (q_name, q_body) in [
+            ("route_q", json!({ "type": "choice", "criteria": { "a": "A", "b": "B" } })),
+            ("risk_q", json!({ "type": "score", "criteria": ["low", "high"] })),
+            ("urgent_q", json!({ "type": "noul" })),
+        ] {
+            let missing_instr = json!({
+                "model": "clf",
+                "input": "Hi",
+                "questions": { q_name: q_body }
+            });
+            let err = validate_decision_request(&missing_instr).unwrap_err().to_string();
+            assert!(err.contains(q_name), "error '{}' should contain '{}'", err, q_name);
+        }
 
         // invalid question type must fail
         let bad_type = json!({
             "model": "clf",
             "input": "Hi",
-            "questions": { "q1": { "type": "boolean" } }
+            "questions": { "q1": { "type": "boolean", "instructions": "Yes or no?" } }
         });
         assert!(validate_decision_request(&bad_type).is_err());
+    }
+
+    #[test]
+    fn test_normalize_string_criteria_to_instructions_and_llm_prompt() {
+        let req = json!({
+            "model": "clf",
+            "input": "Customer received a cracked mug and wants a rush replacement.",
+            "questions": {
+                "route": { "type": "choice", "instructions": "Which team?", "criteria": { "billing": "Refund", "support": "Replacement" } },
+                "urgent": { "type": "noul", "criteria": "Needs immediate attention?" },
+                "severity": { "type": "score", "instructions": "Rate severity", "criteria": ["low", "medium", "high"] },
+                "already_instructed": {
+                    "type": "noul",
+                    "instructions": "Keep existing instructions",
+                    "criteria": "Ignored fallback criteria"
+                }
+            }
+        });
+
+        let norm = validate_decision_request(&req).unwrap();
+        assert_eq!(norm["questions"]["route"]["criteria"]["billing"], "Refund");
+        assert_eq!(norm["questions"]["urgent"]["instructions"], "Needs immediate attention?");
+        assert!(norm["questions"]["urgent"].get("criteria").is_none());
+        assert_eq!(norm["questions"]["severity"]["criteria"], json!(["low", "medium", "high"]));
+        assert_eq!(
+            norm["questions"]["already_instructed"]["instructions"],
+            "Keep existing instructions"
+        );
+        assert!(norm["questions"]["already_instructed"].get("criteria").is_none());
+
+        // score with only string criteria (no array levels) fails validation
+        let score_str_only = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "risk": { "type": "score", "criteria": "0..1" } }
+        });
+        assert!(validate_decision_request(&score_str_only).is_err());
+
+        // choice with string or array criteria must fail validation (legacy top-level `options` is separate)
+        let bad_choice = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "q1": { "type": "choice", "instructions": "Pick", "criteria": "billing or tech" } }
+        });
+        assert!(validate_decision_request(&bad_choice).is_err());
+
+        let array_choice = json!({
+            "model": "clf",
+            "input": "Hi",
+            "questions": { "q1": { "type": "choice", "instructions": "Pick", "criteria": ["billing", "tech"] } }
+        });
+        let array_err = validate_decision_request(&array_choice).unwrap_err().to_string();
+        assert!(array_err.contains("requires 'criteria' object"));
+
+        // LLM emulation prompt must include normalized instructions and not string criteria
+        let chat = decision_request_to_llm_chat(&req, "gpt-4o-mini");
+        let user_msg = chat["messages"][1]["content"].as_str().unwrap();
+        assert!(user_msg.contains("\"instructions\": \"Needs immediate attention?\""));
+        assert!(!user_msg.contains("\"criteria\": \"Needs immediate attention?\""));
+
+        // Gemini Decision strips criteria from noul while keeping choice/score
+        let gem_q = prepare_gemini_decision_questions(&json!({
+            "route": { "type": "choice", "instructions": "Which?", "criteria": { "a": "A", "b": "B" } },
+            "risk": { "type": "score", "instructions": "Risk?", "criteria": ["low", "high"] },
+            "urgent": { "type": "noul", "instructions": "Urgent?", "criteria": { "true": "yes", "false": "no" } }
+        }));
+        assert!(gem_q["urgent"].get("criteria").is_none());
+        assert_eq!(gem_q["urgent"]["instructions"], "Urgent?");
+        assert!(gem_q["route"].get("criteria").is_some());
+        assert!(gem_q["risk"].get("criteria").is_some());
     }
 }

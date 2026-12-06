@@ -198,6 +198,7 @@ export function KeyPoolsPage({
                 <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500">
                   <tr>
                     <th className="text-left px-4 py-2">Key</th>
+                    <th className="text-left px-4 py-2">Account ID</th>
                     <th className="text-right px-4 py-2">Weight</th>
                     <th className="text-center px-4 py-2">Enabled</th>
                     <th className="text-right px-4 py-2">Actions</th>
@@ -234,6 +235,19 @@ export function KeyPoolsPage({
                             health={kh && quotaKeyMatches(k.key, kh) ? kh : undefined}
                             onReset={refreshKeyHealth}
                             onToast={onToast}
+                          />
+                        </td>
+                        <td className="px-4 py-2">
+                          <input
+                            value={k.account_id || ''}
+                            placeholder="optional"
+                            onChange={(e) =>
+                              onChangeDraft((d) => {
+                                const val = e.target.value.trim();
+                                d.api_key_pools[name].keys[idx].account_id = val || undefined;
+                              })
+                            }
+                            className="w-40 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                           />
                         </td>
                         <td className="px-4 py-2 text-right">

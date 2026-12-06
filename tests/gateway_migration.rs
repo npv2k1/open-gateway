@@ -639,7 +639,7 @@ task_type = "rerank"
             json!({
                 "model": "dec-combo",
                 "input": "classify",
-                "questions": { "route": { "type": "choice", "criteria": { "fast": "fast" } } }
+                "questions": { "route": { "type": "choice", "instructions": "Choose route", "criteria": { "fast": "Fast", "strong": "Strong" } } }
             }),
             true,
         ),
@@ -648,7 +648,7 @@ task_type = "rerank"
             json!({
                 "model": "dec-combo",
                 "input": "classify",
-                "questions": { "route": { "type": "choice", "criteria": { "fast": "fast" } } }
+                "questions": { "route": { "type": "choice", "instructions": "Choose route", "criteria": { "fast": "Fast", "strong": "Strong" } } }
             }),
             true,
         ),
@@ -657,7 +657,7 @@ task_type = "rerank"
             json!({
                 "model": "dec-combo",
                 "input": "classify",
-                "questions": { "route": { "type": "choice", "criteria": { "fast": "fast" } } }
+                "questions": { "route": { "type": "choice", "instructions": "Choose route", "criteria": { "fast": "Fast", "strong": "Strong" } } }
             }),
             true,
         ),

@@ -741,7 +741,8 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
     )
     .unwrap();
     let gw_list = status_json["gateways"].as_array().unwrap();
-    assert_eq!(gw_list.len(), 8);
+    assert_eq!(gw_list.len(), 9);
+    assert!(gw_list.iter().any(|g| g["id"] == "live" && g["kind"] == "live"));
     let fast_gw = gw_list.iter().find(|g| g["id"] == "llm-fast").unwrap();
     assert_eq!(fast_gw["requests_24h"], 1);
 
@@ -788,7 +789,7 @@ async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
     let checks = [
         ("llm", "/llm/v1/chat/completions", json!({"model": "any", "messages": [{"role": "user", "content": "hi"}]})),
         ("embedding", "/embedding/v1/embeddings", json!({"model": "any", "input": "hi"})),
-        ("decision", "/decision/v1/decisions", json!({"model": "any", "input": "hi", "questions": {"q": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}})),
+        ("decision", "/decision/v1/decisions", json!({"model": "any", "input": "hi", "questions": {"q": {"type": "choice", "instructions": "Pick one", "criteria": {"a": "A", "b": "B"}}}})),
         ("stt", "/stt/v1/audio/transcriptions", json!({"model": "any", "audio_base64": "QQ==", "format": "wav"})),
         ("tts", "/tts/v1/audio/speech", json!({"model": "any", "text": "hello"})),
         ("image", "/image/v1/images/generations", json!({"model": "any", "prompt": "cat"})),
