@@ -104,9 +104,9 @@ pub struct AlertsConfig {
     pub check_interval_secs: u64,
     #[serde(default = "default_cooldown_secs")]
     pub cooldown_secs: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub channels: Vec<AlertChannelConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub rules: Vec<AlertRuleConfig>,
 }
 
