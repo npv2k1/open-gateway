@@ -1,0 +1,190 @@
+# Demo configuration for Open Gateway Bundle QA (ports 18700 / 18711, dummy secrets only)
+
+[server]
+host = "127.0.0.1"
+port = 18700
+timeout = 30
+
+[ui]
+enabled = true
+path = "/_gateway"
+
+[master_access_token]
+enabled = true
+tokens = ["Bearer demo-token", "demo-token"]
+
+[oauth]
+public_base_url = "http://127.0.0.1:18700"
+
+[llm]
+db_path = "qa/demo.db"
+
+[gateways.emb]
+kind = "embedding"
+path = "/emb/v1"
+
+[gateways.emb.providers.mock_emb]
+format = "openai"
+base_url = "http://127.0.0.1:18711/v1"
+api_key = "sk-demo-good-key-0002"
+
+[[gateways.emb.combos]]
+id = "mock-embed"
+strategy = "priority"
+
+[[gateways.emb.combos.targets]]
+provider = "mock_emb"
+model = "mock-embed-v1"
+priority = 1
+input_cost_per_million = 0.1
+output_cost_per_million = 0.0
+
+[gateways.llm]
+kind = "llm"
+path = "/llm/v1"
+default = true
+
+# Provider with 1 revoked key (401) + 1 healthy key for Doctor diagnostics & 404 suggestions
+[gateways.llm.providers.mock_main]
+format = "openai"
+base_url = "http://127.0.0.1:18711/v1"
+key_strategy = "round_robin"
+
+[[gateways.llm.providers.mock_main.api_keys]]
+label = "revoked-k1"
+key = "sk-demo-401-revoked-key-0001"
+
+[[gateways.llm.providers.mock_main.api_keys]]
+label = "good-k2"
+key = "sk-demo-good-key-0002"
+
+# Healthy single-key provider for deterministic chat, cache, failover, and Arena tests
+[gateways.llm.providers.mock_clean]
+format = "openai"
+base_url = "http://127.0.0.1:18711/v1"
+api_key = "sk-demo-good-key-0002"
+
+# Provider used to deterministically trigger provider_keys_exhausted & recovery alerts (scalar api_key)
+[gateways.llm.providers.mock_rate_limited]
+format = "openai"
+base_url = "http://127.0.0.1:18711/v1"
+api_key = "sk-demo-good-key-0002"
+
+[[gateways.llm.combos]]
+id = "cached-chat"
+strategy = "priority"
+
+[gateways.llm.combos.cache]
+enabled = true
+ttl_secs = 3600
+semantic = true
+embedding_gateway = "emb"
+embedding_combo = "mock-embed"
+similarity_threshold = 0.90
+max_entries = 1000
+allow_nonzero_temperature = true
+
+[[gateways.llm.combos.targets]]
+provider = "mock_clean"
+model = "mock-chat"
+priority = 1
+input_cost_per_million = 10.0
+output_cost_per_million = 30.0
+
+[[gateways.llm.combos]]
+id = "smart"
+strategy = "priority"
+
+[[gateways.llm.combos.targets]]
+provider = "mock_clean"
+model = "mock-flaky"
+priority = 1
+input_cost_per_million = 10.0
+output_cost_per_million = 30.0
+
+[[gateways.llm.combos.targets]]
+provider = "mock_clean"
+model = "mock-smart"
+priority = 2
+input_cost_per_million = 12.0
+output_cost_per_million = 36.0
+
+[[gateways.llm.combos]]
+id = "broken"
+strategy = "priority"
+
+[[gateways.llm.combos.targets]]
+provider = "mock_main"
+model = "mock-404"
+priority = 1
+input_cost_per_million = 10.0
+output_cost_per_million = 30.0
+
+[[gateways.llm.combos]]
+id = "judge"
+strategy = "priority"
+
+[[gateways.llm.combos.targets]]
+provider = "mock_clean"
+model = "mock-judge"
+priority = 1
+input_cost_per_million = 5.0
+output_cost_per_million = 15.0
+
+[[gateways.llm.combos]]
+id = "rate-limited"
+strategy = "priority"
+
+[[gateways.llm.combos.targets]]
+provider = "mock_rate_limited"
+model = "mock-429"
+priority = 1
+input_cost_per_million = 10.0
+output_cost_per_million = 30.0
+
+[alerts]
+enabled = true
+check_interval_secs = 2
+cooldown_secs = 1800
+
+[[alerts.channels]]
+id = "tg"
+kind = "telegram"
+bot_token = "$QA_DEMO_TG_BOT_TOKEN"
+chat_id = "-100999888"
+telegram_api_base = "http://127.0.0.1:18711"
+
+[[alerts.channels]]
+id = "hook"
+kind = "webhook"
+url = "http://127.0.0.1:18711/webhook"
+
+[[alerts.rules]]
+kind = "provider_keys_exhausted"
+channels = ["tg", "hook"]
+
+[[alerts.rules]]
+kind = "gateway_error_rate"
+channels = ["hook"]
+error_rate = 0.4
+min_requests = 4
+window_secs = 300
+
+[[alerts.rules]]
+kind = "combo_slo_breach"
+channels = ["hook"]
+window_secs = 3600
+
+[budget]
+monthly_usd = 5.0
+warn_pct = 80
+
+[[budget.scopes]]
+kind = "combo"
+id = "smart"
+monthly_usd = 2.0
+
+[[budget.scopes]]
+kind = "gateway"
+id = "llm"
+monthly_usd = 4.5

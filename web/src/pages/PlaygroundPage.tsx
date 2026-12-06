@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
+import { LivePlayground } from '../components/LivePlayground';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
 import {
@@ -1144,29 +1145,20 @@ export function PlaygroundPage({
     );
   };
 
-  // Live realtime WebSocket kind placeholder (interactive browser Live Playground is Phase F)
   if (groupKind === 'live') {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080';
     const wsBase = `${origin}${basePath}`.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
     return (
       <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
         {renderGroupSelector()}
-        <div>
-          <h3 className="font-semibold text-sm">{groupKindMeta.label}</h3>
-          <p className="text-slate-500 mt-0.5">
-            Bidirectional WebSocket passthrough for <span className="font-mono font-semibold">{activeGatewayId}</span>. Interactive browser audio/video Live Playground is scheduled for Phase F.
-          </p>
-        </div>
-        <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5 font-mono text-[11px]">
-          <div>WS Endpoint: {wsBase}/realtime?key=YOUR_KEY</div>
-          <div>Bidi Path: {wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=YOUR_KEY</div>
-        </div>
-        {combos.length === 0 ? (
-          renderMissingComboBanner()
-        ) : (
-          <div className="text-slate-500">
-            Configured combos: {combos.map((c) => c.id).join(', ')}
-          </div>
+        {combos.length === 0 ? renderMissingComboBanner() : (
+          <LivePlayground
+            key={`${activeGatewayId}:${wsBase}`}
+            wsBase={wsBase}
+            combos={combos}
+            virtualKey={virtualKey}
+            onVirtualKeyChange={setVirtualKey}
+          />
         )}
       </div>
     );

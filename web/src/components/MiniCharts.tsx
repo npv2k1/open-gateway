@@ -288,3 +288,189 @@ export function HorizontalBarChart({
     </div>
   );
 }
+
+import type { ForecastDailyPoint } from '../types';
+
+export function ForecastCumulativeChart({
+  series,
+  budgetUsd,
+  height = 200,
+}: {
+  series: ForecastDailyPoint[];
+  budgetUsd?: number | null;
+  height?: number;
+}) {
+  if (!series.length) {
+    return (
+      <div
+        className="flex items-center justify-center text-xs text-slate-400 dark:text-slate-500"
+        style={{ height }}
+      >
+        No monthly forecast data available.
+      </div>
+    );
+  }
+
+  const w = 720;
+  const h = height;
+  const padL = 48;
+  const padR = 14;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const maxData = Math.max(
+    1e-4,
+    budgetUsd || 0,
+    ...series.map((p) => p.band_high_usd ?? p.projected_cumulative_usd ?? p.actual_cumulative_usd ?? 0),
+  );
+  const yMax = maxData * 1.1;
+
+  const xForIdx = (idx: number) =>
+    series.length <= 1 ? padL : padL + (idx / (series.length - 1)) * plotW;
+  const yForVal = (v: number) => padT + plotH - (Math.max(0, v) / yMax) * plotH;
+
+  const actualPts = series
+    .map((p, i) =>
+      p.actual_cumulative_usd != null
+        ? `${xForIdx(i).toFixed(1)},${yForVal(p.actual_cumulative_usd).toFixed(1)}`
+        : null,
+    )
+    .filter((s): s is string => s !== null);
+
+  const projIndices = series
+    .map((p, i) => (p.projected_cumulative_usd != null ? i : -1))
+    .filter((i) => i >= 0);
+
+  const projPts = projIndices.map(
+    (i) => `${xForIdx(i).toFixed(1)},${yForVal(series[i].projected_cumulative_usd!).toFixed(1)}`,
+  );
+
+  const bandTopPts = projIndices.map(
+    (i) =>
+      `${xForIdx(i).toFixed(1)},${yForVal(series[i].band_high_usd ?? series[i].projected_cumulative_usd!).toFixed(1)}`,
+  );
+  const bandBotPts = [...projIndices]
+    .reverse()
+    .map(
+      (i) =>
+        `${xForIdx(i).toFixed(1)},${yForVal(series[i].band_low_usd ?? series[i].projected_cumulative_usd!).toFixed(1)}`,
+    );
+
+  const bandPolygon =
+    bandTopPts.length >= 2 ? `M ${bandTopPts.join(' L ')} L ${bandBotPts.join(' L ')} Z` : '';
+
+  const budgetY = budgetUsd && budgetUsd > 0 ? yForVal(budgetUsd) : null;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-4 h-0.5 bg-[#1155CB] inline-block" /> Actual cumulative
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-4 h-0.5 border-t-2 border-dashed border-amber-500 inline-block" /> Projected pace
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-2.5 rounded-xs bg-amber-400/25 border border-amber-400/40 inline-block" /> 14d σ band
+          </span>
+          {budgetY !== null && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-4 h-0.5 border-t-2 border-dashed border-red-500 inline-block" /> Budget (${budgetUsd!.toFixed(2)})
+            </span>
+          )}
+        </div>
+        <span className="font-mono text-[10px] text-slate-400">UTC calendar days</span>
+      </div>
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="w-full overflow-visible"
+        style={{ height }}
+      >
+        {[0, 0.5, 1].map((frac) => {
+          const val = yMax * frac;
+          const y = yForVal(val);
+          return (
+            <g key={frac}>
+              <line
+                x1={padL}
+                y1={y}
+                x2={w - padR}
+                y2={y}
+                stroke="currentColor"
+                className="text-slate-200 dark:text-slate-800"
+                strokeWidth="1"
+              />
+              <text
+                x={padL - 6}
+                y={y + 3}
+                textAnchor="end"
+                className="fill-slate-400 text-[10px] font-mono"
+              >
+                ${val >= 10 ? val.toFixed(0) : val.toFixed(2)}
+              </text>
+            </g>
+          );
+        })}
+
+        {bandPolygon && (
+          <path d={bandPolygon} fill="#f59e0b" fillOpacity="0.16" stroke="none" />
+        )}
+
+        {budgetY !== null && (
+          <line
+            x1={padL}
+            y1={budgetY}
+            x2={w - padR}
+            y2={budgetY}
+            stroke="#ef4444"
+            strokeDasharray="5 4"
+            strokeWidth="1.5"
+          />
+        )}
+
+        {actualPts.length >= 2 ? (
+          <path
+            d={`M ${actualPts.join(' L ')}`}
+            fill="none"
+            stroke="#1155CB"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+          />
+        ) : actualPts.length === 1 ? (
+          <circle
+            cx={actualPts[0].split(',')[0]}
+            cy={actualPts[0].split(',')[1]}
+            r="3.5"
+            fill="#1155CB"
+          />
+        ) : null}
+
+        {projPts.length >= 2 && (
+          <path
+            d={`M ${projPts.join(' L ')}`}
+            fill="none"
+            stroke="#f59e0b"
+            strokeDasharray="5 4"
+            strokeWidth="2.2"
+            strokeLinejoin="round"
+          />
+        )}
+
+        {[0, Math.floor((series.length - 1) / 2), series.length - 1].map((idx) => (
+          <text
+            key={idx}
+            x={xForIdx(idx)}
+            y={h - 4}
+            textAnchor={idx === 0 ? 'start' : idx === series.length - 1 ? 'end' : 'middle'}
+            className="fill-slate-400 text-[10px] font-mono"
+          >
+            {series[idx].day.slice(5)}
+          </text>
+        ))}
+      </svg>
+    </div>
+  );
+}

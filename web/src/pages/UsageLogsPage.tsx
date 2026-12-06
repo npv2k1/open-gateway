@@ -1268,6 +1268,7 @@ export function UsageLogsPage({
               <dt className="text-slate-400">Cost / Latency / TTFT</dt>
               <dd className="font-mono mt-0.5">
                 ${selected.cost_usd.toFixed(6)} · {selected.latency_ms.toFixed(1)} ms
+                {selected.saved_cost_usd != null && <> · Saved ${selected.saved_cost_usd.toFixed(6)}</>}
                 {selected.ttft_ms != null ? ` (TTFT ${selected.ttft_ms.toFixed(1)} ms)` : ''}
               </dd>
             </div>

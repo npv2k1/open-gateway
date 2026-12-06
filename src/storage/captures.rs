@@ -78,6 +78,7 @@ pub struct CaptureRecordInput {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CaptureFilter {
+    pub session_id: Option<String>,
     pub gateway: Option<String>,
     pub combo: Option<String>,
     pub vk: Option<String>,
@@ -219,6 +220,10 @@ impl Storage {
             format!("?{}", values.len())
         };
 
+        if let Some(session_id) = filter.session_id.as_deref() {
+            let p = push_param(rusqlite::types::Value::Text(session_id.to_owned()));
+            clauses.push(format!("c.session_id = {p}"));
+        }
         if let Some(gw) = filter
             .gateway
             .as_deref()

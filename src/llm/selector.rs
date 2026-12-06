@@ -463,6 +463,7 @@ mod tests {
         providers.insert(
             "p1".to_string(),
             LlmProviderConfig {
+                code_assist: false,
                 format: ProviderFormat::Openai,
                 base_url: "https://p1.example.com/v1".to_string(),
                 account_id: None,
@@ -481,6 +482,7 @@ mod tests {
         providers.insert(
             "p2".to_string(),
             LlmProviderConfig {
+                code_assist: false,
                 format: ProviderFormat::Anthropic,
                 base_url: "https://p2.example.com".to_string(),
                 account_id: None,

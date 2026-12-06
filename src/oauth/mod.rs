@@ -172,6 +172,7 @@ pub struct OAuthManager {
     rr_counters: Mutex<HashMap<String, usize>>,
     pending_states: Mutex<HashMap<String, PendingOAuthState>>,
     scheduler_started: AtomicBool,
+    alerts: RwLock<Option<Arc<crate::alerts::AlertManager>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,9 +279,41 @@ impl OAuthManager {
             rr_counters: Mutex::new(HashMap::new()),
             pending_states: Mutex::new(HashMap::new()),
             scheduler_started: AtomicBool::new(false),
+            alerts: RwLock::new(None),
         });
         mgr.sync_metrics();
         mgr
+    }
+
+    pub fn set_alerts(&self, alerts: Arc<crate::alerts::AlertManager>) {
+        if let Ok(mut guard) = self.alerts.write() {
+            *guard = Some(alerts);
+        }
+    }
+
+    fn emit_refresh_alert(
+        &self,
+        row: &OAuthConnectionRow,
+        status: crate::alerts::AlertStatus,
+        message: String,
+    ) {
+        if let Ok(guard) = self.alerts.read() {
+            if let Some(ref mgr) = *guard {
+                mgr.emit(crate::alerts::AlertEventInput {
+                    kind: crate::config::AlertRuleKind::OauthRefreshFailed,
+                    status,
+                    subject: format!("{}:{}", row.pool_id, row.id),
+                    message,
+                    details: serde_json::json!({
+                        "pool": row.pool_id,
+                        "connection_id": row.id,
+                        "label": row.label,
+                    }),
+                    target_channels: None,
+                    alert_key_scope: None,
+                });
+            }
+        }
     }
 
     pub fn with_cipher_key(self: Arc<Self>, key: [u8; 32]) -> Arc<Self> {
@@ -335,6 +368,16 @@ impl OAuthManager {
         Some(format!("{}{}/oauth/callback", base, guard.ui_base_path))
     }
 
+    /// Redirect URI for a pool: its own `redirect_uri` override, else the global callback URL.
+    pub fn pool_redirect_uri(&self, pool: &OAuthPoolConfig) -> Option<String> {
+        pool.redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.redirect_uri())
+    }
+
     pub fn get_pool(&self, pool_id: &str) -> Option<OAuthPoolConfig> {
         self.runtime
             .read()
@@ -365,8 +408,6 @@ impl OAuthManager {
             .storage
             .list_oauth_connections(None)
             .unwrap_or_default();
-        let redirect_uri = self.redirect_uri();
-
         config
             .oauth_pools
             .iter()
@@ -450,7 +491,7 @@ impl OAuthManager {
                         .filter(|c| c.enabled && c.state == OAUTH_STATE_ERROR)
                         .count(),
                     redirect_uri: if pool_cfg.grant.requires_browser() {
-                        redirect_uri.clone()
+                        self.pool_redirect_uri(pool_cfg)
                     } else {
                         None
                     },
@@ -991,6 +1032,7 @@ impl OAuthManager {
                         &ts,
                     );
                     self.sync_metrics();
+                    self.emit_refresh_alert(&row, crate::alerts::AlertStatus::Firing, msg.clone());
                     anyhow::bail!(msg);
                 };
                 secret.access_token = access;
@@ -1036,6 +1078,14 @@ impl OAuthManager {
                     Some(&row.id),
                     None,
                 );
+                self.emit_refresh_alert(
+                    &row,
+                    crate::alerts::AlertStatus::Resolved,
+                    format!(
+                        "OAuth connection '{}' refreshed successfully",
+                        row.label.as_deref().unwrap_or(&row.id)
+                    ),
+                );
                 Ok((row, secret))
             }
             Err(RefreshFailure::InvalidGrant(reason)) => {
@@ -1062,6 +1112,14 @@ impl OAuthManager {
                     connection_id: row.id.clone(),
                     error: err.clone(),
                 });
+                self.emit_refresh_alert(
+                    &row,
+                    crate::alerts::AlertStatus::Firing,
+                    format!(
+                        "OAuth transient refresh error on pool '{}': {}",
+                        row.pool_id, err
+                    ),
+                );
                 let _ = self.storage.insert_oauth_audit(
                     &ts,
                     actor.unwrap_or("scheduler"),
@@ -1097,6 +1155,14 @@ impl OAuthManager {
             connection_id: row.id.clone(),
             reason: reason.to_string(),
         });
+        self.emit_refresh_alert(
+            row,
+            crate::alerts::AlertStatus::Firing,
+            format!(
+                "OAuth connection in pool '{}' requires re-auth: {}",
+                row.pool_id, reason
+            ),
+        );
         let _ = self.storage.insert_oauth_audit(
             &ts,
             actor.unwrap_or("scheduler"),
@@ -1332,9 +1398,9 @@ impl OAuthManager {
             .get_pool(pool_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown OAuth pool '{}'", pool_id))?;
         let eff = resolve_effective_pool(&pool);
-        let redirect_uri = self.redirect_uri().ok_or_else(|| {
+        let redirect_uri = self.pool_redirect_uri(&pool).ok_or_else(|| {
             anyhow::anyhow!(
-                "oauth.public_base_url must be configured before connecting browser OAuth flows"
+                "oauth.public_base_url (or the pool's redirect_uri) must be configured before connecting browser OAuth flows"
             )
         })?;
 
@@ -1465,6 +1531,11 @@ impl OAuthManager {
 
         let mut url = reqwest::Url::parse(&authorize_url)
             .map_err(|e| anyhow::anyhow!("Invalid authorize_url '{}': {}", authorize_url, e))?;
+        // Google rejects repeated parameters, and the `google` preset URL already carries
+        // access_type/prompt: only add the ones that are missing.
+        let has_param = |name: &str| url.query_pairs().any(|(k, _)| k == name);
+        let add_access_type = !has_param("access_type");
+        let add_prompt = !has_param("prompt");
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code");
@@ -1480,8 +1551,12 @@ impl OAuthManager {
                 q.append_pair("resource", res);
             }
             if authorize_url.contains("accounts.google.com") {
-                q.append_pair("access_type", "offline");
-                q.append_pair("prompt", "consent");
+                if add_access_type {
+                    q.append_pair("access_type", "offline");
+                }
+                if add_prompt {
+                    q.append_pair("prompt", "consent");
+                }
             }
         }
 

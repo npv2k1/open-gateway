@@ -206,6 +206,7 @@ export function OAuthPoolsPage({
       revoke_url: form.revoke_url?.trim() || null,
       userinfo_url: form.userinfo_url?.trim() || null,
       resource: form.resource?.trim() || null,
+      redirect_uri: form.redirect_uri?.trim() || null,
       scopes,
       extra_headers: extraHeaders,
       description: form.description?.trim() || null,
@@ -527,6 +528,17 @@ export function OAuthPoolsPage({
                   value={form.client_secret || ''}
                   onChange={(e) => setForm((f) => ({ ...f, client_secret: e.target.value || null }))}
                   placeholder="$OAUTH_CLIENT_SECRET"
+                  className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Redirect URI override (optional)
+                </span>
+                <input
+                  value={form.redirect_uri || ''}
+                  onChange={(e) => setForm((f) => ({ ...f, redirect_uri: e.target.value || null }))}
+                  placeholder="Default: {public_base_url}/_gateway/oauth/callback. Use http://localhost:8085/oauth2callback for CLI clients"
                   className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </label>

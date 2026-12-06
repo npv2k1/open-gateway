@@ -9,7 +9,10 @@ import { Layout } from './components/Layout';
 import { useLiveLogs } from './hooks/useLiveLogs';
 import { ApiAuthError, ConfigConflictError, api, LS_HEADER, LS_TOKEN } from './lib/api';
 import { useRouter } from './lib/router';
+import { ResponseCachePage } from './pages/ResponseCachePage';
 import { ComboSloPage } from './pages/ComboSloPage';
+import { DoctorPage } from './pages/DoctorPage';
+import { CostForecastPage } from './pages/CostForecastPage';
 import { FlowGraphPage } from './pages/FlowGraphPage';
 import { GatewayGroupPage } from './pages/GatewayGroupPage';
 import { KeyPoolsPage } from './pages/KeyPoolsPage';
@@ -18,6 +21,7 @@ import { OverviewPage } from './pages/OverviewPage';
 import { CapturesPage } from './pages/CapturesPage';
 import { CaptureDetailPage } from './pages/CaptureDetailPage';
 import { RawConfigPage } from './pages/RawConfigPage';
+import { AlertsPage } from './pages/AlertsPage';
 import { OAuthPoolsPage } from './pages/OAuthPoolsPage';
 import { OAuthPoolDetailPage } from './pages/OAuthPoolDetailPage';
 import { TestHubPage } from './pages/TestHubPage';
@@ -336,9 +340,19 @@ export function App() {
             onToast={showToast}
           />
         ))}
+      {tab === 'response-cache' && <ResponseCachePage onToast={showToast} />}
+      {tab === 'doctor' && (
+        <DoctorPage draft={draft} onNavigate={navigate} onToast={showToast} />
+      )}
       {tab === 'combo-slo' && <ComboSloPage onToast={showToast} />}
+      {tab === 'forecast' && (
+        <CostForecastPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
+      )}
       {tab === 'flow-graph' && (
         <FlowGraphPage draft={draft} status={status} healthSnapshots={healthSnapshots} />
+      )}
+      {tab === 'alerts' && (
+        <AlertsPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
       )}
       {tab === 'plugins' && <PluginsPage draft={draft} onChangeDraft={updateDraft} />}
       {tab === 'routes' && (

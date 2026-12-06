@@ -12,12 +12,16 @@ import {
   Network,
   Plug,
   RefreshCw,
+  Stethoscope,
+  TrendingUp,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
+import { api } from '../lib/api';
 import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
-import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
+import type { DoctorReport, ForecastResponse, GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
 
 export function OverviewPage({
   status,
@@ -42,6 +46,30 @@ export function OverviewPage({
   ) => void;
   onResetAllCooldowns: () => void;
 }) {
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+
+  useEffect(() => {
+    if (!status) return;
+    const ctrl = new AbortController();
+    api
+      .getLastDoctorReport(ctrl.signal)
+      .then((res) => setDoctorReport(res))
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [status]);
+
+  const [forecast, setForecast] = useState<ForecastResponse | null>(null);
+
+  useEffect(() => {
+    if (!status) return;
+    const ctrl = new AbortController();
+    api
+      .getCostForecast(undefined, ctrl.signal)
+      .then((res) => setForecast(res))
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [status]);
+
   if (!status) {
     if (authError) {
       return (
@@ -181,6 +209,84 @@ export function OverviewPage({
 
   return (
     <div className="space-y-5">
+      {/* Gateway Doctor quick health score badge */}
+      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+        <div className="flex items-center gap-2.5 text-xs">
+          <Stethoscope className="w-4 h-4 text-[#1155CB] dark:text-blue-400 shrink-0" />
+          <span className="font-semibold text-slate-800 dark:text-slate-100">Gateway Doctor</span>
+          {doctorReport ? (
+            <>
+              <Badge
+                tone={
+                  doctorReport.score >= 90 ? 'emerald' : doctorReport.score >= 70 ? 'amber' : 'red'
+                }
+              >
+                Score {doctorReport.score}/100
+              </Badge>
+              <span className="text-slate-500 dark:text-slate-400">
+                {doctorReport.summary.error} error · {doctorReport.summary.warn} warn ·{' '}
+                {doctorReport.summary.ok} ok
+              </span>
+            </>
+          ) : (
+            <span className="text-slate-500 dark:text-slate-400">No checkup run yet</span>
+          )}
+        </div>
+        <a
+          href={buildHref('doctor')}
+          onClick={(e) => {
+            if (isModifiedEvent(e)) return;
+            e.preventDefault();
+            onNavigate('doctor');
+          }}
+          className="inline-flex items-center gap-1 text-xs font-semibold text-[#1155CB] dark:text-blue-400 hover:underline"
+        >
+          {doctorReport ? 'View Doctor report' : 'Run checkup'} <ArrowRight className="w-3.5 h-3.5" />
+        </a>
+      </div>
+
+      {/* Monthly Cost Forecast summary tile */}
+      {forecast && (
+        <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <TrendingUp className="w-4 h-4 text-[#1155CB] dark:text-blue-400 shrink-0" />
+            <span className="font-semibold text-slate-800 dark:text-slate-100">
+              {forecast.month} Forecast:
+            </span>
+            <span className="font-bold text-slate-900 dark:text-white tabular-nums">
+              ${forecast.totals.projected_usd.toFixed(2)}
+            </span>
+            <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+              (MTD ${forecast.totals.mtd_usd.toFixed(2)})
+            </span>
+            {forecast.budgets.global && (
+              <Badge
+                tone={
+                  forecast.budgets.global.state === 'ok'
+                    ? 'emerald'
+                    : forecast.budgets.global.state === 'warn'
+                      ? 'amber'
+                      : 'red'
+                }
+              >
+                Budget ${forecast.budgets.global.monthly_usd.toFixed(0)} · {forecast.budgets.global.state}
+              </Badge>
+            )}
+          </div>
+          <a
+            href={buildHref('forecast')}
+            onClick={(e) => {
+              if (isModifiedEvent(e)) return;
+              e.preventDefault();
+              onNavigate('forecast');
+            }}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-[#1155CB] dark:text-blue-400 hover:underline"
+          >
+            Cost Forecast details <ArrowRight className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      )}
+
       {/* Kong Entity Counters */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {entityCounters.map((c) => {

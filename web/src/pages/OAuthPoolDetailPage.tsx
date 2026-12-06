@@ -89,6 +89,7 @@ export function OAuthPoolDetailPage({
 
   const [connecting, setConnecting] = useState(false);
   const [connectUrlNotice, setConnectUrlNotice] = useState<string | null>(null);
+  const [pastedCallback, setPastedCallback] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<OAuthPoolTestResult | null>(null);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
@@ -158,6 +159,22 @@ export function OAuthPoolDetailPage({
     (effectivePublicBase
       ? `${effectivePublicBase.replace(/\/+$/, '')}${getBasePath() || ''}/oauth/callback`
       : null);
+
+  // Installed-app clients (e.g. Google CLI clients) only accept loopback redirects: the browser
+  // lands on a localhost page that does not load, so the user pastes that URL here to finish.
+  const isLoopbackRedirect = !!computedRedirect && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(computedRedirect);
+  const finishPastedCallback = () => {
+    try {
+      const pasted = new URL(pastedCallback.trim());
+      const code = pasted.searchParams.get('code');
+      const state = pasted.searchParams.get('state');
+      const error = pasted.searchParams.get('error');
+      if (!state || (!code && !error)) throw new Error('missing code/state');
+      window.location.href = `${getBasePath() || ''}/oauth/callback${pasted.search}`;
+    } catch {
+      onToast('Paste the full URL from the address bar (it must contain code and state).');
+    }
+  };
 
   const isBrowserGrant =
     draftConfig?.grant === 'authorization_code' || draftConfig?.grant === 'mcp_discovery';
@@ -397,6 +414,33 @@ export function OAuthPoolDetailPage({
           >
             {connectUrlNotice}
           </a>
+        </div>
+      )}
+
+      {isBrowserGrant && isLoopbackRedirect && (
+        <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 space-y-1.5">
+          <div className="font-semibold text-amber-900 dark:text-amber-200">Finish a localhost (CLI client) connection</div>
+          <div className="text-amber-900 dark:text-amber-200">
+            Click <b>Connect</b> and approve in Google. The browser then opens{' '}
+            <span className="font-mono">{computedRedirect}</span>, which will not load. Copy the full URL from
+            its address bar and paste it here within 10 minutes:
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={pastedCallback}
+              onChange={(e) => setPastedCallback(e.target.value)}
+              placeholder="http://localhost:8085/oauth2callback?state=...&code=..."
+              className="flex-1 px-3 py-1.5 font-mono text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              disabled={!pastedCallback.trim()}
+              onClick={finishPastedCallback}
+              className="px-3 py-1.5 rounded-lg bg-[#1155CB] text-white font-semibold disabled:opacity-50"
+            >
+              Finish
+            </button>
+          </div>
         </div>
       )}
 

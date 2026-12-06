@@ -35,6 +35,7 @@ describe('buildHref', () => {
     );
     expect(buildHref('combo-slo', undefined, '/_gateway')).toBe('/_gateway/observe/slo');
     expect(buildHref('flow-graph', undefined, '/_gateway')).toBe('/_gateway/observe/flow');
+    expect(buildHref('alerts', undefined, '/_gateway')).toBe('/_gateway/observe/alerts');
     expect(buildHref('mcp', undefined, '/_gateway')).toBe('/_gateway/mcp');
     expect(buildHref('sandbox-providers', undefined, '/_gateway')).toBe('/_gateway/sandbox/providers');
     expect(buildHref('sandboxes', undefined, '/_gateway')).toBe('/_gateway/sandbox/instances');
@@ -118,10 +119,30 @@ describe('parseRoute', () => {
       query: { combo: 'fast', verify: '1' },
       canonical: true,
     });
+    expect(parseRoute('/_gateway/observe/doctor', '', '/_gateway')).toEqual({
+      tab: 'doctor',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/doctor', '', '/_gateway')).toEqual({
+      tab: 'doctor',
+      query: {},
+      canonical: false,
+    });
     expect(parseRoute('/_gateway/playground', '?tab=simulate', '/_gateway')).toEqual({
       tab: 'playground',
       query: { tab: 'simulate' },
       canonical: true,
+    });
+    expect(parseRoute('/_gateway/observe/forecast', '', '/_gateway')).toEqual({
+      tab: 'forecast',
+      query: {},
+      canonical: true,
+    });
+    expect(parseRoute('/_gateway/forecast', '', '/_gateway')).toEqual({
+      tab: 'forecast',
+      query: {},
+      canonical: false,
     });
     expect(parseRoute('/_gateway/observe/slo', '', '/_gateway')).toEqual({
       tab: 'combo-slo',
