@@ -630,6 +630,42 @@ impl GatewayTargetConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMerge {
+    #[default]
+    Aggregate,
+    Join,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComboSplitConfig {
+    pub planner: String,
+    pub worker: String,
+    #[serde(default)]
+    pub merge: SplitMerge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregator: Option<String>,
+    #[serde(default = "split_default_subtasks")]
+    pub max_subtasks: usize,
+    #[serde(default = "split_default_parallel")]
+    pub max_parallel: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_max_tokens: Option<u64>,
+    #[serde(default = "split_default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn split_default_subtasks() -> usize {
+    8
+}
+fn split_default_parallel() -> usize {
+    4
+}
+fn split_default_timeout() -> u64 {
+    300
+}
+
 /// Combo / virtual model configured inside a Gateway Group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -671,6 +707,8 @@ pub struct GatewayComboConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ComboAutoConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<ComboSplitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ResponseCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
@@ -698,6 +736,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             strategy: m.strategy,
             targets: m.targets.iter().map(GatewayTargetConfig::from).collect(),
             auto: m.auto.clone(),
+            split: m.split.clone(),
             cache: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
@@ -729,6 +768,7 @@ impl GatewayComboConfig {
             cooldown_seconds: self.cooldown_seconds,
             max_retries: self.max_retries,
             auto: self.auto.clone(),
+            split: self.split.clone(),
             description: self.description.clone(),
             enabled: self.enabled,
         }

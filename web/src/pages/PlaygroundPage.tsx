@@ -1,3 +1,5 @@
+import { SplitStages } from '../components/SplitStages';
+import type { SplitReport } from '../types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -82,6 +84,7 @@ function isGeminiDecisionTarget(
 }
 
 interface ChatMsg {
+  split?: SplitReport;
   role: 'user' | 'assistant';
   content: string;
   imageDataUrl?: string;
@@ -830,11 +833,14 @@ export function PlaygroundPage({
 
       if (!res.ok) {
         const errText = await res.text();
+        let failure: { split?: SplitReport; error?: { message?: string } } | undefined;
+        try { failure = JSON.parse(errText); } catch { /* Plain-text gateway errors. */ }
         setMessages((prev) => {
           const copy = [...prev];
           copy[copy.length - 1] = {
             role: 'assistant',
-            content: `Error HTTP ${res.status}: ${errText}`,
+            content: `Error HTTP ${res.status}: ${failure?.error?.message ?? errText}`,
+            split: failure?.split,
           };
           return copy;
         });
@@ -848,6 +854,7 @@ export function PlaygroundPage({
         const decoder = new TextDecoder();
         let buffer = '';
         let acc = '';
+        let split: SplitReport | undefined;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -862,6 +869,7 @@ export function PlaygroundPage({
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload);
+              if (parsed.split) split = parsed.split;
               let piece = '';
               if (format === 'openai') {
                 piece = parsed?.choices?.[0]?.delta?.content || '';
@@ -890,12 +898,14 @@ export function PlaygroundPage({
                   };
                 }
               }
-              if (piece) {
-                if (ttftMs === undefined) ttftMs = performance.now() - t0;
-                acc += piece;
+              if (piece || parsed.split || parsed.error) {
+                if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
+                acc += piece || (parsed.error ? `
+${parsed.error.message ?? 'Split request failed'}` : '');
+                if (typeof parsed.error?.code === 'number') meta.status = parsed.error.code;
                 setMessages((prev) => {
                   const copy = [...prev];
-                  copy[copy.length - 1] = { role: 'assistant', content: acc };
+                  copy[copy.length - 1] = { role: 'assistant', content: acc, split };
                   return copy;
                 });
               }
@@ -931,7 +941,7 @@ export function PlaygroundPage({
 
         setMessages((prev) => {
           const copy = [...prev];
-          copy[copy.length - 1] = { role: 'assistant', content: reply };
+          copy[copy.length - 1] = { role: 'assistant', content: reply, split: json.split };
           return copy;
         });
         meta.latencyMs = performance.now() - t0;
@@ -2270,6 +2280,7 @@ export function PlaygroundPage({
                         </div>
                       )}
                       {m.content || (sending && i === messages.length - 1 ? 'Thinking…' : '')}
+                      {m.split && <SplitStages report={m.split} />}
                     </div>
                     {m.role === 'user' && (
                       <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">

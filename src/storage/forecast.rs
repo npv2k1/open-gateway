@@ -50,7 +50,7 @@ impl Storage {
                     COUNT(*) AS requests
              FROM llm_usage_logs
              WHERE substr(timestamp, 1, 10) >= ?1 AND substr(timestamp, 1, 10) <= ?2
-               AND request_id NOT GLOB ?3
+               AND request_id NOT GLOB ?3 AND request_id NOT GLOB ?4
              GROUP BY day
              ORDER BY day ASC"
         );
@@ -60,7 +60,12 @@ impl Storage {
                 params![
                     from_day,
                     to_day,
-                    format!("{}*", crate::arena::REQUEST_PREFIX)
+                    format!("{}*", crate::arena::REQUEST_PREFIX),
+                    format!(
+                        "{}{}*",
+                        crate::llm::split::CHILD_PREFIX,
+                        crate::arena::REQUEST_PREFIX
+                    )
                 ],
                 |row| {
                     Ok(DailyCostRow {
@@ -117,7 +122,7 @@ impl Storage {
              FROM llm_usage_logs
              WHERE substr(timestamp, 1, 10) >= ?1
                AND substr(timestamp, 1, 10) <= ?2
-               AND request_id NOT GLOB ?3
+               AND request_id NOT GLOB ?3 AND request_id NOT GLOB ?4
                {extra_where}
              GROUP BY dim_id, dim_label, day
              ORDER BY day ASC"
@@ -128,7 +133,12 @@ impl Storage {
                 params![
                     from_day,
                     to_day,
-                    format!("{}*", crate::arena::REQUEST_PREFIX)
+                    format!("{}*", crate::arena::REQUEST_PREFIX),
+                    format!(
+                        "{}{}*",
+                        crate::llm::split::CHILD_PREFIX,
+                        crate::arena::REQUEST_PREFIX
+                    )
                 ],
                 |row| {
                     Ok(DimensionDailyCostRow {

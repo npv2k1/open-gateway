@@ -444,6 +444,7 @@ priority = 1
 
     let rerank_logs = storage
         .query_usage_logs(&UsageLogFilter {
+            split_parent_id: None,
             gateway: Some("rerank".into()),
             limit: Some(10),
             offset: Some(0),
@@ -463,6 +464,7 @@ priority = 1
 
     let dec_logs = storage
         .query_usage_logs(&UsageLogFilter {
+            split_parent_id: None,
             gateway: Some("decision".into()),
             limit: Some(20),
             offset: Some(0),

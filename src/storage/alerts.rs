@@ -104,13 +104,17 @@ impl Storage {
                     COUNT(*) AS total_cnt,
                     SUM(CASE WHEN status_code >= 400 OR (error_message IS NOT NULL AND error_message != '') THEN 1 ELSE 0 END) AS err_cnt
              FROM llm_usage_logs
-             WHERE timestamp >= ?1 AND request_id NOT GLOB ?2
+             WHERE timestamp >= ?1 AND request_id NOT GLOB ?2 AND request_id NOT GLOB ?3
                AND (resolved_provider != 'cache' OR saved_cost_usd IS NULL)
              GROUP BY gw",
         )?;
         let stats = stmt
             .query_map(
-                params![cutoff, format!("{}*", crate::arena::REQUEST_PREFIX)],
+                params![
+                    cutoff,
+                    format!("{}*", crate::arena::REQUEST_PREFIX),
+                    format!("{}*", crate::llm::split::CHILD_PREFIX)
+                ],
                 |row| {
                     let total: i64 = row.get(1)?;
                     let errs: i64 = row.get(2)?;

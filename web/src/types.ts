@@ -1,5 +1,5 @@
 export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef';
-export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
+export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto' | 'split';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
 
@@ -160,7 +160,35 @@ export interface ResponseCacheEntry {
   cost_usd: number;
 }
 
+export interface ComboSplitConfig {
+  planner: string;
+  worker: string;
+  merge: 'aggregate' | 'join';
+  aggregator?: string | null;
+  max_subtasks: number;
+  max_parallel: number;
+  subtask_max_tokens?: number | null;
+  timeout_secs: number;
+}
+
+export interface SplitReport {
+  mode: 'split' | 'direct';
+  plan_ms?: number;
+  work_ms?: number;
+  merge_ms?: number;
+  cost_usd?: number;
+  subtasks: {
+    id: string;
+    title: string;
+    status: 'pending' | 'ok' | 'failed' | 'cancelled';
+    attempts: number;
+    latency_ms: number;
+    usage: { total_tokens: number; cost_usd: number };
+  }[];
+}
+
 export interface GatewayComboConfig {
+  split?: ComboSplitConfig | null;
   id: string;
   aliases?: string[];
   strategy: LlmRoutingStrategy;
@@ -834,6 +862,7 @@ export interface PromptCacheUsage {
 }
 
 export interface UsageLogRow {
+  split_parent_id?: string;
   id: number;
   request_id: string;
   gateway?: string;

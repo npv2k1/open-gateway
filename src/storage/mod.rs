@@ -194,6 +194,8 @@ pub struct NewUsageLog {
 pub struct UsageLogRow {
     pub id: i64,
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_parent_id: Option<String>,
     pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
@@ -243,6 +245,7 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
 /// Filter options when querying usage logs
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageLogFilter {
+    pub split_parent_id: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
     pub gateway: Option<String>,
@@ -1325,11 +1328,72 @@ impl Storage {
     }
 
     /// Build the WHERE clause and bound values shared by list and export
+    pub(crate) fn has_split_usage_log(&self, request_id: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM llm_usage_logs WHERE request_id = ?1)",
+            [request_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn split_usage(
+        &self,
+        id: &str,
+        include_children: bool,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
+        let pattern = if include_children {
+            format!("{}{id}_*", crate::llm::split::CHILD_PREFIX)
+        } else {
+            id.to_string()
+        };
+        let row = conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0)
+             FROM llm_usage_logs WHERE request_id GLOB ?1",
+            [pattern],
+            |row| {
+                Ok((
+                    crate::llm::types::UsageInfo {
+                        prompt_tokens: row.get::<_, i64>(0)?.max(0) as u64,
+                        completion_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                        total_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                        ..Default::default()
+                    },
+                    row.get(3)?,
+                ))
+            },
+        )?;
+        Ok(row)
+    }
+
     fn usage_where(
         filter: &UsageLogFilter,
     ) -> Result<(String, Vec<rusqlite::types::Value>), UsageQueryError> {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(parent) = filter.split_parent_id.as_deref().map(str::trim) {
+            if !parent.starts_with("req_")
+                || parent.len() > 200
+                || !parent
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(UsageQueryError::InvalidFilter(
+                    "Invalid Split parent request ID".into(),
+                ));
+            }
+            values.push(format!("{}{parent}_*", crate::llm::split::CHILD_PREFIX).into());
+            clauses.push(format!("request_id GLOB ?{}", values.len()));
+        }
 
         if let Some(gw) = filter
             .gateway
@@ -1555,9 +1619,12 @@ impl Storage {
     }
 
     fn map_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageLogRow> {
+        let request_id: String = row.get(1)?;
+        let split_parent_id = crate::llm::split::parent_id(&request_id).map(str::to_owned);
         Ok(UsageLogRow {
             id: row.get(0)?,
-            request_id: row.get(1)?,
+            request_id,
+            split_parent_id,
             gateway: row.get(23)?,
             timestamp: row.get(2)?,
             virtual_key_id: row.get(3)?,

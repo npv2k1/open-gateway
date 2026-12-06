@@ -1,3 +1,5 @@
+import { SplitConfigFields, SplitUsageGroup } from '../components/SplitStages';
+import { groupSplitRows } from '../lib/splitLogs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -60,6 +62,7 @@ import type {
   GatewayProviderFormat,
   GatewayTargetConfig,
   LlmRoutingStrategy,
+  ComboSplitConfig,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
   ProviderTestResult,
@@ -2012,6 +2015,14 @@ function defaultAutoConfig(
   };
 }
 
+function defaultSplitConfig(combos: GatewayComboConfig[]): ComboSplitConfig {
+  const first = combos[0]?.id ?? '';
+  return {
+    planner: first, worker: combos[1]?.id ?? first, merge: 'aggregate', aggregator: first,
+    max_subtasks: 8, max_parallel: 4, timeout_secs: 300,
+  };
+}
+
 function GroupCombosTab({
   gatewayId,
   group,
@@ -2068,7 +2079,7 @@ function GroupCombosTab({
     [draft.gateways],
   );
   const nonAutoCombos = useMemo(
-    () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto'),
+    () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto' && c.strategy !== 'split'),
     [group.combos, form.id],
   );
 
@@ -2130,6 +2141,19 @@ function GroupCombosTab({
       if (autoCfg.timeout_ms < 1 || autoCfg.timeout_ms > 10000) {
         return setFormErr('timeout_ms must be between 1 and 10000.');
       }
+    } else if (form.strategy === 'split') {
+      const split = form.split;
+      const available = nonAutoCombos.filter((combo) => combo.enabled);
+      if (group.kind !== 'llm' || !split) return setFormErr('Split requires an LLM gateway and stage settings.');
+      const stages = [split.planner, split.worker, ...(split.merge === 'aggregate' ? [split.aggregator] : [])];
+      if (stages.some((id) => !available.some((combo) => combo.id === id))) {
+        return setFormErr('Choose an enabled ordinary chat combo for each Split stage.');
+      }
+      const limits = [[split.max_subtasks, 32], [split.max_parallel, 32], [split.timeout_secs, 3600]];
+      if (split.subtask_max_tokens != null) limits.push([split.subtask_max_tokens, 1_000_000]);
+      if (limits.some(([value, max]) => !Number.isInteger(value) || value < 1 || value > max)) {
+        return setFormErr('Enter a whole number within the range for every Split limit.');
+      }
     } else {
       if (form.targets.length === 0) {
         return setFormErr('Add at least one upstream target.');
@@ -2183,8 +2207,9 @@ function GroupCombosTab({
         ? form.audio_bridge_prompt.trim()
         : null,
       targets:
-        form.strategy === 'auto' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
+        form.strategy === 'auto' || form.strategy === 'split' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
       auto: form.strategy === 'auto' ? form.auto : null,
+      split: form.strategy === 'split' ? form.split : null,
     };
     onUpdateGroup((g) => {
       if (editIdx !== null) {
@@ -2199,7 +2224,7 @@ function GroupCombosTab({
   };
 
   const filtered = group.combos.filter((c) => {
-    const isMulti = c.targets.length > 1 || c.strategy === 'auto';
+    const isMulti = c.targets.length > 1 || c.strategy === 'auto' || c.strategy === 'split';
     if (kindFilter === 'combo' && !isMulti) return false;
     if (kindFilter === 'single' && isMulti) return false;
     if (strategyFilter !== 'all' && c.strategy !== strategyFilter) return false;
@@ -2248,6 +2273,7 @@ function GroupCombosTab({
             <option value="weighted">weighted</option>
             <option value="random">random</option>
             <option value="auto">auto</option>
+            {group.kind === 'llm' && <option value="split">split</option>}
           </select>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
@@ -2386,6 +2412,11 @@ function GroupCombosTab({
                   </div>
                 </div>
 
+                {c.strategy === 'split' && c.split && (
+                  <p className="text-[11px] text-slate-500">
+                    {c.split.planner} → {c.split.worker} ({c.split.max_parallel} parallel) → {c.split.merge === 'join' ? 'join' : c.split.aggregator}
+                  </p>
+                )}
                 {c.strategy === 'auto' && c.auto && (
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <Badge tone="neutral">
@@ -2487,6 +2518,7 @@ function GroupCombosTab({
                   setForm((f) => ({
                     ...f,
                     strategy: next,
+                    split: next === 'split' ? (f.split ?? defaultSplitConfig(nonAutoCombos.filter((combo) => combo.enabled))) : null,
                     auto:
                       next === 'auto'
                         ? (f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos))
@@ -2500,6 +2532,7 @@ function GroupCombosTab({
                 <option value="weighted">weighted</option>
                 <option value="random">random</option>
                 {group.kind === 'llm' && <option value="auto">auto (classifier)</option>}
+                {group.kind === 'llm' && <option value="split">Split (plan → parallel → merge)</option>}
               </select>
             </label>
           </div>
@@ -2682,7 +2715,13 @@ function GroupCombosTab({
             </section>
           )}
 
-          {form.strategy === 'auto' ? (
+          {form.strategy === 'split' && form.split ? (
+            <SplitConfigFields
+              value={form.split}
+              combos={nonAutoCombos.filter((combo) => combo.enabled).map((combo) => combo.id)}
+              onChange={(split) => setForm((current) => ({ ...current, split }))}
+            />
+          ) : form.strategy === 'auto' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-purple-900 dark:text-purple-200">
@@ -3616,7 +3655,7 @@ function GroupLogsTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rows.map((r) => (
+                {groupSplitRows(rows).map((r) => (
                   <tr
                     key={r.request_id}
                     onClick={() => setSelected(r)}
@@ -3625,7 +3664,10 @@ function GroupLogsTab({
                     <td className="px-3 py-2 text-slate-500 whitespace-nowrap">
                       {new Date(r.timestamp).toLocaleTimeString()}
                     </td>
-                    <td className="px-3 py-2 font-mono">{r.requested_model}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {r.split_parent_id && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id}>↳</span>}
+                      {r.requested_model}
+                    </td>
                     <td className="px-3 py-2 font-mono">
                       {r.resolved_provider}/{r.resolved_model}
                     </td>
@@ -3683,6 +3725,12 @@ function GroupLogsTab({
               <div className="p-2.5 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-mono">
                 {selected.error_message}
               </div>
+            )}
+            {(selected.split_parent_id || selected.resolved_provider === 'split') && (
+              <SplitUsageGroup
+                key={selected.split_parent_id ?? selected.request_id}
+                parentId={selected.split_parent_id ?? selected.request_id}
+              />
             )}
             <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
               <div className="font-semibold mb-2">Attempts</div>
