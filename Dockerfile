@@ -6,8 +6,8 @@ RUN bun install --frozen-lockfile || bun install
 COPY web ./
 RUN bun run build
 
-# Stage 2: Build Rust gateway binary (embeds web/dist)
-FROM rust:1-slim-bookworm AS builder
+# Stage 2: Rust toolchain + cargo-chef (dependency caching)
+FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS chef
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -17,17 +17,23 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# Copy manifests
+# Stage 3: Compute the dependency recipe (changes only when Cargo.toml / Cargo.lock change)
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Copy source code and built frontend dist
+# Stage 4: Build dependencies (cached layer), then the gateway binary (embeds web/dist)
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY --from=web-builder /app/web/dist ./web/dist
+RUN cargo build --release --bin open-gateway
 
-# Build the application in release mode
-RUN cargo build --release
-
-# Stage 3: Minimal production runtime
+# Stage 5: Minimal production runtime
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y \
