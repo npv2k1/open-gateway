@@ -36,8 +36,24 @@ export type GatewayProviderFormat =
   | 'gemini_embedding'
   | 'cohere_rerank'
   | 'jina_rerank'
+  | 'decision'
   | 'jev_systemone'
   | 'template';
+
+export type DecisionRerankMode = 'binary' | 'graded';
+export type DecisionRerankIsolation = 'per_document' | 'batch';
+
+export interface DecisionRerankConfig {
+  mode: DecisionRerankMode;
+  isolation: DecisionRerankIsolation;
+  concurrency: number;
+  max_documents: number;
+  max_doc_chars: number;
+  batch_max_questions: number;
+  batch_max_chars: number;
+  instructions: string;
+  levels: string[];
+}
 
 export interface GatewayProviderConfig {
   format: GatewayProviderFormat;
@@ -54,6 +70,8 @@ export interface GatewayProviderConfig {
   headers?: Record<string, string>;
   timeout_seconds?: number | null;
   description?: string | null;
+  decision_gateway?: string | null;
+  decision_rerank?: DecisionRerankConfig | null;
   enabled: boolean;
 }
 
@@ -168,6 +186,7 @@ export type TaskAdapter =
   | 'gemini_embedding'
   | 'cohere_rerank'
   | 'jina_rerank'
+  | 'decision_rerank'
   | 'jev_systemone'
   | 'template';
 
@@ -804,6 +823,8 @@ export type LiveLogEvent =
       latency_ms: number;
       outcome: string;
       reason: string | null;
+      decision_calls?: number | null;
+      mode?: string | null;
     }
   | {
       event: 'auto_decision';

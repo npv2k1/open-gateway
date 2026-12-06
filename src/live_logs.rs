@@ -44,6 +44,10 @@ pub enum LiveLogEvent {
         latency_ms: f64,
         outcome: String,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision_calls: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     AutoDecision {
         request_id: String,

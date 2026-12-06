@@ -9,6 +9,8 @@ export interface LiveAttemptEntry {
   latency_ms: number;
   outcome: string;
   reason: string | null;
+  decision_calls?: number | null;
+  mode?: string | null;
 }
 
 export interface LiveAutoDecisionInfo {
@@ -124,6 +126,8 @@ export function mergeLiveLogEvent(
       latency_ms: ev.latency_ms,
       outcome: ev.outcome,
       reason: ev.reason,
+      decision_calls: ev.decision_calls ?? null,
+      mode: ev.mode ?? null,
     };
     if (idx >= 0) {
       list[idx] = {

@@ -386,6 +386,8 @@ fn resolve_task_target_provider(
             headers: target.headers.clone(),
             timeout_seconds: target.timeout_seconds,
             description: None,
+            decision_gateway: None,
+            decision_rerank: None,
             enabled: target.enabled,
         };
         Some((format!("{}-{}", pipeline_id, target_idx + 1), gp))
@@ -1005,6 +1007,8 @@ fn find_gemini_provider_for_live(
             headers: HashMap::new(),
             timeout_seconds: None,
             description: Some("Google Gemini Live API".to_string()),
+            decision_gateway: None,
+            decision_rerank: None,
             enabled: true,
         }
     };

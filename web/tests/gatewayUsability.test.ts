@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   ALL_GATEWAY_KINDS,
+  GATEWAY_KIND_META,
   buildSidebarGatewayItems,
   computeOnboardingSteps,
   defaultCapabilityFlags,
@@ -276,5 +277,9 @@ describe('kind-aware catalog, presets and capability flags', () => {
       video_input_cost_per_million: 5.0,
     };
     expect(normalizeTargetForKind(liveTarget, 'live')).toEqual(liveTarget);
+  });
+
+  test('decision format is valid for rerank kind', () => {
+    expect(GATEWAY_KIND_META.rerank.validFormats).toContain('decision');
   });
 });
