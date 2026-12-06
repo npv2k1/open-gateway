@@ -469,6 +469,9 @@ pub struct LlmProviderConfig {
     /// optional GCP project override. Set from gateway format `gemini_cli`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub code_assist: bool,
+    /// Default upstream-native tools for OpenAI chat requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools: Vec<String>,
     /// Optional per-provider timeout override in seconds
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -508,6 +511,9 @@ pub struct LlmModelTarget {
     /// Whether this target accepts tool / function calling definitions
     #[serde(default = "default_enabled")]
     pub supports_tools: bool,
+    /// Optional native tool override. An empty list disables provider defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tools: Option<Vec<String>>,
     /// Whether this target is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,

@@ -71,6 +71,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     )
     .route(&format!("{}/", base), get(index_handler))
     .route(&format!("{}/api/status", base), get(status_handler))
+    .route(
+        &format!("{}/api/llm/native-tools", base),
+        get(|| async { Json(crate::llm::native_tools::capabilities()) }),
+    )
     .route(&format!("{}/api/llm/health", base), get(llm_health_handler))
     .route(
         &format!("{}/api/llm/provider-keys/health", base),

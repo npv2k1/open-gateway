@@ -240,6 +240,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         "tier1_oa".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", tier1_url),
             api_key: Some("k1".into()),
@@ -259,6 +260,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         "tier2_ant".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Anthropic,
             base_url: tier2_url,
             api_key: Some("k2".into()),
@@ -278,6 +280,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         "oa_direct".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", oa_ok_url),
             api_key: Some("k3".into()),
@@ -297,6 +300,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         "gem".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
             base_url: gemini_url,
             api_key: Some("k4".into()),
@@ -341,6 +345,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                     LlmModelTarget {
@@ -353,6 +358,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                 ],
@@ -380,6 +386,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                     supports_vision: true,
                     supports_audio: false,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 }],
                 vision_fallback_model: None,
@@ -406,6 +413,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                     supports_vision: true,
                     supports_audio: true,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 }],
                 vision_fallback_model: None,
@@ -803,6 +811,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
         "oa_multi".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", mock_url),
             account_id: None,
@@ -862,6 +871,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
                 supports_vision: true,
                 supports_audio: false,
                 supports_tools: true,
+                native_tools: None,
                 enabled: true,
             }],
             vision_fallback_model: None,
@@ -1014,6 +1024,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
         "mock".to_string(),
         LlmProviderConfig {
             code_assist: false,
+            native_tools: Vec::new(),
             format: ProviderFormat::Openai,
             base_url: format!("{}/v1", slow_mock_url),
             account_id: None,
@@ -1065,6 +1076,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
                 supports_vision: true,
                 supports_audio: false,
                 supports_tools: true,
+                native_tools: None,
                 enabled: true,
             }],
             vision_fallback_model: None,
@@ -1124,6 +1136,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             supports_vision: true,
             supports_audio: false,
             supports_tools: true,
+            native_tools: None,
             enabled: true,
         }],
         vision_fallback_model: None,

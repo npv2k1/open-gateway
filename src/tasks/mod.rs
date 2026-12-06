@@ -2205,6 +2205,7 @@ impl TaskGateway {
             completion_tokens,
             total_tokens,
             cost_usd,
+            grounded: false,
             prompt_cache: None,
             latency_ms,
             ttft_ms: None,

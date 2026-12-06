@@ -1537,3 +1537,174 @@ targets = [{{ provider = "mock", model = "mock-decision", input_cost_per_million
     let (status, _) = call_api(Method::GET, &path, Value::Null, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn native_tools_inject_defaults_and_stream_gemini_grounding() {
+    use axum::{extract::Path, response::IntoResponse};
+
+    let mock = Router::new().route(
+        "/v1beta/models/:action",
+        post(|Path(action): Path<String>, Json(request): Json<Value>| async move {
+            let case = request["contents"][0]["parts"][0]["text"].as_str().unwrap();
+            let expected = match case {
+                "default" | "stream" => json!([{"googleSearch":{}}]),
+                "disabled" => Value::Null,
+                "override" => json!([{"urlContext":{}}]),
+                "explicit" => json!([{"codeExecution":{}},{"urlContext":{}}]),
+                _ => panic!("unexpected request {case}"),
+            };
+            assert_eq!(request["tools"], expected, "{case}");
+            if case == "stream" {
+                assert_eq!(action, "mock-chat:streamGenerateContent");
+                let events = [
+                    json!({"candidates":[{"content":{"parts":[{"text":"Écho"}]},"groundingMetadata":{
+                        "groundingChunks":[{"web":{"uri":"https://example.org/one","title":"First"}}]
+                    }}]}),
+                    json!({"candidates":[{"finishReason":"STOP","groundingMetadata":{
+                        "groundingChunks":[{"web":{"uri":"https://example.org/two","title":"Second"}}]
+                    }}]}),
+                    json!({"candidates":[{"groundingMetadata":{"groundingSupports":[{
+                        "groundingChunkIndices":[1],"segment":{"startIndex":0,"endIndex":5,"text":"Écho"}
+                    }]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1}}),
+                ];
+                let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                return ([("content-type", "text/event-stream")], body).into_response();
+            }
+            assert_eq!(action, "mock-chat:generateContent");
+            let mut result = json!({"candidates": [{
+                "content":{"parts":[{"text":"Answer"}]},"finishReason":"STOP"
+            }],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1}});
+            if case == "explicit" {
+                result["candidates"][0]["urlContextMetadata"] = json!({"urlMetadata":[{
+                    "retrievedUrl":"https://example.org/fetched",
+                    "urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"
+                }]});
+            }
+            Json(result).into_response()
+        }),
+    );
+    let mut listener = None;
+    for port in 18800..=18899 {
+        if let Ok(bound) = TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(bound);
+            break;
+        }
+    }
+    let listener = listener.expect("a mock loopback port must be available");
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[gateways.llm]
+kind = "llm"
+path = "/native/v1"
+default = true
+
+[gateways.llm.providers.google]
+format = "gemini"
+base_url = "{upstream}"
+api_key = "mock-native-tools"
+native_tools = ["google_search"]
+
+[[gateways.llm.combos]]
+id = "defaults"
+cache = {{ enabled = true }}
+targets = [{{ provider = "google", model = "mock-chat" }}]
+
+[[gateways.llm.combos]]
+id = "disabled"
+targets = [{{ provider = "google", model = "mock-chat", native_tools = [] }}]
+
+[[gateways.llm.combos]]
+id = "override"
+targets = [{{ provider = "google", model = "mock-chat", native_tools = ["url_context"] }}]
+"#
+    ));
+    let send = |body: Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/native/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    for (combo, text) in [
+        ("defaults", "default"),
+        ("disabled", "disabled"),
+        ("override", "override"),
+    ] {
+        let response = send(json!({"model":combo,"messages":[{"role":"user","content":text}]}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-og-cache"));
+    }
+
+    let explicit = send(json!({
+        "model":"disabled","messages":[{"role":"user","content":"explicit"}],
+        "tools":[{"type":"code_execution"},{"type":"url_context"},{"type":"unsupported"}]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(explicit.status(), StatusCode::OK);
+    assert_eq!(
+        explicit.headers()["x-og-native-tools-skipped"],
+        "unsupported"
+    );
+    let body: Value =
+        serde_json::from_slice(&explicit.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["annotations"][0]["url_citation"]["url"],
+        "https://example.org/fetched"
+    );
+
+    let stream = send(json!({
+        "model":"defaults","stream":true,"messages":[{"role":"user","content":"stream"}]
+    }))
+    .await
+    .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert!(!stream.headers().contains_key("x-og-cache"));
+    let bytes = stream.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.ends_with("data: [DONE]\n\n"));
+    let chunks: Vec<Value> = body
+        .lines()
+        .filter_map(|line| {
+            let data = line.strip_prefix("data: ")?;
+            (data != "[DONE]").then(|| serde_json::from_str(data).unwrap())
+        })
+        .collect();
+    assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "Écho");
+    assert!(chunks[0]["choices"][0]["delta"]
+        .get("annotations")
+        .is_none());
+    let final_chunk = chunks
+        .iter()
+        .find(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
+        .unwrap();
+    let delta = &final_chunk["choices"][0]["delta"];
+    assert_eq!(
+        delta["grounding_metadata"]["groundingChunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        delta["annotations"][0]["url_citation"],
+        json!({
+            "url":"https://example.org/two","title":"Second","start_index":0,"end_index":4
+        })
+    );
+
+    let usage = storage
+        .query_usage_logs(&UsageLogFilter::default())
+        .unwrap();
+    assert_eq!(usage.rows.iter().filter(|row| row.grounded).count(), 2);
+    assert!(usage.rows.iter().any(|row| row.grounded && row.stream));
+    assert!(usage.rows.iter().any(|row| row.grounded && !row.stream));
+}

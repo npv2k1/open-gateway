@@ -554,6 +554,7 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                     completion_tokens: 0,
                     total_tokens: 0,
                     cost_usd: 0.0,
+                    grounded: false,
                     prompt_cache: None,
                     latency_ms: session_start.elapsed().as_secs_f64() * 1000.0,
                     ttft_ms: Some(setup_latency_ms),
@@ -794,6 +795,7 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
+            grounded: false,
             prompt_cache: None,
             latency_ms: session_start.elapsed().as_secs_f64() * 1000.0,
             ttft_ms: Some(setup_latency_ms),
@@ -845,6 +847,7 @@ mod tests {
             supports_vision: true,
             supports_audio: true,
             supports_tools: true,
+            native_tools: None,
         };
         let tcfg: GatewayTargetConfig = serde_json::from_value(json!({
             "provider": "gemini",

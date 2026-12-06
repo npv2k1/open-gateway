@@ -814,6 +814,7 @@ mod tests {
             "openai".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Openai,
                 base_url: "https://api.openai.com/v1".to_string(),
                 account_id: None,

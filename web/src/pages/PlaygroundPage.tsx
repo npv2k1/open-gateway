@@ -1,3 +1,4 @@
+import { NativeToolsPicker } from '../components/NativeToolsPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -81,7 +82,26 @@ function isGeminiDecisionTarget(
   );
 }
 
+const PLAYGROUND_NATIVE_TOOLS = ['web_search', 'url_context', 'code_execution'];
+
+interface SourceCitation {
+  url: string;
+  title: string;
+}
+
+function readCitations(annotations: unknown): SourceCitation[] {
+  if (!Array.isArray(annotations)) return [];
+  return annotations.flatMap((annotation) => {
+    const citation = annotation?.url_citation;
+    if (annotation?.type !== 'url_citation' || typeof citation?.url !== 'string' || !/^https?:\/\//i.test(citation.url)) {
+      return [];
+    }
+    return [{ url: citation.url, title: typeof citation.title === 'string' ? citation.title : citation.url }];
+  });
+}
+
 interface ChatMsg {
+  citations?: SourceCitation[];
   role: 'user' | 'assistant';
   content: string;
   imageDataUrl?: string;
@@ -97,6 +117,7 @@ interface Telemetry {
   fallbacks?: string | null;
   bridge?: string | null;
   autoRouting?: string | null;
+  skippedNativeTools?: string | null;
   requestId?: string | null;
   latencyMs: number;
   ttftMs?: number;
@@ -218,6 +239,7 @@ export function PlaygroundPage({
   const [virtualKey, setVirtualKey] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
+  const [nativeTools, setNativeTools] = useState<string[]>([]);
   const [maxTokens, setMaxTokens] = useState(1024);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -538,6 +560,7 @@ export function PlaygroundPage({
           temperature,
           max_tokens: maxT,
           messages: [...(sys ? [{ role: 'system', content: sys }] : []), ...encodedMsgs],
+          ...(nativeTools.length > 0 ? { tools: nativeTools.map((type) => ({ type })) } : {}),
         }
       : {
           model: modelId,
@@ -823,6 +846,7 @@ export function PlaygroundPage({
         fallbacks: res.headers.get('x-open-gateway-fallbacks'),
         bridge: res.headers.get('x-open-gateway-modality-bridge'),
         autoRouting: res.headers.get('x-open-gateway-auto-routing'),
+        skippedNativeTools: res.headers.get('x-og-native-tools-skipped'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs: 0,
         status: res.status,
@@ -848,6 +872,7 @@ export function PlaygroundPage({
         const decoder = new TextDecoder();
         let buffer = '';
         let acc = '';
+        const sources = new Map<string, SourceCitation>();
 
         while (true) {
           const { done, value } = await reader.read();
@@ -863,8 +888,12 @@ export function PlaygroundPage({
             try {
               const parsed = JSON.parse(payload);
               let piece = '';
+              let citations: SourceCitation[] = [];
               if (format === 'openai') {
-                piece = parsed?.choices?.[0]?.delta?.content || '';
+                const delta = parsed?.choices?.[0]?.delta;
+                piece = delta?.content || '';
+                citations = readCitations(delta?.annotations);
+                for (const citation of citations) sources.set(citation.url, citation);
                 if (parsed?.usage) {
                   meta.usage = {
                     prompt_tokens: parsed.usage.prompt_tokens,
@@ -890,12 +919,13 @@ export function PlaygroundPage({
                   };
                 }
               }
-              if (piece) {
-                if (ttftMs === undefined) ttftMs = performance.now() - t0;
+              if (piece || citations.length) {
+                if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
                 acc += piece;
+                const current = { role: 'assistant' as const, content: acc, citations: [...sources.values()] };
                 setMessages((prev) => {
                   const copy = [...prev];
-                  copy[copy.length - 1] = { role: 'assistant', content: acc };
+                  copy[copy.length - 1] = current;
                   return copy;
                 });
               }
@@ -931,7 +961,11 @@ export function PlaygroundPage({
 
         setMessages((prev) => {
           const copy = [...prev];
-          copy[copy.length - 1] = { role: 'assistant', content: reply };
+          copy[copy.length - 1] = {
+            role: 'assistant',
+            content: reply,
+            citations: format === 'openai' ? readCitations(json?.choices?.[0]?.message?.annotations) : [],
+          };
           return copy;
         });
         meta.latencyMs = performance.now() - t0;
@@ -1977,6 +2011,13 @@ export function PlaygroundPage({
 
         {groupKind === 'llm' && !isGeminiDecision && (
           <>
+            {format === 'openai' && (
+              <NativeToolsPicker
+                options={PLAYGROUND_NATIVE_TOOLS}
+                selected={nativeTools}
+                onChange={setNativeTools}
+              />
+            )}
             <div className="grid grid-cols-2 gap-2.5">
               <label className="block">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -2270,6 +2311,22 @@ export function PlaygroundPage({
                         </div>
                       )}
                       {m.content || (sending && i === messages.length - 1 ? 'Thinking…' : '')}
+                      {!!m.citations?.length && (
+                        <ul className="mt-2 space-y-1 text-xs">
+                          {m.citations.map((citation) => (
+                            <li key={citation.url}>
+                              <a
+                                href={citation.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-blue-700 underline dark:text-blue-300"
+                              >
+                                {citation.title}
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                     {m.role === 'user' && (
                       <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
@@ -2297,6 +2354,9 @@ export function PlaygroundPage({
                 )}
                 {telemetry.bridge && <Badge tone="cyan">bridge: {telemetry.bridge}</Badge>}
                 {telemetry.autoRouting && <Badge tone="cyan">Routing: {telemetry.autoRouting}</Badge>}
+                {telemetry.skippedNativeTools && (
+                  <Badge tone="amber">Native tools skipped: {telemetry.skippedNativeTools}</Badge>
+                )}
                 <span>Latency: {telemetry.latencyMs.toFixed(0)} ms</span>
                 {telemetry.ttftMs !== undefined && <span>TTFT: {telemetry.ttftMs.toFixed(0)} ms</span>}
                 {telemetry.usage?.total_tokens !== undefined && (

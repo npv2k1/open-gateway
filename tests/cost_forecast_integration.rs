@@ -135,6 +135,7 @@ async fn forecast_endpoint_aggregates_mtd_movers_cache_savings_and_budgets() {
                 latency_ms: 120.0,
                 ttft_ms: None,
                 error_message: None,
+                grounded: false,
                 prompt_cache: Some(PromptCacheAccounting {
                     usage: PromptCacheUsage {
                         uncached_input_tokens: 50,

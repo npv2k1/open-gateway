@@ -1,3 +1,4 @@
+import { NativeToolsPicker } from '../components/NativeToolsPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -60,6 +61,7 @@ import type {
   GatewayProviderFormat,
   GatewayTargetConfig,
   LlmRoutingStrategy,
+  NativeToolCapabilities,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
   ProviderTestResult,
@@ -173,6 +175,10 @@ export function GatewayGroupPage({
   onToast: (msg: string) => void;
 }) {
   const gatewayIds = useMemo(() => Object.keys(draft?.gateways || {}), [draft?.gateways]);
+  const [nativeTools, setNativeTools] = useState<NativeToolCapabilities>();
+  useEffect(() => {
+    api.getNativeToolCapabilities().then(setNativeTools).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (!gatewayId && gatewayIds.length > 0) {
@@ -318,6 +324,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'providers' && (
         <GroupProvidersTab
+          nativeTools={nativeTools}
           gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
@@ -330,6 +337,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'combos' && (
         <GroupCombosTab
+          nativeTools={nativeTools}
           gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
@@ -936,6 +944,7 @@ export ANTHROPIC_MODEL="${sampleCombo}"`}
 }
 
 function GroupProvidersTab({
+  nativeTools,
   gatewayId,
   group,
   draft,
@@ -944,6 +953,7 @@ function GroupProvidersTab({
   onUpdateGroup,
   onToast,
 }: {
+  nativeTools?: NativeToolCapabilities;
   gatewayId: string;
   group: GatewayGroupConfig;
   draft: GatewayConfig;
@@ -1486,6 +1496,14 @@ function GroupProvidersTab({
             </label>
           </div>
 
+          {group.kind === 'llm' && (
+            <NativeToolsPicker
+              options={nativeTools?.formats[form.format] ?? []}
+              selected={form.native_tools ?? []}
+              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+            />
+          )}
+
           {form.format === 'decision' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
               <div className="font-semibold text-slate-700 dark:text-slate-200">
@@ -2012,7 +2030,44 @@ function defaultAutoConfig(
   };
 }
 
+function TargetNativeTools({
+  capabilities,
+  target,
+  provider,
+  onChange,
+}: {
+  capabilities: NativeToolCapabilities;
+  target: GatewayTargetConfig;
+  provider?: GatewayProviderConfig;
+  onChange: (tools: string[] | undefined) => void;
+}) {
+  if (!provider) return null;
+  if (provider.format === 'openai' && !capabilities.openai_search_models.includes(target.model.trim())) {
+    return null;
+  }
+  const options = capabilities.formats[provider.format] ?? [];
+  if (!options.length) return null;
+  return (
+    <div className="w-full space-y-1">
+      <label className="inline-flex items-center gap-1.5 text-xs">
+        <input
+          type="checkbox"
+          checked={target.native_tools != null}
+          onChange={(event) =>
+            onChange(event.target.checked ? (provider.native_tools ?? []).filter((name) => options.includes(name)) : undefined)
+          }
+        />
+        Override provider native tools
+      </label>
+      {target.native_tools != null && (
+        <NativeToolsPicker options={options} selected={target.native_tools} onChange={onChange} />
+      )}
+    </div>
+  );
+}
+
 function GroupCombosTab({
+  nativeTools,
   gatewayId,
   group,
   draft,
@@ -2025,6 +2080,7 @@ function GroupCombosTab({
   onOpenAutoLogs,
   onToast,
 }: {
+  nativeTools?: NativeToolCapabilities;
   gatewayId: string;
   group: GatewayGroupConfig;
   draft: GatewayConfig;
@@ -3283,6 +3339,22 @@ function GroupCombosTab({
                         <span>Tools</span>
                       </label>
                     </div>
+                  )}
+
+                  {group.kind === 'llm' && t.supports_tools !== false && nativeTools && (
+                    <TargetNativeTools
+                      capabilities={nativeTools}
+                      target={t}
+                      provider={group.providers[t.provider]}
+                      onChange={(tools) =>
+                        setForm((current) => ({
+                          ...current,
+                          targets: current.targets.map((target, index) =>
+                            index === idx ? { ...target, native_tools: tools } : target,
+                          ),
+                        }))
+                      }
+                    />
                   )}
 
                   <div className="ml-auto flex items-center gap-1">

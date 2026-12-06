@@ -15,6 +15,7 @@ pub mod code_assist;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
+pub(crate) mod native_tools;
 mod response_cache;
 pub mod route_preview;
 pub mod selector;
@@ -1397,7 +1398,36 @@ impl LlmRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let target_can_use_native_tools =
+            |provider: &str, model: &str, overrides: Option<&[String]>| {
+                self.config.providers.get(provider).is_some_and(|provider| {
+                    native_tools::always_searches(provider.format, model)
+                        || !native_tools::defaults(&provider.native_tools, overrides).is_empty()
+                })
+            };
+        let auto_route_can_use_native_tools = (route.strategy
+            == crate::config::LlmRoutingStrategy::Auto
+            || (route.virtual_model_id == "auto" && self.config.auto_routing.is_some()))
+            && self.config.models.iter().any(|combo| {
+                combo.targets.iter().any(|target| {
+                    target_can_use_native_tools(
+                        &target.provider,
+                        &target.model,
+                        target.native_tools.as_deref(),
+                    )
+                })
+            });
+        let may_use_native_tools = native_tools::has_request_tools(&req_body)
+            || auto_route_can_use_native_tools
+            || route.targets.iter().any(|target| {
+                target_can_use_native_tools(
+                    &target.provider,
+                    &target.model,
+                    target.native_tools.as_deref(),
+                )
+            });
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
+            && !may_use_native_tools
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
@@ -1453,6 +1483,7 @@ impl LlmRouter {
                     completion_tokens: 0,
                     total_tokens: 0,
                     cost_usd: 0.0,
+                    grounded: false,
                     prompt_cache: None,
                     latency_ms,
                     ttft_ms: stream.then_some(latency_ms),
@@ -1527,7 +1558,11 @@ impl LlmRouter {
         };
 
         let is_decision = ingress == IngressFormat::GeminiDecision;
-        let has_tools = route_preview::request_uses_tools(&req_body);
+        let has_tools = if ingress == IngressFormat::OpenAi {
+            native_tools::uses_client_tools(&req_body)
+        } else {
+            route_preview::request_uses_tools(&req_body)
+        };
         let mut exclusions = Vec::new();
         route.targets.retain(|target| {
             match route_preview::request_exclusion(
@@ -1570,6 +1605,7 @@ impl LlmRouter {
         let mut last_provider = String::new();
         let mut last_model = String::new();
         let mut last_key_label: Option<String> = None;
+        let mut last_native_tools_skipped = Vec::new();
 
         // Cache bridged modality descriptions within this request so failovers don't re-call helpers
         let mut cached_vision_text: Option<String> = None;
@@ -1715,14 +1751,30 @@ impl LlmRouter {
 
             let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
 
-            let upstream_payload = match translate_chat_request_with_storage(
-                ingress,
-                provider_cfg.format,
-                &effective_req_body,
-                &target.model,
-                Some(&self.storage),
-            ) {
-                Ok(p) => p,
+            let translated = if ingress == IngressFormat::OpenAi {
+                translate::translate_openai_with_native_tools(
+                    &effective_req_body,
+                    provider_cfg.format,
+                    &target.model,
+                    native_tools::defaults(
+                        &provider_cfg.native_tools,
+                        target.native_tools.as_deref(),
+                    ),
+                    target.supports_tools,
+                    Some(&self.storage),
+                )
+            } else {
+                translate_chat_request_with_storage(
+                    ingress,
+                    provider_cfg.format,
+                    &effective_req_body,
+                    &target.model,
+                    Some(&self.storage),
+                )
+                .map(|payload| (payload, Vec::new()))
+            };
+            let (upstream_payload, native_tools_skipped) = match translated {
+                Ok(translated) => translated,
                 Err(e) => {
                     return with_miss(format_error_response(
                         ingress,
@@ -1793,6 +1845,7 @@ impl LlmRouter {
                 last_provider = target.provider.clone();
                 last_model = target.model.clone();
                 last_key_label = Some(key.label.clone());
+                last_native_tools_skipped.clone_from(&native_tools_skipped);
                 ordinal += 1;
                 let mut attempt = ProviderAttempt::new(
                     self.storage.clone(),
@@ -1969,6 +2022,7 @@ impl LlmRouter {
                             key_label_opt,
                         );
                         auto_routing::attach_header(hdrs, auto_outcome.as_deref());
+                        native_tools::attach_skipped(hdrs, &native_tools_skipped);
                         if let Some(ref b) = bridge_header {
                             if let Ok(v) = HeaderValue::from_str(b) {
                                 hdrs.insert(
@@ -2060,7 +2114,8 @@ impl LlmRouter {
                     if let Some(h) = &shop_hold {
                         h.finish(usage, false).await;
                     }
-                    if let Some(cache) = &cache_write {
+                    let grounded = native_tools::response_grounded(&parsed);
+                    if let Some(cache) = cache_write.as_ref().filter(|_| !grounded) {
                         let saved_cost = usage
                             .cache_accounting(pricing)
                             .and_then(|usage| usage.upstream_cost_estimate_usd)
@@ -2084,6 +2139,7 @@ impl LlmRouter {
                         key_label_opt,
                     );
                     auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
+                    native_tools::attach_skipped(resp.headers_mut(), &native_tools_skipped);
                     if let Some(ref b) = bridge_header {
                         if let Ok(v) = HeaderValue::from_str(b) {
                             resp.headers_mut().insert(
@@ -2129,6 +2185,7 @@ impl LlmRouter {
                             completion_tokens: usage.completion_tokens,
                             total_tokens: usage.total_tokens,
                             cost_usd,
+                            grounded,
                             prompt_cache: usage.cache_accounting(pricing),
                             latency_ms,
                             ttft_ms: None,
@@ -2225,6 +2282,7 @@ impl LlmRouter {
                     attempt_idx as u32,
                     None,
                 );
+                native_tools::attach_skipped(response.headers_mut(), &native_tools_skipped);
                 let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
                 let capture_id = if collector.is_active() {
                     let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}}))
@@ -2264,6 +2322,7 @@ impl LlmRouter {
                         completion_tokens: 0,
                         total_tokens: 0,
                         cost_usd: 0.0,
+                        grounded: false,
                         prompt_cache: None,
                         latency_ms,
                         ttft_ms: None,
@@ -2339,6 +2398,7 @@ impl LlmRouter {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms,
                 ttft_ms: None,
@@ -2350,6 +2410,7 @@ impl LlmRouter {
             },
             capture_id,
         );
+        native_tools::attach_skipped(resp.headers_mut(), &last_native_tools_skipped);
         with_miss(resp)
     }
 
@@ -2808,6 +2869,7 @@ impl LlmRouter {
                                 completion_tokens: 0,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms,
                                 ttft_ms: None,
@@ -2865,6 +2927,7 @@ impl LlmRouter {
                                 completion_tokens: 0,
                                 total_tokens: 0,
                                 cost_usd: 0.0,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                                 ttft_ms: None,
@@ -2940,6 +3003,7 @@ impl LlmRouter {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                 ttft_ms: None,
@@ -3447,6 +3511,7 @@ impl LlmRouter {
                                 completion_tokens: usage.completion_tokens,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms,
                                 ttft_ms: None,
