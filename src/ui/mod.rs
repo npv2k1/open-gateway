@@ -2378,7 +2378,20 @@ async fn replay_capture_handler(
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("stream".to_string(), serde_json::json!(false));
         }
-        let resp = if ingress_path.contains("/embeddings") {
+        let resp = if ingress_path
+            .split('?')
+            .next()
+            .is_some_and(|path| path.ends_with("/responses"))
+        {
+            crate::llm::responses::replay(
+                state.clone(),
+                &detail.summary.gateway,
+                ingress_path,
+                replay_headers,
+                payload,
+            )
+            .await
+        } else if ingress_path.contains("/embeddings") {
             llm.execute_embeddings_with_path(
                 Some(ingress_path),
                 &replay_headers,

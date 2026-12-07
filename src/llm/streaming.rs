@@ -42,6 +42,7 @@ pub struct StreamLogContext {
     pub live_logs: Arc<LiveLogHub>,
     pub rate_limiter: RateLimiterMap,
     pub(super) response_cache: Option<CacheRequest>,
+    pub(super) persist_provider_state: bool,
     pub(super) expected_choices: u64,
     pub capture: Option<(Arc<CaptureService>, CaptureCollector, u32)>,
 }
@@ -136,6 +137,21 @@ pub(super) fn spawn_sse_stream(
             )
             .await
             .err();
+        }
+
+        if ctx.ingress_format == IngressFormat::Responses
+            && state.provider_reported_error
+            && stream_err.is_none()
+        {
+            stream_err = Some("Upstream returned a streaming error".into());
+        }
+        if ctx.ingress_format == IngressFormat::Responses && stream_err.is_some() {
+            let _ = tx
+                .sender
+                .send(Err(std::io::Error::other(
+                    "Responses upstream stream interrupted",
+                )))
+                .await;
         }
 
         if stream_err.is_none() {
@@ -495,7 +511,7 @@ async fn process_sse_line(
 
     if line.is_empty() {
         if matches!(
-            (ctx.ingress_format, provider_fmt),
+            (ctx.ingress_format.wire(), provider_fmt),
             (IngressFormat::Anthropic, ProviderFormat::Anthropic)
                 | (IngressFormat::OpenAi, ProviderFormat::Openai)
         ) {
@@ -536,7 +552,7 @@ async fn process_sse_line(
             || event.get("type").and_then(Value::as_str) == Some("error");
     }
 
-    match (ctx.ingress_format, provider_fmt) {
+    match (ctx.ingress_format.wire(), provider_fmt) {
         // 1. OpenAI -> OpenAI passthrough
         (IngressFormat::OpenAi, ProviderFormat::Openai) => {
             if data == "[DONE]" {
@@ -608,7 +624,7 @@ async fn process_sse_line(
             emit_openai_chunk_as_anthropic(&v, state, tx).await
         }
 
-        (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
+        (IngressFormat::Gemini | IngressFormat::GeminiDecision | IngressFormat::Responses, _)
         | (
             _,
             ProviderFormat::Jev
@@ -629,8 +645,14 @@ async fn handle_gemini_translated_event(
         state.provider_reported_error = true;
     }
     state.grounded |= super::native_tools::response_grounded(v);
-    let chunks = gemini_event_to_openai_chunks(v, ctx.started_at, state, Some(&ctx.storage));
-    match ctx.ingress_format {
+    let chunks = gemini_event_to_openai_chunks(
+        v,
+        ctx.started_at,
+        state,
+        ctx.persist_provider_state.then_some(ctx.storage.as_ref()),
+        ctx.ingress_format == IngressFormat::Responses,
+    );
+    match ctx.ingress_format.wire() {
         IngressFormat::OpenAi => {
             for chunk_json in chunks {
                 if chunk_json["choices"][0]["finish_reason"].is_string() {
@@ -658,7 +680,7 @@ async fn finalize_stream(
 ) -> Result<(), String> {
     if provider_fmt == ProviderFormat::Gemini
         && matches!(
-            ctx.ingress_format,
+            ctx.ingress_format.wire(),
             IngressFormat::OpenAi | IngressFormat::Anthropic
         )
         && !state.gemini_data.trim().is_empty()
@@ -669,7 +691,7 @@ async fn finalize_stream(
         }
     }
 
-    match (ctx.ingress_format, provider_fmt) {
+    match (ctx.ingress_format.wire(), provider_fmt) {
         (IngressFormat::Gemini, ProviderFormat::Gemini) => {
             emit_gemini_event(ctx, state, tx).await?;
         }
@@ -901,6 +923,7 @@ fn gemini_event_to_openai_chunks(
     started_at: Instant,
     state: &mut StreamState,
     storage: Option<&Storage>,
+    separate_summary: bool,
 ) -> Vec<Value> {
     state.usage = gemini_usage(v, state.usage);
 
@@ -916,6 +939,7 @@ fn gemini_event_to_openai_chunks(
     let mut delta = serde_json::Map::new();
     let mut tool_calls_out: Vec<Value> = Vec::new();
     let mut text = String::new();
+    let mut summary = String::new();
     let mut text_sig: Option<String> = None;
 
     if let Some(parts) = cand
@@ -925,6 +949,10 @@ fn gemini_event_to_openai_chunks(
     {
         for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
+                if separate_summary && part["thought"] == true {
+                    summary.push_str(t);
+                    continue;
+                }
                 if !t.is_empty() {
                     text.push_str(t);
                 }
@@ -976,6 +1004,9 @@ fn gemini_event_to_openai_chunks(
     if !text.is_empty() {
         state.mark_ttft(started_at);
         delta.insert("content".to_string(), json!(text));
+    }
+    if !summary.is_empty() {
+        delta.insert("reasoning_summary".into(), json!(summary));
     }
     if let Some(sig) = text_sig {
         delta.insert(
@@ -1259,7 +1290,8 @@ mod tests {
             }],
             "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5}
         });
-        let chunks1 = gemini_event_to_openai_chunks(&ev1, started, &mut state, Some(&storage));
+        let chunks1 =
+            gemini_event_to_openai_chunks(&ev1, started, &mut state, Some(&storage), false);
         assert_eq!(chunks1.len(), 1);
         assert_eq!(chunks1[0]["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(
@@ -1296,7 +1328,8 @@ mod tests {
             }],
             "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 12}
         });
-        let chunks2 = gemini_event_to_openai_chunks(&ev2, started, &mut state, Some(&storage));
+        let chunks2 =
+            gemini_event_to_openai_chunks(&ev2, started, &mut state, Some(&storage), false);
         assert_eq!(chunks2.len(), 2);
         let tc1 = &chunks2[0]["choices"][0]["delta"]["tool_calls"][0];
         let call_id_1 = tc1["id"].as_str().unwrap();

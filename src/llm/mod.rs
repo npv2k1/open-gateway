@@ -18,6 +18,7 @@ pub mod key_balancer;
 pub mod multimodal;
 pub(crate) mod native_tools;
 mod response_cache;
+pub(crate) mod responses;
 pub mod route_preview;
 pub mod selector;
 pub(crate) mod split;
@@ -937,6 +938,16 @@ impl LlmRouter {
         headers: &HeaderMap,
         master: &MasterAccessTokenConfig,
     ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
+        let client = self.authenticate_identity(headers, master)?;
+        self.enforce_client_limits(&client)?;
+        Ok(client)
+    }
+
+    fn authenticate_identity(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+    ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
         let auth_header = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -980,19 +991,6 @@ impl LlmRouter {
                         }
                     }
                 }
-                if let Some(budget) = vk.max_budget_usd {
-                    if vk.spend_usd >= budget {
-                        return Err((
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "rate_limit_error",
-                            format!(
-                                "Virtual API key budget exceeded (${:.4} / ${:.4})",
-                                vk.spend_usd, budget
-                            ),
-                        ));
-                    }
-                }
-                self.check_and_record_rpm_tpm(&vk)?;
                 return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
             }
         }
@@ -1027,6 +1025,28 @@ impl LlmRouter {
         }
 
         Ok(AuthenticatedClient::Anonymous)
+    }
+
+    fn enforce_client_limits(
+        &self,
+        client: &AuthenticatedClient,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        if let Some(vk) = client.virtual_key() {
+            if let Some(budget) = vk.max_budget_usd {
+                if vk.spend_usd >= budget {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        format!(
+                            "Virtual API key budget exceeded (${:.4} / ${:.4})",
+                            vk.spend_usd, budget
+                        ),
+                    ));
+                }
+            }
+            self.check_and_record_rpm_tpm(vk)?;
+        }
+        Ok(())
     }
 
     fn check_and_record_rpm_tpm(
@@ -1165,6 +1185,7 @@ impl LlmRouter {
             IngressFormat::Gemini => "/v1beta/generateContent",
             IngressFormat::GeminiDecision => "/v1/decisions",
             IngressFormat::OpenAi => "/v1/chat/completions",
+            IngressFormat::Responses => "/v1/responses",
         };
         let path = ingress_path.unwrap_or(default_path);
         self.execute_chat_inner(ingress, headers, path, client, req_body, true, None)
@@ -1317,10 +1338,11 @@ impl LlmRouter {
         mut shop_hold: Option<shop::Hold>,
     ) -> Response {
         let started_at = Instant::now();
-        let request_id = shop_hold
-            .as_ref()
-            .map(|h| h.id.clone())
-            .unwrap_or_else(|| split::child_request_id().unwrap_or_else(crate::arena::request_id));
+        let request_id = shop_hold.as_ref().map(|h| h.id.clone()).unwrap_or_else(|| {
+            responses::request_id(ingress)
+                .or_else(split::child_request_id)
+                .unwrap_or_else(crate::arena::request_id)
+        });
 
         let requested_model = req_body
             .get("model")
@@ -1381,6 +1403,16 @@ impl LlmRouter {
             return format_error_response(ingress, status, err_type, &msg);
         }
 
+        if ingress == IngressFormat::Responses
+            && route.strategy == crate::config::LlmRoutingStrategy::Split
+        {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Responses API does not support Split combos",
+            );
+        }
+
         self.live_logs.emit(LiveLogEvent::RequestStarted {
             request_id: request_id.clone(),
             timestamp: now_iso(),
@@ -1390,12 +1422,17 @@ impl LlmRouter {
             ingress: ingress.as_str().to_string(),
         });
 
+        let persist = responses::allow_persistence(ingress);
         let mut collector = self.capture.begin_request(
             &request_id,
             &self.gateway_id,
             &route.virtual_model_id,
             client.virtual_key().map(|k| k.id.as_str()),
-            client.virtual_key().map(|k| k.capture.as_str()),
+            if persist {
+                client.virtual_key().map(|key| key.capture.as_str())
+            } else {
+                Some("never")
+            },
             ingress_headers,
         );
         collector.set_traffic_type(
@@ -1406,7 +1443,8 @@ impl LlmRouter {
             },
         );
         if collector.is_active() {
-            let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+            let body_bytes = responses::capture_request(ingress)
+                .unwrap_or_else(|| serde_json::to_vec(&req_body).unwrap_or_default().into());
             collector.record_ingress_request(
                 "POST",
                 ingress_path,
@@ -1482,15 +1520,22 @@ impl LlmRouter {
                     target.native_tools.as_deref(),
                 )
             });
-        let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
+        let (mut cache_write, cache_hit) = if persist
+            && ingress.wire() == IngressFormat::OpenAi
             && !bypass_response_cache
             && !split::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
         {
-            self.lookup_response_cache(&route.virtual_model_id, &client, ingress_headers, &req_body)
-                .await
+            self.lookup_response_cache(
+                &route.virtual_model_id,
+                ingress,
+                &client,
+                ingress_headers,
+                &req_body,
+            )
+            .await
         } else {
             (None, None)
         };
@@ -1560,7 +1605,7 @@ impl LlmRouter {
         };
 
         if route.strategy == crate::config::LlmRoutingStrategy::Split {
-            if ingress != IngressFormat::OpenAi
+            if ingress.wire() != IngressFormat::OpenAi
                 || !allow_modality_bridge
                 || split::is_child()
                 || shop_hold.is_some()
@@ -1632,7 +1677,7 @@ impl LlmRouter {
             && self.config.auto_routing.is_some()
             && route.virtual_model_id == "auto";
         let auto_outcome = if is_combo_auto || is_legacy_auto {
-            if ingress != IngressFormat::OpenAi || !allow_modality_bridge {
+            if ingress.wire() != IngressFormat::OpenAi || !allow_modality_bridge {
                 return with_miss(format_error_response(
                     ingress,
                     StatusCode::BAD_REQUEST,
@@ -1684,7 +1729,7 @@ impl LlmRouter {
         };
 
         let is_decision = ingress == IngressFormat::GeminiDecision;
-        let has_tools = if ingress == IngressFormat::OpenAi {
+        let has_tools = if ingress.wire() == IngressFormat::OpenAi {
             native_tools::uses_client_tools(&req_body)
         } else {
             route_preview::request_uses_tools(&req_body)
@@ -1721,7 +1766,7 @@ impl LlmRouter {
         } else {
             UpstreamEndpoint::Chat
         };
-        let modalities = detect_modalities(ingress, &req_body);
+        let modalities = detect_modalities(ingress.wire(), &req_body);
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0;
@@ -1750,7 +1795,7 @@ impl LlmRouter {
             ) {
                 continue;
             }
-            if ingress == IngressFormat::OpenAi
+            if ingress.wire() == IngressFormat::OpenAi
                 && interactions::is_antigravity_target(provider_cfg, &target.model)
             {
                 if split::is_child() {
@@ -1884,7 +1929,7 @@ impl LlmRouter {
                 }
 
                 effective_req_body = rewrite_request_with_bridge_context(
-                    ingress,
+                    ingress.wire(),
                     &req_body,
                     need_vision_bridge,
                     if need_vision_bridge {
@@ -1903,7 +1948,7 @@ impl LlmRouter {
 
             let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
 
-            let translated = if ingress == IngressFormat::OpenAi {
+            let translated = if ingress.wire() == IngressFormat::OpenAi {
                 translate::translate_openai_with_native_tools(
                     &effective_req_body,
                     provider_cfg.format,
@@ -2143,6 +2188,7 @@ impl LlmRouter {
                                 live_logs: self.live_logs.clone(),
                                 rate_limiter: self.rate_limiter.clone(),
                                 response_cache: cache_write.take(),
+                                persist_provider_state: persist,
                                 expected_choices: req_body
                                     .get("n")
                                     .and_then(Value::as_u64)
@@ -2250,7 +2296,7 @@ impl LlmRouter {
                         provider_cfg.format,
                         &parsed,
                         &requested_model,
-                        Some(&self.storage),
+                        persist.then_some(self.storage.as_ref()),
                     );
                     attempt.finish("success");
                     let usage = usage.normalize();

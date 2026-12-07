@@ -39,6 +39,7 @@ export function StatusCodeBadge({ code }: { code: number }) {
 export function FormatBadge({ format }: { format: string }) {
   const map: Record<string, 'emerald' | 'amber' | 'blue' | 'purple' | 'cyan'> = {
     openai: 'emerald',
+    responses: 'blue',
     anthropic: 'amber',
     gemini: 'blue',
     gemini_cli: 'blue',

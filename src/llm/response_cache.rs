@@ -121,6 +121,7 @@ impl LlmRouter {
     pub(super) async fn lookup_response_cache(
         &self,
         combo: &str,
+        ingress: super::IngressFormat,
         client: &AuthenticatedClient,
         headers: &HeaderMap,
         request: &Value,
@@ -147,7 +148,12 @@ impl LlmRouter {
         let Some(mut fields) = request_fields(request) else {
             return (None, None);
         };
-        let scope = json!(["response-cache-v1", self.gateway_id, combo, caller]);
+        let scope_version = if ingress == super::IngressFormat::Responses {
+            "responses-cache-v1"
+        } else {
+            "response-cache-v1"
+        };
+        let scope = json!([scope_version, self.gateway_id, combo, caller]);
         let key = digest(&json!([scope, fields]));
         let refresh = directive.eq_ignore_ascii_case("refresh");
         if !refresh {
@@ -524,7 +530,13 @@ impl CompletionAssembler {
                     }
                 }
             }
-            for field in ["content", "refusal", "reasoning_content", "reasoning"] {
+            for field in [
+                "content",
+                "refusal",
+                "reasoning_content",
+                "reasoning",
+                "reasoning_summary",
+            ] {
                 if let Some(text) = delta[field].as_str() {
                     append_field(&mut choice.message, field, text);
                 }

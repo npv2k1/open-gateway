@@ -616,7 +616,7 @@ export function unitCostLabelForKind(kind: GatewayKind): string {
 export function resolvePlaygroundEndpoint(
   kind: GatewayKind,
   basePath: string,
-  chatFormat: 'openai' | 'anthropic' = 'openai',
+  chatFormat: 'openai' | 'anthropic' | 'responses' = 'openai',
 ): string {
   const clean = (basePath || `/${kind}/v1`).replace(/\/+$/, '');
   switch (kind) {
@@ -636,6 +636,6 @@ export function resolvePlaygroundEndpoint(
       return `${clean}/realtime`;
     case 'llm':
     default:
-      return `${clean}${chatFormat === 'anthropic' ? '/messages' : '/chat/completions'}`;
+      return `${clean}${chatFormat === 'responses' ? '/responses' : chatFormat === 'anthropic' ? '/messages' : '/chat/completions'}`;
   }
 }

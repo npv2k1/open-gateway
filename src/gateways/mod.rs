@@ -856,6 +856,12 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
 
         match group.kind {
             GatewayKind::Llm => {
+                app = crate::llm::responses::mount(
+                    app,
+                    &mut registered,
+                    &join_prefix(&prefix, "/responses"),
+                    Some(id.clone()),
+                );
                 let chat_path = join_prefix(&prefix, "/chat/completions");
                 if registered.insert(chat_path.clone()) {
                     let gid = id.clone();
@@ -1123,6 +1129,9 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
 
     // Legacy `/v1/...` aliases dispatched by path to each kind's default gateway group.
     let v1 = config.llm.base_path();
+    for path in [join_prefix(&v1, "/responses"), "/v1/responses".to_owned()] {
+        app = crate::llm::responses::mount(app, &mut registered, &path, None);
+    }
     let v1_models = join_prefix(&v1, "/models");
     if registered.insert(v1_models.clone()) {
         app = app.route(
@@ -1449,6 +1458,10 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
             match group.kind {
                 GatewayKind::Llm => {
                     path == join_prefix(&prefix, "/chat/completions")
+                        || crate::llm::responses::matches_path(
+                            path,
+                            &join_prefix(&prefix, "/responses"),
+                        )
                         || (group.effective_ingress().iter().any(|i| i == "anthropic")
                             && path == join_prefix(&prefix, "/messages"))
                         || path == join_prefix(&prefix, "/v1beta/interactions")
@@ -1481,6 +1494,8 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
 
     let v1 = config.llm.base_path();
     path == join_prefix(&v1, "/models")
+        || crate::llm::responses::matches_path(path, "/v1/responses")
+        || crate::llm::responses::matches_path(path, &join_prefix(&v1, "/responses"))
         || path == join_prefix(&v1, "/chat/completions")
         || path == join_prefix(&v1, "/messages")
         || path == join_prefix(&v1, "/embeddings")

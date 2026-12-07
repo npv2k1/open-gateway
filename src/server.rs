@@ -8,7 +8,10 @@ use axum::{
 use notify::{RecursiveMode, Watcher};
 use std::future::poll_fn;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, RwLock,
+};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, path::Path};
 use tokio::sync::watch;
@@ -51,6 +54,7 @@ pub struct LiveGateway {
     health: Arc<HealthChecker>,
     listener_addr: (String, u16),
     storage_slot: RwLock<(String, Arc<Storage>)>,
+    responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
     oauth: Arc<crate::oauth::OAuthManager>,
     alerts: Arc<crate::alerts::AlertManager>,
@@ -72,6 +76,7 @@ impl LiveGateway {
         let metrics = Arc::new(GatewayMetrics::new());
         let health = Arc::new(HealthChecker::new());
         let storage = Arc::new(Storage::open(&initial_config.llm.db_path)?);
+        storage.interrupt_orphaned_responses()?;
         let capture = crate::capture::CaptureService::new(
             initial_config.capture.clone(),
             storage.clone(),
@@ -99,6 +104,7 @@ impl LiveGateway {
             health,
             listener_addr,
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
+            responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
             oauth,
             alerts,
@@ -114,7 +120,34 @@ impl LiveGateway {
             .write()
             .expect("active_router lock poisoned") = router;
 
+        live.start_responses_cleanup();
         Ok(live)
+    }
+
+    fn start_responses_cleanup(self: &Arc<Self>) {
+        let gateway = Arc::downgrade(self);
+        let mut shutdown = self.restart_tx.subscribe();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut timer = tokio::time::interval(Duration::from_secs(3600));
+                loop {
+                    tokio::select! {
+                        _ = timer.tick() => {}
+                        _ = shutdown.wait_for(|restart| *restart) => break,
+                    }
+                    let Some(gateway) = gateway.upgrade() else {
+                        break;
+                    };
+                    let storage = gateway.storage_slot.read().ok().map(|slot| slot.1.clone());
+                    if let Some(storage) = storage {
+                        let retention = gateway.responses_retention_days.load(Ordering::Relaxed);
+                        if storage.cleanup_responses(retention).is_err() {
+                            warn!("Responses retention cleanup failed");
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// Cheaply clone the current inner `Router` (Axum `Router` is `Arc`-backed)
@@ -166,9 +199,12 @@ impl LiveGateway {
         let next_addr = (new_config.server.host.clone(), new_config.server.port);
         let db_path = new_config.llm.db_path.clone();
         let storage = self.get_or_open_storage(&db_path)?;
+        let retention = new_config.responses.retention_days;
         let new_router = self.build_router_for_config(new_config, storage.clone());
 
         before_publish()?;
+        self.responses_retention_days
+            .store(retention, Ordering::Relaxed);
         *self
             .storage_slot
             .write()
@@ -223,7 +259,9 @@ impl LiveGateway {
                 return Ok(guard.1.clone());
             }
         }
-        Ok(Arc::new(Storage::open(db_path)?))
+        let storage = Storage::open(db_path)?;
+        storage.interrupt_orphaned_responses()?;
+        Ok(Arc::new(storage))
     }
 
     fn build_router_for_config(
