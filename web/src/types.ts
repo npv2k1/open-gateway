@@ -1005,6 +1005,14 @@ export interface CatalogHeader {
   value: string;
 }
 
+export interface CatalogUrlField {
+  name: string;
+  label: string;
+  placeholder: string;
+  default_value?: string | null;
+  env_var?: string | null;
+}
+
 export interface CatalogProvider {
   id: string;
   name: string;
@@ -1016,9 +1024,17 @@ export interface CatalogProvider {
   api_key_hint: string;
   env_var: string | null;
   docs_url: string;
+  auth_header?: string | null;
+  auth_prefix?: string | null;
+  url_fields?: CatalogUrlField[];
   default_key_limits?: UpstreamKeyLimits;
   default_headers: CatalogHeader[];
   models: CatalogModel[];
+}
+
+export interface CatalogEnvDetection {
+  present_env_vars: string[];
+  providers: string[];
 }
 
 export interface ProviderModelMeta {

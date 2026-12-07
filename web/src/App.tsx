@@ -294,6 +294,8 @@ export function App() {
           healthSnapshots={healthSnapshots}
           rpsSeries={rpsSeries}
           onNavigate={navigate}
+          onChangeDraft={updateDraft}
+          onToast={showToast}
           onResetAllCooldowns={() => handleResetCooldown()}
         />
       )}

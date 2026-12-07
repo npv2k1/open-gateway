@@ -14,6 +14,7 @@ import type {
   CaptureReplayResponse,
   CaptureSession,
   CaptureStats,
+  CatalogEnvDetection,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
@@ -159,6 +160,8 @@ export const api = {
     }),
   getCatalog: () =>
     requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`),
+  getCatalogEnv: () =>
+    requestJson<CatalogEnvDetection>(`${getBasePath()}/api/llm/catalog/env`),
   discoverModels: (provider: string) =>
     requestJson<DiscoverModelsResult>(`${getBasePath()}/api/llm/providers/discover`, {
       method: 'POST',
@@ -424,6 +427,7 @@ export const api = {
     gw: string,
     provider: string,
     providerConfig?: GatewayProviderConfig,
+    testModel?: string,
   ) =>
     requestJson<ProviderTestResult>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test`,
@@ -431,7 +435,9 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
-          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+          providerConfig
+            ? { provider, provider_config: providerConfig, test_model: testModel || undefined }
+            : { provider },
         ),
       },
     ),

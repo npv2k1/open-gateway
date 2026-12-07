@@ -46,6 +46,9 @@ pub enum Commands {
         /// Output file path
         #[arg(short, long, default_value = "config.toml")]
         output: String,
+        /// Optional comma-separated built-in provider IDs to pre-configure from env vars
+        #[arg(long, value_delimiter = ',')]
+        providers: Vec<String>,
     },
 }
 
@@ -186,7 +189,22 @@ pub fn validate_config(config_path: &str) -> anyhow::Result<()> {
 
 /// Generate sample configuration file
 pub fn generate_sample_config(output_path: &str) -> anyhow::Result<()> {
-    let sample_config = r#"# Open Gateway Configuration
+    generate_sample_config_with_providers(output_path, &[])
+}
+
+/// Generate sample configuration file optionally pre-populating built-in catalog providers
+pub fn generate_sample_config_with_providers(
+    output_path: &str,
+    provider_ids: &[String],
+) -> anyhow::Result<()> {
+    let sample_config = render_sample_config(provider_ids)?;
+    std::fs::write(output_path, sample_config)?;
+    println!("Sample configuration written to {}", output_path);
+    Ok(())
+}
+
+fn default_sample_config_base() -> &'static str {
+    r#"# Open Gateway Configuration
 # Features:
 # - HTTP and HTTPS target support
 # - Hot reload: use `--watch` flag to auto-reload on config changes
@@ -360,9 +378,369 @@ model = "gemini-3.8-live"
 priority = 2
 weight = 1
 enabled = true
-"#;
+"#
+}
 
-    std::fs::write(output_path, sample_config)?;
-    println!("Sample configuration written to {}", output_path);
-    Ok(())
+fn toml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s.replace('"', "\\\"")))
+}
+
+fn provider_gateway_group(p: &crate::llm::catalog::CatalogProvider) -> &'static str {
+    let has_chat = p.models.iter().any(|m| m.model_type == "chat");
+    let has_embed = p.models.iter().any(|m| m.model_type == "embedding");
+    let has_audio = p.models.iter().any(|m| m.model_type == "audio");
+    let has_dec = p
+        .models
+        .iter()
+        .any(|m| matches!(m.model_type, "decision" | "jev"));
+    if p.id == "gcloud-stt" || p.id == "groq-stt" || p.id == "gemini-live-transcribe" {
+        return "stt";
+    }
+    if p.id == "google-tts" || p.id == "edge-tts" {
+        return "tts";
+    }
+    if has_dec && !has_chat {
+        return "decision";
+    }
+    if has_embed && !has_chat {
+        return "embedding";
+    }
+    if has_audio && !has_chat {
+        return "stt";
+    }
+    "llm"
+}
+
+fn provider_format_for_group(
+    p: &crate::llm::catalog::CatalogProvider,
+    group: &str,
+) -> &'static str {
+    match group {
+        "embedding" => match p.format {
+            crate::config::ProviderFormat::Gemini => "gemini_embedding",
+            _ => "openai_embedding",
+        },
+        "stt" => match p.id {
+            "groq-stt" => "groq_stt",
+            "gcloud-stt" => "gcloud_stt",
+            "gemini-live-transcribe" => "gemini_live_transcribe_stt",
+            _ => "openai_stt",
+        },
+        "tts" => match p.id {
+            "edge-tts" => "edge_tts",
+            "google-tts" => "google_tts",
+            _ => "openai_tts",
+        },
+        _ => match p.format {
+            crate::config::ProviderFormat::Openai => "openai",
+            crate::config::ProviderFormat::Anthropic => "anthropic",
+            crate::config::ProviderFormat::Gemini => "gemini",
+            crate::config::ProviderFormat::GeminiDecision => "gemini_decision",
+            crate::config::ProviderFormat::Jev => "jev",
+            crate::config::ProviderFormat::CloudflareClef => "cloudflare_clef",
+            crate::config::ProviderFormat::GeminiInteractions => "gemini_interactions",
+        },
+    }
+}
+
+fn default_auth_header_for_format(format: crate::config::ProviderFormat) -> &'static str {
+    match format {
+        crate::config::ProviderFormat::Anthropic => "x-api-key",
+        crate::config::ProviderFormat::Gemini
+        | crate::config::ProviderFormat::GeminiDecision
+        | crate::config::ProviderFormat::GeminiInteractions => "x-goog-api-key",
+        _ => "Authorization",
+    }
+}
+
+fn resolve_preset_url_with_defaults(p: &crate::llm::catalog::CatalogProvider) -> String {
+    let mut url = p.base_url.to_string();
+    for field in &p.url_fields {
+        if let Some(def) = field.default_value {
+            let needle = format!("{{{}}}", field.name);
+            url = url.replace(&needle, def);
+        }
+    }
+    url
+}
+
+/// Render sample TOML config, optionally pre-populating providers + pools + default combos from the catalog.
+pub fn render_sample_config(provider_ids: &[String]) -> anyhow::Result<String> {
+    let mut out = default_sample_config_base().to_string();
+    let cleaned: Vec<String> = provider_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(out);
+    }
+
+    let catalog = crate::llm::catalog::builtin_provider_catalog();
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut unknown = Vec::new();
+    for req_id in cleaned {
+        if let Some(entry) = catalog.iter().find(|p| p.id.eq_ignore_ascii_case(&req_id)) {
+            if seen.insert(entry.id) {
+                selected.push(entry.clone());
+            }
+        } else {
+            unknown.push(req_id);
+        }
+    }
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "Unknown catalog provider(s): {}. Available IDs include: openai, anthropic, gemini, azure-openai, vertex-ai, aws-bedrock, perplexity, deepseek, openrouter, groq, huggingface, nvidia-nim, sambanova, deepinfra, novita, hyperbolic, nebius, minimax, zai, baseten, featherless, chutes, kilo, opencode-zen, ollama",
+            unknown.join(", ")
+        );
+    }
+
+    out.push_str("\n# Pre-configured Common Providers (--providers)\n");
+
+    let mut llm_providers = Vec::new();
+    let mut non_llm_targets: std::collections::BTreeMap<&'static str, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+
+    for p in &selected {
+        let group = provider_gateway_group(p);
+        let fmt_str = provider_format_for_group(p, group);
+        let base_url = resolve_preset_url_with_defaults(p);
+        let remaining_placeholders = crate::llm::catalog::extract_url_placeholders(&base_url);
+        let pool_name = if p.requires_api_key && p.env_var.is_some() {
+            Some(p.id.replace('-', "_"))
+        } else {
+            None
+        };
+
+        if let (Some(ref pool_id), Some(env_name)) = (&pool_name, p.env_var) {
+            let header_name = p
+                .auth_header
+                .unwrap_or_else(|| default_auth_header_for_format(p.format));
+            out.push_str(&format!("\n[api_key_pools.{}]\n", pool_id));
+            out.push_str("strategy = \"round_robin\"\n");
+            out.push_str(&format!("header_name = {}\n", toml_quote(header_name)));
+            out.push_str("keys = [\n");
+            out.push_str(&format!(
+                "    {{ key = {}, weight = 1, enabled = true }},\n",
+                toml_quote(&format!("${}", env_name))
+            ));
+            out.push_str("]\n");
+        }
+
+        out.push_str(&format!("\n[gateways.{}.providers.{}]\n", group, p.id));
+        if !remaining_placeholders.is_empty() {
+            out.push_str(&format!(
+                "# Fill templated URL placeholder(s): {}\n",
+                remaining_placeholders.join(", ")
+            ));
+        }
+        out.push_str(&format!("format = {}\n", toml_quote(fmt_str)));
+        out.push_str(&format!("base_url = {}\n", toml_quote(&base_url)));
+        if let Some(ref pool_id) = pool_name {
+            out.push_str(&format!("api_key_pool = {}\n", toml_quote(pool_id)));
+        }
+        if let Some(ah) = p.auth_header {
+            out.push_str(&format!("auth_header = {}\n", toml_quote(ah)));
+        }
+        if let Some(ap) = p.auth_prefix {
+            out.push_str(&format!("auth_prefix = {}\n", toml_quote(ap)));
+        }
+        if p.format == crate::config::ProviderFormat::CloudflareClef {
+            out.push_str("account_id = \"$CLOUDFLARE_ACCOUNT_ID\"\n");
+        }
+        out.push_str(&format!("description = {}\n", toml_quote(p.description)));
+        out.push_str("enabled = true\n");
+        if !p.default_headers.is_empty() {
+            out.push_str(&format!(
+                "[gateways.{}.providers.{}.headers]\n",
+                group, p.id
+            ));
+            for h in &p.default_headers {
+                out.push_str(&format!(
+                    "{} = {}\n",
+                    toml_quote(h.name),
+                    toml_quote(h.value)
+                ));
+            }
+        }
+
+        if group == "llm" {
+            llm_providers.push(p.clone());
+        } else {
+            let preferred_model = p
+                .models
+                .iter()
+                .find(|m| match group {
+                    "embedding" => m.model_type == "embedding",
+                    "decision" => matches!(m.model_type, "decision" | "jev" | "chat"),
+                    _ => m.model_type != "chat",
+                })
+                .or_else(|| p.models.first());
+            if let Some(m) = preferred_model {
+                non_llm_targets
+                    .entry(group)
+                    .or_default()
+                    .push((p.id.to_string(), m.id.to_string()));
+            }
+        }
+    }
+
+    if !llm_providers.is_empty() {
+        let mut smart_targets = Vec::new();
+        let mut fast_targets = Vec::new();
+        let mut free_targets = Vec::new();
+
+        for p in &llm_providers {
+            let chat_models: Vec<&crate::llm::catalog::CatalogModel> =
+                p.models.iter().filter(|m| m.model_type == "chat").collect();
+            if let Some(best) = chat_models.first() {
+                smart_targets.push((p.id, *best));
+            }
+            if let Some(cheapest) = chat_models.iter().min_by(|a, b| {
+                let ca = a.input_cost_per_million + a.output_cost_per_million;
+                let cb = b.input_cost_per_million + b.output_cost_per_million;
+                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                fast_targets.push((p.id, *cheapest));
+            }
+            if let Some(free_m) = chat_models
+                .iter()
+                .find(|m| m.input_cost_per_million == 0.0 && m.output_cost_per_million == 0.0)
+            {
+                free_targets.push((p.id, *free_m));
+            }
+        }
+
+        for (combo_id, desc, list) in [
+            (
+                "smart",
+                "Primary frontier/best models across selected providers",
+                smart_targets,
+            ),
+            (
+                "fast",
+                "Fastest / lowest-cost models across selected providers",
+                fast_targets,
+            ),
+            (
+                "free",
+                "Zero-cost / local models across selected providers",
+                free_targets,
+            ),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            out.push_str("\n[[gateways.llm.combos]]\n");
+            out.push_str(&format!("id = {}\n", toml_quote(combo_id)));
+            out.push_str("strategy = \"priority\"\n");
+            out.push_str(&format!("description = {}\n", toml_quote(desc)));
+            out.push_str("enabled = true\n");
+            for (idx, (prov_id, m)) in list.into_iter().enumerate() {
+                out.push_str("\n[[gateways.llm.combos.targets]]\n");
+                out.push_str(&format!("provider = {}\n", toml_quote(prov_id)));
+                out.push_str(&format!("model = {}\n", toml_quote(m.id)));
+                out.push_str(&format!("priority = {}\n", idx + 1));
+                out.push_str("weight = 1\n");
+                out.push_str(&format!(
+                    "input_cost_per_million = {}\n",
+                    m.input_cost_per_million
+                ));
+                out.push_str(&format!(
+                    "output_cost_per_million = {}\n",
+                    m.output_cost_per_million
+                ));
+                out.push_str(&format!("supports_vision = {}\n", m.supports_vision));
+                out.push_str(&format!("supports_audio = {}\n", m.supports_audio));
+                out.push_str(&format!("supports_tools = {}\n", m.supports_tools));
+                out.push_str("enabled = true\n");
+            }
+        }
+    }
+
+    for (group, list) in non_llm_targets {
+        out.push_str(&format!("\n[[gateways.{}.combos]]\n", group));
+        out.push_str("id = \"default\"\n");
+        out.push_str("strategy = \"priority\"\n");
+        out.push_str("description = \"Default combo across selected providers\"\n");
+        out.push_str("enabled = true\n");
+        for (idx, (prov_id, model_id)) in list.into_iter().enumerate() {
+            out.push_str(&format!("\n[[gateways.{}.combos.targets]]\n", group));
+            out.push_str(&format!("provider = {}\n", toml_quote(&prov_id)));
+            out.push_str(&format!("model = {}\n", toml_quote(&model_id)));
+            out.push_str(&format!("priority = {}\n", idx + 1));
+            out.push_str("weight = 1\n");
+            out.push_str("enabled = true\n");
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_init_providers_flag_parse() {
+        let cli = Cli::try_parse_from([
+            "open-gateway",
+            "init",
+            "-o",
+            "out.toml",
+            "--providers",
+            "openai,anthropic,azure-openai",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Init { output, providers } => {
+                assert_eq!(output, "out.toml");
+                assert_eq!(providers, vec!["openai", "anthropic", "azure-openai"]);
+            }
+            _ => panic!("expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_render_sample_config_with_providers_parses_as_valid_config() {
+        let toml_text = render_sample_config(&[
+            "openai".to_string(),
+            "anthropic".to_string(),
+            "azure-openai".to_string(),
+            "ollama".to_string(),
+        ])
+        .unwrap();
+        assert!(toml_text.contains("$OPENAI_API_KEY"));
+        assert!(toml_text.contains("$ANTHROPIC_API_KEY"));
+        assert!(toml_text.contains("$AZURE_OPENAI_API_KEY"));
+        assert!(toml_text.contains("header_name = \"api-key\""));
+        assert!(toml_text.contains("id = \"smart\""));
+        assert!(toml_text.contains("id = \"fast\""));
+        assert!(toml_text.contains("id = \"free\""));
+
+        let parsed = GatewayConfig::parse(&toml_text).expect("generated TOML must parse");
+        let llm = parsed.gateways.get("llm").expect("llm gateway");
+        assert!(llm.providers.contains_key("openai"));
+        assert!(llm.providers.contains_key("anthropic"));
+        assert!(llm.providers.contains_key("azure-openai"));
+        assert!(llm.providers.contains_key("ollama"));
+        assert_eq!(
+            llm.providers
+                .get("azure-openai")
+                .unwrap()
+                .auth_header
+                .as_deref(),
+            Some("api-key")
+        );
+        assert!(parsed.api_key_pools.contains_key("openai"));
+        assert!(parsed.api_key_pools.contains_key("azure_openai"));
+        assert!(!parsed.api_key_pools.contains_key("ollama"));
+    }
+
+    #[test]
+    fn test_render_sample_config_rejects_unknown_provider() {
+        let err = render_sample_config(&["does-not-exist".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("does-not-exist"));
+    }
 }

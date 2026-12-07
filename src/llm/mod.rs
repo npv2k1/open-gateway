@@ -730,7 +730,12 @@ impl LlmRouter {
         upstream_model: &str,
         stream: bool,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        let base = provider.base_url.trim_end_matches('/');
+        let raw_trimmed = provider.base_url.trim();
+        let (raw_base, base_query) = match raw_trimmed.split_once('?') {
+            Some((b, q)) => (b, Some(q.trim())),
+            None => (raw_trimmed, None),
+        };
+        let base = raw_base.trim_end_matches('/');
         let api_key = &key.secret;
         let pool_header_name = &key.header_name;
         let pool_query_param = &key.query_param_name;
@@ -869,6 +874,14 @@ impl LlmRouter {
             }
         };
 
+        if let Some(q) = base_query.filter(|q| !q.is_empty()) {
+            if url.contains('?') {
+                url.push_str(&format!("&{q}"));
+            } else {
+                url.push_str(&format!("?{q}"));
+            }
+        }
+
         if let (Some(qp), Some(ref key)) = (&pool_query_param, &api_key) {
             let encoded =
                 percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC)
@@ -898,9 +911,13 @@ impl LlmRouter {
                         ProviderFormat::Openai
                         | ProviderFormat::Jev
                         | ProviderFormat::CloudflareClef => {
-                            let header_name =
-                                pool_header_name.as_deref().unwrap_or("Authorization");
-                            let val = if header_name.eq_ignore_ascii_case("authorization")
+                            let header_name = pool_header_name
+                                .as_deref()
+                                .or(provider.auth_header.as_deref())
+                                .unwrap_or("Authorization");
+                            let val = if let Some(ref prefix) = provider.auth_prefix {
+                                format!("{prefix}{key_val}")
+                            } else if header_name.eq_ignore_ascii_case("authorization")
                                 && !key_val.to_ascii_lowercase().starts_with("bearer ")
                             {
                                 format!("Bearer {}", key_val)
@@ -910,15 +927,28 @@ impl LlmRouter {
                             req = req.header(header_name, val);
                         }
                         ProviderFormat::Anthropic => {
-                            let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
-                            req = req.header(header_name, key_val.as_str());
+                            let header_name = pool_header_name
+                                .as_deref()
+                                .or(provider.auth_header.as_deref())
+                                .unwrap_or("x-api-key");
+                            let val = match provider.auth_prefix {
+                                Some(ref prefix) => format!("{prefix}{key_val}"),
+                                None => key_val.clone(),
+                            };
+                            req = req.header(header_name, val);
                         }
                         ProviderFormat::Gemini
                         | ProviderFormat::GeminiDecision
                         | ProviderFormat::GeminiInteractions => {
-                            let header_name =
-                                pool_header_name.as_deref().unwrap_or("x-goog-api-key");
-                            req = req.header(header_name, key_val.as_str());
+                            let header_name = pool_header_name
+                                .as_deref()
+                                .or(provider.auth_header.as_deref())
+                                .unwrap_or("x-goog-api-key");
+                            let val = match provider.auth_prefix {
+                                Some(ref prefix) => format!("{prefix}{key_val}"),
+                                None => key_val.clone(),
+                            };
+                            req = req.header(header_name, val);
                         }
                     }
                 }
@@ -4299,6 +4329,67 @@ impl LlmRouter {
         self.probe_provider_key(provider_name, config, &keys[0])
             .await
             .1
+    }
+
+    /// Probe connectivity with optional tiny-chat fallback when OpenAI-compatible providers return 404/405 on `GET /models`.
+    pub async fn test_provider_config_with_model(
+        &self,
+        provider_name: &str,
+        config: &LlmProviderConfig,
+        test_model: Option<&str>,
+    ) -> ProviderTestResult {
+        let res = self.test_provider_config(provider_name, config).await;
+        if res.ok
+            || !matches!(res.status_code, Some(404 | 405))
+            || config.format != ProviderFormat::Openai
+        {
+            return res;
+        }
+        let Some(model) = test_model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return res;
+        };
+        let Ok(keys) = self.resolve_candidate_keys(provider_name, config).await else {
+            return res;
+        };
+        let Some(key) = keys.first() else {
+            return res;
+        };
+        let Some(client) = self.probe_client.as_ref() else {
+            return res;
+        };
+        let started = Instant::now();
+        let req_res = self
+            .build_upstream_request(config, key, UpstreamEndpoint::Chat, model, false)
+            .and_then(|rb| {
+                let body = serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1
+                });
+                Ok(rb.json(&body).timeout(Duration::from_secs(10)).build()?)
+            });
+        let Ok(request) = req_res else {
+            return res;
+        };
+        match client.execute(request).await {
+            Ok(resp) => {
+                let status = resp.status();
+                let ok = status.is_success();
+                let message = if ok {
+                    "Upstream chat endpoint responded".to_string()
+                } else {
+                    format!("Upstream chat endpoint returned HTTP {}", status.as_u16())
+                };
+                ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok,
+                    status_code: Some(status.as_u16()),
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    message,
+                }
+            }
+            Err(_) => res,
+        }
     }
 
     async fn probe_provider_key(

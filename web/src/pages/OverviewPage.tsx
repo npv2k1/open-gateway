@@ -12,12 +12,14 @@ import {
   Network,
   Plug,
   RefreshCw,
+  Sparkles,
   Stethoscope,
   TrendingUp,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
+import { ProviderSetupWizardModal } from '../components/ProviderSetupWizardModal';
 import { api } from '../lib/api';
 import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
@@ -31,6 +33,8 @@ export function OverviewPage({
   healthSnapshots,
   rpsSeries,
   onNavigate,
+  onChangeDraft,
+  onToast,
   onResetAllCooldowns,
 }: {
   status: UiStatus | null;
@@ -44,9 +48,12 @@ export function OverviewPage({
     query?: Record<string, string>,
     opts?: { gatewayId?: string; gatewayTab?: GatewayTab },
   ) => void;
+  onChangeDraft?: (fn: (d: GatewayConfig) => void) => void;
+  onToast?: (msg: string) => void;
   onResetAllCooldowns: () => void;
 }) {
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
 
   useEffect(() => {
     if (!status) return;
@@ -369,9 +376,20 @@ export function OverviewPage({
                 Set up the gateway in 3 steps to send your first request.
               </p>
             </div>
-            <span className="text-[11px] font-medium text-slate-500">
-              {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} done
-            </span>
+            <div className="flex items-center gap-2.5">
+              {draft && onChangeDraft && (
+                <button
+                  type="button"
+                  onClick={() => setWizardOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> Add common providers
+                </button>
+              )}
+              <span className="text-[11px] font-medium text-slate-500">
+                {onboardingSteps.filter((s) => s.done).length} / {onboardingSteps.length} done
+              </span>
+            </div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {onboardingSteps.map((step) => (
@@ -420,8 +438,20 @@ export function OverviewPage({
 
       {/* Gateway Groups Quick Grid */}
       {gatewaysList.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {gatewaysList.map((gw) => {
+        <div className="space-y-2">
+          {status.endpoints.admin.enabled && liveCombos > 0 && draft && onChangeDraft && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setWizardOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] bg-white dark:bg-[#111827]"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#1155CB]" /> Add common providers
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {gatewaysList.map((gw) => {
             const Icon = gatewayIcon(gw.kind);
             const href = buildGatewayHref(gw.id, 'overview');
             return (
@@ -453,8 +483,21 @@ export function OverviewPage({
                 </div>
               </a>
             );
-          })}
+            })}
+          </div>
         </div>
+      )}
+
+      {draft && onChangeDraft && (
+        <ProviderSetupWizardModal
+          open={wizardOpen}
+          gatewayId={defaultGatewayId}
+          gatewayKind={draft.gateways?.[defaultGatewayId]?.kind || 'llm'}
+          draft={draft}
+          onClose={() => setWizardOpen(false)}
+          onChangeDraft={onChangeDraft}
+          onToast={onToast || (() => {})}
+        />
       )}
 
       {/* 24h AI Gateway KPIs */}

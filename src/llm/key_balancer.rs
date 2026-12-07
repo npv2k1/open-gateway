@@ -849,6 +849,8 @@ mod tests {
                 key_strategy: strategy,
                 api_key_pool: None,
                 oauth_pool: None,
+                auth_header: None,
+                auth_prefix: None,
                 headers: HashMap::new(),
                 api_revision: None,
                 poll_interval_ms: None,
