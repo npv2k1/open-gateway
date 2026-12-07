@@ -520,6 +520,7 @@ targets = [{{ provider = "up_stt", adapter = "openai_stt", model = "whisper-1" }
             name: "vk-restricted".into(),
             allowed_models: vec!["other-model".into()],
             allowed_gateways: vec!["stt".into()],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,

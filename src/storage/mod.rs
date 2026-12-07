@@ -52,6 +52,8 @@ pub struct VirtualKeyRecord {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
     #[serde(default = "default_capture_policy")]
     pub capture: String,
     pub max_budget_usd: Option<f64>,
@@ -81,6 +83,8 @@ pub struct CreateVirtualKeyRequest {
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
     #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
@@ -97,7 +101,7 @@ pub struct CreateVirtualKeyRequest {
 }
 
 /// Request payload to update a virtual key
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateVirtualKeyRequest {
     #[serde(default)]
     pub name: Option<String>,
@@ -105,6 +109,8 @@ pub struct UpdateVirtualKeyRequest {
     pub allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_gateways: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]
@@ -199,6 +205,10 @@ pub struct UsageLogRow {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_loop_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_loop: Option<serde_json::Value>,
     pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
@@ -254,6 +264,7 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageLogFilter {
     pub ingress: Option<String>,
+    pub tool_loop_parent_id: Option<String>,
     pub split_parent_id: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -615,6 +626,7 @@ impl Storage {
                 key_hash TEXT NOT NULL UNIQUE,
                 allowed_models TEXT NOT NULL DEFAULT '[]',
                 allowed_gateways TEXT NOT NULL DEFAULT '[]',
+                allowed_mcp_servers TEXT NOT NULL DEFAULT '[]',
                 capture_policy TEXT NOT NULL DEFAULT 'allow',
                 max_budget_usd REAL,
                 spend_usd REAL NOT NULL DEFAULT 0.0,
@@ -817,6 +829,11 @@ impl Storage {
                 "capture_policy",
                 "TEXT NOT NULL DEFAULT 'allow'",
             ),
+            (
+                "virtual_keys",
+                "allowed_mcp_servers",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
@@ -824,6 +841,7 @@ impl Storage {
             ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
             ("llm_usage_logs", "audio_input_seconds", "REAL"),
             ("llm_usage_logs", "audio_output_seconds", "REAL"),
+            ("llm_usage_logs", "tool_loop_json", "TEXT"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
             ("captures", "traffic_type", "TEXT NOT NULL DEFAULT ''"),
@@ -929,6 +947,8 @@ impl Storage {
             key_prefix: row.get(2)?,
             allowed_models,
             allowed_gateways,
+            allowed_mcp_servers: serde_json::from_str(&row.get::<_, String>(15)?)
+                .unwrap_or_default(),
             capture: row
                 .get::<_, String>(14)
                 .unwrap_or_else(|_| "allow".to_string()),
@@ -959,6 +979,7 @@ impl Storage {
         let key_hash = Self::hash_virtual_key(&raw_key);
         let allowed_models_json = serde_json::to_string(&req.allowed_models)?;
         let allowed_gateways_json = serde_json::to_string(&req.allowed_gateways)?;
+        let allowed_mcp_servers_json = serde_json::to_string(&req.allowed_mcp_servers)?;
         let metadata_val = req.metadata.unwrap_or_else(|| serde_json::json!({}));
         let metadata_json = serde_json::to_string(&metadata_val)?;
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -973,8 +994,8 @@ impl Storage {
             "INSERT INTO virtual_keys (
                 id, name, key_prefix, key_hash, allowed_models, allowed_gateways,
                 capture_policy, max_budget_usd, spend_usd, rpm_limit, tpm_limit,
-                enabled, expires_at, metadata, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, ?10, ?11, ?12, ?13, ?14)",
+                enabled, expires_at, metadata, created_at, allowed_mcp_servers
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id,
                 name,
@@ -990,6 +1011,7 @@ impl Storage {
                 req.expires_at,
                 metadata_json,
                 created_at,
+                allowed_mcp_servers_json,
             ],
         )?;
 
@@ -999,6 +1021,7 @@ impl Storage {
             key_prefix,
             allowed_models: req.allowed_models,
             allowed_gateways: req.allowed_gateways,
+            allowed_mcp_servers: req.allowed_mcp_servers,
             capture,
             max_budget_usd: req.max_budget_usd,
             spend_usd: 0.0,
@@ -1024,7 +1047,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                     rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                    allowed_gateways, capture_policy
+                    allowed_gateways, capture_policy, allowed_mcp_servers
              FROM virtual_keys
              ORDER BY created_at DESC",
         )?;
@@ -1052,7 +1075,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways, capture_policy
+                        allowed_gateways, capture_policy, allowed_mcp_servers
                  FROM virtual_keys
                  WHERE key_hash = ?1",
                 params![hash],
@@ -1073,7 +1096,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways, capture_policy
+                        allowed_gateways, capture_policy, allowed_mcp_servers
                  FROM virtual_keys
                  WHERE id = ?1",
                 params![id],
@@ -1101,6 +1124,9 @@ impl Storage {
             .unwrap_or(existing.name);
         let allowed_models = req.allowed_models.unwrap_or(existing.allowed_models);
         let allowed_gateways = req.allowed_gateways.unwrap_or(existing.allowed_gateways);
+        let allowed_mcp_servers = req
+            .allowed_mcp_servers
+            .unwrap_or(existing.allowed_mcp_servers);
         let capture = match req.capture.as_deref() {
             Some(c) => normalize_capture_policy(Some(c))?,
             None => existing.capture,
@@ -1121,8 +1147,8 @@ impl Storage {
             "UPDATE virtual_keys
              SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, capture_policy = ?4,
                  max_budget_usd = ?5, rpm_limit = ?6, tpm_limit = ?7, enabled = ?8,
-                 expires_at = ?9, metadata = ?10
-             WHERE id = ?11",
+                 expires_at = ?9, metadata = ?10, allowed_mcp_servers = ?11
+             WHERE id = ?12",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,
@@ -1134,6 +1160,7 @@ impl Storage {
                 if enabled { 1 } else { 0 },
                 expires_at,
                 serde_json::to_string(&metadata)?,
+                serde_json::to_string(&allowed_mcp_servers)?,
                 id,
             ],
         )?;
@@ -1302,7 +1329,7 @@ impl Storage {
     }
 
     pub fn insert_usage_log(&self, entry: &NewUsageLog) -> anyhow::Result<i64> {
-        self.insert_usage_log_with_metadata(entry, None, None)
+        self.insert_usage_log_with_metadata(entry, None, None, None)
     }
 
     pub(crate) fn insert_usage_log_with_metadata(
@@ -1310,6 +1337,7 @@ impl Storage {
         entry: &NewUsageLog,
         saved_cost_usd: Option<f64>,
         audio_seconds: Option<(f64, f64)>,
+        tool_loop: Option<&serde_json::Value>,
     ) -> anyhow::Result<i64> {
         let conn = self
             .conn
@@ -1323,8 +1351,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -1351,6 +1379,7 @@ impl Storage {
                 entry.grounded,
                 audio_seconds.map(|(input, _)| input),
                 audio_seconds.map(|(_, output)| output),
+                tool_loop.map(serde_json::to_string).transpose()?,
             ],
         )?;
 
@@ -1375,15 +1404,22 @@ impl Storage {
         id: &str,
         include_children: bool,
     ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let pattern = if include_children {
             format!("{}{id}_*", crate::llm::split::CHILD_PREFIX)
         } else {
             id.to_string()
         };
+        self.usage_totals(&pattern)
+    }
+
+    pub(crate) fn usage_totals(
+        &self,
+        pattern: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let row = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
                     COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(MAX(grounded), 0)
@@ -1421,18 +1457,32 @@ impl Storage {
             clauses.push(format!("ingress_format = ?{}", values.len()));
         }
 
-        if let Some(parent) = filter.split_parent_id.as_deref().map(str::trim) {
+        for (parent, prefix, label) in [
+            (
+                filter.split_parent_id.as_deref(),
+                crate::llm::split::CHILD_PREFIX,
+                "Split",
+            ),
+            (
+                filter.tool_loop_parent_id.as_deref(),
+                crate::llm::mcp_tool_loop::CHILD_PREFIX,
+                "MCP tool loop",
+            ),
+        ] {
+            let Some(parent) = parent.map(str::trim) else {
+                continue;
+            };
             if !parent.starts_with("req_")
                 || parent.len() > 200
                 || !parent
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             {
-                return Err(UsageQueryError::InvalidFilter(
-                    "Invalid Split parent request ID".into(),
-                ));
+                return Err(UsageQueryError::InvalidFilter(format!(
+                    "Invalid {label} parent request ID"
+                )));
             }
-            values.push(format!("{}{parent}_*", crate::llm::split::CHILD_PREFIX).into());
+            values.push(format!("{prefix}{parent}_*").into());
             clauses.push(format!("request_id GLOB ?{}", values.len()));
         }
 
@@ -1588,7 +1638,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1642,7 +1692,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1662,10 +1712,16 @@ impl Storage {
     fn map_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageLogRow> {
         let request_id: String = row.get(1)?;
         let split_parent_id = crate::llm::split::parent_id(&request_id).map(str::to_owned);
+        let tool_loop_parent_id =
+            crate::llm::mcp_tool_loop::parent_id(&request_id).map(str::to_owned);
         Ok(UsageLogRow {
             id: row.get(0)?,
             request_id,
             split_parent_id,
+            tool_loop_parent_id,
+            tool_loop: row
+                .get::<_, Option<String>>(29)?
+                .and_then(|value| serde_json::from_str(&value).ok()),
             gateway: row.get(23)?,
             timestamp: row.get(2)?,
             virtual_key_id: row.get(3)?,
@@ -2765,6 +2821,7 @@ mod tests {
                 name: "dev-team".to_string(),
                 allowed_models: vec!["smart-coding".to_string()],
                 allowed_gateways: vec!["llm".to_string()],
+                allowed_mcp_servers: Vec::new(),
                 capture: None,
                 max_budget_usd: Some(10.0),
                 rpm_limit: Some(60),
@@ -2807,6 +2864,7 @@ mod tests {
                     name: Some("prod-team".to_string()),
                     allowed_models: None,
                     allowed_gateways: None,
+                    allowed_mcp_servers: None,
                     capture: None,
                     max_budget_usd: Some(Some(25.0)),
                     rpm_limit: None,

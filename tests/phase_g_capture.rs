@@ -584,6 +584,7 @@ strategy = "priority"
             name: "vk-never".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            allowed_mcp_servers: Vec::new(),
             capture: Some("never".into()),
             max_budget_usd: None,
             rpm_limit: None,

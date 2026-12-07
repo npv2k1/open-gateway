@@ -1,3 +1,4 @@
+import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
 import { groupSplitRows } from '../lib/splitLogs';
 import { useEffect, useState } from 'react';
@@ -1308,6 +1309,8 @@ export function UsageLogsPage({
             )}
           </dl>
         )}
+        {selected && <McpUsageTrace key={selected.request_id} row={selected} />}
+
         {selected && (selected.split_parent_id || selected.resolved_provider === 'split') && (
           <SplitUsageGroup
             key={selected.split_parent_id ?? selected.request_id}

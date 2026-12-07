@@ -450,6 +450,7 @@ priority = 2
             name: "no-live".into(),
             allowed_models: vec![],
             allowed_gateways: vec!["llm".into()],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,
@@ -722,6 +723,7 @@ output_cost_per_million = 2.0
             name: "live-budget-key".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: Some(0.0015),
             rpm_limit: None,
@@ -759,6 +761,7 @@ output_cost_per_million = 2.0
     let page = storage
         .query_usage_logs(&UsageLogFilter {
             ingress: None,
+            tool_loop_parent_id: None,
             split_parent_id: None,
             gateway: Some("live".into()),
             limit: Some(10),

@@ -232,7 +232,32 @@ export interface SplitReport {
   }[];
 }
 
+export interface McpToolLoopConfig {
+  servers: string[];
+  tools: string[];
+  max_steps: number;
+  step_timeout_seconds: number;
+  parallel_tool_calls: boolean;
+  expose_trace: boolean;
+}
+
+export interface McpStepTrace {
+  step: number;
+  request_id: string;
+  status: number;
+  duration_ms: number;
+  tools: { tool: string; args_bytes: number; duration_ms: number; ok: boolean; error?: string }[];
+}
+
+export interface McpToolLoopTrace {
+  model_calls: number;
+  cost_usd: number;
+  total_tokens: number;
+  steps: McpStepTrace[];
+}
+
 export interface GatewayComboConfig {
+  mcp_tools?: McpToolLoopConfig | null;
   split?: ComboSplitConfig | null;
   id: string;
   aliases?: string[];
@@ -883,6 +908,7 @@ export interface VirtualKeyRecord {
   key_prefix: string;
   allowed_models: string[];
   allowed_gateways: string[];
+  allowed_mcp_servers?: string[];
   capture?: CapturePolicy;
   max_budget_usd: number | null;
   spend_usd: number;
@@ -912,6 +938,8 @@ export interface PromptCacheUsage {
 export interface UsageLogRow {
   grounded?: boolean;
   split_parent_id?: string;
+  tool_loop_parent_id?: string;
+  tool_loop?: McpToolLoopTrace;
   id: number;
   request_id: string;
   gateway?: string;

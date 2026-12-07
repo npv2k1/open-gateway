@@ -2469,6 +2469,7 @@ mod tests {
             key_prefix: "sk-og-test".to_string(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            allowed_mcp_servers: Vec::new(),
             capture: "default".to_string(),
             max_budget_usd: None,
             spend_usd: 0.0,

@@ -493,6 +493,7 @@ fn migrate_pipeline_to_group(
 
     group.combos.push(GatewayComboConfig {
         cache: None,
+        mcp_tools: None,
         id: pipeline.id.clone(),
         aliases: Vec::new(),
         strategy: pipeline.strategy,
@@ -661,6 +662,7 @@ impl GatewayConfig {
 
                     dec_group.combos.push(GatewayComboConfig {
                         cache: None,
+                        mcp_tools: None,
                         id: classifier_id.clone(),
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
@@ -723,6 +725,7 @@ impl GatewayConfig {
                             let id = "auto-strong".to_string();
                             llm_combos.push(GatewayComboConfig {
                                 cache: None,
+                                mcp_tools: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -753,6 +756,7 @@ impl GatewayConfig {
                             let id = "auto-fast".to_string();
                             llm_combos.push(GatewayComboConfig {
                                 cache: None,
+                                mcp_tools: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -773,6 +777,7 @@ impl GatewayConfig {
                     }
                     llm_combos.push(GatewayComboConfig {
                         cache: None,
+                        mcp_tools: None,
                         id: "auto".to_string(),
                         aliases: am.aliases.clone(),
                         strategy: LlmRoutingStrategy::Auto,
@@ -1067,6 +1072,7 @@ fn ensure_default_live_gateway(
         .insert("gemini".to_string(), live_provider);
     live_group.combos.push(GatewayComboConfig {
         cache: None,
+        mcp_tools: None,
         id: "gemini-live".to_string(),
         aliases: Vec::new(),
         strategy: LlmRoutingStrategy::Priority,

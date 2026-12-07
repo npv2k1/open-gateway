@@ -1,3 +1,5 @@
+import { McpComboFields } from '../components/McpComboFields';
+import { McpUsageTrace } from '../components/McpToolTrace';
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
 import { SplitConfigFields, SplitUsageGroup } from '../components/SplitStages';
 import { groupSplitRows } from '../lib/splitLogs';
@@ -2386,6 +2388,7 @@ function GroupCombosTab({
         form.strategy === 'auto' || form.strategy === 'split' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
       auto: form.strategy === 'auto' ? form.auto : null,
       split: form.strategy === 'split' ? form.split : null,
+      mcp_tools: form.strategy === 'split' ? null : form.mcp_tools,
     };
     onUpdateGroup((g) => {
       if (editIdx !== null) {
@@ -2829,6 +2832,12 @@ function GroupCombosTab({
                 </label>
               </div>
             </div>
+          )}
+
+          {group.kind === 'llm' && form.strategy !== 'split' && (
+            <McpComboFields value={form.mcp_tools}
+              servers={Object.entries(draft.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name)}
+              onChange={(value) => setForm((current) => ({ ...current, mcp_tools: value }))} />
           )}
 
           {group.kind === 'llm' && (
@@ -3918,6 +3927,7 @@ function GroupLogsTab({
                 {selected.error_message}
               </div>
             )}
+            <McpUsageTrace key={selected.request_id} row={selected} />
             {(selected.split_parent_id || selected.resolved_provider === 'split') && (
               <SplitUsageGroup
                 key={selected.split_parent_id ?? selected.request_id}

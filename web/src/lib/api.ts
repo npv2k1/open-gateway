@@ -225,6 +225,7 @@ export const api = {
     name: string;
     allowed_models: string[];
     allowed_gateways?: string[];
+    allowed_mcp_servers?: string[];
     capture?: CapturePolicy;
     max_budget_usd: number | null;
     rpm_limit: number | null;
@@ -242,6 +243,7 @@ export const api = {
       name?: string;
       allowed_models?: string[];
       allowed_gateways?: string[];
+    allowed_mcp_servers?: string[];
       capture?: CapturePolicy;
       max_budget_usd?: number | null;
       rpm_limit?: number | null;

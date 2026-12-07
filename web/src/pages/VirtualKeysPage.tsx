@@ -25,6 +25,7 @@ export function VirtualKeysPage({
   const [batchNames, setBatchNames] = useState('');
   const [allowedModels, setAllowedModels] = useState('');
   const [allowedGateways, setAllowedGateways] = useState<string[]>([]);
+  const [allowedMcpServers, setAllowedMcpServers] = useState<string[]>([]);
   const [capturePolicy, setCapturePolicy] = useState<CapturePolicy>('allow');
   const [maxBudget, setMaxBudget] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
@@ -53,6 +54,7 @@ export function VirtualKeysPage({
     setBatchNames('');
     setAllowedModels('');
     setAllowedGateways([]);
+    setAllowedMcpServers([]);
     setCapturePolicy('allow');
     setMaxBudget('');
     setRpmLimit('');
@@ -68,6 +70,7 @@ export function VirtualKeysPage({
     setBatchNames('');
     setAllowedModels(k.allowed_models.join(', '));
     setAllowedGateways(k.allowed_gateways || []);
+    setAllowedMcpServers(k.allowed_mcp_servers || []);
     setCapturePolicy(k.capture || 'allow');
     setMaxBudget(k.max_budget_usd != null ? String(k.max_budget_usd) : '');
     setRpmLimit(k.rpm_limit != null ? String(k.rpm_limit) : '');
@@ -94,6 +97,7 @@ export function VirtualKeysPage({
           name: name.trim(),
           allowed_models: models,
           allowed_gateways: allowedGateways,
+          allowed_mcp_servers: allowedMcpServers,
           capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
@@ -109,6 +113,7 @@ export function VirtualKeysPage({
             name: n,
             allowed_models: models,
             allowed_gateways: allowedGateways,
+          allowed_mcp_servers: allowedMcpServers,
             capture: capturePolicy,
             max_budget_usd: budget,
             rpm_limit: rpm,
@@ -124,6 +129,7 @@ export function VirtualKeysPage({
           name: name.trim(),
           allowed_models: models,
           allowed_gateways: allowedGateways,
+          allowed_mcp_servers: allowedMcpServers,
           capture: capturePolicy,
           max_budget_usd: budget,
           rpm_limit: rpm,
@@ -510,6 +516,14 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
               <span className="text-[11px] text-slate-400">All gateways allowed (*)</span>
             )}
           </div>
+        </label>
+
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Allowed MCP servers (empty selection denies MCP tools)</span>
+          <select multiple value={allowedMcpServers} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+            onChange={(event) => setAllowedMcpServers(Array.from(event.target.selectedOptions, (option) => option.value))}>
+            {[...new Set([...Object.keys(draft?.mcp?.servers ?? {}), ...allowedMcpServers])].sort().map((server) => <option key={server}>{server}</option>)}
+          </select>
         </label>
 
         <label className="block">
