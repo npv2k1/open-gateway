@@ -494,6 +494,7 @@ fn migrate_pipeline_to_group(
     group.combos.push(GatewayComboConfig {
         cache: None,
         mcp_tools: None,
+        json_guard: None,
         id: pipeline.id.clone(),
         aliases: Vec::new(),
         strategy: pipeline.strategy,
@@ -663,6 +664,7 @@ impl GatewayConfig {
                     dec_group.combos.push(GatewayComboConfig {
                         cache: None,
                         mcp_tools: None,
+                        json_guard: None,
                         id: classifier_id.clone(),
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
@@ -726,6 +728,7 @@ impl GatewayConfig {
                             llm_combos.push(GatewayComboConfig {
                                 cache: None,
                                 mcp_tools: None,
+                                json_guard: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -757,6 +760,7 @@ impl GatewayConfig {
                             llm_combos.push(GatewayComboConfig {
                                 cache: None,
                                 mcp_tools: None,
+                                json_guard: None,
                                 id: id.clone(),
                                 aliases: Vec::new(),
                                 strategy: LlmRoutingStrategy::Priority,
@@ -778,6 +782,7 @@ impl GatewayConfig {
                     llm_combos.push(GatewayComboConfig {
                         cache: None,
                         mcp_tools: None,
+                        json_guard: None,
                         id: "auto".to_string(),
                         aliases: am.aliases.clone(),
                         strategy: LlmRoutingStrategy::Auto,
@@ -1073,6 +1078,7 @@ fn ensure_default_live_gateway(
     live_group.combos.push(GatewayComboConfig {
         cache: None,
         mcp_tools: None,
+        json_guard: None,
         id: "gemini-live".to_string(),
         aliases: Vec::new(),
         strategy: LlmRoutingStrategy::Priority,

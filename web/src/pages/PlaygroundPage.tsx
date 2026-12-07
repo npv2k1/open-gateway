@@ -130,6 +130,8 @@ interface Telemetry {
   autoRouting?: string | null;
   skippedNativeTools?: string | null;
   requestId?: string | null;
+  jsonGuard?: string | null;
+  jsonGuardErrors?: string[];
   latencyMs: number;
   ttftMs?: number;
   status: number;
@@ -251,6 +253,10 @@ export function PlaygroundPage({
   const [virtualKey, setVirtualKey] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
+  const [structuredFormat, setStructuredFormat] = useState('text');
+  const [schemaText, setSchemaText] = useState(() =>
+    JSON.stringify({ type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }, null, 2)
+  );
   const [nativeTools, setNativeTools] = useState<string[]>([]);
   const [maxTokens, setMaxTokens] = useState<number | null>(null);
   const [mcpEnabledOverride, setMcpEnabledOverride] = useState<boolean>();
@@ -885,6 +891,22 @@ export function PlaygroundPage({
     }
     setMcpSteps([]);
     setMcpTrace(undefined);
+    let responseFormat: Record<string, unknown> | undefined;
+    if (format === 'openai' && structuredFormat === 'json_object') {
+      responseFormat = { type: 'json_object' };
+    } else if (format === 'openai' && structuredFormat === 'json_schema') {
+      try {
+        const schema: unknown = JSON.parse(schemaText);
+        if (typeof schema !== 'boolean' && (!schema || typeof schema !== 'object' || Array.isArray(schema))) {
+          throw new Error('A JSON Schema must be an object or boolean.');
+        }
+        responseFormat = { type: 'json_schema', json_schema: { name: 'playground', schema } };
+      } catch (error) {
+        onToast(`Invalid JSON Schema: ${(error as Error).message}`);
+        return;
+      }
+    }
+
     const userMsg: ChatMsg = {
       role: 'user',
       content:
@@ -919,6 +941,7 @@ export function PlaygroundPage({
       const body = buildChatPayload(effectiveModel, stream, nextHistory, undefined, undefined, true);
       const override = mcpRequestOverride(enabledMcp, mcpServerOverride);
       if (override) Object.assign(body, { mcp: override });
+      if (responseFormat) Object.assign(body, { response_format: responseFormat });
 
       const res = await fetch(url, {
         method: 'POST',
@@ -934,6 +957,7 @@ export function PlaygroundPage({
         bridge: res.headers.get('x-open-gateway-modality-bridge'),
         autoRouting: res.headers.get('x-open-gateway-auto-routing'),
         skippedNativeTools: res.headers.get('x-og-native-tools-skipped'),
+        jsonGuard: res.headers.get('x-og-json-guard'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs: 0,
         status: res.status,
@@ -989,6 +1013,7 @@ export function PlaygroundPage({
             try {
               const parsed = JSON.parse(payload);
               if (parsed.split) split = parsed.split;
+              if (Array.isArray(parsed.og_json_guard?.errors)) meta.jsonGuardErrors = parsed.og_json_guard.errors;
               let piece = '';
               let citations: SourceCitation[] = [];
               if (format === 'responses') {
@@ -1064,6 +1089,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
           addResponseId(json);
         }
         if (Array.isArray(json?.og_trace?.steps)) setMcpTrace(json.og_trace);
+        if (Array.isArray(json.og_json_guard?.errors)) meta.jsonGuardErrors = json.og_json_guard.errors;
         const reply =
           responses
             ? responses.text || JSON.stringify(json, null, 2)
@@ -2234,6 +2260,33 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                 onChange={setNativeTools}
               />
             )}
+            {format === 'openai' && (
+              <>
+                <label className="block text-xs font-medium">
+                  Response format
+                  <select
+                    value={structuredFormat}
+                    onChange={(e) => setStructuredFormat(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <option value="text">Text</option>
+                    <option value="json_object">JSON object</option>
+                    <option value="json_schema">JSON Schema</option>
+                  </select>
+                </label>
+                {structuredFormat === 'json_schema' && (
+                  <label className="block text-xs font-medium">
+                    JSON Schema
+                    <textarea
+                      value={schemaText}
+                      onChange={(e) => setSchemaText(e.target.value)}
+                      rows={6}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                )}
+              </>
+            )}
             <div className="grid grid-cols-2 gap-2.5">
               <label className="block">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -2574,6 +2627,16 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                 <Badge tone={telemetry.status < 400 ? 'emerald' : 'red'}>
                   HTTP {telemetry.status}
                 </Badge>
+                {telemetry.jsonGuard && (
+                  <Badge tone={telemetry.jsonGuard === 'failed' ? 'red' : telemetry.jsonGuard === 'repaired' ? 'amber' : 'emerald'}>
+                    JSON Guard: {telemetry.jsonGuard}
+                  </Badge>
+                )}
+                {!!telemetry.jsonGuardErrors?.length && (
+                  <ul className="w-full list-disc pl-4 text-red-700 dark:text-red-300">
+                    {telemetry.jsonGuardErrors.map((error, index) => <li key={index}>{error}</li>)}
+                  </ul>
+                )}
                 {telemetry.provider && (
                   <Badge tone="blue">
                     {telemetry.provider}/{telemetry.model}

@@ -2,6 +2,7 @@ use axum::{
     body::Body,
     extract::Request,
     http::{Method, StatusCode},
+    response::IntoResponse,
     routing::post,
     Json, Router,
 };
@@ -2428,4 +2429,290 @@ cache = {{enabled = true}}
         .iter()
         .filter(|row| row.split_parent_id.is_none())
         .all(|row| !row.grounded));
+}
+
+#[tokio::test]
+async fn json_guard_validates_repairs_and_replays_structured_chat() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let upstream_seen = seen.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let seen = upstream_seen.clone();
+        async move {
+            assert!(body.get("og_json_guard").is_none());
+            seen.lock().unwrap().push(body.clone());
+            let messages = body["messages"].as_array().unwrap();
+            let scenario = messages.iter().find(|message| message["role"] == "user").unwrap()["content"].as_str().unwrap();
+            let repaired = messages.last().unwrap()["content"].as_str().unwrap().starts_with("The previous output failed");
+            if repaired {
+                assert_eq!(body["temperature"], 0);
+                assert_eq!(body["stream"], false);
+                assert_eq!(messages[messages.len() - 2]["role"], "assistant");
+            }
+            if scenario == "unsupported" && body.get("response_format").is_some() {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"response_format is unsupported"}}))).into_response();
+            }
+            let output = match scenario {
+                "fenced" => "```json\n{\"count\":1}\n```",
+                "prose" => "Result: {\"count\":1}",
+                "parse only" => "[true, 3]",
+                "unsupported" => "{\"count\":2}",
+                "same" | "stream repair" if repaired => "{\"count\":2}",
+                "next" if body["model"] == "fallback-model" => "{\"count\":3}",
+                "bad" if body["model"] == "fallback-model" => "last output remains raw",
+                _ => "{\"count\":\"bad\"}",
+            };
+            let finish = if scenario == "bad" { "length" } else { "stop" };
+            let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+            if body["stream"] == true {
+                let (head, tail) = output.split_at(output.len() / 2);
+                let sse = [json!({"choices":[{"index":0,"delta":{"role":"assistant","content":head},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"content":tail},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}),
+                    json!({"choices":[],"usage":usage})]
+                    .into_iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>() + "data: [DONE]\n\n";
+                return ([("content-type", "text/event-stream")], sse).into_response();
+            }
+            Json(json!({"id":"mock","object":"chat.completion","created":123,
+                "model":body["model"], "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
+                "usage":usage})).into_response()
+        }
+    }));
+    let mut listener = None;
+    for port in 18800..=18899 {
+        if let Ok(bound) = TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(bound);
+            break;
+        }
+    }
+    let listener = listener.expect("expected an open Night 3 loopback port");
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[master_access_token]
+enabled = true
+header_name = "Authorization"
+tokens = ["test-master"]
+
+[capture]
+enabled = true
+
+[gateways.llm]
+kind = "llm"
+path = "/llm/v1"
+default = true
+
+[gateways.llm.providers.local]
+format = "openai"
+base_url = "http://{upstream}/v1"
+api_key = "mock"
+
+[[gateways.llm.combos]]
+id = "guard"
+aliases = ["guard-alias"]
+strategy = "priority"
+targets = [
+    {{ provider = "local", model = "primary-model", priority = 1, input_cost_per_million = 1.0, output_cost_per_million = 2.0 }},
+    {{ provider = "local", model = "fallback-model", priority = 2, input_cost_per_million = 1.0, output_cost_per_million = 2.0 }}
+]
+
+[[gateways.llm.combos]]
+id = "guard-off"
+json_guard = {{ enabled = false }}
+targets = [{{ provider = "local", model = "primary-model" }}]
+"#
+    ));
+    let schema = json!({"type":"json_schema","json_schema":{"name":"test","strict":true,"schema":{
+        "type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false
+    }}});
+    let send = |payload: Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/llm/v1/chat/completions")
+                .header("authorization", "Bearer test-master")
+                .header("content-type", "application/json")
+                .header("x-og-capture", "1")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+    };
+    for (scenario, expected_status, expected_output, models) in [
+        ("fenced", "valid", "{\"count\":1}", vec!["primary-model"]),
+        ("prose", "valid", "{\"count\":1}", vec!["primary-model"]),
+        (
+            "same",
+            "repaired",
+            "{\"count\":2}",
+            vec!["primary-model", "primary-model"],
+        ),
+        (
+            "next",
+            "repaired",
+            "{\"count\":3}",
+            vec!["primary-model", "primary-model", "fallback-model"],
+        ),
+        (
+            "bad",
+            "failed",
+            "last output remains raw",
+            vec!["primary-model", "primary-model", "fallback-model"],
+        ),
+        ("parse only", "valid", "[true, 3]", vec!["primary-model"]),
+        (
+            "unsupported",
+            "repaired",
+            "{\"count\":2}",
+            vec!["primary-model", "primary-model"],
+        ),
+    ] {
+        seen.lock().unwrap().clear();
+        let format = if scenario == "parse only" {
+            json!({"type":"json_object"})
+        } else {
+            schema.clone()
+        };
+        let res = send(json!({"model":"guard-alias", "messages":[{"role":"user","content":scenario}], "response_format":format})).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{scenario}");
+        assert_eq!(
+            res.headers()["x-og-json-guard"],
+            expected_status,
+            "{scenario}"
+        );
+        let id = res.headers()["x-open-gateway-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let value: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], expected_output);
+        assert_eq!(value["og_json_guard"]["repairs"], models.len() - 1);
+        if expected_status == "failed" {
+            assert_eq!(value["choices"][0]["finish_reason"], "length");
+            assert!(!value["og_json_guard"]["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        }
+        let calls = seen.lock().unwrap().clone();
+        let actual_models: Vec<_> = calls
+            .iter()
+            .map(|call| call["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_models, models);
+        assert_eq!(calls[0]["response_format"], format);
+        if scenario == "unsupported" {
+            assert!(calls[1].get("response_format").is_none());
+        }
+        if scenario == "next" {
+            let logs = storage
+                .query_usage_logs(&UsageLogFilter::default())
+                .unwrap();
+            let parent = logs.rows.iter().find(|row| row.request_id == id).unwrap();
+            let children: Vec<_> = logs
+                .rows
+                .iter()
+                .filter(|row| row.repair_of.as_deref() == Some(&id))
+                .collect();
+            assert_eq!(children.len(), 3);
+            assert_eq!(parent.cost_usd, 0.0);
+            assert_eq!(children.iter().map(|row| row.total_tokens).sum::<u64>(), 45);
+            let cost: f64 = children.iter().map(|row| row.cost_usd).sum();
+            assert!((cost - 0.00006).abs() < 1e-9);
+            assert!((value["og_json_guard"]["cost_usd"].as_f64().unwrap() - cost).abs() < 1e-9);
+            assert_eq!(value["usage"]["total_tokens"], 45);
+            let captured = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let rows = storage
+                        .query_usage_logs(&UsageLogFilter::default())
+                        .unwrap()
+                        .rows;
+                    let count = rows
+                        .iter()
+                        .filter(|row| {
+                            row.repair_of.as_deref() == Some(&id) && row.capture_id.is_some()
+                        })
+                        .count();
+                    if count == 3 {
+                        break count;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("all repair captures are persisted");
+            assert_eq!(captured, 3);
+        }
+    }
+
+    for (scenario, expected_status, expected_output, calls) in [
+        ("fenced", "valid", r#"{"count":1}"#, 1),
+        ("stream repair", "repaired", r#"{"count":2}"#, 2),
+        ("bad", "failed", "last output remains raw", 3),
+    ] {
+        seen.lock().unwrap().clear();
+        let res = send(
+            json!({"model":"guard","stream":true,"stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":scenario}], "response_format":schema}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{scenario}");
+        assert_eq!(res.headers()["content-type"], "text/event-stream");
+        assert_eq!(res.headers()["x-og-json-guard"], expected_status);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let sse = std::str::from_utf8(&bytes).unwrap();
+        assert!(sse.ends_with("data: [DONE]\n\n"));
+        let events: Vec<Value> = sse
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .collect();
+        assert!(events
+            .iter()
+            .any(|event| event["choices"][0]["delta"]["content"] == expected_output));
+        assert!(events
+            .iter()
+            .any(|event| event["usage"]["total_tokens"] == calls * 15));
+        assert!(events
+            .iter()
+            .any(|event| event["og_json_guard"]["status"] == expected_status));
+        assert!(!sse.contains("count\\\":\\\"bad"));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), calls);
+        assert_eq!(seen[0]["stream"], true);
+    }
+
+    for (model, opt_out) in [
+        ("guard", json!({"og_json_guard":false})),
+        ("guard-off", json!({})),
+    ] {
+        seen.lock().unwrap().clear();
+        let mut payload = json!({"model":model, "messages":[{"role":"user","content":"fenced"}], "response_format":schema});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(opt_out.as_object().unwrap().clone());
+        let res = send(payload).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key("x-og-json-guard"));
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("```json"));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["messages"].as_array().unwrap().len(), 1);
+    }
+
+    seen.lock().unwrap().clear();
+    let res = send(json!({"model":"guard","messages":[{"role":"user","content":"fenced"}],
+        "response_format":{"type":"json_schema","json_schema":{"schema":{"$ref":"https://example.invalid/schema"}}}
+    })).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(seen.lock().unwrap().is_empty());
 }

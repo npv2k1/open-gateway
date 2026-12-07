@@ -1206,18 +1206,18 @@ pub fn openai_req_to_gemini_with_context(
             gen_cfg.insert("stopSequences".to_string(), Value::Array(seqs));
         }
     }
-    let response_format = &req["response_format"];
-    if matches!(
-        response_format["type"].as_str(),
-        Some("json_object" | "json_schema")
-    ) {
-        gen_cfg.insert("responseMimeType".into(), json!("application/json"));
-        if let Some(schema) = response_format
-            .pointer("/json_schema/schema")
-            .filter(|schema| schema.is_object())
-        {
-            gen_cfg.insert("responseJsonSchema".into(), schema.clone());
+    let format = &req["response_format"];
+    match format["type"].as_str() {
+        Some("json_schema") => {
+            if let Some(schema) = format["json_schema"].get("schema") {
+                gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+                gen_cfg.insert("responseJsonSchema".to_string(), schema.clone());
+            }
         }
+        Some("json_object") => {
+            gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+        }
+        _ => {}
     }
     if let Some(effort) = req["reasoning_effort"].as_str() {
         let model = upstream_model
@@ -2167,7 +2167,10 @@ mod tests {
                 {"role": "system", "content": "System prompt"},
                 {"role": "user", "content": "Hi"}
             ],
-            "max_tokens": 256
+            "max_tokens": 256,
+            "response_format": {"type":"json_schema","json_schema":{"schema":{
+                "type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]
+            }}}
         });
         let gem_req = openai_req_to_gemini(&req).unwrap();
         assert_eq!(
@@ -2176,6 +2179,15 @@ mod tests {
         );
         assert_eq!(gem_req["contents"][0]["role"], "user");
         assert_eq!(gem_req["generationConfig"]["maxOutputTokens"], 256);
+
+        assert_eq!(
+            gem_req["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            gem_req["generationConfig"]["responseJsonSchema"],
+            req["response_format"]["json_schema"]["schema"]
+        );
 
         let gem_resp = json!({
             "candidates": [{
