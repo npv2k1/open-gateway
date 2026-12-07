@@ -111,6 +111,7 @@ struct CaptureDecision {
     vk_policy: String,
     include_stream_chunks: bool,
     include_binary: bool,
+    global_only_errors: bool,
 }
 
 impl CaptureDecision {
@@ -131,6 +132,8 @@ pub struct CaptureCollector {
     gateway: String,
     combo: String,
     virtual_key_id: Option<String>,
+    traffic_type: String,
+    split_parent_id: Option<String>,
     decision: CaptureDecision,
     config: CaptureConfig,
     next_seq: i64,
@@ -142,12 +145,62 @@ impl CaptureCollector {
         self.decision.should_record_parts()
     }
 
+    pub fn with_traffic_type(mut self, traffic_type: impl Into<String>) -> Self {
+        self.traffic_type = traffic_type.into();
+        self
+    }
+
+    pub fn set_traffic_type(&mut self, traffic_type: impl Into<String>) {
+        self.traffic_type = traffic_type.into();
+    }
+
     pub fn include_stream_chunks(&self) -> bool {
         self.decision.include_stream_chunks
     }
 
+    pub fn include_binary(&self) -> bool {
+        self.decision.include_binary
+    }
+
+    pub fn is_force_header(&self) -> bool {
+        self.decision.force_header
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.config.max_body_kb.max(1).saturating_mul(1024)
+    }
+
     pub fn redact_headers_config(&self) -> &[String] {
         &self.config.redact_headers
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_custom_part(
+        &mut self,
+        kind: &str,
+        attempt_no: u32,
+        provider: Option<&str>,
+        model: Option<&str>,
+        status: Option<u16>,
+        headers_json: String,
+        raw_body: &[u8],
+        mime: &str,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        let seq = self.alloc_seq();
+        self.parts.push(PendingPart {
+            seq,
+            kind: kind.to_string(),
+            attempt_no,
+            provider: provider.map(str::to_string),
+            model: model.map(str::to_string),
+            status,
+            headers_json,
+            raw_body: raw_body.to_vec(),
+            body_mime: mime.to_string(),
+        });
     }
 
     pub fn record_ingress_request(
@@ -357,6 +410,8 @@ impl CaptureCollector {
                 truncated: any_truncated,
                 session_id: self.decision.session_id,
                 attempt_count,
+                traffic_type: self.traffic_type,
+                split_parent_id: self.split_parent_id,
             },
             parts,
         };
@@ -632,6 +687,8 @@ impl CaptureService {
                 gateway: gateway.to_string(),
                 combo: combo.to_string(),
                 virtual_key_id: virtual_key_id.map(str::to_string),
+                traffic_type: String::new(),
+                split_parent_id: None,
                 decision: CaptureDecision {
                     session_id: None,
                     matched_rule: None,
@@ -639,6 +696,7 @@ impl CaptureService {
                     vk_policy: "never".to_string(),
                     include_stream_chunks: false,
                     include_binary: false,
+                    global_only_errors: false,
                 },
                 config: cfg,
                 next_seq: 1,
@@ -657,7 +715,16 @@ impl CaptureService {
 
         let matched_rule = if cfg.enabled {
             if cfg.rules.is_empty() {
-                Some(CaptureRuleConfig::default())
+                Some(CaptureRuleConfig {
+                    gateway: None,
+                    combo: None,
+                    virtual_key: None,
+                    sample_rate: 1.0,
+                    status: None,
+                    only_errors: cfg.only_errors,
+                    include_stream_chunks: cfg.include_stream_chunks,
+                    include_binary: cfg.include_binary,
+                })
             } else {
                 cfg.rules
                     .iter()
@@ -668,18 +735,20 @@ impl CaptureService {
             None
         };
 
-        let include_stream_chunks = active_session
-            .as_ref()
-            .map(|s| s.include_stream_chunks)
-            .unwrap_or(false)
+        let include_stream_chunks = (cfg.enabled && cfg.include_stream_chunks)
+            || active_session
+                .as_ref()
+                .map(|s| s.include_stream_chunks)
+                .unwrap_or(false)
             || matched_rule
                 .as_ref()
                 .map(|r| r.include_stream_chunks)
                 .unwrap_or(false);
-        let include_binary = active_session
-            .as_ref()
-            .map(|s| s.include_binary)
-            .unwrap_or(false)
+        let include_binary = (cfg.enabled && cfg.include_binary)
+            || active_session
+                .as_ref()
+                .map(|s| s.include_binary)
+                .unwrap_or(false)
             || matched_rule
                 .as_ref()
                 .map(|r| r.include_binary)
@@ -690,6 +759,8 @@ impl CaptureService {
             gateway: gateway.to_string(),
             combo: combo.to_string(),
             virtual_key_id: virtual_key_id.map(str::to_string),
+            traffic_type: String::new(),
+            split_parent_id: crate::llm::split::parent_id(request_id).map(str::to_owned),
             decision: CaptureDecision {
                 session_id: active_session.map(|s| s.id),
                 matched_rule,
@@ -697,6 +768,7 @@ impl CaptureService {
                 vk_policy,
                 include_stream_chunks,
                 include_binary,
+                global_only_errors: cfg.enabled && cfg.only_errors,
             },
             config: cfg,
             next_seq: 1,
@@ -721,7 +793,8 @@ impl CaptureService {
         let Some(ref rule) = decision.matched_rule else {
             return false;
         };
-        if rule.only_errors && status < 400 && fallback_count == 0 {
+        if (rule.only_errors || decision.global_only_errors) && status < 400 && fallback_count == 0
+        {
             return false;
         }
         if let Some(ref st) = rule.status {

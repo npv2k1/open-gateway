@@ -378,7 +378,11 @@ impl Pipeline<'_> {
         } else if let Some(obj) = request.as_object_mut() {
             obj.remove("stream_options");
         }
-        let headers = crate::arena::internal_headers();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-og-cache", HeaderValue::from_static("bypass"));
+        if self.input.collector.is_force_header() {
+            headers.insert("x-og-capture", HeaderValue::from_static("1"));
+        }
         let parent = self.input.request_id.clone();
         let mut log = ChildLog {
             router: self.router,

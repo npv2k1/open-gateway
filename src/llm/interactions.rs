@@ -13,6 +13,7 @@ use super::{
     NewUsageLog, UsageInfo,
 };
 use crate::api_key::SharedApiKeySelector;
+use crate::capture::{redact::redact_headers, CaptureCollector};
 use crate::config::{LlmProviderConfig, ProviderFormat};
 use crate::live_logs::{now_iso, LiveLogEvent};
 use crate::llm::key_balancer::ResolvedProviderKey;
@@ -663,6 +664,36 @@ fn build_upstream_interaction_request(
     req.timeout(Duration::from_secs(timeout_secs.max(1)))
 }
 
+fn redacted_interaction_headers_json(
+    provider_cfg: &LlmProviderConfig,
+    key: &ResolvedProviderKey,
+    inbound_revision: Option<&str>,
+    redact_hdrs: &[String],
+) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if key.query_param_name.is_none() {
+        if let Some(ref sec) = key.secret {
+            let hdr = if key.oauth_connection_id.is_some() {
+                key.header_name.as_deref().unwrap_or("Authorization")
+            } else {
+                key.header_name.as_deref().unwrap_or("x-goog-api-key")
+            };
+            pairs.push((hdr.to_string(), sec.clone()));
+        }
+    }
+    for (hk, hv) in &key.oauth_extra_headers {
+        pairs.push((hk.clone(), hv.clone()));
+    }
+    for (k, v) in &provider_cfg.headers {
+        pairs.push((k.clone(), v.clone()));
+    }
+    if let Some(rev) = inbound_revision.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("Api-Revision".to_string(), rev.to_string()));
+    }
+    let refs = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    serde_json::to_string(&redact_headers(refs, redact_hdrs)).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Resolve the exact `ResolvedProviderKey` recorded on an interaction row for key affinity.
 pub fn resolve_bound_key(
     _provider_name: &str,
@@ -1033,6 +1064,7 @@ async fn create_interaction_with_failover(
     inbound_revision: Option<&str>,
     caller: Option<&str>,
     caller_key_id: Option<&str>,
+    mut collector: Option<&mut CaptureCollector>,
 ) -> Result<
     (
         ResolvedTarget,
@@ -1049,6 +1081,12 @@ async fn create_interaction_with_failover(
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_error = "No Antigravity upstream target succeeded".to_string();
     let mut attempted_targets = 0usize;
+    let mut attempt_ordinal = 0u32;
+    let payload_bytes = if collector.as_ref().is_some_and(|c| c.is_active()) {
+        serde_json::to_vec(payload).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     for (idx, target) in route.targets.iter().cloned().enumerate() {
         if attempted_targets >= max_attempts {
@@ -1070,6 +1108,24 @@ async fn create_interaction_with_failover(
 
         let mut target_had_retryable = false;
         for key in keys {
+            attempt_ordinal += 1;
+            if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                let hdr_json = redacted_interaction_headers_json(
+                    provider_cfg,
+                    &key,
+                    inbound_revision,
+                    c.redact_headers_config(),
+                );
+                c.record_attempt_request(
+                    attempt_ordinal,
+                    &target.provider,
+                    &target.model,
+                    &create_url,
+                    hdr_json,
+                    &payload_bytes,
+                    "application/json",
+                );
+            }
             let req = build_upstream_interaction_request(
                 &router.client,
                 reqwest::Method::POST,
@@ -1085,6 +1141,17 @@ async fn create_interaction_with_failover(
                 Ok(resp) => {
                     let sc = resp.status();
                     let body_bytes = resp.bytes().await.unwrap_or_default();
+                    if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                        c.record_attempt_response(
+                            attempt_ordinal,
+                            &target.provider,
+                            &target.model,
+                            Some(sc.as_u16()),
+                            "{}".to_string(),
+                            &body_bytes,
+                            "application/json",
+                        );
+                    }
                     let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
 
                     // NEVER retry a create that returned an interaction ID (work may have started).
@@ -1184,12 +1251,25 @@ async fn create_interaction_with_failover(
                     return Err((sc, err_txt));
                 }
                 Err(e) => {
+                    let is_connect = e.is_connect();
+                    let clean_err = e.without_url().to_string();
+                    if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                        c.record_attempt_response(
+                            attempt_ordinal,
+                            &target.provider,
+                            &target.model,
+                            None,
+                            "{}".to_string(),
+                            clean_err.as_bytes(),
+                            "text/plain",
+                        );
+                    }
                     // Only failover on connect errors (guaranteed pre-execution).
                     // Timeouts or mid-stream drops after TCP send may have already created upstream work!
-                    if e.is_connect() {
+                    if is_connect {
                         target_had_retryable = true;
                         last_status = StatusCode::BAD_GATEWAY;
-                        last_error = format!("Connect error: {}", e.without_url());
+                        last_error = format!("Connect error: {clean_err}");
                         router.key_balancer.record_key_failure(
                             &target.provider,
                             &key,
@@ -1201,7 +1281,7 @@ async fn create_interaction_with_failover(
                     }
                     return Err((
                         StatusCode::GATEWAY_TIMEOUT,
-                        format!("Upstream create request failed: {}", e.without_url()),
+                        format!("Upstream create request failed: {clean_err}"),
                     ));
                 }
             }
@@ -1227,6 +1307,7 @@ async fn send_poll_or_cancel(
     suffix: &str,
     inbound_revision: Option<&str>,
     client_opt: Option<&AuthenticatedClient>,
+    mut collector: Option<&mut CaptureCollector>,
 ) -> Result<Value, (StatusCode, String)> {
     let provider_cfg = router.config.providers.get(&rec.provider).ok_or_else(|| {
         (
@@ -1256,6 +1337,24 @@ async fn send_poll_or_cancel(
         })
         .unwrap_or(0.0);
 
+    if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+        let hdr_json = redacted_interaction_headers_json(
+            provider_cfg,
+            &key,
+            inbound_revision,
+            c.redact_headers_config(),
+        );
+        c.record_attempt_request(
+            1,
+            &rec.provider,
+            &rec.model,
+            &url,
+            hdr_json,
+            &[],
+            "application/json",
+        );
+    }
+
     let resp = build_upstream_interaction_request(
         &router.client,
         method,
@@ -1268,14 +1367,34 @@ async fn send_poll_or_cancel(
     .send()
     .await
     .map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("Upstream interaction request failed: {}", e.without_url()),
-        )
+        let msg = format!("Upstream interaction request failed: {}", e.without_url());
+        if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+            c.record_attempt_response(
+                1,
+                &rec.provider,
+                &rec.model,
+                None,
+                "{}".to_string(),
+                msg.as_bytes(),
+                "text/plain",
+            );
+        }
+        (StatusCode::BAD_GATEWAY, msg)
     })?;
 
     let sc = resp.status();
     let bytes = resp.bytes().await.unwrap_or_default();
+    if let Some(c) = collector.filter(|c| c.is_active()) {
+        c.record_attempt_response(
+            1,
+            &rec.provider,
+            &rec.model,
+            Some(sc.as_u16()),
+            "{}".to_string(),
+            &bytes,
+            "application/json",
+        );
+    }
     if !sc.is_success() {
         return Err((sc, String::from_utf8_lossy(&bytes).to_string()));
     }
@@ -1304,7 +1423,7 @@ pub(crate) async fn poll_interaction_by_id(
                 format!("Unknown interaction '{interaction_id}'"),
             )
         })?;
-    let val = send_poll_or_cancel(router, &rec, reqwest::Method::GET, "", None, None).await?;
+    let val = send_poll_or_cancel(router, &rec, reqwest::Method::GET, "", None, None, None).await?;
     let updated = router
         .storage
         .get_agent_interaction(interaction_id)
@@ -1329,8 +1448,16 @@ pub(crate) async fn cancel_interaction_by_id(
                 format!("Unknown interaction '{interaction_id}'"),
             )
         })?;
-    let val =
-        send_poll_or_cancel(router, &rec, reqwest::Method::POST, ":cancel", None, None).await?;
+    let val = send_poll_or_cancel(
+        router,
+        &rec,
+        reqwest::Method::POST,
+        ":cancel",
+        None,
+        None,
+        None,
+    )
+    .await?;
     let updated = router
         .storage
         .get_agent_interaction(interaction_id)
@@ -1367,6 +1494,8 @@ pub(crate) async fn handle_native_create(
     master_access_token: &crate::config::MasterAccessTokenConfig,
     body: axum::body::Bytes,
 ) -> Response {
+    let started_at = Instant::now();
+    let request_id = format!("int_{}", uuid::Uuid::new_v4().simple());
     let client = match router.authenticate(headers, master_access_token) {
         Ok(c) => c,
         Err((status, kind, msg)) => {
@@ -1398,6 +1527,27 @@ pub(crate) async fn handle_native_create(
         .map(str::to_string);
     let (caller, caller_key_id) = caller_identity(&client);
 
+    let mut collector = router
+        .capture()
+        .begin_request(
+            &request_id,
+            &router.gateway_id,
+            &route.virtual_model_id,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            headers,
+        )
+        .with_traffic_type("agent");
+    if collector.is_active() {
+        collector.record_ingress_request(
+            "POST",
+            "/v1beta/interactions",
+            headers,
+            &body,
+            "application/json",
+        );
+    }
+
     match create_interaction_with_failover(
         router,
         &route,
@@ -1405,6 +1555,7 @@ pub(crate) async fn handle_native_create(
         inbound_rev.as_deref(),
         Some(caller),
         caller_key_id,
+        Some(&mut collector),
     )
     .await
     {
@@ -1417,16 +1568,44 @@ pub(crate) async fn handle_native_create(
             let mut resp = (StatusCode::OK, Json(val.clone())).into_response();
             attach_gateway_headers(
                 resp.headers_mut(),
-                &format!("int_{}", uuid::Uuid::new_v4().simple()),
+                &request_id,
                 &target.provider,
                 &target.model,
                 fallback_count,
                 Some(&key.label),
             );
             attach_antigravity_headers(resp.headers_mut(), &val);
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&val).unwrap_or_default();
+                collector.record_ingress_response(200, resp.headers(), &raw, "application/json");
+                collector.finish(
+                    router.capture(),
+                    200,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    fallback_count,
+                );
+            }
             resp
         }
-        Err((sc, err)) => format_error_response(IngressFormat::Gemini, sc, "upstream_error", &err),
+        Err((sc, err)) => {
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&json!({ "error": { "message": &err } }))
+                    .unwrap_or_default();
+                collector.record_ingress_response(
+                    sc.as_u16(),
+                    &HeaderMap::new(),
+                    &raw,
+                    "application/json",
+                );
+                collector.finish(
+                    router.capture(),
+                    sc.as_u16(),
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                );
+            }
+            format_error_response(IngressFormat::Gemini, sc, "upstream_error", &err)
+        }
     }
 }
 
@@ -1438,6 +1617,8 @@ pub(crate) async fn handle_native_get_or_cancel(
     interaction_id: &str,
     is_cancel: bool,
 ) -> Response {
+    let started_at = Instant::now();
+    let request_id = format!("int_{}", uuid::Uuid::new_v4().simple());
     let client = match router.authenticate(headers, master_access_token) {
         Ok(c) => c,
         Err((status, kind, msg)) => {
@@ -1482,6 +1663,23 @@ pub(crate) async fn handle_native_get_or_cancel(
     };
     let suffix = if is_cancel { ":cancel" } else { "" };
 
+    let mut collector = router
+        .capture()
+        .begin_request(
+            &request_id,
+            &router.gateway_id,
+            &rec.combo,
+            client.virtual_key().map(|k| k.id.as_str()),
+            client.virtual_key().map(|k| k.capture.as_str()),
+            headers,
+        )
+        .with_traffic_type("agent");
+    if collector.is_active() {
+        let req_path = format!("/v1beta/interactions/{interaction_id}{suffix}");
+        let req_method = if is_cancel { "POST" } else { "GET" };
+        collector.record_ingress_request(req_method, &req_path, headers, &[], "application/json");
+    }
+
     match send_poll_or_cancel(
         router,
         &rec,
@@ -1489,6 +1687,7 @@ pub(crate) async fn handle_native_get_or_cancel(
         suffix,
         inbound_rev.as_deref(),
         Some(&client),
+        Some(&mut collector),
     )
     .await
     {
@@ -1503,9 +1702,37 @@ pub(crate) async fn handle_native_get_or_cancel(
                 Some(&rec.key_id),
             );
             attach_antigravity_headers(resp.headers_mut(), &val);
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&val).unwrap_or_default();
+                collector.record_ingress_response(200, resp.headers(), &raw, "application/json");
+                collector.finish(
+                    router.capture(),
+                    200,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                );
+            }
             resp
         }
-        Err((sc, err)) => format_error_response(IngressFormat::Gemini, sc, "upstream_error", &err),
+        Err((sc, err)) => {
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&json!({ "error": { "message": &err } }))
+                    .unwrap_or_default();
+                collector.record_ingress_response(
+                    sc.as_u16(),
+                    &HeaderMap::new(),
+                    &raw,
+                    "application/json",
+                );
+                collector.finish(
+                    router.capture(),
+                    sc.as_u16(),
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                );
+            }
+            format_error_response(IngressFormat::Gemini, sc, "upstream_error", &err)
+        }
     }
 }
 
@@ -1522,6 +1749,7 @@ pub(crate) async fn execute_chat_wrapper(
     headers: &HeaderMap,
     request_id: String,
     started_at: Instant,
+    mut collector: CaptureCollector,
 ) -> Response {
     let is_stream = req_body
         .get("stream")
@@ -1536,11 +1764,23 @@ pub(crate) async fn execute_chat_wrapper(
     let create_payload = match openai_chat_to_interaction_create(&req_body, &target.model) {
         Ok(p) => p,
         Err(e) => {
+            let msg = format!("Failed converting request for Antigravity: {e}");
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&json!({ "error": { "message": &msg } }))
+                    .unwrap_or_default();
+                collector.record_ingress_response(400, &HeaderMap::new(), &raw, "application/json");
+                collector.finish(
+                    router.capture(),
+                    400,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                );
+            }
             return format_error_response(
                 IngressFormat::OpenAi,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                &format!("Failed converting request for Antigravity: {e}"),
+                &msg,
             );
         }
     };
@@ -1554,11 +1794,28 @@ pub(crate) async fn execute_chat_wrapper(
             inbound_rev.as_deref(),
             Some(caller),
             caller_key_id,
+            Some(&mut collector),
         )
         .await
         {
             Ok(res) => res,
             Err((sc, msg)) => {
+                if collector.is_active() {
+                    let raw = serde_json::to_vec(&json!({ "error": { "message": &msg } }))
+                        .unwrap_or_default();
+                    collector.record_ingress_response(
+                        sc.as_u16(),
+                        &HeaderMap::new(),
+                        &raw,
+                        "application/json",
+                    );
+                    collector.finish(
+                        router.capture(),
+                        sc.as_u16(),
+                        started_at.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                    );
+                }
                 return format_error_response(IngressFormat::OpenAi, sc, "upstream_error", &msg);
             }
         };
@@ -1650,9 +1907,17 @@ pub(crate) async fn execute_chat_wrapper(
             let mut emitted_steps = 0usize;
             let mut sent_role = false;
             let cmpl_id = format!("chatcmpl_{}", interaction_id);
+            let max_chunk_bytes = collector.max_body_bytes().saturating_add(1);
+            let mut raw_sse_chunks: Vec<u8> = Vec::new();
+            let capture_chunks = collector.is_active() && collector.include_stream_chunks();
 
-            let send_sse_json = |val: &Value| -> bool {
+            let mut send_sse_json = |val: &Value| -> bool {
                 let s = format!("data: {}\n\n", val);
+                if capture_chunks && raw_sse_chunks.len() < max_chunk_bytes {
+                    let rem = max_chunk_bytes - raw_sse_chunks.len();
+                    let take = rem.min(s.len());
+                    raw_sse_chunks.extend_from_slice(&s.as_bytes()[..take]);
+                }
                 tx.try_send(Ok(Bytes::from(s))).is_ok()
             };
 
@@ -1690,11 +1955,12 @@ pub(crate) async fn execute_chat_wrapper(
                     .unwrap_or("in_progress");
                 if is_terminal_status(st) {
                     guard.disarm();
+                    let elapsed_ms = started_at.elapsed().as_secs_f64() * 1000.0;
                     record_interaction_state_and_usage(
                         &router,
                         &rec,
                         &latest,
-                        started_at.elapsed().as_secs_f64() * 1000.0,
+                        elapsed_ms,
                         Some(&client),
                     );
                     if st == "failed" {
@@ -1702,14 +1968,33 @@ pub(crate) async fn execute_chat_wrapper(
                             .get("error")
                             .and_then(|e| e.get("message").and_then(Value::as_str))
                             .unwrap_or("Antigravity interaction failed");
-                        let _ = send_sse_json(&json!({
+                        let err_payload = json!({
                             "error": {
                                 "message": err_msg,
                                 "type": "upstream_error",
                                 "interaction_id": interaction_id,
                             }
-                        }));
+                        });
+                        let _ = send_sse_json(&err_payload);
                         let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        if collector.is_active() {
+                            if !raw_sse_chunks.is_empty() {
+                                collector.record_stream_chunks(
+                                    1,
+                                    &chosen_target.provider,
+                                    &chosen_target.model,
+                                    &raw_sse_chunks,
+                                );
+                            }
+                            let raw = serde_json::to_vec(&err_payload).unwrap_or_default();
+                            collector.record_ingress_response(
+                                502,
+                                &HeaderMap::new(),
+                                &raw,
+                                "application/json",
+                            );
+                            collector.finish(router.capture(), 502, elapsed_ms, fallback_count);
+                        }
                         return;
                     }
 
@@ -1763,6 +2048,26 @@ pub(crate) async fn execute_chat_wrapper(
                     });
                     let _ = send_sse_json(&final_chunk);
                     let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    let capture_id = if collector.is_active() {
+                        if !raw_sse_chunks.is_empty() {
+                            collector.record_stream_chunks(
+                                1,
+                                &chosen_target.provider,
+                                &chosen_target.model,
+                                &raw_sse_chunks,
+                            );
+                        }
+                        let raw = serde_json::to_vec(&openai_resp).unwrap_or_default();
+                        collector.record_ingress_response(
+                            200,
+                            &HeaderMap::new(),
+                            &raw,
+                            "application/json",
+                        );
+                        collector.finish(router.capture(), 200, elapsed_ms, fallback_count)
+                    } else {
+                        None
+                    };
                     router.live_logs.emit(LiveLogEvent::RequestFinished {
                         request_id: req_id_clone,
                         timestamp: now_iso(),
@@ -1776,24 +2081,40 @@ pub(crate) async fn execute_chat_wrapper(
                         total_tokens: usage.total_tokens,
                         cost_usd: 0.0,
                         saved_cost_usd: None,
-                        latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+                        latency_ms: elapsed_ms,
                         error: None,
-                        captured: false,
-                        capture_id: None,
+                        captured: capture_id.is_some(),
+                        capture_id,
                     });
                     return;
                 }
 
                 if started_at.elapsed() >= max_timeout {
                     let _ = guard.send_cancel_now().await;
-                    let _ = send_sse_json(&json!({
+                    let timeout_payload = json!({
                         "error": {
                             "message": format!("Antigravity interaction '{interaction_id}' timed out after {}s and was cancelled", max_timeout.as_secs()),
                             "type": "timeout",
                             "interaction_id": interaction_id,
                         }
-                    }));
+                    });
+                    let _ = send_sse_json(&timeout_payload);
                     let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    if collector.is_active() {
+                        let raw = serde_json::to_vec(&timeout_payload).unwrap_or_default();
+                        collector.record_ingress_response(
+                            504,
+                            &HeaderMap::new(),
+                            &raw,
+                            "application/json",
+                        );
+                        collector.finish(
+                            router.capture(),
+                            504,
+                            started_at.elapsed().as_secs_f64() * 1000.0,
+                            fallback_count,
+                        );
+                    }
                     return;
                 }
 
@@ -1817,16 +2138,33 @@ pub(crate) async fn execute_chat_wrapper(
                     "",
                     inbound_rev.as_deref(),
                     Some(&client),
+                    Some(&mut collector),
                 )
                 .await
                 {
                     Ok(v) => latest = v,
-                    Err((_sc, msg)) => {
+                    Err((sc, msg)) => {
                         guard.disarm();
-                        let _ = send_sse_json(&json!({
+                        let err_payload = json!({
                             "error": { "message": msg, "type": "upstream_error" }
-                        }));
+                        });
+                        let _ = send_sse_json(&err_payload);
                         let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        if collector.is_active() {
+                            let raw = serde_json::to_vec(&err_payload).unwrap_or_default();
+                            collector.record_ingress_response(
+                                sc.as_u16(),
+                                &HeaderMap::new(),
+                                &raw,
+                                "application/json",
+                            );
+                            collector.finish(
+                                router.capture(),
+                                sc.as_u16(),
+                                started_at.elapsed().as_secs_f64() * 1000.0,
+                                fallback_count,
+                            );
+                        }
                         return;
                     }
                 }
@@ -1885,11 +2223,22 @@ pub(crate) async fn execute_chat_wrapper(
                     &err_msg,
                 );
                 attach_antigravity_headers(err_resp.headers_mut(), &latest);
+                if collector.is_active() {
+                    let raw = serde_json::to_vec(&json!({ "error": { "message": &err_msg } }))
+                        .unwrap_or_default();
+                    collector.record_ingress_response(
+                        502,
+                        err_resp.headers(),
+                        &raw,
+                        "application/json",
+                    );
+                    collector.finish(router.capture(), 502, elapsed_ms, fallback_count);
+                }
                 return err_resp;
             }
 
             let (openai_resp, _) = interaction_to_openai_chat(&latest, &requested_model);
-            let mut resp = (StatusCode::OK, Json(openai_resp)).into_response();
+            let mut resp = (StatusCode::OK, Json(openai_resp.clone())).into_response();
             attach_gateway_headers(
                 resp.headers_mut(),
                 &request_id,
@@ -1899,22 +2248,44 @@ pub(crate) async fn execute_chat_wrapper(
                 Some(&chosen_key.label),
             );
             attach_antigravity_headers(resp.headers_mut(), &latest);
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&openai_resp).unwrap_or_default();
+                collector.record_ingress_response(200, resp.headers(), &raw, "application/json");
+                collector.finish(router.capture(), 200, elapsed_ms, fallback_count);
+            }
             return resp;
         }
 
         if started_at.elapsed() >= max_timeout {
             let cancelled = guard.send_cancel_now().await;
+            let timeout_msg = format!(
+                "Antigravity interaction '{interaction_id}' timed out after {}s and was cancelled",
+                max_timeout.as_secs()
+            );
             let mut err_resp = format_error_response(
                 IngressFormat::OpenAi,
                 StatusCode::GATEWAY_TIMEOUT,
                 "timeout",
-                &format!(
-                    "Antigravity interaction '{interaction_id}' timed out after {}s and was cancelled",
-                    max_timeout.as_secs()
-                ),
+                &timeout_msg,
             );
             if let Some(ref val) = cancelled {
                 attach_antigravity_headers(err_resp.headers_mut(), val);
+            }
+            if collector.is_active() {
+                let raw = serde_json::to_vec(&json!({ "error": { "message": &timeout_msg } }))
+                    .unwrap_or_default();
+                collector.record_ingress_response(
+                    504,
+                    err_resp.headers(),
+                    &raw,
+                    "application/json",
+                );
+                collector.finish(
+                    router.capture(),
+                    504,
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    fallback_count,
+                );
             }
             return err_resp;
         }
@@ -1927,12 +2298,29 @@ pub(crate) async fn execute_chat_wrapper(
             "",
             inbound_rev.as_deref(),
             Some(&client),
+            Some(&mut collector),
         )
         .await
         {
             Ok(val) => latest = val,
             Err((sc, msg)) => {
                 guard.disarm();
+                if collector.is_active() {
+                    let raw = serde_json::to_vec(&json!({ "error": { "message": &msg } }))
+                        .unwrap_or_default();
+                    collector.record_ingress_response(
+                        sc.as_u16(),
+                        &HeaderMap::new(),
+                        &raw,
+                        "application/json",
+                    );
+                    collector.finish(
+                        router.capture(),
+                        sc.as_u16(),
+                        started_at.elapsed().as_secs_f64() * 1000.0,
+                        fallback_count,
+                    );
+                }
                 return format_error_response(IngressFormat::OpenAi, sc, "upstream_error", &msg);
             }
         }

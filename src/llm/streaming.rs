@@ -378,13 +378,15 @@ struct StreamCaptureTee {
 
 impl StreamCaptureTee {
     fn push_sse_payload(&mut self, payload: &str) {
-        if self.include_chunks && self.raw_chunks.len() < self.max_bytes {
-            let rem = self.max_bytes - self.raw_chunks.len();
+        // Retain 1 sentinel byte beyond `max_bytes` so `redact_and_bound_body` sets `truncated = true`.
+        let capture_cap = self.max_bytes.saturating_add(1);
+        if self.include_chunks && self.raw_chunks.len() < capture_cap {
+            let rem = capture_cap - self.raw_chunks.len();
             let b = payload.as_bytes();
             let take = rem.min(b.len());
             self.raw_chunks.extend_from_slice(&b[..take]);
         }
-        if self.completion.is_none() && self.assembled_text.len() >= self.max_bytes {
+        if self.completion.is_none() && self.assembled_text.len() >= capture_cap {
             return;
         }
         for line in payload.lines() {
@@ -399,7 +401,7 @@ impl StreamCaptureTee {
                 if let Some(completion) = &mut self.completion {
                     completion.push(&v, trimmed.len());
                 }
-                if self.assembled_text.len() >= self.max_bytes {
+                if self.assembled_text.len() >= capture_cap {
                     continue;
                 }
                 if let Some(delta) = v
@@ -436,10 +438,11 @@ impl StreamCaptureTee {
     }
 
     fn append_text(&mut self, delta: &str) {
-        if delta.is_empty() || self.assembled_text.len() >= self.max_bytes {
+        let capture_cap = self.max_bytes.saturating_add(1);
+        if delta.is_empty() || self.assembled_text.len() >= capture_cap {
             return;
         }
-        let rem = self.max_bytes - self.assembled_text.len();
+        let rem = capture_cap - self.assembled_text.len();
         if delta.len() <= rem {
             self.assembled_text.push_str(delta);
         } else {

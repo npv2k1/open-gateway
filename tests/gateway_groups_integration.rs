@@ -1469,6 +1469,8 @@ targets = [{{ provider = "mock", model = "mock-decision", input_cost_per_million
             session_id: Some(session.into()),
             virtual_key_id: None,
             attempt_count: 0,
+            traffic_type: "chat".into(),
+            split_parent_id: None,
         },
         parts: vec![CapturePartRecord {
             seq: 1,

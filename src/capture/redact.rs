@@ -317,6 +317,71 @@ fn truncate_utf8_prefix(raw: &[u8], max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
+fn scrub_json_binary_fields(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if s.starts_with("data:") && s.contains(";base64,") {
+                let lower = s.to_ascii_lowercase();
+                if lower.starts_with("data:audio/")
+                    || lower.starts_with("data:image/")
+                    || lower.starts_with("data:video/")
+                {
+                    if let Some((prefix, payload)) = s.split_once(";base64,") {
+                        let mime = prefix.strip_prefix("data:").unwrap_or("binary");
+                        *s = format!("[BINARY_OMITTED:{};bytes={}]", mime, payload.len());
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                scrub_json_binary_fields(item);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["audio_base64", "image_base64", "video_base64", "b64_json"] {
+                if let Some(Value::String(raw)) = map.get(key) {
+                    if !raw.is_empty() {
+                        let encoded_bytes = raw.len();
+                        map.insert(
+                            key.to_string(),
+                            json!({
+                                "binary": true,
+                                "omitted": true,
+                                "encoded_bytes": encoded_bytes,
+                            }),
+                        );
+                    }
+                }
+            }
+            let media_mime = map
+                .get("mime_type")
+                .or_else(|| map.get("mimeType"))
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .filter(|m| {
+                    m.starts_with("audio/") || m.starts_with("image/") || m.starts_with("video/")
+                });
+            if media_mime.is_some() {
+                if let Some(Value::String(raw)) = map.get("data") {
+                    if !raw.is_empty() {
+                        let data_bytes = raw.len();
+                        map.insert(
+                            "data".to_string(),
+                            Value::String("[BINARY_OMITTED]".to_string()),
+                        );
+                        map.insert("data_bytes".to_string(), json!(data_bytes));
+                    }
+                }
+            }
+            for (_, v) in map.iter_mut() {
+                scrub_json_binary_fields(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Apply JSONPath + pattern redaction and `max_body_kb` limit to a payload before zstd storage.
 pub fn redact_and_bound_body(
     raw: &[u8],
@@ -350,6 +415,9 @@ pub fn redact_and_bound_body(
 
     if !was_truncated {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(&text) {
+            if !include_binary {
+                scrub_json_binary_fields(&mut parsed);
+            }
             for path in &cfg.redact_json_paths {
                 let segs = parse_json_path(path);
                 redact_at_segments(&mut parsed, &segs);

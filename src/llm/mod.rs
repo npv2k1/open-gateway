@@ -1398,6 +1398,13 @@ impl LlmRouter {
             client.virtual_key().map(|k| k.capture.as_str()),
             ingress_headers,
         );
+        collector.set_traffic_type(
+            if !split::is_child() && route.strategy == crate::config::LlmRoutingStrategy::Split {
+                "split"
+            } else {
+                "chat"
+            },
+        );
         if collector.is_active() {
             let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
             collector.record_ingress_request(
@@ -1752,6 +1759,7 @@ impl LlmRouter {
                 }
                 let target_owned = target.clone();
                 let provider_owned = provider_cfg.clone();
+                collector.set_traffic_type("agent");
                 return interactions::execute_chat_wrapper(
                     Arc::new(self.clone()),
                     client,
@@ -1763,6 +1771,7 @@ impl LlmRouter {
                     ingress_headers,
                     request_id,
                     started_at,
+                    collector,
                 )
                 .await;
             }
@@ -2688,6 +2697,7 @@ impl LlmRouter {
             client.virtual_key().map(|k| k.capture.as_str()),
             headers,
         );
+        collector.set_traffic_type("embedding");
         if collector.is_active() {
             let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
             collector.record_ingress_request(
@@ -3078,6 +3088,24 @@ impl LlmRouter {
                                 error_message: Some(last_error.clone()),
                             },
                         );
+                        if collector.is_active() {
+                            let err_body = serde_json::to_vec(&serde_json::json!({
+                                "error": { "message": &last_error, "type": "upstream_error" }
+                            }))
+                            .unwrap_or_default();
+                            collector.record_ingress_response(
+                                last_status.as_u16(),
+                                &HeaderMap::new(),
+                                &err_body,
+                                "application/json",
+                            );
+                            collector.finish(
+                                &self.capture,
+                                last_status.as_u16(),
+                                started_at.elapsed().as_secs_f64() * 1000.0,
+                                attempt_idx as u32,
+                            );
+                        }
                         let mut err_resp =
                             openai_error_response(last_status, "upstream_error", &last_error);
                         attach_gateway_headers(
@@ -3154,6 +3182,24 @@ impl LlmRouter {
                 error_message: Some(last_error.clone()),
             },
         );
+        if collector.is_active() {
+            let err_body = serde_json::to_vec(&serde_json::json!({
+                "error": { "message": &last_error, "type": "upstream_error" }
+            }))
+            .unwrap_or_default();
+            collector.record_ingress_response(
+                last_status.as_u16(),
+                &HeaderMap::new(),
+                &err_body,
+                "application/json",
+            );
+            collector.finish(
+                &self.capture,
+                last_status.as_u16(),
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                fallback_count,
+            );
+        }
         let mut resp = openai_error_response(last_status, "upstream_error", &last_error);
         if let Ok(v) = HeaderValue::from_str(&request_id) {
             resp.headers_mut()
@@ -3277,6 +3323,7 @@ impl LlmRouter {
             client.virtual_key().map(|k| k.capture.as_str()),
             hdr_ref,
         );
+        collector.set_traffic_type("decision");
         if collector.is_active() {
             let body_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
             collector.record_ingress_request(

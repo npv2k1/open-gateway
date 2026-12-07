@@ -13,6 +13,7 @@ import type {
   CapturePolicy,
   CaptureReplayResponse,
   CaptureSession,
+  CaptureStats,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
@@ -490,12 +491,16 @@ export const api = {
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   deleteArenaRun: (id: string) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getCaptureStats: (signal?: AbortSignal) =>
+    requestJson<CaptureStats>(`${getBasePath()}/api/captures/stats`, { signal }),
   listCaptures: (
     params: {
       gateway?: string;
       combo?: string;
       vk?: string;
       status?: string;
+      type?: string;
+      split_parent_id?: string;
       from?: string;
       to?: string;
       q?: string;
@@ -527,6 +532,7 @@ export const api = {
     combo?: string;
     vk?: string;
     status?: string;
+    type?: string;
     from?: string;
     to?: string;
     q?: string;
@@ -554,6 +560,7 @@ export const api = {
     combo?: string;
     vk?: string;
     status?: string;
+    type?: string;
     from?: string;
     to?: string;
     q?: string;

@@ -1122,6 +1122,9 @@ export interface CaptureRuleConfig {
 
 export interface CaptureConfig {
   enabled: boolean;
+  include_stream_chunks?: boolean;
+  include_binary?: boolean;
+  only_errors?: boolean;
   retention_days: number;
   max_storage_mb: number;
   max_body_kb: number;
@@ -1146,11 +1149,21 @@ export interface CaptureSummary {
   truncated: boolean;
   session_id: string | null;
   attempt_count: number;
+  traffic_type?: string;
+  split_parent_id?: string | null;
 }
 
 export interface CapturePartDetail {
   seq: number;
-  kind: 'ingress_request' | 'attempt_request' | 'attempt_response' | 'stream_chunks' | 'ingress_response' | string;
+  kind:
+    | 'ingress_request'
+    | 'attempt_request'
+    | 'attempt_response'
+    | 'stream_chunks'
+    | 'ingress_response'
+    | 'ws_client_frame'
+    | 'ws_server_frame'
+    | string;
   attempt_no: number;
   provider: string | null;
   model: string | null;
@@ -1169,6 +1182,22 @@ export interface CaptureDetail extends CaptureSummary {
 export interface CaptureListPage {
   items: CaptureSummary[];
   next_cursor: string | null;
+  storage_bytes?: number;
+  total_count?: number;
+}
+
+export interface CaptureStats {
+  enabled: boolean;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+  only_errors: boolean;
+  retention_days: number;
+  max_storage_mb: number;
+  max_body_kb: number;
+  queue_size: number;
+  storage_bytes: number;
+  total_count: number;
+  active_sessions: number;
 }
 
 export interface CaptureSession {

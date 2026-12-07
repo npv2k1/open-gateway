@@ -15,10 +15,41 @@ import { Modal } from '../components/Drawer';
 import { ApiAuthError, api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
+  CaptureConfig,
   CaptureSession,
+  CaptureStats,
   CaptureSummary,
   GatewayConfig,
 } from '../types';
+
+const DEFAULT_GLOBAL_CAPTURE: CaptureConfig = {
+  enabled: false,
+  include_stream_chunks: false,
+  include_binary: false,
+  only_errors: false,
+  retention_days: 7,
+  max_storage_mb: 1024,
+  max_body_kb: 256,
+  queue_size: 1000,
+  redact_headers: ['authorization', 'x-api-key', 'x-goog-api-key', 'cookie', 'set-cookie'],
+  redact_json_paths: [],
+  redact_patterns: ['email', 'phone', 'card'],
+  rules: [],
+};
+
+const TRAFFIC_TYPES = [
+  'chat',
+  'embedding',
+  'tts',
+  'stt',
+  'image',
+  'rerank',
+  'decision',
+  'agent',
+  'split',
+  'mcp',
+  'live',
+];
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -39,21 +70,25 @@ export function CapturesPage({
   draft,
   gatewayFilter,
   onOpenCapture,
+  onApplyCaptureConfig,
   onAuthError,
   onToast,
 }: {
   draft: GatewayConfig | null;
   gatewayFilter?: string;
   onOpenCapture: (id: string) => void;
+  onApplyCaptureConfig?: (next: CaptureConfig) => Promise<void>;
   onAuthError?: () => void;
   onToast: (msg: string) => void;
 }) {
   const [items, setItems] = useState<CaptureSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [sessions, setSessions] = useState<CaptureSession[]>([]);
+  const [stats, setStats] = useState<CaptureStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [savingGlobal, setSavingGlobal] = useState(false);
 
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
@@ -62,6 +97,7 @@ export function CapturesPage({
 
   // Filters
   const [gateway, setGateway] = useState(gatewayFilter || '');
+  const [trafficType, setTrafficType] = useState('');
   const [combo, setCombo] = useState('');
   const [vk, setVk] = useState('');
   const [status, setStatus] = useState('');
@@ -82,6 +118,8 @@ export function CapturesPage({
 
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [deletingBulk, setDeletingBulk] = useState(false);
+  const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
+  const [purgingAll, setPurgingAll] = useState(false);
 
   useEffect(() => {
     if (gatewayFilter !== undefined) {
@@ -92,6 +130,7 @@ export function CapturesPage({
 
   const filterParams = {
     gateway: (gatewayFilter ?? gateway).trim() || undefined,
+    type: trafficType.trim() || undefined,
     combo: combo.trim() || undefined,
     vk: vk.trim() || undefined,
     status: status.trim() || undefined,
@@ -106,6 +145,15 @@ export function CapturesPage({
       setSessions(res.sessions || []);
     } catch {
       // Ignore abort/transient polling error
+    }
+  }, []);
+
+  const loadStats = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const s = await api.getCaptureStats(signal);
+      setStats(s);
+    } catch {
+      // Ignore abort/auth error
     }
   }, []);
 
@@ -146,15 +194,16 @@ export function CapturesPage({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [gatewayFilter, gateway, combo, vk, status, fromTs, toTs, q],
+    [gatewayFilter, gateway, trafficType, combo, vk, status, fromTs, toTs, q],
   );
 
   useEffect(() => {
     const ac = new AbortController();
     loadCaptures(undefined, ac.signal);
     loadSessions(ac.signal);
+    loadStats(ac.signal);
     return () => ac.abort();
-  }, [loadCaptures, loadSessions]);
+  }, [loadCaptures, loadSessions, loadStats]);
 
   // Refresh session timers every 5s when active sessions exist
   useEffect(() => {
@@ -218,12 +267,65 @@ export function CapturesPage({
     try {
       const res = await api.deleteCaptures(filterParams);
       setConfirmBulkDelete(false);
-      await loadCaptures();
+      await Promise.all([loadCaptures(), loadStats()]);
       onToast(`Deleted ${res.deleted} capture(s).`);
     } catch (e) {
       onToast('Delete failed: ' + (e as Error).message);
     } finally {
       setDeletingBulk(false);
+    }
+  };
+
+  const handlePurgeAll = async () => {
+    setPurgingAll(true);
+    try {
+      const res = await api.deleteCaptures({});
+      setConfirmPurgeAll(false);
+      await Promise.all([loadCaptures(), loadStats()]);
+      onToast(`Purged ${res.deleted} stored capture(s).`);
+    } catch (e) {
+      onToast('Purge failed: ' + (e as Error).message);
+    } finally {
+      setPurgingAll(false);
+    }
+  };
+
+  const baseCapture: CaptureConfig = {
+    ...DEFAULT_GLOBAL_CAPTURE,
+    ...(draft?.capture || {}),
+    ...(stats
+      ? {
+          enabled: stats.enabled,
+          include_stream_chunks: stats.include_stream_chunks,
+          include_binary: stats.include_binary,
+          only_errors: stats.only_errors,
+          retention_days: stats.retention_days,
+          max_storage_mb: stats.max_storage_mb,
+          max_body_kb: stats.max_body_kb,
+          queue_size: stats.queue_size,
+        }
+      : {}),
+  };
+
+  const updateGlobalCapture = async (patch: Partial<CaptureConfig>) => {
+    if (!onApplyCaptureConfig) {
+      onToast('Edit [capture] settings in Settings page.');
+      return;
+    }
+    setSavingGlobal(true);
+    try {
+      const next: CaptureConfig = { ...baseCapture, ...patch };
+      await onApplyCaptureConfig(next);
+      await loadStats();
+      onToast(
+        patch.enabled !== undefined
+          ? `Global capture ${next.enabled ? 'enabled' : 'disabled'} (hot-applied).`
+          : 'Global capture options updated (hot-applied).',
+      );
+    } catch (e) {
+      onToast('Failed to update capture config: ' + (e as Error).message);
+    } finally {
+      setSavingGlobal(false);
     }
   };
 
@@ -242,8 +344,8 @@ export function CapturesPage({
             </span>
           </h2>
           <p className="text-xs text-slate-500">
-            Opt-in zstd-compressed forensic payload traces with header/JSONPath/PII redaction and
-            one-click replay.
+            Zstd-compressed forensic payload traces across all gateways with mandatory header/JSONPath/PII
+            redaction and one-click replay.
           </p>
         </div>
 
@@ -278,12 +380,135 @@ export function CapturesPage({
             onClick={() => {
               loadCaptures();
               loadSessions();
+              loadStats();
             }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] hover:border-[#1155CB]"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
           </button>
+        </div>
+      </div>
+
+      {/* Global Logging Switch & Storage Bar */}
+      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={baseCapture.enabled}
+                disabled={savingGlobal}
+                onChange={(e) => updateGlobalCapture({ enabled: e.target.checked })}
+              />
+              <span>Log all requests &amp; responses</span>
+            </label>
+            {baseCapture.enabled ? (
+              <Badge tone="emerald">Global logging ON</Badge>
+            ) : (
+              <Badge tone="neutral">Global logging OFF</Badge>
+            )}
+            {savingGlobal && <span className="text-[11px] text-slate-400">Applying…</span>}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-mono text-slate-500">
+              Storage: <b>{formatBytes(stats?.storage_bytes ?? 0)}</b> /{' '}
+              {baseCapture.max_storage_mb} MB · <b>{stats?.total_count ?? items.length}</b> capture(s)
+            </span>
+            <button
+              type="button"
+              onClick={() => setConfirmPurgeAll(true)}
+              disabled={(stats?.total_count ?? items.length) === 0}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
+            >
+              <Trash2 className="w-3 h-3" />
+              Purge all
+            </button>
+          </div>
+        </div>
+
+        {baseCapture.enabled && (
+          <div className="rounded-lg bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-900/50 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+            Global request/response capture is active ({(baseCapture.rules || []).length === 0
+              ? 'recording all allowed traffic across chat, embeddings, tasks, agents, split, MCP, and live WebSockets'
+              : `matching ${baseCapture.rules.length} configured [capture].rules`}). Temporary capture sessions below still work independently.
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-4 text-xs pt-1">
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={Boolean(baseCapture.include_stream_chunks)}
+              disabled={savingGlobal}
+              onChange={(e) => updateGlobalCapture({ include_stream_chunks: e.target.checked })}
+            />
+            <span>Include stream chunks</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={Boolean(baseCapture.include_binary)}
+              disabled={savingGlobal}
+              onChange={(e) => updateGlobalCapture({ include_binary: e.target.checked })}
+            />
+            <span>Include binary (audio/images, capped)</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={Boolean(baseCapture.only_errors)}
+              disabled={savingGlobal}
+              onChange={(e) => updateGlobalCapture({ only_errors: e.target.checked })}
+            />
+            <span>Only errors</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-500">
+            <span>Retention (d):</span>
+            <input
+              key={`ret-${baseCapture.retention_days}`}
+              type="number"
+              min={1}
+              defaultValue={baseCapture.retention_days}
+              disabled={savingGlobal}
+              onBlur={(e) => {
+                const v = Math.max(1, Number(e.target.value) || 7);
+                if (v !== baseCapture.retention_days) updateGlobalCapture({ retention_days: v });
+              }}
+              className="w-16 px-2 py-0.5 font-mono rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+            />
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-500">
+            <span>Max MB:</span>
+            <input
+              key={`mb-${baseCapture.max_storage_mb}`}
+              type="number"
+              min={1}
+              defaultValue={baseCapture.max_storage_mb}
+              disabled={savingGlobal}
+              onBlur={(e) => {
+                const v = Math.max(1, Number(e.target.value) || 1024);
+                if (v !== baseCapture.max_storage_mb) updateGlobalCapture({ max_storage_mb: v });
+              }}
+              className="w-20 px-2 py-0.5 font-mono rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+            />
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-500">
+            <span>Max body (KB):</span>
+            <input
+              key={`kb-${baseCapture.max_body_kb}`}
+              type="number"
+              min={1}
+              defaultValue={baseCapture.max_body_kb}
+              disabled={savingGlobal}
+              onBlur={(e) => {
+                const v = Math.max(1, Number(e.target.value) || 256);
+                if (v !== baseCapture.max_body_kb) updateGlobalCapture({ max_body_kb: v });
+              }}
+              className="w-20 px-2 py-0.5 font-mono rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+            />
+          </label>
         </div>
       </div>
 
@@ -325,7 +550,7 @@ export function CapturesPage({
       )}
 
       {/* Filter Bar */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
+      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5 text-xs">
         {!gatewayFilter && (
           <select
             value={gateway}
@@ -340,6 +565,18 @@ export function CapturesPage({
             ))}
           </select>
         )}
+        <select
+          value={trafficType}
+          onChange={(e) => setTrafficType(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+        >
+          <option value="">All types</option>
+          {TRAFFIC_TYPES.map((t) => (
+            <option key={t} value={t}>
+              {t}
+            </option>
+          ))}
+        </select>
         <input
           value={combo}
           onChange={(e) => setCombo(e.target.value)}
@@ -363,7 +600,7 @@ export function CapturesPage({
           <option value="5xx">5xx Upstream error</option>
           <option value="errors">All errors (&gt;=400)</option>
         </select>
-        <div className={`relative ${gatewayFilter ? 'lg:col-span-2' : 'lg:col-span-2'}`}>
+        <div className={`relative ${gatewayFilter ? 'lg:col-span-3' : 'lg:col-span-2'}`}>
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
           <input
             value={q}
@@ -382,7 +619,7 @@ export function CapturesPage({
           value={toTs}
           onChange={(e) => setToTs(e.target.value)}
           placeholder="To ISO (optional)"
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono lg:col-span-3"
+          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono lg:col-span-4"
         />
       </div>
 
@@ -417,6 +654,7 @@ export function CapturesPage({
               <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                 <tr>
                   <th className="text-left px-4 py-2.5 font-medium">Time</th>
+                  <th className="text-left px-4 py-2.5 font-medium">Type</th>
                   <th className="text-left px-4 py-2.5 font-medium">Gateway / Combo</th>
                   <th className="text-left px-4 py-2.5 font-medium">Virtual Key</th>
                   <th className="text-left px-4 py-2.5 font-medium">Status</th>
@@ -435,6 +673,14 @@ export function CapturesPage({
                   >
                     <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap font-mono">
                       {new Date(item.created_at).toLocaleString()}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono whitespace-nowrap">
+                      <Badge tone="neutral">{item.traffic_type || 'chat'}</Badge>
+                      {item.split_parent_id && (
+                        <Badge tone="purple" className="ml-1">
+                          child
+                        </Badge>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 font-mono">
                       <span className="text-slate-400">{item.gateway}</span>
@@ -642,6 +888,37 @@ export function CapturesPage({
         <p className="text-xs text-slate-600 dark:text-slate-300">
           This will permanently delete all stored captures matching the current filters (and cannot
           be undone).
+        </p>
+      </Modal>
+
+      {/* Purge All Confirm Modal */}
+      <Modal
+        open={confirmPurgeAll}
+        title="Purge All Stored Captures?"
+        onClose={() => !purgingAll && setConfirmPurgeAll(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={purgingAll}
+              onClick={() => setConfirmPurgeAll(false)}
+              className="px-3 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={purgingAll}
+              onClick={handlePurgeAll}
+              className="px-4 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white disabled:opacity-50"
+            >
+              {purgingAll ? 'Purging…' : 'Confirm Purge All'}
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs text-slate-600 dark:text-slate-300">
+          This will permanently delete <b>all</b> stored captures and parts ({formatBytes(stats?.storage_bytes ?? 0)}), ignoring any table filters. This action cannot be undone.
         </p>
       </Modal>
     </div>

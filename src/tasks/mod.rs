@@ -1366,6 +1366,16 @@ impl TaskGateway {
             client.virtual_key().map(|k| k.capture.as_str()),
             req_headers,
         );
+        collector.set_traffic_type(match pipeline.task_type {
+            TaskType::TextToAudio => "tts",
+            TaskType::AudioToText => "stt",
+            TaskType::TextToImage => "image",
+            TaskType::ImageToText => "image_to_text",
+            TaskType::Embedding => "embedding",
+            TaskType::Rerank => "rerank",
+            TaskType::JevDecision => "decision",
+            TaskType::Custom => "task",
+        });
         let input_bytes = if collector.is_active() {
             serde_json::to_vec(&input).unwrap_or_default()
         } else {
@@ -1442,6 +1452,18 @@ impl TaskGateway {
                         .unwrap_or(self.config.default_timeout_seconds)
                         .max(1),
                 );
+                if collector.is_active() {
+                    let dec_gw = explicit_dec_gw.as_deref().unwrap_or("default");
+                    collector.record_attempt_request(
+                        ordinal,
+                        &provider_label,
+                        &target.model,
+                        &format!("internal://decision/{dec_gw}"),
+                        "{}".to_string(),
+                        &input_bytes,
+                        "application/json",
+                    );
+                }
                 match decision_rerank::execute_decision_rerank(
                     state,
                     &request_id,
@@ -1526,6 +1548,17 @@ impl TaskGateway {
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &provider_label,
+                                &target.model,
+                                status_opt.or(Some(last_status.as_u16())),
+                                "{}".to_string(),
+                                last_error.as_bytes(),
+                                "text/plain",
+                            );
+                        }
                         self.live_logs.emit(LiveLogEvent::Attempt {
                             request_id: request_id.clone(),
                             timestamp: now_iso(),
@@ -1548,6 +1581,26 @@ impl TaskGateway {
                         });
                         if matches!(failure_kind, AdapterFailureKind::ClientInvalid) {
                             let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                            let capture_id = if collector.is_active() {
+                                let err_body = serde_json::to_vec(&serde_json::json!({
+                                    "error": { "message": &last_error, "type": "invalid_request_error" }
+                                }))
+                                .unwrap_or_default();
+                                collector.record_ingress_response(
+                                    last_status.as_u16(),
+                                    &HeaderMap::new(),
+                                    &err_body,
+                                    "application/json",
+                                );
+                                collector.finish(
+                                    &self.capture,
+                                    last_status.as_u16(),
+                                    latency_ms,
+                                    attempt_idx as u32,
+                                )
+                            } else {
+                                None
+                            };
                             self.record_usage_with_capture(
                                 client,
                                 &request_id,
@@ -1563,7 +1616,7 @@ impl TaskGateway {
                                 0.0,
                                 latency_ms,
                                 Some(last_error.clone()),
-                                None,
+                                capture_id,
                             );
                             return Err((last_status, "invalid_request_error", last_error));
                         }
@@ -1842,6 +1895,17 @@ impl TaskGateway {
                         last_status = status_opt
                             .and_then(|c| StatusCode::from_u16(c).ok())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
+                        if collector.is_active() {
+                            collector.record_attempt_response(
+                                ordinal,
+                                &provider_label,
+                                &target.model,
+                                status_opt.or(Some(last_status.as_u16())),
+                                "{}".to_string(),
+                                last_error.as_bytes(),
+                                "text/plain",
+                            );
+                        }
                         if collector.is_active() {
                             collector.record_attempt_response(
                                 ordinal,

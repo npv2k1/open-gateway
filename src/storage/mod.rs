@@ -704,7 +704,9 @@ impl Storage {
                 fallback_count INTEGER NOT NULL DEFAULT 0,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 truncated INTEGER NOT NULL DEFAULT 0,
-                session_id TEXT
+                session_id TEXT,
+                traffic_type TEXT NOT NULL DEFAULT '',
+                split_parent_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS capture_parts (
@@ -812,6 +814,8 @@ impl Storage {
             ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
+            ("captures", "traffic_type", "TEXT NOT NULL DEFAULT ''"),
+            ("captures", "split_parent_id", "TEXT"),
         ] {
             let exists: bool = migration.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"),
@@ -833,6 +837,10 @@ impl Storage {
                 ON llm_usage_logs(gateway);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_upstream_key
                 ON llm_usage_logs(resolved_provider, upstream_key_label);
+            CREATE INDEX IF NOT EXISTS idx_captures_traffic_type
+                ON captures(traffic_type);
+            CREATE INDEX IF NOT EXISTS idx_captures_split_parent
+                ON captures(split_parent_id);
             CREATE INDEX IF NOT EXISTS idx_llm_attempts_ts
                 ON llm_provider_attempts(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_llm_attempts_provider_key
