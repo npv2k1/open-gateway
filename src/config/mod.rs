@@ -1417,6 +1417,19 @@ impl Default for LiveGatewayConfig {
     }
 }
 
+/// Retention of gateway-managed Responses conversations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponsesConfig {
+    pub retention_days: u32,
+}
+
+impl Default for ResponsesConfig {
+    fn default() -> Self {
+        Self { retention_days: 30 }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -1477,6 +1490,8 @@ pub struct GatewayConfig {
     /// Global live realtime WebSocket gateway settings (`[live]`)
     #[serde(default)]
     pub live: LiveGatewayConfig,
+    #[serde(default)]
+    pub responses: ResponsesConfig,
     /// Alerts & notifications configuration (`[alerts]`)
     #[serde(default)]
     pub alerts: AlertsConfig,
@@ -1507,6 +1522,7 @@ impl Default for GatewayConfig {
             oauth: OAuthGlobalConfig::default(),
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
+            responses: ResponsesConfig::default(),
             alerts: AlertsConfig::default(),
             budget: BudgetConfig::default(),
         }
@@ -1581,6 +1597,9 @@ impl GatewayConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.responses.retention_days == 0 {
+            anyhow::bail!("responses.retention_days must be greater than zero");
+        }
         // Validate [oauth] and [oauth_pools]
         if let Some(ref base) = self.oauth.public_base_url {
             let trimmed = base.trim();

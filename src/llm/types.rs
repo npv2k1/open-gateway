@@ -12,15 +12,25 @@ use serde_json::json;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressFormat {
     OpenAi,
+    Responses,
     Anthropic,
     Gemini,
     GeminiDecision,
 }
 
 impl IngressFormat {
+    pub(super) fn wire(self) -> Self {
+        if self == Self::Responses {
+            Self::OpenAi
+        } else {
+            self
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             IngressFormat::OpenAi => "openai",
+            IngressFormat::Responses => "responses",
             IngressFormat::Anthropic => "anthropic",
             IngressFormat::Gemini => "gemini",
             IngressFormat::GeminiDecision => "gemini_decision",
@@ -247,7 +257,9 @@ pub fn format_error_response(
     message: &str,
 ) -> Response {
     match ingress {
-        IngressFormat::OpenAi => openai_error_response(status, error_type, message),
+        IngressFormat::OpenAi | IngressFormat::Responses => {
+            openai_error_response(status, error_type, message)
+        }
         IngressFormat::Anthropic => anthropic_error_response(status, error_type, message),
         IngressFormat::Gemini | IngressFormat::GeminiDecision => {
             let code = match status {

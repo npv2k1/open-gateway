@@ -130,6 +130,7 @@ export function UsageLogsPage({
 
   // Log table filters
   const [statusClass, setStatusClass] = useState('all');
+  const [ingress, setIngress] = useState('');
   const [accountFilter, setAccountFilter] = useState('');
   const [upstreamKeyFilter, setUpstreamKeyFilter] = useState('');
   const [search, setSearch] = useState('');
@@ -143,6 +144,7 @@ export function UsageLogsPage({
 
   // datetime-local values carry no zone; the gateway reads them as UTC.
   const filterParams = () => ({
+    ingress: ingress || undefined,
     status_class: statusClass === 'all' ? undefined : statusClass,
     virtual_key_id: accountFilter || undefined,
     upstream_key: upstreamKeyFilter || undefined,
@@ -166,7 +168,7 @@ export function UsageLogsPage({
 
   useEffect(() => {
     load();
-  }, [hours, statusClass, accountFilter, upstreamKeyFilter, offset, appliedSearch, fromUtc, toUtc]);
+  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, offset, appliedSearch, fromUtc, toUtc]);
 
   // Keep default selections aligned with available entities
   useEffect(() => {
@@ -1014,6 +1016,21 @@ export function UsageLogsPage({
               <option value="2xx">2xx Success</option>
               <option value="4xx">4xx Client</option>
               <option value="5xx">5xx Upstream</option>
+            </select>
+            <select
+              aria-label="Ingress format"
+              value={ingress}
+              onChange={(e) => { setOffset(0); setIngress(e.target.value); }}
+              className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              <option value="">All Ingress Formats</option>
+              <option value="responses">OpenAI Responses</option>
+              <option value="openai">OpenAI Chat</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="gemini">Gemini</option>
+              <option value="gemini_decision">Gemini Decision</option>
+              <option value="live">Live</option>
+              <option value="task">Tasks</option>
             </select>
             <select
               value={accountFilter}

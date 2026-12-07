@@ -28,6 +28,7 @@ import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { LivePlayground } from '../components/LivePlayground';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
+import { buildResponsesTurn, readResponsesResult, type ResponsesResult } from '../lib/responses';
 import {
   DEFAULT_DECISION_QUESTIONS,
   buildDecisionQuestionsPayload,
@@ -55,6 +56,8 @@ import type {
   TtsVoiceItem,
   UiStatus,
 } from '../types';
+
+type ChatIngress = 'openai' | 'anthropic' | 'responses';
 
 const GEMINI_DECISION_MODEL = 'gemini-decision-1';
 
@@ -95,7 +98,7 @@ interface SourceCitation {
 function readCitations(annotations: unknown): SourceCitation[] {
   if (!Array.isArray(annotations)) return [];
   return annotations.flatMap((annotation) => {
-    const citation = annotation?.url_citation;
+    const citation = annotation?.url_citation ?? annotation;
     if (annotation?.type !== 'url_citation' || typeof citation?.url !== 'string' || !/^https?:\/\//i.test(citation.url)) {
       return [];
     }
@@ -136,7 +139,7 @@ interface Telemetry {
 interface VerifyResult {
   ok: boolean;
   targetLabel: string;
-  ingress: 'openai' | 'anthropic' | 'gemini_decision';
+  ingress: ChatIngress | 'gemini_decision';
   status: number;
   provider: string | null;
   model: string | null;
@@ -238,7 +241,8 @@ export function PlaygroundPage({
   const [customModel, setCustomModel] = useState('');
   const autoVerifyDoneRef = useRef(false);
 
-  const [format, setFormat] = useState<'openai' | 'anthropic'>('openai');
+  const [format, setFormat] = useState<ChatIngress>('openai');
+  const [responsesChain, setResponsesChain] = useState<{ scope: string; ids: string[] }>({ scope: '', ids: [] });
   const [stream, setStream] = useState(true);
   const [virtualKey, setVirtualKey] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
@@ -526,15 +530,34 @@ export function PlaygroundPage({
       ? { Authorization: `Bearer ${virtualKey.trim()}` }
       : getAuthHeaders();
 
+  const responseScope = JSON.stringify([basePath, Object.values(buildAuthOnlyHeaders())]);
+  const chainIds = responsesChain.scope === responseScope ? responsesChain.ids : [];
+  const addResponseId = (response: ResponsesResult) => {
+    if (!response.id || !readResponsesResult(response).continuable) return;
+    const id = response.id;
+    setResponsesChain((current) => ({
+      scope: responseScope,
+      ids: current.scope === responseScope ? [...current.ids, id] : [id],
+    }));
+  };
+
   const buildChatPayload = (
     modelId: string,
     useStream: boolean,
     chatMessages: ChatMsg[],
     overrideMaxTokens?: number,
     overrideSystem?: string,
+    storedTurn = false,
   ) => {
     const sys = overrideSystem !== undefined ? overrideSystem : systemPrompt.trim();
     const maxT = overrideMaxTokens ?? maxTokens;
+    if (format === 'responses') {
+      return buildResponsesTurn(modelId, chatMessages.at(-1) ?? { content: '' }, {
+        stream: useStream, store: storedTurn, previous: storedTurn ? chainIds.at(-1) : undefined,
+        instructions: sys, maxTokens: maxT, temperature,
+        webSearch: nativeTools.includes('web_search') || nativeTools.includes('google_search'),
+      });
+    }
     const serializeMsg = (m: ChatMsg) => {
       if (format === 'openai') {
         if (!m.imageDataUrl && !m.audioDataB64) {
@@ -671,6 +694,10 @@ export function PlaygroundPage({
               total_tokens: u.total_tokens ?? inputTok + outputTok,
             };
           }
+        } else if (format === 'responses') {
+          const result = readResponsesResult(parsed as ResponsesResult);
+          replyText = result.text;
+          usage = result.usage;
         } else if (format === 'openai') {
           const choices = parsed.choices as { message?: { content?: string } }[] | undefined;
           replyText = choices?.[0]?.message?.content || '';
@@ -820,6 +847,10 @@ export function PlaygroundPage({
   const sendMessage = async () => {
     const prompt = input.trim();
     if ((!prompt && !pendingImageUrl && !pendingAudio) || sending) return;
+    if (format === 'responses' && pendingAudio) {
+      onToast('Remove the audio attachment or choose Chat Completions.');
+      return;
+    }
     if (!effectiveModel) {
       onToast(
         targetMode === 'provider'
@@ -860,7 +891,7 @@ export function PlaygroundPage({
 
     try {
       const url = resolvePlaygroundEndpoint('llm', basePath, format);
-      const body = buildChatPayload(effectiveModel, stream, nextHistory);
+      const body = buildChatPayload(effectiveModel, stream, nextHistory, undefined, undefined, true);
 
       const res = await fetch(url, {
         method: 'POST',
@@ -923,7 +954,22 @@ export function PlaygroundPage({
               if (parsed.split) split = parsed.split;
               let piece = '';
               let citations: SourceCitation[] = [];
-              if (format === 'openai') {
+              if (format === 'responses') {
+                if (['response.output_text.delta', 'response.refusal.delta'].includes(parsed.type)) piece = parsed.delta;
+                if (parsed.type === 'response.output_text.annotation.added') citations = readCitations([parsed.annotation]);
+                if (parsed.response && ['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(parsed.type)) {
+                  const result = readResponsesResult(parsed.response);
+                  meta.usage = result.usage;
+                  if (!acc) piece = result.text;
+                  citations = [...citations, ...readCitations(result.annotations)];
+                  addResponseId(parsed.response);
+                  if (parsed.response.error) {
+                    parsed.error = parsed.response.error;
+                    meta.status = 502;
+                  }
+                }
+                for (const citation of citations) sources.set(citation.url, citation);
+              } else if (format === 'openai') {
                 const delta = parsed?.choices?.[0]?.delta;
                 piece = delta?.content || '';
                 citations = readCitations(delta?.annotations);
@@ -956,7 +1002,7 @@ export function PlaygroundPage({
               if (piece || citations.length || parsed.split || parsed.error) {
                 if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
                 acc += piece || (parsed.error ? `
-${parsed.error.message ?? 'Split request failed'}` : '');
+${parsed.error.message ?? 'Request failed'}` : '');
                 if (typeof parsed.error?.code === 'number') meta.status = parsed.error.code;
                 const current: ChatMsg = { role: 'assistant', content: acc, citations: [...sources.values()], split };
                 setMessages((prev) => {
@@ -975,8 +1021,15 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
         setTelemetry(meta);
       } else {
         const json = await res.json();
+        const responses = format === 'responses' ? readResponsesResult(json) : undefined;
+        if (responses) {
+          meta.usage = responses.usage;
+          addResponseId(json);
+        }
         const reply =
-          format === 'openai'
+          responses
+            ? responses.text || JSON.stringify(json, null, 2)
+            : format === 'openai'
             ? json?.choices?.[0]?.message?.content || JSON.stringify(json, null, 2)
             : (json?.content || [])
                 .filter((b: { type: string }) => b.type === 'text')
@@ -1001,7 +1054,7 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
             role: 'assistant',
             content: reply,
             split: json.split,
-            citations: format === 'openai' ? readCitations(json?.choices?.[0]?.message?.annotations) : [],
+            citations: responses ? readCitations(responses.annotations) : readCitations(json?.choices?.[0]?.message?.annotations),
           };
           return copy;
         });
@@ -2070,10 +2123,12 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               </span>
               <select
                 value={format}
-                onChange={(e) => setFormat(e.target.value as 'openai' | 'anthropic')}
+                onChange={(e) => { setFormat(e.target.value as ChatIngress); setResponsesChain({ scope: '', ids: [] }); }}
+                disabled={sending}
                 className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 <option value="openai">OpenAI (/chat/completions)</option>
+                <option value="responses">OpenAI Responses (stateful)</option>
                 <option value="anthropic">Anthropic (/messages)</option>
               </select>
             </label>
@@ -2117,9 +2172,9 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
 
         {groupKind === 'llm' && !isGeminiDecision && (
           <>
-            {format === 'openai' && (
+            {format !== 'anthropic' && (
               <NativeToolsPicker
-                options={PLAYGROUND_NATIVE_TOOLS}
+                options={format === 'responses' ? PLAYGROUND_NATIVE_TOOLS.filter((tool) => tool === 'web_search') : PLAYGROUND_NATIVE_TOOLS}
                 selected={nativeTools}
                 onChange={setNativeTools}
               />
@@ -2368,8 +2423,10 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
                 {effectiveModel && <Badge tone="blue">model: {effectiveModel}</Badge>}
               </div>
               <button
+                disabled={sending}
                 onClick={() => {
                   setMessages([]);
+                  setResponsesChain({ scope: '', ids: [] });
                   setTelemetry(null);
                   setVerifyResult(null);
                 }}
@@ -2379,6 +2436,14 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               </button>
             </div>
 
+            {format === 'responses' && chainIds.length > 0 && (
+              <details className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 text-xs">
+                <summary className="cursor-pointer">Response IDs ({chainIds.length})</summary>
+                <ol className="mt-2 ml-4 list-decimal break-all font-mono">
+                  {chainIds.map((id) => <li key={id}>{id}</li>)}
+                </ol>
+              </details>
+            )}
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
               {messages.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-slate-400 text-center px-6">

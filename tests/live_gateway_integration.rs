@@ -751,6 +751,7 @@ output_cost_per_million = 2.0
     // 1. Check persisted usage log
     let page = storage
         .query_usage_logs(&UsageLogFilter {
+            ingress: None,
             split_parent_id: None,
             gateway: Some("live".into()),
             limit: Some(10),

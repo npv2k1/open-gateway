@@ -8,6 +8,7 @@ pub mod forecast;
 pub mod interactions;
 pub mod oauth;
 pub mod response_cache;
+pub(crate) mod responses;
 mod thought_signatures;
 mod upstream_quota;
 pub use alerts::{AlertEventRow, GatewayErrorRateStat, NewAlertEvent};
@@ -248,6 +249,7 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
 /// Filter options when querying usage logs
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageLogFilter {
+    pub ingress: Option<String>,
     pub split_parent_id: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -842,6 +844,7 @@ impl Storage {
 
         arena::init(&conn)?;
         interactions::init(&conn)?;
+        responses::init(&conn)?;
 
         let reservation_lock = if let Some(path) = db_path {
             let mut lock_path = std::fs::canonicalize(path)?.into_os_string();
@@ -1386,6 +1389,16 @@ impl Storage {
     ) -> Result<(String, Vec<rusqlite::types::Value>), UsageQueryError> {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(ingress) = filter
+            .ingress
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            values.push(ingress.to_owned().into());
+            clauses.push(format!("ingress_format = ?{}", values.len()));
+        }
 
         if let Some(parent) = filter.split_parent_id.as_deref().map(str::trim) {
             if !parent.starts_with("req_")
