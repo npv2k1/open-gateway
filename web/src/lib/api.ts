@@ -120,7 +120,7 @@ export const api = {
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),
   getConfig: async (adminPath: string) => {
     const res = await request(adminPath);
-    return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag') };
+    return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag')?.replace(/^W\//, '') ?? null };
   },
   previewConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
     requestJson<ConfigPreview>(`${adminPath.replace(/\/+$/, '')}/preview`, {
