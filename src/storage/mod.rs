@@ -198,6 +198,8 @@ pub struct UsageLogRow {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_of: Option<String>,
     pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
@@ -1351,20 +1353,37 @@ impl Storage {
         id: &str,
         include_children: bool,
     ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let pattern = if include_children {
             format!("{}{id}_*", crate::llm::split::CHILD_PREFIX)
         } else {
             id.to_string()
         };
+        self.linked_usage(&pattern, &pattern)
+    }
+
+    pub(crate) fn json_guard_usage(
+        &self,
+        parent: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let pattern = format!("{}{parent}_*", crate::llm::json_guard::CHILD_PREFIX);
+        let split_pattern = format!("{}{pattern}", crate::llm::split::CHILD_PREFIX);
+        self.linked_usage(&pattern, &split_pattern)
+    }
+
+    fn linked_usage(
+        &self,
+        pattern: &str,
+        nested_pattern: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let row = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
                     COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(MAX(grounded), 0)
-             FROM llm_usage_logs WHERE request_id GLOB ?1",
-            [pattern],
+             FROM llm_usage_logs WHERE request_id GLOB ?1 OR request_id GLOB ?2",
+            [pattern, nested_pattern],
             |row| {
                 Ok((
                     crate::llm::types::UsageInfo {
@@ -1630,6 +1649,7 @@ impl Storage {
         let split_parent_id = crate::llm::split::parent_id(&request_id).map(str::to_owned);
         Ok(UsageLogRow {
             id: row.get(0)?,
+            repair_of: crate::llm::json_guard::parent_id(&request_id).map(str::to_owned),
             request_id,
             split_parent_id,
             gateway: row.get(23)?,

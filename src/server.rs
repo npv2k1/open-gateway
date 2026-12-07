@@ -400,6 +400,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
                 .expose_headers([
                     axum::http::header::ETAG,
                     axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
+                    axum::http::HeaderName::from_static("x-og-json-guard"),
                 ]),
         )
         .layer(TraceLayer::new_for_http())

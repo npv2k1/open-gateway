@@ -240,6 +240,7 @@ export interface GatewayComboConfig {
   targets: GatewayTargetConfig[];
   auto?: ComboAutoConfig | null;
   cache?: ResponseCacheConfig | null;
+  json_guard?: { enabled: boolean; max_repairs: number; repair_strategy: "same_then_next" } | null;
   vision_fallback_model?: string | null;
   audio_fallback_model?: string | null;
   vision_bridge_prompt?: string | null;
@@ -912,6 +913,7 @@ export interface PromptCacheUsage {
 export interface UsageLogRow {
   grounded?: boolean;
   split_parent_id?: string;
+  repair_of?: string;
   id: number;
   request_id: string;
   gateway?: string;

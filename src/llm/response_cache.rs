@@ -361,7 +361,7 @@ impl CacheHit {
     }
 }
 
-fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
+pub(super) fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
     let mut output = String::new();
     let mut emit = |choices: Value, usage: Option<&Value>| {
         let mut chunk = json!({
@@ -424,6 +424,14 @@ fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
             "id": completion["id"], "object": "chat.completion.chunk",
             "created": completion["created"], "model": completion["model"], "choices": [],
             "split": split, "usage": completion["usage"],
+        });
+        output.push_str(&format!("data: {info}\n\n"));
+    }
+    if let Some(guard) = completion.get("og_json_guard") {
+        let info = json!({
+            "id": completion["id"], "object": "chat.completion.chunk",
+            "created": completion["created"], "model": completion["model"], "choices": [],
+            "og_json_guard": guard,
         });
         output.push_str(&format!("data: {info}\n\n"));
     }

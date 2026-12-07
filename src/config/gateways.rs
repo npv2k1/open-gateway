@@ -756,6 +756,31 @@ impl Default for ResponseCacheConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonGuardRepairStrategy {
+    #[default]
+    SameThenNext,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JsonGuardConfig {
+    pub enabled: bool,
+    pub max_repairs: u8,
+    pub repair_strategy: JsonGuardRepairStrategy,
+}
+
+impl Default for JsonGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_repairs: 2,
+            repair_strategy: JsonGuardRepairStrategy::SameThenNext,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayComboConfig {
     pub id: String,
@@ -771,6 +796,8 @@ pub struct GatewayComboConfig {
     pub split: Option<ComboSplitConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ResponseCacheConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_guard: Option<JsonGuardConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,6 +826,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             auto: m.auto.clone(),
             split: m.split.clone(),
             cache: None,
+            json_guard: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
             vision_bridge_prompt: m.vision_bridge_prompt.clone(),

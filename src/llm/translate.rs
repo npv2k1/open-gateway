@@ -1129,13 +1129,18 @@ pub fn openai_req_to_gemini_with_context(
             gen_cfg.insert("stopSequences".to_string(), Value::Array(seqs));
         }
     }
-    if req
-        .get("response_format")
-        .and_then(|rf| rf.get("type"))
-        .and_then(Value::as_str)
-        == Some("json_object")
-    {
-        gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+    let format = &req["response_format"];
+    match format["type"].as_str() {
+        Some("json_schema") => {
+            if let Some(schema) = format["json_schema"].get("schema") {
+                gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+                gen_cfg.insert("responseJsonSchema".to_string(), schema.clone());
+            }
+        }
+        Some("json_object") => {
+            gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+        }
+        _ => {}
     }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
@@ -2037,7 +2042,10 @@ mod tests {
                 {"role": "system", "content": "System prompt"},
                 {"role": "user", "content": "Hi"}
             ],
-            "max_tokens": 256
+            "max_tokens": 256,
+            "response_format": {"type":"json_schema","json_schema":{"schema":{
+                "type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]
+            }}}
         });
         let gem_req = openai_req_to_gemini(&req).unwrap();
         assert_eq!(
@@ -2046,6 +2054,15 @@ mod tests {
         );
         assert_eq!(gem_req["contents"][0]["role"], "user");
         assert_eq!(gem_req["generationConfig"]["maxOutputTokens"], 256);
+
+        assert_eq!(
+            gem_req["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            gem_req["generationConfig"]["responseJsonSchema"],
+            req["response_format"]["json_schema"]["schema"]
+        );
 
         let gem_resp = json!({
             "candidates": [{

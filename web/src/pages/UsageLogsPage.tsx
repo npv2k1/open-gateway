@@ -1118,7 +1118,7 @@ export function UsageLogsPage({
                     <FormatBadge format={r.ingress_format} />
                   </td>
                   <td className="px-4 py-2.5 font-mono">
-                    {r.split_parent_id && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id}>↳</span>}
+                    {(r.split_parent_id || r.repair_of) && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id || r.repair_of}>↳</span>}
                     <span className="font-medium">{r.requested_model}</span>
                     <span className="text-slate-400"> → </span>
                     <span className="text-slate-600 dark:text-slate-300">
@@ -1245,6 +1245,12 @@ export function UsageLogsPage({
               <div>
                 <dt className="text-slate-400">Split parent</dt>
                 <dd className="break-all font-mono">{selected.split_parent_id}</dd>
+              </div>
+            )}
+            {selected.repair_of && (
+              <div>
+                <dt className="text-slate-400">JSON Guard parent</dt>
+                <dd className="break-all font-mono">{selected.repair_of}</dd>
               </div>
             )}
             <div>

@@ -14,6 +14,7 @@ pub mod clef;
 pub mod code_assist;
 pub mod interactions;
 pub mod jev;
+pub(crate) mod json_guard;
 pub mod key_balancer;
 pub mod multimodal;
 pub(crate) mod native_tools;
@@ -228,6 +229,7 @@ pub struct LlmRouter {
     shop: Option<shop::Shop>,
     config: LlmConfig,
     response_caches: HashMap<String, crate::config::ResponseCacheConfig>,
+    json_guards: HashMap<String, crate::config::gateways::JsonGuardConfig>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     selector: Arc<LlmSelector>,
     key_balancer: Arc<ProviderKeyBalancer>,
@@ -301,6 +303,7 @@ impl LlmRouter {
             oauth: None,
             gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             response_caches: HashMap::new(),
+            json_guards: HashMap::new(),
             client,
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
@@ -540,11 +543,14 @@ impl LlmRouter {
         Ok((status, text, started.elapsed().as_secs_f64() * 1000.0))
     }
 
-    pub(crate) fn with_response_caches(
-        mut self,
-        group: &crate::config::GatewayGroupConfig,
-    ) -> Self {
+    pub(crate) fn with_combo_policies(mut self, group: &crate::config::GatewayGroupConfig) -> Self {
         if group.kind == crate::config::GatewayKind::Llm {
+            self.json_guards = group
+                .combos
+                .iter()
+                .filter(|combo| combo.enabled)
+                .filter_map(|combo| Some((combo.id.trim().to_owned(), combo.json_guard?)))
+                .collect();
             self.response_caches = group
                 .combos
                 .iter()
@@ -1312,7 +1318,7 @@ impl LlmRouter {
         ingress_headers: &HeaderMap,
         ingress_path: &str,
         client: AuthenticatedClient,
-        req_body: Value,
+        mut req_body: Value,
         allow_modality_bridge: bool,
         mut shop_hold: Option<shop::Hold>,
     ) -> Response {
@@ -1320,7 +1326,14 @@ impl LlmRouter {
         let request_id = shop_hold
             .as_ref()
             .map(|h| h.id.clone())
-            .unwrap_or_else(|| split::child_request_id().unwrap_or_else(crate::arena::request_id));
+            .or_else(split::child_request_id)
+            .or_else(json_guard::child_request_id)
+            .unwrap_or_else(crate::arena::request_id);
+        let guard_disabled = req_body
+            .as_object_mut()
+            .and_then(|body| body.remove("og_json_guard"))
+            .and_then(|value| value.as_bool())
+            == Some(false);
 
         let requested_model = req_body
             .get("model")
@@ -1346,7 +1359,10 @@ impl LlmRouter {
             );
         }
 
-        let mut route = match self.resolve_targets_or_empty_gateway_msg(&requested_model) {
+        let mut route = match json_guard::take_route(&request_id).map_or_else(
+            || self.resolve_targets_or_empty_gateway_msg(&requested_model),
+            Ok,
+        ) {
             Ok(r) => r,
             Err(msg) => {
                 self.emit_early_rejection(
@@ -1381,14 +1397,54 @@ impl LlmRouter {
             return format_error_response(ingress, status, err_type, &msg);
         }
 
-        self.live_logs.emit(LiveLogEvent::RequestStarted {
-            request_id: request_id.clone(),
-            timestamp: now_iso(),
-            gateway: self.gateway_id.clone(),
-            combo: route.virtual_model_id.clone(),
-            client: client_display_name(&client),
-            ingress: ingress.as_str().to_string(),
-        });
+        let policy = self
+            .json_guards
+            .get(&route.virtual_model_id)
+            .copied()
+            .unwrap_or_default();
+        let guard = if ingress == IngressFormat::OpenAi
+            && allow_modality_bridge
+            && !guard_disabled
+            && policy.enabled
+            && !crate::arena::is_arena_request(&request_id)
+            && !json_guard::is_child()
+            && !split::is_child()
+        {
+            match json_guard::Rule::from_request(&req_body) {
+                Ok(rule) => rule,
+                Err(message) => {
+                    if let Some(hold) = shop_hold.take() {
+                        hold.finish(UsageInfo::default(), true).await;
+                    }
+                    self.emit_early_rejection(
+                        &request_id,
+                        &requested_model,
+                        StatusCode::BAD_REQUEST,
+                        &message,
+                        started_at.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    return format_error_response(
+                        ingress,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        &message,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        if guard.is_none() || shop_hold.is_none() {
+            self.live_logs.emit(LiveLogEvent::RequestStarted {
+                request_id: request_id.clone(),
+                timestamp: now_iso(),
+                gateway: self.gateway_id.clone(),
+                combo: route.virtual_model_id.clone(),
+                client: client_display_name(&client),
+                ingress: ingress.as_str().to_string(),
+            });
+        }
 
         let mut collector = self.capture.begin_request(
             &request_id,
@@ -1407,6 +1463,25 @@ impl LlmRouter {
                 &body_bytes,
                 "application/json",
             );
+        }
+
+        if let Some(rule) = guard {
+            return self
+                .run_json_guard(json_guard::Request {
+                    rule,
+                    policy,
+                    route,
+                    request_id,
+                    requested_model,
+                    started_at,
+                    ingress_headers,
+                    ingress_path,
+                    client,
+                    body: req_body,
+                    collector,
+                    shop_hold,
+                })
+                .await;
         }
 
         let stream = req_body
@@ -1478,6 +1553,7 @@ impl LlmRouter {
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
             && !bypass_response_cache
             && !split::is_child()
+            && !json_guard::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
@@ -1620,7 +1696,8 @@ impl LlmRouter {
 
         let is_combo_auto =
             route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();
-        let is_legacy_auto = !is_combo_auto
+        let is_legacy_auto = !json_guard::is_repair(&request_id)
+            && !is_combo_auto
             && self.config.auto_routing.is_some()
             && route.virtual_model_id == "auto";
         let auto_outcome = if is_combo_auto || is_legacy_auto {
@@ -1708,6 +1785,7 @@ impl LlmRouter {
             ));
         }
 
+        json_guard::observe_route(&request_id, &route);
         let endpoint = if is_decision {
             UpstreamEndpoint::Decisions
         } else {
