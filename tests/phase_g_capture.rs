@@ -144,19 +144,21 @@ async fn wait_for_capture_count(storage: &Storage, min_count: usize) {
 
 #[tokio::test]
 async fn test_redaction_truncation_and_zstd_roundtrip() {
-    let mut cfg = CaptureConfig::default();
-    cfg.redact_headers = vec![];
-    cfg.redact_json_paths = vec![
-        "$.metadata.secret".to_string(),
-        "$.users[*].token".to_string(),
-    ];
-    cfg.redact_patterns = vec![
-        "email".to_string(),
-        "phone".to_string(),
-        "card".to_string(),
-        r"secret_[a-z0-9]+".to_string(),
-    ];
-    cfg.max_body_kb = 1;
+    let cfg = CaptureConfig {
+        redact_headers: vec![],
+        redact_json_paths: vec![
+            "$.metadata.secret".to_string(),
+            "$.users[*].token".to_string(),
+        ],
+        redact_patterns: vec![
+            "email".to_string(),
+            "phone".to_string(),
+            "card".to_string(),
+            r"secret_[a-z0-9]+".to_string(),
+        ],
+        max_body_kb: 1,
+        ..Default::default()
+    };
 
     // 1. Mandatory secret headers are always redacted even when redact_headers = []
     let hdr_val = redact::redact_headers(
@@ -216,9 +218,11 @@ async fn test_redaction_truncation_and_zstd_roundtrip() {
 async fn test_bounded_queue_drops_nonblocking_and_updates_metric() {
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let metrics = Arc::new(GatewayMetrics::new());
-    let mut cfg = CaptureConfig::default();
-    cfg.enabled = true;
-    cfg.queue_size = 1;
+    let cfg = CaptureConfig {
+        enabled: true,
+        queue_size: 1,
+        ..Default::default()
+    };
 
     // Never drain rx so the bounded channel (capacity 1) saturates immediately
     let (svc, _rx) = CaptureService::new_with_manual_queue(cfg, storage, metrics.clone());
@@ -238,6 +242,8 @@ async fn test_bounded_queue_drops_nonblocking_and_updates_metric() {
             truncated: false,
             session_id: None,
             attempt_count: 0,
+            traffic_type: "chat".into(),
+            split_parent_id: None,
         },
         parts: vec![],
     };
@@ -396,6 +402,8 @@ sample_rate = 0.0
                 truncated: false,
                 session_id: None,
                 attempt_count: 1,
+                traffic_type: "chat".into(),
+                split_parent_id: None,
             },
             parts: vec![CapturePartRecord {
                 seq: 1,
@@ -688,7 +696,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/_gateway/api/captures/{}", cap_id))
+                .uri(format!("/_gateway/api/captures/{}", cap_id))
                 .header("Authorization", "Bearer master-secret-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -740,7 +748,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/_gateway/api/captures/{}", cap_id))
+                .uri(format!("/_gateway/api/captures/{}", cap_id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -754,7 +762,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!(
+                .uri(format!(
                     "/_gateway/api/captures/{}/export?format=curl",
                     cap_id
                 ))
@@ -799,7 +807,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!(
+                .uri(format!(
                     "/_gateway/api/captures/{}/export?format=har",
                     cap_id
                 ))
@@ -843,7 +851,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(&format!(
+                .uri(format!(
                     "/_gateway/api/captures/{}/replay?target=combo",
                     cap_id
                 ))
@@ -876,7 +884,7 @@ strategy = "priority"
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)
-                .uri(&format!("/_gateway/api/captures/{}", cap_id))
+                .uri(format!("/_gateway/api/captures/{}", cap_id))
                 .header("Authorization", "Bearer master-secret-token")
                 .body(Body::empty())
                 .unwrap(),

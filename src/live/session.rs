@@ -2,6 +2,7 @@
 
 use super::upstream::{build_gemini_live_ws_url, connect_and_setup, rewrite_setup_message};
 use super::LiveSessionTracker;
+use crate::capture::redact::redact_headers;
 use crate::config::{GatewayGroupConfig, GatewayTargetConfig};
 use crate::gateways::GatewayRuntime;
 use crate::llm::selector::ResolvedTarget;
@@ -9,8 +10,9 @@ use crate::llm::types::{AuthenticatedClient, UsageInfo};
 use crate::llm::UpstreamQuotaCharge;
 use crate::storage::NewUsageLog;
 use axum::extract::ws::{CloseFrame as AxumCloseFrame, Message as AxumWsMsg, WebSocket};
+use axum::http::HeaderMap;
 use futures::{SinkExt, StreamExt};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,6 +23,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungsteniteCloseFram
 use tokio_tungstenite::tungstenite::Message as UpstreamWsMsg;
 use tracing::warn;
 
+const LIVE_MAX_CAPTURED_FRAMES: usize = 64;
+
 pub struct LiveSessionContext {
     pub gateway_id: String,
     pub runtime: Arc<GatewayRuntime>,
@@ -28,6 +32,8 @@ pub struct LiveSessionContext {
     pub tracker: Arc<LiveSessionTracker>,
     pub client: AuthenticatedClient,
     pub transparent_resume: bool,
+    pub ingress_headers: HeaderMap,
+    pub ingress_path: String,
 }
 
 #[derive(Debug, Default)]
@@ -340,11 +346,36 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
         .iter()
         .find(|c| c.id == route.virtual_model_id);
 
+    let session_request_id = format!("live_{}", uuid::Uuid::new_v4().simple());
+    let mut collector = ctx
+        .runtime
+        .llm
+        .capture()
+        .begin_request(
+            &session_request_id,
+            &ctx.gateway_id,
+            &route.virtual_model_id,
+            ctx.client.virtual_key().map(|k| k.id.as_str()),
+            ctx.client.virtual_key().map(|k| k.capture.as_str()),
+            &ctx.ingress_headers,
+        )
+        .with_traffic_type("live");
+    if collector.is_active() {
+        collector.record_ingress_request(
+            "WS",
+            &ctx.ingress_path,
+            &ctx.ingress_headers,
+            setup_raw_text.as_bytes(),
+            "application/json",
+        );
+    }
+
     // 3. Target & key failover ONLY at connect/setup time (before setupComplete)
     let session_start = Instant::now();
     let setup_start = Instant::now();
     let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
     let mut attempted_targets = 0usize;
+    let mut attempt_ordinal = 0u32;
     let mut last_close_code = 1011u16;
     let mut last_close_reason = String::from("All live targets failed during setup");
     let mut connected: Option<(
@@ -431,6 +462,7 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                 target_attempted = true;
                 attempted_targets += 1;
             }
+            attempt_ordinal += 1;
 
             let mut extra_headers: HashMap<String, String> = provider_cfg.headers.clone();
             for (hk, hv) in &key.oauth_extra_headers {
@@ -454,10 +486,43 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                 )
             };
 
+            if collector.is_active() {
+                let hdr_json = serde_json::to_string(&redact_headers(
+                    extra_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    collector.redact_headers_config(),
+                ))
+                .unwrap_or_else(|_| "{}".to_string());
+                collector.record_attempt_request(
+                    attempt_ordinal,
+                    &target.provider,
+                    &target.model,
+                    &ws_url,
+                    hdr_json,
+                    setup_payload_str.as_bytes(),
+                    "application/json",
+                );
+            }
+
             match connect_and_setup(&ws_url, &extra_headers, &setup_payload_str, setup_timeout)
                 .await
             {
                 Ok((up_ws, setup_complete_msg)) => {
+                    if collector.is_active() {
+                        let setup_bytes = match &setup_complete_msg {
+                            UpstreamWsMsg::Text(t) => t.as_bytes().to_vec(),
+                            UpstreamWsMsg::Binary(b) => b.clone(),
+                            _ => Vec::new(),
+                        };
+                        collector.record_attempt_response(
+                            attempt_ordinal,
+                            &target.provider,
+                            &target.model,
+                            Some(101),
+                            "{}".to_string(),
+                            &setup_bytes,
+                            "application/json",
+                        );
+                    }
                     ctx.runtime
                         .llm
                         .selector()
@@ -479,6 +544,23 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                     break 'target_loop;
                 }
                 Err(err) => {
+                    if collector.is_active() {
+                        let err_body = json!({
+                            "close_code": err.close_code,
+                            "reason": &err.reason,
+                            "status_code": err.status_code,
+                        })
+                        .to_string();
+                        collector.record_attempt_response(
+                            attempt_ordinal,
+                            &target.provider,
+                            &target.model,
+                            err.status_code.or(Some(502)),
+                            "{}".to_string(),
+                            err_body.as_bytes(),
+                            "application/json",
+                        );
+                    }
                     warn!(
                         gateway = %ctx.gateway_id,
                         provider = %target.provider,
@@ -523,6 +605,25 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
         _target_guard,
     )) = connected
     else {
+        if collector.is_active() {
+            let err_summary = json!({
+                "ws_close_code": last_close_code,
+                "reason": &last_close_reason,
+            })
+            .to_string();
+            collector.record_ingress_response(
+                502,
+                &HeaderMap::new(),
+                err_summary.as_bytes(),
+                "application/json",
+            );
+            collector.finish(
+                ctx.runtime.llm.capture(),
+                502,
+                session_start.elapsed().as_secs_f64() * 1000.0,
+                attempted_targets.saturating_sub(1) as u32,
+            );
+        }
         let _ = client_ws
             .send(close_msg_axum(last_close_code, &last_close_reason))
             .await;
@@ -534,11 +635,30 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
     if let Some(ax_msg) = upstream_to_axum_msg(setup_complete_msg) {
         if client_ws.send(ax_msg).await.is_err() {
             let usage = UsageInfo::default();
+            if collector.is_active() {
+                let disc_summary = json!({
+                    "ws_close_code": 499,
+                    "error": "Client disconnected before setupComplete delivery",
+                })
+                .to_string();
+                collector.record_ingress_response(
+                    499,
+                    &HeaderMap::new(),
+                    disc_summary.as_bytes(),
+                    "application/json",
+                );
+                collector.finish(
+                    ctx.runtime.llm.capture(),
+                    499,
+                    session_start.elapsed().as_secs_f64() * 1000.0,
+                    fallback_count,
+                );
+            }
             ctx.runtime.llm.record_live_session_usage(
                 &ctx.client,
                 quota_charge,
                 NewUsageLog {
-                    request_id: format!("live_{}", uuid::Uuid::new_v4()),
+                    request_id: session_request_id.clone(),
                     gateway: ctx.gateway_id.clone(),
                     virtual_key_id: ctx.client.virtual_key().map(|k| k.id.clone()),
                     virtual_key_name: ctx.client.virtual_key().map(|k| k.name.clone()),
@@ -611,6 +731,15 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
     let mut tap_stats = SessionTapStats::default();
     let mut close_status: u16 = 200;
     let mut close_error: Option<String> = None;
+    let mut frame_parts_recorded: usize = 0;
+    let mut frame_bytes_buffered: usize = 0;
+    let max_frame_capture_budget = collector.max_body_bytes().saturating_mul(4);
+    let mut client_text_frames: u64 = 0;
+    let mut server_text_frames: u64 = 0;
+    let mut client_binary_frames: u64 = 0;
+    let mut client_binary_bytes: u64 = 0;
+    let mut server_binary_frames: u64 = 0;
+    let mut server_binary_bytes: u64 = 0;
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
 
@@ -647,6 +776,28 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                         }
                         match msg {
                             AxumWsMsg::Text(t) => {
+                                client_text_frames += 1;
+                                if collector.is_active()
+                                    && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                    && frame_bytes_buffered < max_frame_capture_budget
+                                {
+                                    frame_parts_recorded += 1;
+                                    frame_bytes_buffered = frame_bytes_buffered.saturating_add(t.len());
+                                    collector.record_custom_part(
+                                        "ws_client_frame",
+                                        attempt_ordinal,
+                                        Some(&chosen_target.provider),
+                                        Some(&chosen_target.model),
+                                        None,
+                                        "{}".to_string(),
+                                        t.as_bytes(),
+                                        if t.trim_start().starts_with('{') {
+                                            "application/json"
+                                        } else {
+                                            "text/plain"
+                                        },
+                                    );
+                                }
                                 if up_tx.send(UpstreamWsMsg::Text(t)).await.is_err() {
                                     close_status = 502;
                                     close_error = Some("Failed forwarding text frame to upstream".to_string());
@@ -654,6 +805,50 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                                 }
                             }
                             AxumWsMsg::Binary(b) => {
+                                if b.first() == Some(&b'{') {
+                                    client_text_frames += 1;
+                                    if collector.is_active()
+                                        && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                        && frame_bytes_buffered < max_frame_capture_budget
+                                    {
+                                        frame_parts_recorded += 1;
+                                        frame_bytes_buffered =
+                                            frame_bytes_buffered.saturating_add(b.len());
+                                        collector.record_custom_part(
+                                            "ws_client_frame",
+                                            attempt_ordinal,
+                                            Some(&chosen_target.provider),
+                                            Some(&chosen_target.model),
+                                            None,
+                                            "{}".to_string(),
+                                            &b,
+                                            "application/json",
+                                        );
+                                    }
+                                } else {
+                                    client_binary_frames += 1;
+                                    client_binary_bytes =
+                                        client_binary_bytes.saturating_add(b.len() as u64);
+                                    if collector.is_active()
+                                        && collector.include_binary()
+                                        && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                        && frame_bytes_buffered < max_frame_capture_budget
+                                    {
+                                        frame_parts_recorded += 1;
+                                        frame_bytes_buffered =
+                                            frame_bytes_buffered.saturating_add(b.len());
+                                        collector.record_custom_part(
+                                            "ws_client_frame",
+                                            attempt_ordinal,
+                                            Some(&chosen_target.provider),
+                                            Some(&chosen_target.model),
+                                            None,
+                                            "{}".to_string(),
+                                            &b,
+                                            "application/octet-stream",
+                                        );
+                                    }
+                                }
                                 if up_tx.send(UpstreamWsMsg::Binary(b)).await.is_err() {
                                     close_status = 502;
                                     close_error = Some("Failed forwarding binary frame to upstream".to_string());
@@ -697,7 +892,29 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                         idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                         match msg {
                             UpstreamWsMsg::Text(t) => {
+                                server_text_frames += 1;
                                 tap_server_text(&t, &mut tap_stats);
+                                if collector.is_active()
+                                    && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                    && frame_bytes_buffered < max_frame_capture_budget
+                                {
+                                    frame_parts_recorded += 1;
+                                    frame_bytes_buffered = frame_bytes_buffered.saturating_add(t.len());
+                                    collector.record_custom_part(
+                                        "ws_server_frame",
+                                        attempt_ordinal,
+                                        Some(&chosen_target.provider),
+                                        Some(&chosen_target.model),
+                                        None,
+                                        "{}".to_string(),
+                                        t.as_bytes(),
+                                        if t.trim_start().starts_with('{') {
+                                            "application/json"
+                                        } else {
+                                            "text/plain"
+                                        },
+                                    );
+                                }
                                 if let Err(mpsc::error::TrySendError::Full(_)) = to_client_tx.try_send(AxumWsMsg::Text(t)) {
                                     warn!(gateway = %ctx.gateway_id, "Closing live session due to client backpressure");
                                     close_status = 429;
@@ -712,8 +929,50 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                             UpstreamWsMsg::Binary(b) => {
                                 // Gemini Live sends its JSON server messages as binary frames.
                                 if b.first() == Some(&b'{') {
+                                    server_text_frames += 1;
                                     if let Ok(text) = std::str::from_utf8(&b) {
                                         tap_server_text(text, &mut tap_stats);
+                                    }
+                                    if collector.is_active()
+                                        && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                        && frame_bytes_buffered < max_frame_capture_budget
+                                    {
+                                        frame_parts_recorded += 1;
+                                        frame_bytes_buffered =
+                                            frame_bytes_buffered.saturating_add(b.len());
+                                        collector.record_custom_part(
+                                            "ws_server_frame",
+                                            attempt_ordinal,
+                                            Some(&chosen_target.provider),
+                                            Some(&chosen_target.model),
+                                            None,
+                                            "{}".to_string(),
+                                            &b,
+                                            "application/json",
+                                        );
+                                    }
+                                } else {
+                                    server_binary_frames += 1;
+                                    server_binary_bytes =
+                                        server_binary_bytes.saturating_add(b.len() as u64);
+                                    if collector.is_active()
+                                        && collector.include_binary()
+                                        && frame_parts_recorded < LIVE_MAX_CAPTURED_FRAMES
+                                        && frame_bytes_buffered < max_frame_capture_budget
+                                    {
+                                        frame_parts_recorded += 1;
+                                        frame_bytes_buffered =
+                                            frame_bytes_buffered.saturating_add(b.len());
+                                        collector.record_custom_part(
+                                            "ws_server_frame",
+                                            attempt_ordinal,
+                                            Some(&chosen_target.provider),
+                                            Some(&chosen_target.model),
+                                            None,
+                                            "{}".to_string(),
+                                            &b,
+                                            "application/octet-stream",
+                                        );
                                     }
                                 }
                                 if let Err(mpsc::error::TrySendError::Full(_)) = to_client_tx.try_send(AxumWsMsg::Binary(b)) {
@@ -775,11 +1034,44 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
     };
     let cost_usd =
         estimate_live_session_cost_usd(&tap_stats, &chosen_target, chosen_target_cfg.as_ref());
+    let latency_ms = session_start.elapsed().as_secs_f64() * 1000.0;
+    if collector.is_active() {
+        let summary_json = json!({
+            "status": close_status,
+            "error": &close_error,
+            "latency_ms": latency_ms,
+            "client_text_frames": client_text_frames,
+            "server_text_frames": server_text_frames,
+            "client_binary_frames": client_binary_frames,
+            "client_binary_bytes": client_binary_bytes,
+            "server_binary_frames": server_binary_frames,
+            "server_binary_bytes": server_binary_bytes,
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cost_usd": cost_usd,
+            },
+        })
+        .to_string();
+        collector.record_ingress_response(
+            close_status,
+            &HeaderMap::new(),
+            summary_json.as_bytes(),
+            "application/json",
+        );
+        collector.finish(
+            ctx.runtime.llm.capture(),
+            close_status,
+            latency_ms,
+            fallback_count,
+        );
+    }
     ctx.runtime.llm.record_live_session_usage(
         &ctx.client,
         quota_charge,
         NewUsageLog {
-            request_id: format!("live_{}", uuid::Uuid::new_v4()),
+            request_id: session_request_id,
             gateway: ctx.gateway_id.clone(),
             virtual_key_id: ctx.client.virtual_key().map(|k| k.id.clone()),
             virtual_key_name: ctx.client.virtual_key().map(|k| k.name.clone()),

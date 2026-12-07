@@ -253,7 +253,8 @@ impl LiveGateway {
         );
         let mcp = Arc::new(
             McpGateway::new(config.mcp.clone(), api_key_selectors.clone())
-                .with_oauth(self.oauth.clone()),
+                .with_oauth(self.oauth.clone())
+                .with_capture(self.capture.clone()),
         );
         let tasks = Arc::new(
             TaskGateway::new(

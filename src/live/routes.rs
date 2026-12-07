@@ -105,6 +105,16 @@ pub async fn dispatch_live_ws(
     };
 
     let max_frame_bytes = tracker.config().max_frame_bytes.max(1024);
+    let ingress_path = gw_id
+        .as_deref()
+        .map(|id| format!("/g/{id}/live"))
+        .unwrap_or_else(|| {
+            runtime
+                .config
+                .path
+                .clone()
+                .unwrap_or_else(|| "/v1/live".to_string())
+        });
     let ctx = LiveSessionContext {
         gateway_id: runtime.id.clone(),
         group_config: runtime.config.clone(),
@@ -112,6 +122,8 @@ pub async fn dispatch_live_ws(
         tracker,
         client,
         transparent_resume: query.transparent_resume.unwrap_or(true),
+        ingress_headers: eff_headers,
+        ingress_path,
     };
 
     ws.max_message_size(max_frame_bytes)

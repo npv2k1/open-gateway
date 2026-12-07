@@ -1177,6 +1177,12 @@ impl Default for CaptureRuleConfig {
 pub struct CaptureConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub include_stream_chunks: bool,
+    #[serde(default)]
+    pub include_binary: bool,
+    #[serde(default)]
+    pub only_errors: bool,
     #[serde(default = "default_capture_retention_days")]
     pub retention_days: u32,
     #[serde(default = "default_capture_max_storage_mb")]
@@ -1199,6 +1205,9 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            include_stream_chunks: false,
+            include_binary: false,
+            only_errors: false,
             retention_days: default_capture_retention_days(),
             max_storage_mb: default_capture_max_storage_mb(),
             max_body_kb: default_capture_max_body_kb(),

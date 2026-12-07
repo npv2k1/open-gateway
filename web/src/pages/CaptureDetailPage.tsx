@@ -105,6 +105,10 @@ function partTitle(p: CapturePartDetail): string {
       return `Attempt #${p.attempt_no} Response (${p.provider || '?'}/${p.model || '?'})`;
     case 'stream_chunks':
       return `Attempt #${p.attempt_no} Stream Chunks (${p.provider || '?'})`;
+    case 'ws_client_frame':
+      return `WebSocket Client Frame #${p.seq} (${p.body_mime})`;
+    case 'ws_server_frame':
+      return `WebSocket Server Frame #${p.seq} (${p.body_mime})`;
     case 'ingress_response':
       return 'Client Ingress Response';
     default:
@@ -431,6 +435,10 @@ export function CaptureDetailPage({
           <div>
             <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
               <span className="font-mono">{detail.gateway} / {detail.combo}</span>
+              {detail.traffic_type && <Badge tone="neutral">{detail.traffic_type}</Badge>}
+              {detail.split_parent_id && (
+                <Badge tone="purple">parent: {detail.split_parent_id}</Badge>
+              )}
               <StatusCodeBadge code={detail.status} />
               {detail.fallback_count > 0 && (
                 <Badge tone="amber">+{detail.fallback_count} fallback(s)</Badge>

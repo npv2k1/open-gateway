@@ -266,6 +266,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         get(list_captures_handler).delete(delete_captures_handler),
     )
     .route(
+        &format!("{}/api/captures/stats", base),
+        get(capture_stats_handler),
+    )
+    .route(
         &format!("{}/api/captures/export", base),
         get(export_captures_jsonl_handler),
     )
@@ -1962,6 +1966,25 @@ fn infer_base_url(headers: &HeaderMap, fallback_port: u16) -> String {
         Some(h) => format!("{}://{}", proto, h),
         None => format!("http://127.0.0.1:{}", fallback_port),
     }
+}
+
+async fn capture_stats_handler(State(state): State<AppState>) -> Response {
+    let cfg = state.capture.config();
+    let (total_count, storage_bytes) = state.storage.capture_storage_stats().unwrap_or((0, 0));
+    Json(serde_json::json!({
+        "enabled": cfg.enabled,
+        "include_stream_chunks": cfg.include_stream_chunks,
+        "include_binary": cfg.include_binary,
+        "only_errors": cfg.only_errors,
+        "retention_days": cfg.retention_days,
+        "max_storage_mb": cfg.max_storage_mb,
+        "max_body_kb": cfg.max_body_kb,
+        "queue_size": cfg.queue_size,
+        "storage_bytes": storage_bytes,
+        "total_count": total_count,
+        "active_sessions": state.capture.active_session_count(),
+    }))
+    .into_response()
 }
 
 async fn list_captures_handler(

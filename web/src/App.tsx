@@ -32,6 +32,7 @@ import { SettingsPage } from './pages/SettingsPage';
 import { UsageLogsPage } from './pages/UsageLogsPage';
 import { VirtualKeysPage } from './pages/VirtualKeysPage';
 import type {
+  CaptureConfig,
   ConfigPreview,
   GatewayConfig,
   TargetHealthSnapshot,
@@ -235,6 +236,23 @@ export function App() {
     }
   };
 
+  const applyCaptureConfig = async (nextCapture: CaptureConfig) => {
+    if (!status?.endpoints.admin.enabled) {
+      throw new Error('Admin config endpoint is disabled');
+    }
+    const path = status.endpoints.admin.path;
+    const latest = await api.getConfig(path);
+    if (!latest.revision) {
+      throw new Error('The gateway did not return a configuration revision.');
+    }
+    const updated = clone(latest.config);
+    updated.capture = nextCapture;
+    const preview = await api.previewConfig(path, updated, latest.revision);
+    await api.saveConfig(path, updated, preview.revision);
+    setDraft((prev) => (prev ? { ...prev, capture: nextCapture } : prev));
+    await loadAll(true);
+  };
+
   const saveToken = () => {
     if (tokValue.trim()) {
       localStorage.setItem(LS_HEADER, tokHeader.trim() || 'Authorization');
@@ -337,6 +355,7 @@ export function App() {
           <CapturesPage
             draft={draft}
             onOpenCapture={(id) => navigate('captures', undefined, { captureId: id })}
+            onApplyCaptureConfig={applyCaptureConfig}
             onAuthError={() => setAuthError(true)}
             onToast={showToast}
           />
@@ -385,7 +404,14 @@ export function App() {
             onToast={showToast}
           />
         ))}
-      {tab === 'settings' && <SettingsPage draft={draft} status={status} onChangeDraft={updateDraft} />}
+      {tab === 'settings' && (
+        <SettingsPage
+          draft={draft}
+          status={status}
+          onChangeDraft={updateDraft}
+          onToast={showToast}
+        />
+      )}
       {tab === 'raw' && (
         <RawConfigPage draft={draft} onReplaceDraft={(next) => setDraft(next)} onToast={showToast} />
       )}

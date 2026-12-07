@@ -8,12 +8,13 @@
 //! - Session initialization & SSE/JSON upstream transport handling
 
 use crate::api_key::SharedApiKeySelector;
+use crate::capture::{redact::redact_headers, CaptureCollector, CaptureService};
 use crate::config::{
     ApiKeyStrategy, GatewayConfig, McpGatewayConfig, McpServerConfig, ProviderApiKeyConfig,
 };
 use crate::llm::resolve_env_value;
 use crate::llm::selector::is_retryable_status;
-use crate::llm::types::openai_error_response;
+use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::State;
@@ -438,6 +439,7 @@ pub struct McpGateway {
     /// Cached upstream `Mcp-Session-Id` per `(server_name, key_label)`
     session_ids: RwLock<HashMap<(String, String), String>>,
     oauth: Option<Arc<crate::oauth::OAuthManager>>,
+    capture: Option<Arc<CaptureService>>,
 }
 
 impl McpGateway {
@@ -458,11 +460,17 @@ impl McpGateway {
             tool_route_cache: RwLock::new(HashMap::new()),
             session_ids: RwLock::new(HashMap::new()),
             oauth: None,
+            capture: None,
         }
     }
 
     pub fn with_oauth(mut self, oauth: Arc<crate::oauth::OAuthManager>) -> Self {
         self.oauth = Some(oauth);
+        self
+    }
+
+    pub fn with_capture(mut self, capture: Arc<CaptureService>) -> Self {
+        self.capture = Some(capture);
         self
     }
 
@@ -685,6 +693,18 @@ impl McpGateway {
         method: &str,
         params: Option<Value>,
     ) -> Result<(Value, String), String> {
+        self.call_upstream_rpc_with_capture(server_name, server, method, params, None)
+            .await
+    }
+
+    async fn call_upstream_rpc_with_capture(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+        method: &str,
+        params: Option<Value>,
+        mut collector: Option<&mut CaptureCollector>,
+    ) -> Result<(Value, String), String> {
         let keys = self.resolve_keys(server_name, server).await?;
         let req_id = uuid::Uuid::new_v4().simple().to_string();
         let mut rpc = json!({
@@ -695,6 +715,11 @@ impl McpGateway {
         if let Some(p) = params {
             rpc["params"] = p;
         }
+        let rpc_bytes = if collector.as_ref().is_some_and(|c| c.is_active()) {
+            serde_json::to_vec(&rpc).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let send_with_init_retry = |key: ResolvedMcpKey| {
             let rpc_clone = rpc.clone();
@@ -741,7 +766,32 @@ impl McpGateway {
         };
 
         let mut last_err = String::from("No MCP server keys available");
-        for key in &keys {
+        for (idx, key) in keys.iter().enumerate() {
+            let attempt_no = (idx + 1) as u32;
+            if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                let mut pairs: Vec<(String, String)> = server
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if let Some(ref sec) = key.secret {
+                    pairs.push((key.header_name.clone(), sec.clone()));
+                }
+                let hdr_json = serde_json::to_string(&redact_headers(
+                    pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    c.redact_headers_config(),
+                ))
+                .unwrap_or_else(|_| "{}".to_string());
+                c.record_attempt_request(
+                    attempt_no,
+                    server_name,
+                    method,
+                    &server.url,
+                    hdr_json,
+                    &rpc_bytes,
+                    "application/json",
+                );
+            }
             if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
                 oauth.mark_connection_used(cid);
             }
@@ -763,6 +813,18 @@ impl McpGateway {
 
             match final_res {
                 Ok((parsed, _)) => {
+                    if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                        let resp_bytes = serde_json::to_vec(&parsed).unwrap_or_default();
+                        c.record_attempt_response(
+                            attempt_no,
+                            server_name,
+                            method,
+                            Some(200),
+                            "{}".to_string(),
+                            &resp_bytes,
+                            "application/json",
+                        );
+                    }
                     if let Some(err_obj) = parsed.get("error") {
                         let msg = err_obj
                             .get("message")
@@ -776,6 +838,17 @@ impl McpGateway {
                     return Ok((result_val, key.label.clone()));
                 }
                 Err((status_opt, err_msg, retryable)) => {
+                    if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
+                        c.record_attempt_response(
+                            attempt_no,
+                            server_name,
+                            method,
+                            status_opt,
+                            "{}".to_string(),
+                            err_msg.as_bytes(),
+                            "text/plain",
+                        );
+                    }
                     last_err = err_msg.clone();
                     let should_failover = retryable || key.oauth_connection_id.is_some();
                     if should_failover {
@@ -1159,6 +1232,16 @@ impl McpGateway {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpToolCallResult, String> {
+        self.call_tool_direct_with_capture(tool_name, arguments, None)
+            .await
+    }
+
+    async fn call_tool_direct_with_capture(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        collector: Option<&mut CaptureCollector>,
+    ) -> Result<McpToolCallResult, String> {
         let started = Instant::now();
         let (server_name, original_tool) = self.resolve_tool_target(tool_name).await?;
         let srv = self
@@ -1177,7 +1260,7 @@ impl McpGateway {
         }
 
         match self
-            .call_upstream_rpc(
+            .call_upstream_rpc_with_capture(
                 &server_name,
                 srv,
                 "tools/call",
@@ -1185,6 +1268,7 @@ impl McpGateway {
                     "name": original_tool,
                     "arguments": arguments
                 })),
+                collector,
             )
             .await
         {
@@ -1272,20 +1356,82 @@ impl McpGateway {
 
     /// Handle incoming MCP JSON-RPC 2.0 request at `/mcp`
     pub async fn handle_rpc_request(&self, body: Value) -> Response {
+        self.handle_rpc_request_with_context(
+            body,
+            &HeaderMap::new(),
+            &self.config.base_path(),
+            &AuthenticatedClient::Master,
+        )
+        .await
+    }
+
+    pub async fn handle_rpc_request_with_context(
+        &self,
+        body: Value,
+        headers: &HeaderMap,
+        path: &str,
+        client: &AuthenticatedClient,
+    ) -> Response {
+        let request_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+        let started_at = Instant::now();
+        let combo = if body.is_array() {
+            "batch".to_string()
+        } else {
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if method == "tools/call" {
+                body.get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tools/call")
+                    .to_string()
+            } else {
+                method.to_string()
+            }
+        };
+        let mut collector = self.capture.as_ref().map(|svc| {
+            let mut c = svc
+                .begin_request(
+                    &request_id,
+                    "mcp",
+                    &combo,
+                    client.virtual_key().map(|k| k.id.as_str()),
+                    client.virtual_key().map(|k| k.capture.as_str()),
+                    headers,
+                )
+                .with_traffic_type("mcp");
+            if c.is_active() {
+                let raw = serde_json::to_vec(&body).unwrap_or_default();
+                c.record_ingress_request("POST", path, headers, &raw, "application/json");
+            }
+            c
+        });
+
         if let Some(arr) = body.as_array() {
             let mut responses = Vec::new();
             for item in arr {
-                if let Some(r) = self.dispatch_single_rpc(item).await.0 {
+                if let Some(r) = self.dispatch_single_rpc(item, collector.as_mut()).await.0 {
                     responses.push(r);
                 }
             }
-            return (StatusCode::OK, Json(Value::Array(responses))).into_response();
+            let out = Value::Array(responses);
+            let http = (StatusCode::OK, Json(out.clone())).into_response();
+            if let (Some(svc), Some(mut c)) = (self.capture.as_ref(), collector) {
+                if c.is_active() {
+                    let raw = serde_json::to_vec(&out).unwrap_or_default();
+                    c.record_ingress_response(200, http.headers(), &raw, "application/json");
+                    c.finish(svc, 200, started_at.elapsed().as_secs_f64() * 1000.0, 0);
+                }
+            }
+            return http;
         }
 
-        let (resp_opt, diag) = self.dispatch_single_rpc(&body).await;
+        let (resp_opt, diag) = self.dispatch_single_rpc(&body, collector.as_mut()).await;
         match resp_opt {
             Some(payload) => {
-                let mut http = (StatusCode::OK, Json(payload)).into_response();
+                let mut http = (StatusCode::OK, Json(payload.clone())).into_response();
                 if let Some((srv, key_lbl)) = diag {
                     if let Ok(v) = HeaderValue::from_str(&srv) {
                         http.headers_mut()
@@ -1296,13 +1442,47 @@ impl McpGateway {
                             .insert(HeaderName::from_static("x-open-gateway-mcp-key-label"), v);
                     }
                 }
+                if let (Some(svc), Some(mut c)) = (self.capture.as_ref(), collector) {
+                    if c.is_active() {
+                        let status_code = if payload.get("error").is_some() {
+                            502
+                        } else {
+                            200
+                        };
+                        let raw = serde_json::to_vec(&payload).unwrap_or_default();
+                        c.record_ingress_response(
+                            status_code,
+                            http.headers(),
+                            &raw,
+                            "application/json",
+                        );
+                        c.finish(
+                            svc,
+                            status_code,
+                            started_at.elapsed().as_secs_f64() * 1000.0,
+                            0,
+                        );
+                    }
+                }
                 http
             }
-            None => StatusCode::ACCEPTED.into_response(),
+            None => {
+                if let (Some(svc), Some(mut c)) = (self.capture.as_ref(), collector) {
+                    if c.is_active() {
+                        c.record_ingress_response(202, &HeaderMap::new(), &[], "application/json");
+                        c.finish(svc, 202, started_at.elapsed().as_secs_f64() * 1000.0, 0);
+                    }
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
         }
     }
 
-    async fn dispatch_single_rpc(&self, req: &Value) -> (Option<Value>, Option<(String, String)>) {
+    async fn dispatch_single_rpc(
+        &self,
+        req: &Value,
+        collector: Option<&mut CaptureCollector>,
+    ) -> (Option<Value>, Option<(String, String)>) {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1379,7 +1559,10 @@ impl McpGateway {
                         None,
                     );
                 }
-                match self.call_tool_direct(tool_name, arguments).await {
+                match self
+                    .call_tool_direct_with_capture(tool_name, arguments, collector)
+                    .await
+                {
                     Ok(call_res) if call_res.ok => {
                         let diag = (
                             call_res.server,
@@ -1447,11 +1630,12 @@ impl McpGateway {
                     );
                 };
                 match self
-                    .call_upstream_rpc(
+                    .call_upstream_rpc_with_capture(
                         s_name,
                         srv,
                         "resources/read",
                         Some(json!({ "uri": orig_uri })),
+                        collector,
                     )
                     .await
                 {
@@ -1493,7 +1677,13 @@ impl McpGateway {
                 let mut fwd_params = params.clone();
                 fwd_params["name"] = json!(orig);
                 match self
-                    .call_upstream_rpc(&s_name, srv, "prompts/get", Some(fwd_params))
+                    .call_upstream_rpc_with_capture(
+                        &s_name,
+                        srv,
+                        "prompts/get",
+                        Some(fwd_params),
+                        collector,
+                    )
                     .await
                 {
                     Ok((res, key_lbl)) => (
@@ -1618,11 +1808,12 @@ async fn mcp_rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err((status, err_type, msg)) =
-        state.llm.authenticate(&headers, &state.master_access_token)
-    {
-        return openai_error_response(status, err_type, &msg);
-    }
+    let client = match state.llm.authenticate(&headers, &state.master_access_token) {
+        Ok(c) => c,
+        Err((status, err_type, msg)) => {
+            return openai_error_response(status, err_type, &msg);
+        }
+    };
 
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -1639,7 +1830,10 @@ async fn mcp_rpc_handler(
         }
     };
 
-    state.mcp.handle_rpc_request(parsed).await
+    state
+        .mcp
+        .handle_rpc_request_with_context(parsed, &headers, &state.config.mcp.base_path(), &client)
+        .await
 }
 
 /// Keep unused `Body` import satisfied if needed in tests
