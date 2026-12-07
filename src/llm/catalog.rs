@@ -42,6 +42,8 @@ const fn chat_model(
     }
 }
 
+pub(crate) const GEMINI_LIVE_TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
+
 pub(super) const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
 
 pub(crate) fn is_gemini_decision_model(model: &str) -> bool {
@@ -118,7 +120,7 @@ pub struct CatalogProvider {
     pub models: Vec<CatalogModel>,
 }
 
-/// Return the curated catalog of 23 popular LLM, Embedding, STT, Rerank, and Jev providers
+/// Return the curated catalog of LLM, Embedding, STT, Rerank, and Jev providers
 pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
     vec![
         // ---- Frontier Cloud ----
@@ -239,6 +241,57 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
             ],
         },
         CatalogProvider {
+            id: "gemini-live-transcribe",
+            name: "Gemini Live Transcribe",
+            category: "frontier",
+            format: ProviderFormat::Gemini,
+            base_url: "https://generativelanguage.googleapis.com",
+            description: "Realtime speech-to-text via the STT gateway WebSocket /audio/stream endpoint",
+            requires_api_key: true,
+            api_key_hint: "AIza...",
+            env_var: Some("GEMINI_API_KEY"),
+            docs_url: "https://aistudio.google.com/docs/live-api/live-transcribe",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![CatalogModel {
+                supports_audio: true,
+                ..typed_model(
+                    GEMINI_LIVE_TRANSCRIBE_MODEL,
+                    "Gemini 3.5 Transcribe Live",
+                    0,
+                    0.0,
+                    0.0,
+                    "audio",
+                )
+            }],
+        },
+        CatalogProvider {
+            id: "gemini-antigravity",
+            name: "Gemini Antigravity Agent",
+            category: "frontier",
+            format: ProviderFormat::GeminiInteractions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta",
+            description: "Google Gemini Antigravity Agent (Interactions API /v1beta/interactions with remote/local environment, background polling & tools)",
+            requires_api_key: true,
+            api_key_hint: "AIza...",
+            env_var: Some("GEMINI_API_KEY"),
+            docs_url: "https://aistudio.google.com/docs/antigravity-agent?codelanguage=rest",
+            default_key_limits: None,
+            default_headers: vec![CatalogHeader {
+                name: "Api-Revision",
+                value: "2026-05-20",
+            }],
+            models: vec![
+                chat_model("antigravity-preview-09-2026", "Antigravity Preview (09-2026)", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-hydrogen", "Gemini 4 Hydrogen (Antigravity Default)", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-carbon", "Gemini 4 Carbon", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-4-neon", "Gemini 4 Neon", 1_048_576, 1.25, 10.0, true, true, false),
+                chat_model("gemini-3.8-flash", "Gemini 3.8 Flash", 1_048_576, 0.30, 1.20, true, true, false),
+                chat_model("gemini-3.6-flash", "Gemini 3.6 Flash", 1_048_576, 0.20, 0.80, true, true, false),
+                chat_model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", 1_048_576, 0.10, 0.40, true, true, false),
+            ],
+        },
+        CatalogProvider {
             id: "gcloud-stt",
             name: "Google Cloud Speech-to-Text",
             category: "frontier",
@@ -257,6 +310,47 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 typed_model("chirp_3", "Cloud STT v2 Chirp 3", 4_096, 0.0, 0.0, "audio"),
                 typed_model("chirp_2", "Cloud STT v2 Chirp 2", 4_096, 0.0, 0.0, "audio"),
                 typed_model("default", "Cloud STT v1 Default", 4_096, 0.0, 0.0, "audio"),
+            ],
+        },
+        CatalogProvider {
+            id: "google-tts",
+            name: "Google Cloud Text-to-Speech",
+            category: "frontier",
+            format: ProviderFormat::Gemini,
+            base_url: "https://texttospeech.googleapis.com",
+            description: "Google Cloud Text-to-Speech v1 (Neural2, WaveNet, Standard, Chirp 3 HD; priced per 1M characters)",
+            requires_api_key: true,
+            api_key_hint: "AIza...",
+            env_var: Some("GOOGLE_CLOUD_TTS_API_KEY"),
+            docs_url: "https://cloud.google.com/text-to-speech/docs/reference/rest",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![
+                typed_model("en-US-Neural2-C", "Neural2 (en-US Female)", 5_000, 16.0, 0.0, "audio"),
+                typed_model("vi-VN-Wavenet-A", "WaveNet (vi-VN Female)", 5_000, 16.0, 0.0, "audio"),
+                typed_model("en-US-Standard-C", "Standard (en-US Female)", 5_000, 4.0, 0.0, "audio"),
+                typed_model("en-US-Chirp3-HD-Aoede", "Chirp 3 HD (en-US)", 5_000, 30.0, 0.0, "audio"),
+            ],
+        },
+        CatalogProvider {
+            id: "edge-tts",
+            name: "Microsoft Edge TTS",
+            category: "aggregator_fast",
+            format: ProviderFormat::Openai,
+            base_url: "https://speech.platform.bing.com",
+            description: "Microsoft Edge Read Aloud WebSocket TTS (free, no API key — unofficial / no SLA, MP3 only)",
+            requires_api_key: false,
+            api_key_hint: "(no API key required)",
+            env_var: None,
+            docs_url: "https://github.com/rany2/edge-tts",
+            default_key_limits: None,
+            default_headers: vec![],
+            models: vec![
+                typed_model("en-US-AriaNeural", "Edge Aria (en-US Female)", 3_000, 0.0, 0.0, "audio"),
+                typed_model("en-US-GuyNeural", "Edge Guy (en-US Male)", 3_000, 0.0, 0.0, "audio"),
+                typed_model("vi-VN-HoaiMyNeural", "Edge HoaiMy (vi-VN Female)", 3_000, 0.0, 0.0, "audio"),
+                typed_model("en-GB-SoniaNeural", "Edge Sonia (en-GB Female)", 3_000, 0.0, 0.0, "audio"),
+                typed_model("ja-JP-NanamiNeural", "Edge Nanami (ja-JP Female)", 3_000, 0.0, 0.0, "audio"),
             ],
         },
         CatalogProvider {
@@ -859,7 +953,7 @@ mod tests {
     #[test]
     fn test_catalog_integrity() {
         let providers = builtin_provider_catalog();
-        assert_eq!(providers.len(), 25);
+        assert_eq!(providers.len(), 29);
 
         let mut ids = HashSet::new();
         for p in &providers {

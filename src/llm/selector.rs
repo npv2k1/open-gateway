@@ -20,6 +20,7 @@ pub struct ResolvedTarget {
     pub supports_vision: bool,
     pub supports_audio: bool,
     pub supports_tools: bool,
+    pub native_tools: Option<Vec<String>>,
 }
 
 /// Ordered candidate targets and fallback settings for a single request
@@ -28,6 +29,7 @@ pub struct ResolvedRoute {
     pub virtual_model_id: String,
     pub strategy: LlmRoutingStrategy,
     pub auto: Option<crate::config::gateways::ComboAutoConfig>,
+    pub split: Option<crate::config::gateways::ComboSplitConfig>,
     pub targets: Vec<ResolvedTarget>,
     pub vision_fallback_model: Option<String>,
     pub audio_fallback_model: Option<String>,
@@ -108,6 +110,7 @@ impl LlmSelector {
                     virtual_model_id: req.to_string(),
                     strategy: LlmRoutingStrategy::Priority,
                     auto: None,
+                    split: None,
                     targets: vec![ResolvedTarget {
                         provider: provider_name.to_string(),
                         model: upstream_model.to_string(),
@@ -118,6 +121,7 @@ impl LlmSelector {
                         supports_vision: true,
                         supports_audio: provider.format == crate::config::ProviderFormat::Gemini,
                         supports_tools: true,
+                        native_tools: None,
                     }],
                     vision_fallback_model: None,
                     audio_fallback_model: None,
@@ -140,7 +144,10 @@ impl LlmSelector {
             .find(|model| {
                 model.enabled
                     && model.id == id
-                    && model.strategy != LlmRoutingStrategy::Auto
+                    && !matches!(
+                        model.strategy,
+                        LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split
+                    )
                     && !(self.config.auto_routing.is_some() && id == "auto")
             })
             .ok_or_else(|| anyhow::anyhow!("No enabled chat combo '{id}'"))?;
@@ -178,7 +185,10 @@ impl LlmSelector {
                     .as_ref()
                     .is_some_and(|auto| auto.fast_combo.is_some() || auto.strong_combo.is_some()));
 
-        if candidates.is_empty() && !allow_empty_auto {
+        if candidates.is_empty()
+            && !allow_empty_auto
+            && model_cfg.strategy != LlmRoutingStrategy::Split
+        {
             let mut disabled_providers: Vec<String> = model_cfg
                 .targets
                 .iter()
@@ -214,6 +224,7 @@ impl LlmSelector {
                 supports_vision: t.supports_vision,
                 supports_audio: t.supports_audio,
                 supports_tools: t.supports_tools,
+                native_tools: t.native_tools,
             })
             .collect();
 
@@ -221,6 +232,7 @@ impl LlmSelector {
             virtual_model_id: model_cfg.id.clone(),
             strategy: model_cfg.strategy,
             auto: model_cfg.auto.clone(),
+            split: model_cfg.split.clone(),
             targets,
             vision_fallback_model: model_cfg.vision_fallback_model.clone(),
             audio_fallback_model: model_cfg.audio_fallback_model.clone(),
@@ -294,7 +306,7 @@ impl LlmSelector {
         }
 
         match model_cfg.strategy {
-            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split => {
                 healthy.sort_by_key(|t| t.priority);
             }
             LlmRoutingStrategy::RoundRobin => {
@@ -464,6 +476,7 @@ mod tests {
             "p1".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Openai,
                 base_url: "https://p1.example.com/v1".to_string(),
                 account_id: None,
@@ -474,6 +487,9 @@ mod tests {
                 api_key_pool: None,
                 oauth_pool: None,
                 headers: HashMap::new(),
+                api_revision: None,
+                poll_interval_ms: None,
+                max_poll_timeout_seconds: None,
                 timeout_seconds: None,
                 description: None,
                 enabled: true,
@@ -483,6 +499,7 @@ mod tests {
             "p2".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Anthropic,
                 base_url: "https://p2.example.com".to_string(),
                 account_id: None,
@@ -493,6 +510,9 @@ mod tests {
                 api_key_pool: None,
                 oauth_pool: None,
                 headers: HashMap::new(),
+                api_revision: None,
+                poll_interval_ms: None,
+                max_poll_timeout_seconds: None,
                 timeout_seconds: None,
                 description: None,
                 enabled: true,
@@ -517,6 +537,7 @@ mod tests {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                     LlmModelTarget {
@@ -529,6 +550,7 @@ mod tests {
                         supports_vision: true,
                         supports_audio: false,
                         supports_tools: true,
+                        native_tools: None,
                         enabled: true,
                     },
                 ],
@@ -539,6 +561,7 @@ mod tests {
                 cooldown_seconds: Some(30),
                 max_retries: Some(2),
                 auto: None,
+                split: None,
                 description: None,
                 enabled: true,
             }],

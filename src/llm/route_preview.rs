@@ -261,6 +261,7 @@ pub fn preview(
                     supports_vision: true,
                     supports_audio: provider.format == ProviderFormat::Gemini,
                     supports_tools: true,
+                    native_tools: None,
                     enabled: true,
                 };
                 (vec![passthrough], None)
@@ -271,6 +272,29 @@ pub fn preview(
             }
         },
     };
+
+    if let Some(split) = model_cfg
+        .and_then(|model| model.split.as_ref())
+        .filter(|_| out.strategy == Some(LlmRoutingStrategy::Split))
+    {
+        out.candidate_combos = std::iter::once(split.planner.clone())
+            .chain(std::iter::once(split.worker.clone()))
+            .chain(split.aggregator.clone())
+            .collect();
+        out.candidate_combos.dedup();
+        out.deterministic = false;
+        out.uncertainties.push(Uncertainty {
+            kind: "planner",
+            message: format!(
+                "The planner chooses up to {} subtasks; workers run at most {} in parallel",
+                split.max_subtasks, split.max_parallel
+            ),
+        });
+        if ingress != IngressFormat::OpenAi {
+            out.error = Some("Split is supported only on /chat/completions".into());
+        }
+        return Ok(out);
+    }
 
     if let Some(model) = model_cfg.filter(|m| m.strategy == LlmRoutingStrategy::Auto) {
         if let Some(auto) = model.auto.as_ref() {
@@ -415,7 +439,7 @@ pub fn preview(
         .into_iter()
         .partition(|&i| !out.targets[i].cooling_down);
     match out.strategy.unwrap_or_default() {
-        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+        LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split => {
             healthy.sort_by_key(|&i| targets[i].priority)
         }
         strategy if healthy.len() > 1 => {

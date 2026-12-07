@@ -359,12 +359,14 @@ impl Storage {
              FROM llm_usage_logs l
              WHERE l.timestamp >= ?1 AND l.timestamp < ?2
                AND l.request_id NOT GLOB '{arena_prefix}*'
+               AND l.request_id NOT GLOB '{split_prefix}*'
                AND (l.resolved_provider != 'cache' OR l.saved_cost_usd IS NULL)
                AND l.requested_model IN ({}){}
                AND l.id = (SELECT MAX(d.id) FROM llm_usage_logs d WHERE d.request_id = l.request_id)",
             placeholders.join(", "),
             gw_clause,
             arena_prefix = crate::arena::REQUEST_PREFIX,
+            split_prefix = crate::llm::split::CHILD_PREFIX,
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
@@ -577,6 +579,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms,
                 ttft_ms: None,

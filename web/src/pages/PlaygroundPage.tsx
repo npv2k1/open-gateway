@@ -1,3 +1,6 @@
+import { NativeToolsPicker } from '../components/NativeToolsPicker';
+import { SplitStages } from '../components/SplitStages';
+import type { SplitReport } from '../types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -49,6 +52,7 @@ import type {
   CatalogProvider,
   GatewayConfig,
   GatewayGroupConfig,
+  TtsVoiceItem,
   UiStatus,
 } from '../types';
 
@@ -81,7 +85,27 @@ function isGeminiDecisionTarget(
   );
 }
 
+const PLAYGROUND_NATIVE_TOOLS = ['web_search', 'url_context', 'code_execution'];
+
+interface SourceCitation {
+  url: string;
+  title: string;
+}
+
+function readCitations(annotations: unknown): SourceCitation[] {
+  if (!Array.isArray(annotations)) return [];
+  return annotations.flatMap((annotation) => {
+    const citation = annotation?.url_citation;
+    if (annotation?.type !== 'url_citation' || typeof citation?.url !== 'string' || !/^https?:\/\//i.test(citation.url)) {
+      return [];
+    }
+    return [{ url: citation.url, title: typeof citation.title === 'string' ? citation.title : citation.url }];
+  });
+}
+
 interface ChatMsg {
+  citations?: SourceCitation[];
+  split?: SplitReport;
   role: 'user' | 'assistant';
   content: string;
   imageDataUrl?: string;
@@ -97,6 +121,7 @@ interface Telemetry {
   fallbacks?: string | null;
   bridge?: string | null;
   autoRouting?: string | null;
+  skippedNativeTools?: string | null;
   requestId?: string | null;
   latencyMs: number;
   ttftMs?: number;
@@ -218,6 +243,7 @@ export function PlaygroundPage({
   const [virtualKey, setVirtualKey] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
+  const [nativeTools, setNativeTools] = useState<string[]>([]);
   const [maxTokens, setMaxTokens] = useState(1024);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -270,6 +296,11 @@ export function PlaygroundPage({
     usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
   } | null>(null);
   const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [ttsVoices, setTtsVoices] = useState<TtsVoiceItem[]>([]);
+  const [ttsVoicesLoading, setTtsVoicesLoading] = useState(false);
+  const [ttsVoice, setTtsVoice] = useState('');
+  const [ttsFormat, setTtsFormat] = useState('mp3');
+  const [ttsSpeed, setTtsSpeed] = useState('1.0');
   const [kindRunning, setKindRunning] = useState(false);
   const [kindResultText, setKindResultText] = useState('');
   const [kindAudioUrl, setKindAudioUrl] = useState<string | null>(null);
@@ -306,7 +337,27 @@ export function PlaygroundPage({
     setDecisionAnswers(null);
     setDecisionImages([]);
     setDecisionError(null);
+    setTtsVoices([]);
   }, [activeGatewayId, combos, providerEntries]);
+
+  const loadTtsVoices = (refresh = false) => {
+    if (groupKind !== 'tts') return;
+    setTtsVoicesLoading(true);
+    api
+      .getGatewayVoices(activeGatewayId, {
+        combo: selectedCombo || undefined,
+        refresh,
+      })
+      .then((res) => setTtsVoices(res.voices || []))
+      .catch(() => setTtsVoices([]))
+      .finally(() => setTtsVoicesLoading(false));
+  };
+
+  useEffect(() => {
+    if (groupKind === 'tts') {
+      loadTtsVoices(false);
+    }
+  }, [activeGatewayId, groupKind, selectedCombo]);
 
   useEffect(() => {
     try {
@@ -538,6 +589,7 @@ export function PlaygroundPage({
           temperature,
           max_tokens: maxT,
           messages: [...(sys ? [{ role: 'system', content: sys }] : []), ...encodedMsgs],
+          ...(nativeTools.length > 0 ? { tools: nativeTools.map((type) => ({ type })) } : {}),
         }
       : {
           model: modelId,
@@ -823,6 +875,7 @@ export function PlaygroundPage({
         fallbacks: res.headers.get('x-open-gateway-fallbacks'),
         bridge: res.headers.get('x-open-gateway-modality-bridge'),
         autoRouting: res.headers.get('x-open-gateway-auto-routing'),
+        skippedNativeTools: res.headers.get('x-og-native-tools-skipped'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs: 0,
         status: res.status,
@@ -830,11 +883,14 @@ export function PlaygroundPage({
 
       if (!res.ok) {
         const errText = await res.text();
+        let failure: { split?: SplitReport; error?: { message?: string } } | undefined;
+        try { failure = JSON.parse(errText); } catch { /* Plain-text gateway errors. */ }
         setMessages((prev) => {
           const copy = [...prev];
           copy[copy.length - 1] = {
             role: 'assistant',
-            content: `Error HTTP ${res.status}: ${errText}`,
+            content: `Error HTTP ${res.status}: ${failure?.error?.message ?? errText}`,
+            split: failure?.split,
           };
           return copy;
         });
@@ -848,6 +904,8 @@ export function PlaygroundPage({
         const decoder = new TextDecoder();
         let buffer = '';
         let acc = '';
+        const sources = new Map<string, SourceCitation>();
+        let split: SplitReport | undefined;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -862,9 +920,14 @@ export function PlaygroundPage({
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload);
+              if (parsed.split) split = parsed.split;
               let piece = '';
+              let citations: SourceCitation[] = [];
               if (format === 'openai') {
-                piece = parsed?.choices?.[0]?.delta?.content || '';
+                const delta = parsed?.choices?.[0]?.delta;
+                piece = delta?.content || '';
+                citations = readCitations(delta?.annotations);
+                for (const citation of citations) sources.set(citation.url, citation);
                 if (parsed?.usage) {
                   meta.usage = {
                     prompt_tokens: parsed.usage.prompt_tokens,
@@ -890,12 +953,15 @@ export function PlaygroundPage({
                   };
                 }
               }
-              if (piece) {
-                if (ttftMs === undefined) ttftMs = performance.now() - t0;
-                acc += piece;
+              if (piece || citations.length || parsed.split || parsed.error) {
+                if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
+                acc += piece || (parsed.error ? `
+${parsed.error.message ?? 'Split request failed'}` : '');
+                if (typeof parsed.error?.code === 'number') meta.status = parsed.error.code;
+                const current: ChatMsg = { role: 'assistant', content: acc, citations: [...sources.values()], split };
                 setMessages((prev) => {
                   const copy = [...prev];
-                  copy[copy.length - 1] = { role: 'assistant', content: acc };
+                  copy[copy.length - 1] = current;
                   return copy;
                 });
               }
@@ -931,7 +997,12 @@ export function PlaygroundPage({
 
         setMessages((prev) => {
           const copy = [...prev];
-          copy[copy.length - 1] = { role: 'assistant', content: reply };
+          copy[copy.length - 1] = {
+            role: 'assistant',
+            content: reply,
+            split: json.split,
+            citations: format === 'openai' ? readCitations(json?.choices?.[0]?.message?.annotations) : [],
+          };
           return copy;
         });
         meta.latencyMs = performance.now() - t0;
@@ -979,10 +1050,18 @@ export function PlaygroundPage({
           body: fd,
         });
       } else if (groupKind === 'tts') {
+        const parsedSpeed = ttsSpeed.trim() ? Number(ttsSpeed.trim()) : NaN;
+        const bodyObj: Record<string, unknown> = {
+          model: modelToUse,
+          input: kindPrompt,
+          response_format: ttsFormat || 'mp3',
+        };
+        if (ttsVoice.trim()) bodyObj.voice = ttsVoice.trim();
+        if (Number.isFinite(parsedSpeed) && parsedSpeed > 0) bodyObj.speed = parsedSpeed;
         res = await fetch(endpoint, {
           method: 'POST',
           headers: buildRequestHeaders(),
-          body: JSON.stringify({ model: modelToUse, input: kindPrompt }),
+          body: JSON.stringify(bodyObj),
         });
       } else if (groupKind === 'image') {
         res = await fetch(endpoint, {
@@ -1237,6 +1316,67 @@ export function PlaygroundPage({
                 className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
             </label>
+          )}
+
+          {groupKind === 'tts' && (
+            <div className="grid sm:grid-cols-3 gap-2">
+              <label className="block sm:col-span-2">
+                <span className="flex items-center justify-between font-medium text-slate-600 dark:text-slate-300">
+                  <span>Voice {ttsVoices.length > 0 ? `(${ttsVoices.length})` : ''}</span>
+                  <button
+                    type="button"
+                    onClick={() => loadTtsVoices(true)}
+                    disabled={ttsVoicesLoading}
+                    className="text-[11px] font-normal text-[#1155CB] dark:text-sky-400 hover:underline disabled:opacity-50"
+                  >
+                    {ttsVoicesLoading ? 'Refreshing…' : 'Refresh voices'}
+                  </button>
+                </span>
+                <input
+                  list="tts-voices-list"
+                  value={ttsVoice}
+                  onChange={(e) => setTtsVoice(e.target.value)}
+                  placeholder="alloy, vi-VN-HoaiMyNeural, en-US-Neural2-C…"
+                  className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+                <datalist id="tts-voices-list">
+                  {ttsVoices.map((v) => (
+                    <option
+                      key={`${v.provider}:${v.id}`}
+                      value={v.id}
+                    >
+                      {`${v.language} · ${v.name}${v.gender ? ` (${v.gender})` : ''} [${v.provider}]`}
+                    </option>
+                  ))}
+                </datalist>
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">Format</span>
+                  <select
+                    value={ttsFormat}
+                    onChange={(e) => setTtsFormat(e.target.value)}
+                    className="mt-1 w-full px-2 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  >
+                    <option value="mp3">mp3</option>
+                    <option value="opus">opus</option>
+                    <option value="wav">wav</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">Speed</span>
+                  <input
+                    type="number"
+                    min={0.25}
+                    max={4.0}
+                    step={0.05}
+                    value={ttsSpeed}
+                    onChange={(e) => setTtsSpeed(e.target.value)}
+                    className="mt-1 w-full px-2 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+            </div>
           )}
 
           {groupKind === 'rerank' && (
@@ -1977,6 +2117,13 @@ export function PlaygroundPage({
 
         {groupKind === 'llm' && !isGeminiDecision && (
           <>
+            {format === 'openai' && (
+              <NativeToolsPicker
+                options={PLAYGROUND_NATIVE_TOOLS}
+                selected={nativeTools}
+                onChange={setNativeTools}
+              />
+            )}
             <div className="grid grid-cols-2 gap-2.5">
               <label className="block">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -2270,6 +2417,23 @@ export function PlaygroundPage({
                         </div>
                       )}
                       {m.content || (sending && i === messages.length - 1 ? 'Thinking…' : '')}
+                      {!!m.citations?.length && (
+                        <ul className="mt-2 space-y-1 text-xs">
+                          {m.citations.map((citation) => (
+                            <li key={citation.url}>
+                              <a
+                                href={citation.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-blue-700 underline dark:text-blue-300"
+                              >
+                                {citation.title}
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {m.split && <SplitStages report={m.split} />}
                     </div>
                     {m.role === 'user' && (
                       <div className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
@@ -2297,6 +2461,9 @@ export function PlaygroundPage({
                 )}
                 {telemetry.bridge && <Badge tone="cyan">bridge: {telemetry.bridge}</Badge>}
                 {telemetry.autoRouting && <Badge tone="cyan">Routing: {telemetry.autoRouting}</Badge>}
+                {telemetry.skippedNativeTools && (
+                  <Badge tone="amber">Native tools skipped: {telemetry.skippedNativeTools}</Badge>
+                )}
                 <span>Latency: {telemetry.latencyMs.toFixed(0)} ms</span>
                 {telemetry.ttftMs !== undefined && <span>TTFT: {telemetry.ttftMs.toFixed(0)} ms</span>}
                 {telemetry.usage?.total_tokens !== undefined && (

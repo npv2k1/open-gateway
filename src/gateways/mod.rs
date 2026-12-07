@@ -378,6 +378,58 @@ async fn dispatch_gemini(
     handle_gemini_with(llm, &state, &model_action, request).await
 }
 
+async fn dispatch_interactions_create(
+    state: AppState,
+    gw_id: Option<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Llm);
+    crate::llm::interactions::handle_native_create(llm, &headers, &state.master_access_token, body)
+        .await
+}
+
+async fn dispatch_interactions_get(
+    state: AppState,
+    gw_id: Option<String>,
+    id: String,
+    headers: HeaderMap,
+) -> Response {
+    let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Llm);
+    crate::llm::interactions::handle_native_get_or_cancel(
+        llm,
+        &headers,
+        &state.master_access_token,
+        &id,
+        false,
+    )
+    .await
+}
+
+async fn dispatch_interactions_cancel(
+    state: AppState,
+    gw_id: Option<String>,
+    id_action: String,
+    headers: HeaderMap,
+) -> Response {
+    let Some(id) = id_action.strip_suffix(":cancel") else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            "Unsupported interaction action; expected '{id}:cancel'",
+        )
+            .into_response();
+    };
+    let llm = resolve_llm(&state, gw_id.as_deref(), GatewayKind::Llm);
+    crate::llm::interactions::handle_native_get_or_cancel(
+        llm,
+        &headers,
+        &state.master_access_token,
+        id,
+        true,
+    )
+    .await
+}
+
 async fn dispatch_embeddings(
     state: AppState,
     gw_id: Option<String>,
@@ -858,6 +910,58 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                         ),
                     );
                 }
+
+                let int_base = join_prefix(&prefix, "/v1beta/interactions");
+                if registered.insert(int_base.clone()) {
+                    let gid = id.clone();
+                    app = app.route(
+                        &int_base,
+                        post(
+                            move |State(state): State<AppState>,
+                                  headers: HeaderMap,
+                                  body: axum::body::Bytes| {
+                                dispatch_interactions_create(
+                                    state,
+                                    Some(gid.clone()),
+                                    headers,
+                                    body,
+                                )
+                            },
+                        ),
+                    );
+                }
+                let int_item = join_prefix(&prefix, "/v1beta/interactions/:id");
+                if registered.insert(int_item.clone()) {
+                    let gid_get = id.clone();
+                    let gid_post = id.clone();
+                    app = app.route(
+                        &int_item,
+                        get(
+                            move |State(state): State<AppState>,
+                                  Path(interaction_id): Path<String>,
+                                  headers: HeaderMap| {
+                                dispatch_interactions_get(
+                                    state,
+                                    Some(gid_get.clone()),
+                                    interaction_id,
+                                    headers,
+                                )
+                            },
+                        )
+                        .post(
+                            move |State(state): State<AppState>,
+                                  Path(id_action): Path<String>,
+                                  headers: HeaderMap| {
+                                dispatch_interactions_cancel(
+                                    state,
+                                    Some(gid_post.clone()),
+                                    id_action,
+                                    headers,
+                                )
+                            },
+                        ),
+                    );
+                }
             }
             GatewayKind::Embedding => {
                 let emb_path = join_prefix(&prefix, "/embeddings");
@@ -1038,6 +1142,42 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                 },
             ),
         );
+    }
+
+    for int_root in [
+        join_prefix(&v1, "/v1beta/interactions"),
+        "/v1beta/interactions".to_string(),
+    ] {
+        if registered.insert(int_root.clone()) {
+            app = app.route(
+                &int_root,
+                post(
+                    |State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes| {
+                        dispatch_interactions_create(state, None, headers, body)
+                    },
+                ),
+            );
+        }
+        let int_item = format!("{int_root}/:id");
+        if registered.insert(int_item.clone()) {
+            app = app.route(
+                &int_item,
+                get(
+                    |State(state): State<AppState>,
+                     Path(interaction_id): Path<String>,
+                     headers: HeaderMap| {
+                        dispatch_interactions_get(state, None, interaction_id, headers)
+                    },
+                )
+                .post(
+                    |State(state): State<AppState>,
+                     Path(id_action): Path<String>,
+                     headers: HeaderMap| {
+                        dispatch_interactions_cancel(state, None, id_action, headers)
+                    },
+                ),
+            );
+        }
     }
 
     let v1_chat = join_prefix(&v1, "/chat/completions");
@@ -1294,6 +1434,8 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
                     path == join_prefix(&prefix, "/chat/completions")
                         || (group.effective_ingress().iter().any(|i| i == "anthropic")
                             && path == join_prefix(&prefix, "/messages"))
+                        || path == join_prefix(&prefix, "/v1beta/interactions")
+                        || path.starts_with(&join_prefix(&prefix, "/v1beta/interactions/"))
                         || matches_gemini_action(&prefix, path)
                 }
                 GatewayKind::Embedding => path == join_prefix(&prefix, "/embeddings"),
@@ -1334,5 +1476,9 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         || path == join_prefix(&v1, "/images/generations")
         || path == join_prefix(&v1, "/rerank")
         || path == join_prefix(&v1, "/live")
+        || path == join_prefix(&v1, "/v1beta/interactions")
+        || path.starts_with(&join_prefix(&v1, "/v1beta/interactions/"))
+        || path == "/v1beta/interactions"
+        || path.starts_with("/v1beta/interactions/")
         || matches_gemini_action(&v1, path)
 }

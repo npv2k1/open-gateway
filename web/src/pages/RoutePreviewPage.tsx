@@ -231,7 +231,7 @@ function Result({ result }: { result: RoutePreview }) {
       )}
       {result.candidate_combos.length > 0 && (
         <p className="text-xs text-slate-500">
-          Combos the classifier can pick: {result.candidate_combos.join(', ')}
+          {result.strategy === 'split' ? 'Split stage combos' : 'Combos the classifier can pick'}: {result.candidate_combos.join(', ')}
         </p>
       )}
       <ol className="space-y-2">

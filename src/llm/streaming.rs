@@ -193,7 +193,7 @@ pub(super) fn spawn_sse_stream(
                     .then(|| "Provider stream error".into())
             });
         let failed = stream_err.is_some();
-        if !failed && state.openai_sent_done {
+        if !failed && !state.grounded && state.openai_sent_done {
             if let (Some(cache), Some(tee)) = (cache_write, tee.as_ref()) {
                 let assembler = tee.lock().ok().and_then(|mut tee| tee.completion.take());
                 if let Some(completion) = assembler.and_then(|assembler| {
@@ -284,6 +284,7 @@ pub(super) fn spawn_sse_stream(
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
+            grounded: state.grounded,
             prompt_cache: usage.cache_accounting(ctx.prompt_cache_pricing.filter(|_| !failed)),
             latency_ms,
             ttft_ms: state.ttft_ms,
@@ -305,6 +306,7 @@ enum AnthropicBlockKind {
 
 struct StreamState {
     provider_reported_error: bool,
+    grounded: bool,
     stream_id: String,
     requested_model: String,
     usage: UsageInfo,
@@ -317,10 +319,11 @@ struct StreamState {
     anthropic_finished: bool,
     openai_sent_done: bool,
     openai_sent_role: bool,
-    openai_sent_finish: bool,
     saw_tool_calls: bool,
     current_event: Option<String>,
     gemini_data: String,
+    gemini_grounding: super::native_tools::GeminiGrounding,
+    pending_gemini_finish: Option<Value>,
     tool_call_index: usize,
 }
 
@@ -332,6 +335,7 @@ impl StreamState {
             .unwrap_or(0);
         Self {
             provider_reported_error: false,
+            grounded: false,
             stream_id: format!(
                 "og-{}-{}",
                 now_ms,
@@ -348,10 +352,11 @@ impl StreamState {
             anthropic_finished: false,
             openai_sent_done: false,
             openai_sent_role: false,
-            openai_sent_finish: false,
             saw_tool_calls: false,
             current_event: None,
             gemini_data: String::new(),
+            gemini_grounding: Default::default(),
+            pending_gemini_finish: None,
             tool_call_index: 0,
         }
     }
@@ -603,7 +608,10 @@ async fn process_sse_line(
         (IngressFormat::Gemini | IngressFormat::GeminiDecision, _)
         | (
             _,
-            ProviderFormat::Jev | ProviderFormat::GeminiDecision | ProviderFormat::CloudflareClef,
+            ProviderFormat::Jev
+            | ProviderFormat::GeminiDecision
+            | ProviderFormat::CloudflareClef
+            | ProviderFormat::GeminiInteractions,
         ) => Ok(()),
     }
 }
@@ -617,11 +625,16 @@ async fn handle_gemini_translated_event(
     if v.get("error").is_some_and(|e| !e.is_null()) {
         state.provider_reported_error = true;
     }
+    state.grounded |= super::native_tools::response_grounded(v);
     let chunks = gemini_event_to_openai_chunks(v, ctx.started_at, state, Some(&ctx.storage));
     match ctx.ingress_format {
         IngressFormat::OpenAi => {
             for chunk_json in chunks {
-                send_sse(tx, format!("data: {}\n\n", chunk_json)).await?;
+                if chunk_json["choices"][0]["finish_reason"].is_string() {
+                    state.pending_gemini_finish = Some(chunk_json);
+                } else {
+                    send_sse(tx, format!("data: {}\n\n", chunk_json)).await?;
+                }
             }
         }
         IngressFormat::Anthropic => {
@@ -659,23 +672,27 @@ async fn finalize_stream(
         }
         (IngressFormat::OpenAi, ProviderFormat::Anthropic | ProviderFormat::Gemini) => {
             if !state.openai_sent_done {
-                if provider_fmt == ProviderFormat::Gemini
-                    && state.saw_tool_calls
-                    && !state.openai_sent_finish
-                {
-                    state.openai_sent_finish = true;
-                    let finish_chunk = json!({
-                        "id": state.stream_id,
-                        "object": "chat.completion.chunk",
-                        "created": chrono::Utc::now().timestamp(),
-                        "model": state.requested_model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": "tool_calls"
-                        }]
+                if provider_fmt == ProviderFormat::Gemini {
+                    let fields = state.gemini_grounding.fields();
+                    let finish = state.pending_gemini_finish.take().or_else(|| {
+                        (state.saw_tool_calls || !fields.is_empty()).then(|| json!({
+                            "id": state.stream_id,
+                            "object": "chat.completion.chunk",
+                            "created": chrono::Utc::now().timestamp(),
+                            "model": state.requested_model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": if state.saw_tool_calls { "tool_calls" } else { "stop" }
+                            }]
+                        }))
                     });
-                    send_sse(tx, format!("data: {}\n\n", finish_chunk)).await?;
+                    if let Some(mut finish) = finish {
+                        if let Some(delta) = finish["choices"][0]["delta"].as_object_mut() {
+                            delta.extend(fields);
+                        }
+                        send_sse(tx, format!("data: {}\n\n", finish)).await?;
+                    }
                 }
                 let usage = state.usage.normalize();
                 if usage.total_tokens > 0 {
@@ -736,6 +753,7 @@ async fn emit_gemini_event(
 }
 
 fn sniff_openai_chunk(v: &Value, started_at: Instant, state: &mut StreamState) {
+    state.grounded |= super::native_tools::response_grounded(v);
     if let Some(choices) = v.get("choices").and_then(Value::as_array) {
         if let Some(first) = choices.first() {
             if let Some(delta) = first.get("delta") {
@@ -751,6 +769,7 @@ fn sniff_openai_chunk(v: &Value, started_at: Instant, state: &mut StreamState) {
 }
 
 fn sniff_anthropic_event(v: &Value, started_at: Instant, state: &mut StreamState) {
+    state.grounded |= super::native_tools::response_grounded(v);
     match v.get("type").and_then(Value::as_str) {
         Some("message_start") => {
             state.usage = anthropic_usage(&v["message"]["usage"], state.usage);
@@ -890,6 +909,7 @@ fn gemini_event_to_openai_chunks(
         return Vec::new();
     };
 
+    state.gemini_grounding.observe(cand);
     let mut delta = serde_json::Map::new();
     let mut tool_calls_out: Vec<Value> = Vec::new();
     let mut text = String::new();
@@ -913,6 +933,7 @@ fn gemini_event_to_openai_chunks(
                     text_sig = Some(sig.to_string());
                 }
             }
+            super::native_tools::gemini_code_text(part, &mut text);
             if let Some(fc) = part.get("functionCall") {
                 let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -995,7 +1016,6 @@ fn gemini_event_to_openai_chunks(
                 "finish_reason": Value::Null
             }]
         }));
-        state.openai_sent_finish = true;
         out.push(json!({
             "id": state.stream_id,
             "object": "chat.completion.chunk",
@@ -1008,9 +1028,6 @@ fn gemini_event_to_openai_chunks(
             }]
         }));
     } else {
-        if !finish_reason.is_null() {
-            state.openai_sent_finish = true;
-        }
         out.push(json!({
             "id": state.stream_id,
             "object": "chat.completion.chunk",

@@ -397,7 +397,10 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
-                .expose_headers([axum::http::header::ETAG]),
+                .expose_headers([
+                    axum::http::header::ETAG,
+                    axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
+                ]),
         )
         .layer(TraceLayer::new_for_http())
         .with_state(state)

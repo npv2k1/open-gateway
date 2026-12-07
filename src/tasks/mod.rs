@@ -6,14 +6,16 @@
 //! rotates keys, fails over between heterogeneous providers, and normalizes responses.
 
 pub mod decision_rerank;
+pub mod edge_tts;
+pub mod google_tts;
 pub mod realtime;
 pub mod template;
 
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{
-    ApiKeyStrategy, DecisionRerankConfig, GatewayConfig, GatewayGroupConfig, GatewayProviderFormat,
-    LlmConfig, LlmRoutingStrategy, ProviderApiKeyConfig, TaskAdapter, TaskGatewayConfig,
-    TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
+    ApiKeyStrategy, DecisionRerankConfig, GatewayConfig, GatewayGroupConfig, GatewayKind,
+    GatewayProviderFormat, LlmConfig, LlmRoutingStrategy, ProviderApiKeyConfig, TaskAdapter,
+    TaskGatewayConfig, TaskOutputMode, TaskPipelineConfig, TaskTargetConfig, TaskType,
 };
 use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::llm::jev::normalize_jev_response;
@@ -47,6 +49,18 @@ use template::{
     render_string_template, resolve_mapped_param,
 };
 use tracing::{info, warn};
+
+/// Normalized TTS voice entry returned by `/api/gateways/:gw/voices`
+#[derive(Debug, Clone, Serialize)]
+pub struct TtsVoiceInfo {
+    pub id: String,
+    pub name: String,
+    pub language: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    pub provider: String,
+    pub format: String,
+}
 
 /// Suggested target item inside a multi-provider preset combo
 #[derive(Debug, Clone, Serialize)]
@@ -594,6 +608,22 @@ impl TaskGateway {
             for (idx, t) in combo.targets.iter().enumerate() {
                 if let Some(cost) = t.unit_cost {
                     unit_costs.insert((combo.id.clone(), idx), cost);
+                } else if group.kind == GatewayKind::Tts {
+                    let per_million = if t.input_cost_per_million > 0.0 {
+                        Some(t.input_cost_per_million)
+                    } else {
+                        let base_url = group
+                            .providers
+                            .get(&t.provider)
+                            .map(|p| p.base_url.as_str())
+                            .unwrap_or("");
+                        crate::llm::catalog::lookup_model_pricing(&t.provider, base_url, &t.model)
+                            .map(|(in_c, _)| in_c)
+                            .filter(|c| *c > 0.0)
+                    };
+                    if let Some(cpm) = per_million {
+                        unit_costs.insert((combo.id.clone(), idx), cpm / 1_000_000.0);
+                    }
                 }
             }
         }
@@ -873,7 +903,7 @@ impl TaskGateway {
         }
 
         match pipeline.strategy {
-            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto => {
+            LlmRoutingStrategy::Priority | LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split => {
                 healthy.sort_by_key(|(_, t)| t.priority)
             }
             LlmRoutingStrategy::RoundRobin => {
@@ -1696,7 +1726,20 @@ impl TaskGateway {
                                         .unwrap_or(0.0);
                                     (u.prompt_tokens, u.completion_tokens, u.total_tokens, dur)
                                 }
-                                AdapterResult::Binary { .. } => (0, 0, 0, 0.0),
+                                AdapterResult::Binary { .. } => {
+                                    if pipeline.task_type == TaskType::TextToAudio {
+                                        let chars = input
+                                            .get("text")
+                                            .or_else(|| input.get("input"))
+                                            .or_else(|| input.get("ssml"))
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.chars().count() as u64)
+                                            .unwrap_or(0);
+                                        (chars, 0, chars, 0.0)
+                                    } else {
+                                        (0, 0, 0, 0.0)
+                                    }
+                                }
                             };
                         if let Some(ticket) = quota_ticket {
                             let _ = self.storage.settle_upstream_key_with_audio(
@@ -2205,6 +2248,7 @@ impl TaskGateway {
             completion_tokens,
             total_tokens,
             cost_usd,
+            grounded: false,
             prompt_cache: None,
             latency_ms,
             ttft_ms: None,
@@ -2418,6 +2462,24 @@ impl TaskGateway {
                 } else {
                     Ok((sc, AdapterResult::Json(json_resp)))
                 }
+            }
+
+            TaskAdapter::EdgeTts => {
+                edge_tts::synthesize_edge_tts(target, base_url, static_headers, input, timeout)
+                    .await
+            }
+
+            TaskAdapter::GoogleTts => {
+                google_tts::synthesize_google_tts(
+                    &self.client,
+                    target,
+                    base_url,
+                    static_headers,
+                    key,
+                    input,
+                    timeout,
+                )
+                .await
             }
 
             TaskAdapter::OpenaiStt | TaskAdapter::GroqStt => {
@@ -2842,6 +2904,13 @@ impl TaskGateway {
                     })),
                 ))
             }
+
+            TaskAdapter::GeminiLiveTranscribeStt => Err((
+                Some(400),
+                "Gemini Live Transcribe requires WebSocket streaming: use GET /audio/stream on the STT gateway or GET /v1/tasks/<task_id>/stream"
+                    .into(),
+                AdapterFailureKind::ClientInvalid,
+            )),
 
             TaskAdapter::GeminiLiveStt | TaskAdapter::DeepgramLiveStt => Err((
                 Some(400),
@@ -3496,6 +3565,7 @@ pub(crate) fn compute_task_unit_cost(
         TaskType::TextToAudio => input
             .get("text")
             .or_else(|| input.get("input"))
+            .or_else(|| input.get("ssml"))
             .and_then(Value::as_str)
             .map(|s| s.chars().count() as f64)
             .unwrap_or(0.0),

@@ -1,3 +1,6 @@
+import { NativeToolsPicker } from '../components/NativeToolsPicker';
+import { SplitConfigFields, SplitUsageGroup } from '../components/SplitStages';
+import { groupSplitRows } from '../lib/splitLogs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -60,6 +63,8 @@ import type {
   GatewayProviderFormat,
   GatewayTargetConfig,
   LlmRoutingStrategy,
+  NativeToolCapabilities,
+  ComboSplitConfig,
   ProviderAttempt,
   ProviderKeyHealthSnapshot,
   ProviderTestResult,
@@ -173,6 +178,10 @@ export function GatewayGroupPage({
   onToast: (msg: string) => void;
 }) {
   const gatewayIds = useMemo(() => Object.keys(draft?.gateways || {}), [draft?.gateways]);
+  const [nativeTools, setNativeTools] = useState<NativeToolCapabilities>();
+  useEffect(() => {
+    api.getNativeToolCapabilities().then(setNativeTools).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (!gatewayId && gatewayIds.length > 0) {
@@ -318,6 +327,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'providers' && (
         <GroupProvidersTab
+          nativeTools={nativeTools}
           gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
@@ -330,6 +340,7 @@ export function GatewayGroupPage({
 
       {activeTab === 'combos' && (
         <GroupCombosTab
+          nativeTools={nativeTools}
           gatewayId={resolvedGatewayId}
           group={group}
           draft={draft}
@@ -936,6 +947,7 @@ export ANTHROPIC_MODEL="${sampleCombo}"`}
 }
 
 function GroupProvidersTab({
+  nativeTools,
   gatewayId,
   group,
   draft,
@@ -944,6 +956,7 @@ function GroupProvidersTab({
   onUpdateGroup,
   onToast,
 }: {
+  nativeTools?: NativeToolCapabilities;
   gatewayId: string;
   group: GatewayGroupConfig;
   draft: GatewayConfig;
@@ -1111,8 +1124,26 @@ function GroupProvidersTab({
           ? 'https://api.cloudflare.com/client/v4'
           : form.format === 'gemini_cli'
             ? GEMINI_CLI_BASE_URL
-            : ''),
+            : form.format === 'edge_tts'
+              ? 'https://speech.platform.bing.com'
+              : form.format === 'google_tts'
+                ? 'https://texttospeech.googleapis.com'
+                : form.format === 'gemini_interactions'
+                  ? 'https://generativelanguage.googleapis.com/v1beta'
+                  : ''),
       account_id: cleanAccountId,
+      chromium_version:
+        form.format === 'edge_tts' ? form.chromium_version?.trim() || null : null,
+      api_revision:
+        form.format === 'gemini_interactions' ? form.api_revision?.trim() || null : null,
+      poll_interval_ms:
+        form.format === 'gemini_interactions' && form.poll_interval_ms
+          ? Number(form.poll_interval_ms)
+          : null,
+      max_poll_timeout_seconds:
+        form.format === 'gemini_interactions' && form.max_poll_timeout_seconds
+          ? Number(form.max_poll_timeout_seconds)
+          : null,
       api_key: credMode === 'single' ? form.api_key || null : null,
       api_keys: cleanApiKeys,
       api_key_pool: credMode === 'pool' ? form.api_key_pool || null : null,
@@ -1126,6 +1157,9 @@ function GroupProvidersTab({
     !!form.base_url.trim() ||
     form.format === 'cloudflare_clef' ||
     form.format === 'gemini_cli' ||
+    form.format === 'edge_tts' ||
+    form.format === 'google_tts' ||
+    form.format === 'gemini_interactions' ||
     form.format === 'decision';
 
   const runDraftTest = async () => {
@@ -1460,7 +1494,11 @@ function GroupProvidersTab({
                         ? 'https://api.cloudflare.com/client/v4'
                         : nextFmt === 'gemini_cli' && !f.base_url.trim()
                           ? GEMINI_CLI_BASE_URL
-                          : f.base_url,
+                          : nextFmt === 'edge_tts' && !f.base_url.trim()
+                            ? 'https://speech.platform.bing.com'
+                            : nextFmt === 'google_tts' && !f.base_url.trim()
+                              ? 'https://texttospeech.googleapis.com'
+                              : f.base_url,
                     decision_gateway:
                       nextFmt === 'decision'
                         ? f.decision_gateway ?? decisionGateways[0]?.[0] ?? null
@@ -1485,6 +1523,14 @@ function GroupProvidersTab({
               </select>
             </label>
           </div>
+
+          {group.kind === 'llm' && (
+            <NativeToolsPicker
+              options={nativeTools?.formats[form.format] ?? []}
+              selected={form.native_tools ?? []}
+              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+            />
+          )}
 
           {form.format === 'decision' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
@@ -1670,11 +1716,92 @@ function GroupProvidersTab({
               placeholder={
                 form.format === 'cloudflare_clef'
                   ? 'https://api.cloudflare.com/client/v4'
-                  : 'https://api.openai.com/v1'
+                  : form.format === 'edge_tts'
+                    ? 'https://speech.platform.bing.com'
+                    : form.format === 'google_tts'
+                      ? 'https://texttospeech.googleapis.com'
+                      : form.format === 'gemini_interactions'
+                        ? 'https://generativelanguage.googleapis.com/v1beta'
+                        : 'https://api.openai.com/v1'
               }
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+
+          {form.format === 'edge_tts' && (
+            <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 space-y-2">
+              <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                Microsoft Edge Read Aloud WebSocket — no API key required (unofficial / no SLA, MP3 output).
+              </div>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Chromium Version (Sec-MS-GEC-Version, optional)
+                </span>
+                <input
+                  value={form.chromium_version || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, chromium_version: e.target.value || null }))
+                  }
+                  placeholder="130.0.2849.68"
+                  className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
+
+          {form.format === 'gemini_interactions' && (
+            <div className="p-2.5 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 grid sm:grid-cols-3 gap-2">
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Api-Revision
+                </span>
+                <input
+                  value={form.api_revision || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, api_revision: e.target.value || null }))
+                  }
+                  placeholder="2026-05-20"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Poll Interval (ms)
+                </span>
+                <input
+                  type="number"
+                  min={50}
+                  value={form.poll_interval_ms ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      poll_interval_ms: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="3000"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  Max Poll Timeout (s)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={form.max_poll_timeout_seconds ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      max_poll_timeout_seconds: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="900"
+                  className="mt-1 w-full px-2.5 py-1 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
 
           {form.format === 'cloudflare_clef' && (
             <label className="block">
@@ -2012,7 +2139,56 @@ function defaultAutoConfig(
   };
 }
 
+function isAntigravityTarget(model: string, format?: GatewayProviderFormat) {
+  return format === 'gemini_interactions' || model.trim().replace(/^models\//, '').startsWith('antigravity-');
+}
+
+function TargetNativeTools({
+  capabilities,
+  target,
+  provider,
+  onChange,
+}: {
+  capabilities: NativeToolCapabilities;
+  target: GatewayTargetConfig;
+  provider?: GatewayProviderConfig;
+  onChange: (tools: string[] | undefined) => void;
+}) {
+  if (!provider || isAntigravityTarget(target.model, provider.format)) return null;
+  if (provider.format === 'openai' && !capabilities.openai_search_models.includes(target.model.trim())) {
+    return null;
+  }
+  const options = capabilities.formats[provider.format] ?? [];
+  if (!options.length) return null;
+  return (
+    <div className="w-full space-y-1">
+      <label className="inline-flex items-center gap-1.5 text-xs">
+        <input
+          type="checkbox"
+          checked={target.native_tools != null}
+          onChange={(event) =>
+            onChange(event.target.checked ? (provider.native_tools ?? []).filter((name) => options.includes(name)) : undefined)
+          }
+        />
+        Override provider native tools
+      </label>
+      {target.native_tools != null && (
+        <NativeToolsPicker options={options} selected={target.native_tools} onChange={onChange} />
+      )}
+    </div>
+  );
+}
+
+function defaultSplitConfig(combos: GatewayComboConfig[]): ComboSplitConfig {
+  const first = combos[0]?.id ?? '';
+  return {
+    planner: first, worker: combos[1]?.id ?? first, merge: 'aggregate', aggregator: first,
+    max_subtasks: 8, max_parallel: 4, timeout_secs: 300,
+  };
+}
+
 function GroupCombosTab({
+  nativeTools,
   gatewayId,
   group,
   draft,
@@ -2025,6 +2201,7 @@ function GroupCombosTab({
   onOpenAutoLogs,
   onToast,
 }: {
+  nativeTools?: NativeToolCapabilities;
   gatewayId: string;
   group: GatewayGroupConfig;
   draft: GatewayConfig;
@@ -2068,9 +2245,13 @@ function GroupCombosTab({
     [draft.gateways],
   );
   const nonAutoCombos = useMemo(
-    () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto'),
+    () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto' && c.strategy !== 'split'),
     [group.combos, form.id],
   );
+  const splitCombos = nonAutoCombos.filter((combo) => combo.enabled && !combo.targets.some((target) => {
+    const provider = group.providers[target.provider];
+    return target.enabled && provider?.enabled && isAntigravityTarget(target.model, provider.format);
+  }));
 
   useEffect(() => {
     setStrategyFilter(strategyFilterInit);
@@ -2130,6 +2311,18 @@ function GroupCombosTab({
       if (autoCfg.timeout_ms < 1 || autoCfg.timeout_ms > 10000) {
         return setFormErr('timeout_ms must be between 1 and 10000.');
       }
+    } else if (form.strategy === 'split') {
+      const split = form.split;
+      if (group.kind !== 'llm' || !split) return setFormErr('Split requires an LLM gateway and stage settings.');
+      const stages = [split.planner, split.worker, ...(split.merge === 'aggregate' ? [split.aggregator] : [])];
+      if (stages.some((id) => !splitCombos.some((combo) => combo.id === id))) {
+        return setFormErr('Choose an enabled ordinary chat combo for each Split stage.');
+      }
+      const limits = [[split.max_subtasks, 32], [split.max_parallel, 32], [split.timeout_secs, 3600]];
+      if (split.subtask_max_tokens != null) limits.push([split.subtask_max_tokens, 1_000_000]);
+      if (limits.some(([value, max]) => !Number.isInteger(value) || value < 1 || value > max)) {
+        return setFormErr('Enter a whole number within the range for every Split limit.');
+      }
     } else {
       if (form.targets.length === 0) {
         return setFormErr('Add at least one upstream target.');
@@ -2183,8 +2376,9 @@ function GroupCombosTab({
         ? form.audio_bridge_prompt.trim()
         : null,
       targets:
-        form.strategy === 'auto' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
+        form.strategy === 'auto' || form.strategy === 'split' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
       auto: form.strategy === 'auto' ? form.auto : null,
+      split: form.strategy === 'split' ? form.split : null,
     };
     onUpdateGroup((g) => {
       if (editIdx !== null) {
@@ -2199,7 +2393,7 @@ function GroupCombosTab({
   };
 
   const filtered = group.combos.filter((c) => {
-    const isMulti = c.targets.length > 1 || c.strategy === 'auto';
+    const isMulti = c.targets.length > 1 || c.strategy === 'auto' || c.strategy === 'split';
     if (kindFilter === 'combo' && !isMulti) return false;
     if (kindFilter === 'single' && isMulti) return false;
     if (strategyFilter !== 'all' && c.strategy !== strategyFilter) return false;
@@ -2248,6 +2442,7 @@ function GroupCombosTab({
             <option value="weighted">weighted</option>
             <option value="random">random</option>
             <option value="auto">auto</option>
+            {group.kind === 'llm' && <option value="split">split</option>}
           </select>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
@@ -2386,6 +2581,11 @@ function GroupCombosTab({
                   </div>
                 </div>
 
+                {c.strategy === 'split' && c.split && (
+                  <p className="text-[11px] text-slate-500">
+                    {c.split.planner} → {c.split.worker} ({c.split.max_parallel} parallel) → {c.split.merge === 'join' ? 'join' : c.split.aggregator}
+                  </p>
+                )}
                 {c.strategy === 'auto' && c.auto && (
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <Badge tone="neutral">
@@ -2487,6 +2687,7 @@ function GroupCombosTab({
                   setForm((f) => ({
                     ...f,
                     strategy: next,
+                    split: next === 'split' ? (f.split ?? defaultSplitConfig(splitCombos)) : null,
                     auto:
                       next === 'auto'
                         ? (f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos))
@@ -2500,6 +2701,7 @@ function GroupCombosTab({
                 <option value="weighted">weighted</option>
                 <option value="random">random</option>
                 {group.kind === 'llm' && <option value="auto">auto (classifier)</option>}
+                {group.kind === 'llm' && <option value="split">Split (plan → parallel → merge)</option>}
               </select>
             </label>
           </div>
@@ -2682,7 +2884,13 @@ function GroupCombosTab({
             </section>
           )}
 
-          {form.strategy === 'auto' ? (
+          {form.strategy === 'split' && form.split ? (
+            <SplitConfigFields
+              value={form.split}
+              combos={splitCombos.map((combo) => combo.id)}
+              onChange={(split) => setForm((current) => ({ ...current, split }))}
+            />
+          ) : form.strategy === 'auto' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-purple-900 dark:text-purple-200">
@@ -3285,6 +3493,22 @@ function GroupCombosTab({
                     </div>
                   )}
 
+                  {group.kind === 'llm' && t.supports_tools !== false && nativeTools && (
+                    <TargetNativeTools
+                      capabilities={nativeTools}
+                      target={t}
+                      provider={group.providers[t.provider]}
+                      onChange={(tools) =>
+                        setForm((current) => ({
+                          ...current,
+                          targets: current.targets.map((target, index) =>
+                            index === idx ? { ...target, native_tools: tools } : target,
+                          ),
+                        }))
+                      }
+                    />
+                  )}
+
                   <div className="ml-auto flex items-center gap-1">
                     {idx > 0 && (
                       <button
@@ -3616,7 +3840,7 @@ function GroupLogsTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rows.map((r) => (
+                {groupSplitRows(rows).map((r) => (
                   <tr
                     key={r.request_id}
                     onClick={() => setSelected(r)}
@@ -3625,7 +3849,10 @@ function GroupLogsTab({
                     <td className="px-3 py-2 text-slate-500 whitespace-nowrap">
                       {new Date(r.timestamp).toLocaleTimeString()}
                     </td>
-                    <td className="px-3 py-2 font-mono">{r.requested_model}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {r.split_parent_id && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id}>↳</span>}
+                      {r.requested_model}
+                    </td>
                     <td className="px-3 py-2 font-mono">
                       {r.resolved_provider}/{r.resolved_model}
                     </td>
@@ -3683,6 +3910,12 @@ function GroupLogsTab({
               <div className="p-2.5 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-mono">
                 {selected.error_message}
               </div>
+            )}
+            {(selected.split_parent_id || selected.resolved_provider === 'split') && (
+              <SplitUsageGroup
+                key={selected.split_parent_id ?? selected.request_id}
+                parentId={selected.split_parent_id ?? selected.request_id}
+              />
             )}
             <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
               <div className="font-semibold mb-2">Attempts</div>

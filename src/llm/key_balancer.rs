@@ -814,6 +814,7 @@ mod tests {
             "openai".to_string(),
             LlmProviderConfig {
                 code_assist: false,
+                native_tools: Vec::new(),
                 format: ProviderFormat::Openai,
                 base_url: "https://api.openai.com/v1".to_string(),
                 account_id: None,
@@ -849,6 +850,9 @@ mod tests {
                 api_key_pool: None,
                 oauth_pool: None,
                 headers: HashMap::new(),
+                api_revision: None,
+                poll_interval_ms: None,
+                max_poll_timeout_seconds: None,
                 timeout_seconds: None,
                 description: None,
                 enabled: true,

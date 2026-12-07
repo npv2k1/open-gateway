@@ -26,6 +26,7 @@ describe('buildHref', () => {
     expect(buildHref('virtual-keys', undefined, '/_gateway')).toBe('/_gateway/access/virtual-keys');
     expect(buildHref('key-pools', undefined, '/_gateway')).toBe('/_gateway/access/key-pools');
     expect(buildHref('usage', undefined, '/_gateway')).toBe('/_gateway/observe/usage');
+    expect(buildHref('agents', undefined, '/_gateway')).toBe('/_gateway/observe/agents');
     expect(buildHref('captures', undefined, '/_gateway')).toBe('/_gateway/observe/captures');
     expect(buildCaptureDetailHref('cap_123', undefined, '/_gateway')).toBe(
       '/_gateway/observe/captures/cap_123',

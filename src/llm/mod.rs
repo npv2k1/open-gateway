@@ -12,12 +12,15 @@ mod auto_routing;
 pub mod catalog;
 pub mod clef;
 pub mod code_assist;
+pub mod interactions;
 pub mod jev;
 pub mod key_balancer;
 pub mod multimodal;
+pub(crate) mod native_tools;
 mod response_cache;
 pub mod route_preview;
 pub mod selector;
+pub(crate) mod split;
 pub mod streaming;
 pub mod translate;
 pub mod types;
@@ -807,12 +810,20 @@ impl LlmRouter {
             (ProviderFormat::Anthropic, UpstreamEndpoint::EmbeddingsBatch) => {
                 anyhow::bail!("Anthropic provider does not support embeddings endpoint");
             }
-            (ProviderFormat::Gemini | ProviderFormat::GeminiDecision, UpstreamEndpoint::Models) => {
+            (
+                ProviderFormat::Gemini
+                | ProviderFormat::GeminiDecision
+                | ProviderFormat::GeminiInteractions,
+                UpstreamEndpoint::Models,
+            ) => {
                 if base.contains("/v1beta") || base.contains("/v1") {
                     format!("{}/models", base)
                 } else {
                     format!("{}/v1beta/models", base)
                 }
+            }
+            (ProviderFormat::GeminiInteractions, _) => {
+                format!("{}/interactions", interactions::interactions_base_url(base))
             }
             (ProviderFormat::Jev, UpstreamEndpoint::Jev) => build_jev_upstream_url(base),
             (ProviderFormat::Jev, UpstreamEndpoint::Models) => {
@@ -880,7 +891,9 @@ impl LlmRouter {
                             let header_name = pool_header_name.as_deref().unwrap_or("x-api-key");
                             req = req.header(header_name, key_val.as_str());
                         }
-                        ProviderFormat::Gemini | ProviderFormat::GeminiDecision => {
+                        ProviderFormat::Gemini
+                        | ProviderFormat::GeminiDecision
+                        | ProviderFormat::GeminiInteractions => {
                             let header_name =
                                 pool_header_name.as_deref().unwrap_or("x-goog-api-key");
                             req = req.header(header_name, key_val.as_str());
@@ -1307,7 +1320,7 @@ impl LlmRouter {
         let request_id = shop_hold
             .as_ref()
             .map(|h| h.id.clone())
-            .unwrap_or_else(crate::arena::request_id);
+            .unwrap_or_else(|| split::child_request_id().unwrap_or_else(crate::arena::request_id));
 
         let requested_model = req_body
             .get("model")
@@ -1352,9 +1365,12 @@ impl LlmRouter {
             }
         };
 
-        if let Err((status, err_type, msg)) =
+        let model_access = if split::is_child() {
+            Ok(())
+        } else {
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
-        {
+        };
+        if let Err((status, err_type, msg)) = model_access {
             self.emit_early_rejection(
                 &request_id,
                 &route.virtual_model_id,
@@ -1397,7 +1413,71 @@ impl LlmRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let target_bypasses_response_cache =
+            |provider: &str, model: &str, overrides: Option<&[String]>| {
+                self.config.providers.get(provider).is_some_and(|provider| {
+                    interactions::is_antigravity_target(provider, model)
+                        || native_tools::always_searches(provider.format, model)
+                        || !native_tools::defaults(&provider.native_tools, overrides).is_empty()
+                })
+            };
+        let auto_route_bypasses_response_cache = (route.strategy
+            == crate::config::LlmRoutingStrategy::Auto
+            || (route.virtual_model_id == "auto" && self.config.auto_routing.is_some()))
+            && self.config.models.iter().any(|combo| {
+                combo.targets.iter().any(|target| {
+                    target_bypasses_response_cache(
+                        &target.provider,
+                        &target.model,
+                        target.native_tools.as_deref(),
+                    )
+                })
+            });
+        let split_route_bypasses_response_cache = route
+            .split
+            .as_ref()
+            .filter(|_| route.strategy == crate::config::LlmRoutingStrategy::Split)
+            .is_some_and(|split| {
+                let merge_combo = match split.merge {
+                    crate::config::gateways::SplitMerge::Join => Some(split.worker.as_str()),
+                    crate::config::gateways::SplitMerge::Aggregate => split.aggregator.as_deref(),
+                };
+                self.config
+                    .models
+                    .iter()
+                    .filter(|combo| {
+                        combo.enabled
+                            && (merge_combo == Some(combo.id.as_str())
+                                || (split.max_subtasks > 1
+                                    && (combo.id == split.planner || combo.id == split.worker)))
+                    })
+                    .any(|combo| {
+                        combo
+                            .targets
+                            .iter()
+                            .filter(|target| target.enabled)
+                            .any(|target| {
+                                target_bypasses_response_cache(
+                                    &target.provider,
+                                    &target.model,
+                                    target.native_tools.as_deref(),
+                                )
+                            })
+                    })
+            });
+        let bypass_response_cache = native_tools::has_request_tools(&req_body)
+            || auto_route_bypasses_response_cache
+            || split_route_bypasses_response_cache
+            || route.targets.iter().any(|target| {
+                target_bypasses_response_cache(
+                    &target.provider,
+                    &target.model,
+                    target.native_tools.as_deref(),
+                )
+            });
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
+            && !bypass_response_cache
+            && !split::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
@@ -1421,6 +1501,7 @@ impl LlmRouter {
                 0,
                 None,
             );
+            split::attach_headers(response.headers_mut(), &hit.completion["split"]);
             let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
             let capture_id = if collector.is_active() {
                 collector.record_ingress_response(
@@ -1453,6 +1534,7 @@ impl LlmRouter {
                     completion_tokens: 0,
                     total_tokens: 0,
                     cost_usd: 0.0,
+                    grounded: false,
                     prompt_cache: None,
                     latency_ms,
                     ttft_ms: stream.then_some(latency_ms),
@@ -1468,6 +1550,73 @@ impl LlmRouter {
             response_cache::flag_miss(&mut response, cache_missed);
             response
         };
+
+        if route.strategy == crate::config::LlmRoutingStrategy::Split {
+            if ingress != IngressFormat::OpenAi
+                || !allow_modality_bridge
+                || split::is_child()
+                || shop_hold.is_some()
+            {
+                if let Some(hold) = shop_hold.take() {
+                    hold.finish(UsageInfo::default(), true).await;
+                }
+                let message = "Split is available on OpenAI chat completions for gateway callers";
+                self.emit_early_rejection(
+                    &request_id,
+                    &requested_model,
+                    StatusCode::BAD_REQUEST,
+                    message,
+                    0.0,
+                );
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    message,
+                );
+            }
+            let Some(config) = route.split else {
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "Split combo is missing its configuration",
+                );
+            };
+            if !req_body["messages"].is_array() {
+                return format_error_response(
+                    ingress,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "Split requires a messages array",
+                );
+            }
+            let mut response = self
+                .execute_split(
+                    split::SplitRequest {
+                        config,
+                        request: req_body,
+                        client,
+                        request_id: request_id.clone(),
+                        combo: route.virtual_model_id.clone(),
+                        model: requested_model,
+                        started: started_at,
+                        collector,
+                        cache: cache_write,
+                    },
+                    stream,
+                )
+                .await;
+            attach_gateway_headers(
+                response.headers_mut(),
+                &request_id,
+                "split",
+                &route.virtual_model_id,
+                0,
+                None,
+            );
+            return with_miss(response);
+        }
 
         let is_combo_auto =
             route.strategy == crate::config::LlmRoutingStrategy::Auto && route.auto.is_some();
@@ -1527,7 +1676,11 @@ impl LlmRouter {
         };
 
         let is_decision = ingress == IngressFormat::GeminiDecision;
-        let has_tools = route_preview::request_uses_tools(&req_body);
+        let has_tools = if ingress == IngressFormat::OpenAi {
+            native_tools::uses_client_tools(&req_body)
+        } else {
+            route_preview::request_uses_tools(&req_body)
+        };
         let mut exclusions = Vec::new();
         route.targets.retain(|target| {
             match route_preview::request_exclusion(
@@ -1570,6 +1723,7 @@ impl LlmRouter {
         let mut last_provider = String::new();
         let mut last_model = String::new();
         let mut last_key_label: Option<String> = None;
+        let mut last_native_tools_skipped = Vec::new();
 
         // Cache bridged modality descriptions within this request so failovers don't re-call helpers
         let mut cached_vision_text: Option<String> = None;
@@ -1587,6 +1741,30 @@ impl LlmRouter {
                 ProviderFormat::Jev | ProviderFormat::CloudflareClef
             ) {
                 continue;
+            }
+            if ingress == IngressFormat::OpenAi
+                && interactions::is_antigravity_target(provider_cfg, &target.model)
+            {
+                if split::is_child() {
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_error = "Split stages cannot execute Antigravity targets".into();
+                    continue;
+                }
+                let target_owned = target.clone();
+                let provider_owned = provider_cfg.clone();
+                return interactions::execute_chat_wrapper(
+                    Arc::new(self.clone()),
+                    client,
+                    route.clone(),
+                    target_owned,
+                    provider_owned,
+                    requested_model,
+                    req_body,
+                    ingress_headers,
+                    request_id,
+                    started_at,
+                )
+                .await;
             }
 
             let need_vision_bridge = modalities.has_image && !target.supports_vision;
@@ -1715,14 +1893,30 @@ impl LlmRouter {
 
             let bridge_header = (!bridge_tags.is_empty()).then(|| bridge_tags.join(","));
 
-            let upstream_payload = match translate_chat_request_with_storage(
-                ingress,
-                provider_cfg.format,
-                &effective_req_body,
-                &target.model,
-                Some(&self.storage),
-            ) {
-                Ok(p) => p,
+            let translated = if ingress == IngressFormat::OpenAi {
+                translate::translate_openai_with_native_tools(
+                    &effective_req_body,
+                    provider_cfg.format,
+                    &target.model,
+                    native_tools::defaults(
+                        &provider_cfg.native_tools,
+                        target.native_tools.as_deref(),
+                    ),
+                    target.supports_tools,
+                    Some(&self.storage),
+                )
+            } else {
+                translate_chat_request_with_storage(
+                    ingress,
+                    provider_cfg.format,
+                    &effective_req_body,
+                    &target.model,
+                    Some(&self.storage),
+                )
+                .map(|payload| (payload, Vec::new()))
+            };
+            let (upstream_payload, native_tools_skipped) = match translated {
+                Ok(translated) => translated,
                 Err(e) => {
                     return with_miss(format_error_response(
                         ingress,
@@ -1793,6 +1987,7 @@ impl LlmRouter {
                 last_provider = target.provider.clone();
                 last_model = target.model.clone();
                 last_key_label = Some(key.label.clone());
+                last_native_tools_skipped.clone_from(&native_tools_skipped);
                 ordinal += 1;
                 let mut attempt = ProviderAttempt::new(
                     self.storage.clone(),
@@ -1969,6 +2164,7 @@ impl LlmRouter {
                             key_label_opt,
                         );
                         auto_routing::attach_header(hdrs, auto_outcome.as_deref());
+                        native_tools::attach_skipped(hdrs, &native_tools_skipped);
                         if let Some(ref b) = bridge_header {
                             if let Ok(v) = HeaderValue::from_str(b) {
                                 hdrs.insert(
@@ -2060,7 +2256,8 @@ impl LlmRouter {
                     if let Some(h) = &shop_hold {
                         h.finish(usage, false).await;
                     }
-                    if let Some(cache) = &cache_write {
+                    let grounded = native_tools::response_grounded(&parsed);
+                    if let Some(cache) = cache_write.as_ref().filter(|_| !grounded) {
                         let saved_cost = usage
                             .cache_accounting(pricing)
                             .and_then(|usage| usage.upstream_cost_estimate_usd)
@@ -2084,6 +2281,7 @@ impl LlmRouter {
                         key_label_opt,
                     );
                     auto_routing::attach_header(resp.headers_mut(), auto_outcome.as_deref());
+                    native_tools::attach_skipped(resp.headers_mut(), &native_tools_skipped);
                     if let Some(ref b) = bridge_header {
                         if let Ok(v) = HeaderValue::from_str(b) {
                             resp.headers_mut().insert(
@@ -2129,6 +2327,7 @@ impl LlmRouter {
                             completion_tokens: usage.completion_tokens,
                             total_tokens: usage.total_tokens,
                             cost_usd,
+                            grounded,
                             prompt_cache: usage.cache_accounting(pricing),
                             latency_ms,
                             ttft_ms: None,
@@ -2225,6 +2424,7 @@ impl LlmRouter {
                     attempt_idx as u32,
                     None,
                 );
+                native_tools::attach_skipped(response.headers_mut(), &native_tools_skipped);
                 let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
                 let capture_id = if collector.is_active() {
                     let err_json = serde_json::to_vec(&json!({"error":{"message": last_error}}))
@@ -2264,6 +2464,7 @@ impl LlmRouter {
                         completion_tokens: 0,
                         total_tokens: 0,
                         cost_usd: 0.0,
+                        grounded: false,
                         prompt_cache: None,
                         latency_ms,
                         ttft_ms: None,
@@ -2339,6 +2540,7 @@ impl LlmRouter {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms,
                 ttft_ms: None,
@@ -2350,6 +2552,7 @@ impl LlmRouter {
             },
             capture_id,
         );
+        native_tools::attach_skipped(resp.headers_mut(), &last_native_tools_skipped);
         with_miss(resp)
     }
 
@@ -2533,6 +2736,7 @@ impl LlmRouter {
                     | ProviderFormat::Jev
                     | ProviderFormat::GeminiDecision
                     | ProviderFormat::CloudflareClef
+                    | ProviderFormat::GeminiInteractions
             ) {
                 continue;
             }
@@ -2585,7 +2789,8 @@ impl LlmRouter {
                 ProviderFormat::Anthropic
                 | ProviderFormat::Jev
                 | ProviderFormat::GeminiDecision
-                | ProviderFormat::CloudflareClef => continue,
+                | ProviderFormat::CloudflareClef
+                | ProviderFormat::GeminiInteractions => continue,
             };
 
             let candidate_keys = match self
@@ -2808,6 +3013,7 @@ impl LlmRouter {
                                 completion_tokens: 0,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms,
                                 ttft_ms: None,
@@ -2865,6 +3071,7 @@ impl LlmRouter {
                                 completion_tokens: 0,
                                 total_tokens: 0,
                                 cost_usd: 0.0,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                                 ttft_ms: None,
@@ -2940,6 +3147,7 @@ impl LlmRouter {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                 ttft_ms: None,
@@ -3447,6 +3655,7 @@ impl LlmRouter {
                                 completion_tokens: usage.completion_tokens,
                                 total_tokens: usage.total_tokens,
                                 cost_usd,
+                                grounded: false,
                                 prompt_cache: None,
                                 latency_ms,
                                 ttft_ms: None,

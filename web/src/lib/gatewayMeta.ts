@@ -19,8 +19,8 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     label: 'LLM Chat & Messages',
     shortLabel: 'LLM',
     description: 'OpenAI /chat/completions, Anthropic /messages, Gemini generateContent',
-    validFormats: ['openai', 'anthropic', 'gemini', 'gemini_cli'],
-    endpoints: ['POST /chat/completions', 'POST /messages', 'GET /models'],
+    validFormats: ['openai', 'anthropic', 'gemini', 'gemini_cli', 'gemini_interactions'],
+    endpoints: ['POST /chat/completions', 'POST /messages', 'POST /v1beta/interactions', 'GET /models'],
     icon: Cpu,
   },
   embedding: {
@@ -53,6 +53,7 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
       'gemini_stt',
       'gcloud_stt',
       'gemini_live_stt',
+      'gemini_live_transcribe_stt',
       'deepgram_live_stt',
       'openai',
       'gemini',
@@ -66,7 +67,7 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     label: 'Text-to-Speech (TTS)',
     shortLabel: 'TTS',
     description: 'Speech synthesis (/audio/speech)',
-    validFormats: ['openai_tts', 'elevenlabs_tts', 'gemini_tts', 'openai', 'gemini', 'template'],
+    validFormats: ['openai_tts', 'elevenlabs_tts', 'gemini_tts', 'edge_tts', 'google_tts', 'openai', 'gemini', 'template'],
     endpoints: ['POST /audio/speech', 'GET /models'],
     icon: Volume2,
   },
@@ -364,7 +365,8 @@ export function suggestModelsForKind<
 ): { ids: string[]; providers: T[] } {
   const norm = (u?: string) => (u || '').trim().replace(/\/+$/, '');
   const url = norm(baseUrl);
-  const byId = catalog.filter((c) => c.id === provider);
+  const catalogId = providerFormat === 'gemini_live_transcribe_stt' ? 'gemini-live-transcribe' : provider;
+  const byId = catalog.filter((c) => c.id === catalogId);
   const byUrl = url ? catalog.filter((c) => norm(c.base_url) === url) : [];
   const byFormat = providerFormat ? catalog.filter((c) => c.format === providerFormat) : [];
   const matched = byId.length ? byId : byUrl.length ? byUrl : byFormat;
@@ -405,7 +407,10 @@ export function presetForKind<T extends { id: string; format: string; base_url?:
     return format === 'gemini' ? { ...preset, format: 'gemini_decision' } : preset;
   }
   if (id === 'groq-stt') return { ...preset, format: 'groq_stt' };
+  if (id === 'gemini-live-transcribe' && kind === 'stt') return { ...preset, format: 'gemini_live_transcribe_stt' };
   if (id === 'gcloud-stt') return { ...preset, format: 'gcloud_stt' };
+  if (id === 'edge-tts') return { ...preset, format: 'edge_tts' };
+  if (id === 'google-tts') return { ...preset, format: 'google_tts' };
   const suffix = ADAPTER_SUFFIX[kind];
   if (suffix && (format === 'openai' || format === 'gemini')) {
     return { ...preset, format: `${format}_${suffix}` };
@@ -468,7 +473,7 @@ export function filterCatalogForKind<
     const mods = new Set(p.models.map(catalogModality));
     switch (kind) {
       case 'llm':
-        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'typesafe' || id === 'cloudflare-clef' || fmt === 'cloudflare_clef') return false;
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'google-tts' || id === 'edge-tts' || id === 'typesafe' || id === 'cloudflare-clef' || fmt === 'cloudflare_clef') return false;
         if (id === 'jina' || id === 'voyage') return false;
         if (!validFormats.includes(fmt)) return false;
         return mods.has('chat') || p.models.length === 0;
@@ -476,14 +481,14 @@ export function filterCatalogForKind<
         return validFormats.includes(fmt) && mods.has('embedding');
       case 'decision':
         if (id === 'cloudflare-clef' || fmt === 'cloudflare_clef' || id === 'typesafe' || id === 'gemini') return true;
-        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'jina' || id === 'voyage') return false;
+        if (id === 'gcloud-stt' || id === 'groq-stt' || id === 'google-tts' || id === 'edge-tts' || id === 'jina' || id === 'voyage' || fmt === 'gemini_interactions') return false;
         return validFormats.includes(fmt) && mods.has('chat');
       case 'stt':
         if (id === 'groq-stt' || id === 'gcloud-stt' || id === 'deepgram') return true;
-        if (id === 'openai' || id === 'gemini') return true;
+        if (id === 'openai' || id === 'gemini' || id === 'gemini-live-transcribe') return true;
         return fmt === 'deepgram_stt' || fmt === 'groq_stt' || fmt === 'openai_stt' || fmt === 'gcloud_stt';
       case 'tts':
-        return id === 'openai' || id === 'gemini' || id.includes('tts') || id === 'elevenlabs';
+        return id === 'edge-tts' || id === 'google-tts' || id === 'openai' || id === 'gemini' || id.includes('tts') || id === 'elevenlabs';
       case 'image':
         return id === 'openai' || id === 'openrouter' || id === 'together' || id === 'xai' || id === 'gemini';
       case 'rerank':

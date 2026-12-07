@@ -53,7 +53,7 @@ impl GatewayKind {
     pub fn valid_formats(self) -> &'static [GatewayProviderFormat] {
         use GatewayProviderFormat::*;
         match self {
-            Self::Llm => &[Openai, Anthropic, Gemini, GeminiCli],
+            Self::Llm => &[Openai, Anthropic, Gemini, GeminiCli, GeminiInteractions],
             Self::Embedding => &[Openai, Gemini, OpenaiEmbedding, GeminiEmbedding, Template],
             Self::Decision => &[
                 GeminiDecision,
@@ -74,6 +74,7 @@ impl GatewayKind {
                 GeminiStt,
                 GcloudStt,
                 GeminiLiveStt,
+                GeminiLiveTranscribeStt,
                 DeepgramLiveStt,
                 Template,
             ],
@@ -83,6 +84,8 @@ impl GatewayKind {
                 OpenaiTts,
                 ElevenlabsTts,
                 GeminiTts,
+                EdgeTts,
+                GoogleTts,
                 Template,
             ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
@@ -102,18 +105,23 @@ pub enum GatewayProviderFormat {
     Gemini,
     /// Gemini CLI (Google Code Assist, `cloudcode-pa`) with a Google OAuth pool.
     GeminiCli,
+    /// Google Gemini Antigravity Agent Interactions API (`/v1beta/interactions`).
+    GeminiInteractions,
     GeminiDecision,
     Jev,
     CloudflareClef,
     OpenaiTts,
     ElevenlabsTts,
     GeminiTts,
+    EdgeTts,
+    GoogleTts,
     OpenaiStt,
     GroqStt,
     DeepgramStt,
     GeminiStt,
     GcloudStt,
     GeminiLiveStt,
+    GeminiLiveTranscribeStt,
     DeepgramLiveStt,
     OpenaiImage,
     GeminiImage,
@@ -139,6 +147,7 @@ impl GatewayProviderFormat {
             ProviderFormat::GeminiDecision => Self::GeminiDecision,
             ProviderFormat::Jev => Self::Jev,
             ProviderFormat::CloudflareClef => Self::CloudflareClef,
+            ProviderFormat::GeminiInteractions => Self::GeminiInteractions,
         }
     }
 
@@ -147,12 +156,15 @@ impl GatewayProviderFormat {
             TaskAdapter::OpenaiTts => Self::OpenaiTts,
             TaskAdapter::ElevenlabsTts => Self::ElevenlabsTts,
             TaskAdapter::GeminiTts => Self::GeminiTts,
+            TaskAdapter::EdgeTts => Self::EdgeTts,
+            TaskAdapter::GoogleTts => Self::GoogleTts,
             TaskAdapter::OpenaiStt => Self::OpenaiStt,
             TaskAdapter::GroqStt => Self::GroqStt,
             TaskAdapter::DeepgramStt => Self::DeepgramStt,
             TaskAdapter::GeminiStt => Self::GeminiStt,
             TaskAdapter::GcloudStt => Self::GcloudStt,
             TaskAdapter::GeminiLiveStt => Self::GeminiLiveStt,
+            TaskAdapter::GeminiLiveTranscribeStt => Self::GeminiLiveTranscribeStt,
             TaskAdapter::DeepgramLiveStt => Self::DeepgramLiveStt,
             TaskAdapter::OpenaiImage => Self::OpenaiImage,
             TaskAdapter::GeminiImage => Self::GeminiImage,
@@ -172,14 +184,17 @@ impl GatewayProviderFormat {
             Self::Gemini
             | Self::GeminiCli
             | Self::GeminiTts
+            | Self::GoogleTts
             | Self::GeminiStt
             | Self::GcloudStt
             | Self::GeminiLiveStt
+            | Self::GeminiLiveTranscribeStt
             | Self::GeminiImage
             | Self::GeminiEmbedding => ProviderFormat::Gemini,
             Self::GeminiDecision => ProviderFormat::GeminiDecision,
             Self::Jev | Self::JevSystemone => ProviderFormat::Jev,
             Self::CloudflareClef => ProviderFormat::CloudflareClef,
+            Self::GeminiInteractions => ProviderFormat::GeminiInteractions,
             _ => ProviderFormat::Openai,
         }
     }
@@ -204,12 +219,15 @@ impl GatewayProviderFormat {
             Self::OpenaiTts => TaskAdapter::OpenaiTts,
             Self::ElevenlabsTts => TaskAdapter::ElevenlabsTts,
             Self::GeminiTts => TaskAdapter::GeminiTts,
+            Self::EdgeTts => TaskAdapter::EdgeTts,
+            Self::GoogleTts => TaskAdapter::GoogleTts,
             Self::OpenaiStt => TaskAdapter::OpenaiStt,
             Self::GroqStt => TaskAdapter::GroqStt,
             Self::DeepgramStt => TaskAdapter::DeepgramStt,
             Self::GeminiStt => TaskAdapter::GeminiStt,
             Self::GcloudStt => TaskAdapter::GcloudStt,
             Self::GeminiLiveStt => TaskAdapter::GeminiLiveStt,
+            Self::GeminiLiveTranscribeStt => TaskAdapter::GeminiLiveTranscribeStt,
             Self::DeepgramLiveStt => TaskAdapter::DeepgramLiveStt,
             Self::OpenaiImage => TaskAdapter::OpenaiImage,
             Self::GeminiImage => TaskAdapter::GeminiImage,
@@ -218,9 +236,11 @@ impl GatewayProviderFormat {
             Self::CohereRerank => TaskAdapter::CohereRerank,
             Self::JinaRerank => TaskAdapter::JinaRerank,
             Self::Decision => TaskAdapter::DecisionRerank,
-            Self::Anthropic | Self::GeminiDecision | Self::CloudflareClef | Self::Template => {
-                TaskAdapter::Template
-            }
+            Self::Anthropic
+            | Self::GeminiDecision
+            | Self::CloudflareClef
+            | Self::GeminiInteractions
+            | Self::Template => TaskAdapter::Template,
         }
     }
 
@@ -230,18 +250,22 @@ impl GatewayProviderFormat {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::GeminiCli => "gemini_cli",
+            Self::GeminiInteractions => "gemini_interactions",
             Self::GeminiDecision => "gemini_decision",
             Self::Jev => "jev",
             Self::CloudflareClef => "cloudflare_clef",
             Self::OpenaiTts => "openai_tts",
             Self::ElevenlabsTts => "elevenlabs_tts",
             Self::GeminiTts => "gemini_tts",
+            Self::EdgeTts => "edge_tts",
+            Self::GoogleTts => "google_tts",
             Self::OpenaiStt => "openai_stt",
             Self::GroqStt => "groq_stt",
             Self::DeepgramStt => "deepgram_stt",
             Self::GeminiStt => "gemini_stt",
             Self::GcloudStt => "gcloud_stt",
             Self::GeminiLiveStt => "gemini_live_stt",
+            Self::GeminiLiveTranscribeStt => "gemini_live_transcribe_stt",
             Self::DeepgramLiveStt => "deepgram_live_stt",
             Self::OpenaiImage => "openai_image",
             Self::GeminiImage => "gemini_image",
@@ -386,6 +410,12 @@ pub struct GatewayProviderConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_poll_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -393,6 +423,11 @@ pub struct GatewayProviderConfig {
     pub decision_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_rerank: Option<DecisionRerankConfig>,
+    /// Default upstream-native tools for OpenAI chat requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chromium_version: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -416,10 +451,15 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             auth_header: None,
             auth_prefix: None,
             headers: p.headers.clone(),
+            api_revision: p.api_revision.clone(),
+            poll_interval_ms: p.poll_interval_ms,
+            max_poll_timeout_seconds: p.max_poll_timeout_seconds,
             timeout_seconds: p.timeout_seconds,
             description: p.description.clone(),
             decision_gateway: None,
             decision_rerank: None,
+            native_tools: p.native_tools.clone(),
+            chromium_version: None,
             enabled: p.enabled,
         }
     }
@@ -433,6 +473,18 @@ impl GatewayProviderConfig {
                 && self.base_url.trim().is_empty()
             {
                 crate::llm::code_assist::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::EdgeTts
+                && self.base_url.trim().is_empty()
+            {
+                crate::tasks::edge_tts::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::GoogleTts
+                && self.base_url.trim().is_empty()
+            {
+                crate::tasks::google_tts::DEFAULT_BASE_URL.to_string()
+            } else if self.format == GatewayProviderFormat::GeminiInteractions
+                && self.base_url.trim().is_empty()
+            {
+                crate::llm::interactions::DEFAULT_BASE_URL.to_string()
             } else {
                 self.base_url.clone()
             },
@@ -445,6 +497,10 @@ impl GatewayProviderConfig {
             oauth_pool: self.oauth_pool.clone(),
             headers: self.headers.clone(),
             code_assist: self.format == GatewayProviderFormat::GeminiCli,
+            native_tools: self.native_tools.clone(),
+            api_revision: self.api_revision.clone(),
+            poll_interval_ms: self.poll_interval_ms,
+            max_poll_timeout_seconds: self.max_poll_timeout_seconds,
             timeout_seconds: self.timeout_seconds,
             description: self.description.clone(),
             enabled: self.enabled,
@@ -533,6 +589,9 @@ pub struct GatewayTargetConfig {
     pub supports_audio: bool,
     #[serde(default = "default_enabled", skip_serializing_if = "is_true")]
     pub supports_tools: bool,
+    /// Optional native tool override. An empty list disables provider defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<TaskAdapter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,6 +643,7 @@ impl From<&LlmModelTarget> for GatewayTargetConfig {
             supports_vision: t.supports_vision,
             supports_audio: t.supports_audio,
             supports_tools: t.supports_tools,
+            native_tools: t.native_tools.clone(),
             adapter: None,
             method: None,
             endpoint_path: None,
@@ -625,9 +685,46 @@ impl GatewayTargetConfig {
             supports_vision: self.supports_vision,
             supports_audio: self.supports_audio,
             supports_tools: self.supports_tools,
+            native_tools: self.native_tools.clone(),
             enabled: self.enabled,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMerge {
+    #[default]
+    Aggregate,
+    Join,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComboSplitConfig {
+    pub planner: String,
+    pub worker: String,
+    #[serde(default)]
+    pub merge: SplitMerge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregator: Option<String>,
+    #[serde(default = "split_default_subtasks")]
+    pub max_subtasks: usize,
+    #[serde(default = "split_default_parallel")]
+    pub max_parallel: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_max_tokens: Option<u64>,
+    #[serde(default = "split_default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn split_default_subtasks() -> usize {
+    8
+}
+fn split_default_parallel() -> usize {
+    4
+}
+fn split_default_timeout() -> u64 {
+    300
 }
 
 /// Combo / virtual model configured inside a Gateway Group.
@@ -671,6 +768,8 @@ pub struct GatewayComboConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<ComboAutoConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<ComboSplitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ResponseCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
@@ -698,6 +797,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             strategy: m.strategy,
             targets: m.targets.iter().map(GatewayTargetConfig::from).collect(),
             auto: m.auto.clone(),
+            split: m.split.clone(),
             cache: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
@@ -729,6 +829,7 @@ impl GatewayComboConfig {
             cooldown_seconds: self.cooldown_seconds,
             max_retries: self.max_retries,
             auto: self.auto.clone(),
+            split: self.split.clone(),
             description: self.description.clone(),
             enabled: self.enabled,
         }
@@ -824,10 +925,20 @@ impl GatewayComboConfig {
             .targets
             .iter()
             .map(|t| {
-                let prov_fmt = providers
-                    .get(&t.provider)
+                let prov_cfg = providers.get(&t.provider);
+                let prov_fmt = prov_cfg
                     .map(|p| p.format)
                     .unwrap_or(GatewayProviderFormat::Openai);
+                let mut static_params = t.static_params.clone();
+                if let Some(ver) = prov_cfg
+                    .and_then(|p| p.chromium_version.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    static_params
+                        .entry("chromium_version".to_string())
+                        .or_insert_with(|| serde_json::Value::String(ver.to_string()));
+                }
                 TaskTargetConfig {
                     provider: Some(t.provider.clone()),
                     url: None,
@@ -836,12 +947,8 @@ impl GatewayComboConfig {
                     key_strategy: ApiKeyStrategy::default(),
                     api_key_pool: None,
                     oauth_pool: None,
-                    auth_header: providers
-                        .get(&t.provider)
-                        .and_then(|p| p.auth_header.clone()),
-                    auth_prefix: providers
-                        .get(&t.provider)
-                        .and_then(|p| p.auth_prefix.clone()),
+                    auth_header: prov_cfg.and_then(|p| p.auth_header.clone()),
+                    auth_prefix: prov_cfg.and_then(|p| p.auth_prefix.clone()),
                     adapter: t.adapter.unwrap_or_else(|| prov_fmt.to_task_adapter(kind)),
                     model: t.model.clone(),
                     priority: t.priority,
@@ -849,7 +956,7 @@ impl GatewayComboConfig {
                     method: t.method.clone(),
                     endpoint_path: t.endpoint_path.clone(),
                     headers: t.headers.clone(),
-                    static_params: t.static_params.clone(),
+                    static_params,
                     param_value_map: t.param_value_map.clone(),
                     request_template: t.request_template.clone(),
                     response_map: t.response_map.clone(),

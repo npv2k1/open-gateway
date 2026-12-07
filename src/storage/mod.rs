@@ -5,6 +5,7 @@ pub(crate) mod arena;
 pub mod captures;
 mod combo_slo;
 pub mod forecast;
+pub mod interactions;
 pub mod oauth;
 pub mod response_cache;
 mod thought_signatures;
@@ -183,6 +184,7 @@ pub struct NewUsageLog {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub grounded: bool,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -194,6 +196,8 @@ pub struct NewUsageLog {
 pub struct UsageLogRow {
     pub id: i64,
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_parent_id: Option<String>,
     pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
@@ -214,6 +218,7 @@ pub struct UsageLogRow {
     pub cost_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_cost_usd: Option<f64>,
+    pub grounded: bool,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -243,6 +248,7 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
 /// Filter options when querying usage logs
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageLogFilter {
+    pub split_parent_id: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
     pub gateway: Option<String>,
@@ -803,6 +809,7 @@ impl Storage {
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
             ("llm_usage_logs", "saved_cost_usd", "REAL"),
+            ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
         ] {
@@ -834,6 +841,7 @@ impl Storage {
         )?;
 
         arena::init(&conn)?;
+        interactions::init(&conn)?;
 
         let reservation_lock = if let Some(path) = db_path {
             let mut lock_path = std::fs::canonicalize(path)?.into_os_string();
@@ -1293,8 +1301,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -1318,6 +1326,7 @@ impl Storage {
                 entry.error_message,
                 entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
                 saved_cost_usd,
+                entry.grounded,
             ],
         )?;
 
@@ -1325,11 +1334,73 @@ impl Storage {
     }
 
     /// Build the WHERE clause and bound values shared by list and export
+    pub(crate) fn has_split_usage_log(&self, request_id: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM llm_usage_logs WHERE request_id = ?1)",
+            [request_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn split_usage(
+        &self,
+        id: &str,
+        include_children: bool,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
+        let pattern = if include_children {
+            format!("{}{id}_*", crate::llm::split::CHILD_PREFIX)
+        } else {
+            id.to_string()
+        };
+        let row = conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(MAX(grounded), 0)
+             FROM llm_usage_logs WHERE request_id GLOB ?1",
+            [pattern],
+            |row| {
+                Ok((
+                    crate::llm::types::UsageInfo {
+                        prompt_tokens: row.get::<_, i64>(0)?.max(0) as u64,
+                        completion_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                        total_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                        ..Default::default()
+                    },
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        Ok(row)
+    }
+
     fn usage_where(
         filter: &UsageLogFilter,
     ) -> Result<(String, Vec<rusqlite::types::Value>), UsageQueryError> {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(parent) = filter.split_parent_id.as_deref().map(str::trim) {
+            if !parent.starts_with("req_")
+                || parent.len() > 200
+                || !parent
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(UsageQueryError::InvalidFilter(
+                    "Invalid Split parent request ID".into(),
+                ));
+            }
+            values.push(format!("{}{parent}_*", crate::llm::split::CHILD_PREFIX).into());
+            clauses.push(format!("request_id GLOB ?{}", values.len()));
+        }
 
         if let Some(gw) = filter
             .gateway
@@ -1483,7 +1554,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1537,7 +1608,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1555,9 +1626,12 @@ impl Storage {
     }
 
     fn map_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageLogRow> {
+        let request_id: String = row.get(1)?;
+        let split_parent_id = crate::llm::split::parent_id(&request_id).map(str::to_owned);
         Ok(UsageLogRow {
             id: row.get(0)?,
-            request_id: row.get(1)?,
+            request_id,
+            split_parent_id,
             gateway: row.get(23)?,
             timestamp: row.get(2)?,
             virtual_key_id: row.get(3)?,
@@ -1581,6 +1655,7 @@ impl Storage {
             error_message: row.get(18)?,
             capture_id: row.get(24)?,
             saved_cost_usd: row.get(25)?,
+            grounded: row.get(26)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))
@@ -2747,6 +2822,7 @@ mod tests {
                 completion_tokens: 50,
                 total_tokens: 150,
                 cost_usd: 0.001,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 450.0,
                 ttft_ms: None,
@@ -2772,6 +2848,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 120.0,
                 ttft_ms: Some(80.0),
@@ -3158,6 +3235,7 @@ mod tests {
                 completion_tokens: 50,
                 total_tokens: 150,
                 cost_usd: 0.002,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 140.0,
                 ttft_ms: None,
@@ -3196,6 +3274,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 0,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 30.0,
                 ttft_ms: None,
@@ -3234,6 +3313,7 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: 84,
                 cost_usd: 0.0,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 55.0,
                 ttft_ms: None,
@@ -3260,6 +3340,7 @@ mod tests {
                 completion_tokens: 5,
                 total_tokens: 15,
                 cost_usd: 0.0001,
+                grounded: false,
                 prompt_cache: None,
                 latency_ms: 20.0,
                 ttft_ms: None,

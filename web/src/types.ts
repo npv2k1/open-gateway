@@ -1,5 +1,5 @@
-export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef';
-export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto';
+export type ProviderFormat = 'openai' | 'anthropic' | 'gemini' | 'gemini_decision' | 'jev' | 'cloudflare_clef' | 'gemini_interactions';
+export type LlmRoutingStrategy = 'priority' | 'round_robin' | 'weighted' | 'random' | 'auto' | 'split';
 export type ApiKeyStrategy = 'round_robin' | 'random' | 'weight';
 export type ProtocolType = 'http' | 'mcp';
 
@@ -18,18 +18,22 @@ export type GatewayProviderFormat =
   | 'anthropic'
   | 'gemini'
   | 'gemini_cli'
+  | 'gemini_interactions'
   | 'gemini_decision'
   | 'jev'
   | 'cloudflare_clef'
   | 'openai_tts'
   | 'elevenlabs_tts'
   | 'gemini_tts'
+  | 'edge_tts'
+  | 'google_tts'
   | 'openai_stt'
   | 'groq_stt'
   | 'deepgram_stt'
   | 'gemini_stt'
   | 'gcloud_stt'
   | 'gemini_live_stt'
+  | 'gemini_live_transcribe_stt'
   | 'deepgram_live_stt'
   | 'openai_image'
   | 'gemini_image'
@@ -56,7 +60,13 @@ export interface DecisionRerankConfig {
   levels: string[];
 }
 
+export interface NativeToolCapabilities {
+  formats: Partial<Record<GatewayProviderFormat, string[]>>;
+  openai_search_models: string[];
+}
+
 export interface GatewayProviderConfig {
+  native_tools?: string[];
   format: GatewayProviderFormat;
   base_url: string;
   account_id?: string | null;
@@ -73,7 +83,41 @@ export interface GatewayProviderConfig {
   description?: string | null;
   decision_gateway?: string | null;
   decision_rerank?: DecisionRerankConfig | null;
+  chromium_version?: string | null;
+  api_revision?: string | null;
+  poll_interval_ms?: number | null;
+  max_poll_timeout_seconds?: number | null;
   enabled: boolean;
+}
+
+export interface AgentInteractionRecord {
+  id: string;
+  gateway: string;
+  combo: string;
+  provider: string;
+  model: string;
+  key_id: string;
+  key_index?: number | null;
+  key_pool?: string | null;
+  status: string;
+  environment_id?: string | null;
+  previous_interaction_id?: string | null;
+  caller?: string | null;
+  created_at: string;
+  updated_at: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  usage_logged: boolean;
+  output_text?: string | null;
+  error_message?: string | null;
+  usage_json?: unknown;
+  last_response_json?: {
+    steps?: Record<string, unknown>[];
+    [k: string]: unknown;
+  } | null;
 }
 
 export type ComboAutoMode = 'difficulty' | 'rules';
@@ -91,6 +135,7 @@ export interface ComboAutoConfig {
 }
 
 export interface GatewayTargetConfig {
+  native_tools?: string[] | null;
   provider: string;
   model: string;
   priority: number;
@@ -160,7 +205,35 @@ export interface ResponseCacheEntry {
   cost_usd: number;
 }
 
+export interface ComboSplitConfig {
+  planner: string;
+  worker: string;
+  merge: 'aggregate' | 'join';
+  aggregator?: string | null;
+  max_subtasks: number;
+  max_parallel: number;
+  subtask_max_tokens?: number | null;
+  timeout_secs: number;
+}
+
+export interface SplitReport {
+  mode: 'split' | 'direct';
+  plan_ms?: number;
+  work_ms?: number;
+  merge_ms?: number;
+  cost_usd?: number;
+  subtasks: {
+    id: string;
+    title: string;
+    status: 'pending' | 'ok' | 'failed' | 'cancelled';
+    attempts: number;
+    latency_ms: number;
+    usage: { total_tokens: number; cost_usd: number };
+  }[];
+}
+
 export interface GatewayComboConfig {
+  split?: ComboSplitConfig | null;
   id: string;
   aliases?: string[];
   strategy: LlmRoutingStrategy;
@@ -214,12 +287,15 @@ export type TaskAdapter =
   | 'openai_tts'
   | 'elevenlabs_tts'
   | 'gemini_tts'
+  | 'edge_tts'
+  | 'google_tts'
   | 'openai_stt'
   | 'groq_stt'
   | 'deepgram_stt'
   | 'gemini_stt'
   | 'gcloud_stt'
   | 'gemini_live_stt'
+  | 'gemini_live_transcribe_stt'
   | 'deepgram_live_stt'
   | 'openai_image'
   | 'gemini_image'
@@ -834,6 +910,8 @@ export interface PromptCacheUsage {
 }
 
 export interface UsageLogRow {
+  grounded?: boolean;
+  split_parent_id?: string;
   id: number;
   request_id: string;
   gateway?: string;
@@ -919,6 +997,21 @@ export interface ProviderModelMeta {
   input_cost_per_million?: number;
   output_cost_per_million?: number;
   capabilities?: string[];
+}
+
+export interface TtsVoiceItem {
+  id: string;
+  name: string;
+  language: string;
+  gender?: string;
+  provider: string;
+  format: string;
+}
+
+export interface GatewayVoicesResponse {
+  gateway: string;
+  voices: TtsVoiceItem[];
+  warnings: string[];
 }
 
 export interface CachedProviderModelsResponse {

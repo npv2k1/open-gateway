@@ -1196,7 +1196,7 @@ pub fn gemini_resp_to_openai_with_store(
         .and_then(|c| c.first())
         .unwrap_or(&Value::Null);
 
-    let mut text_parts: Vec<String> = Vec::new();
+    let mut text = String::new();
     let mut text_thought_sig: Option<String> = None;
     let mut tool_calls: Vec<Value> = Vec::new();
 
@@ -1207,7 +1207,7 @@ pub fn gemini_resp_to_openai_with_store(
     {
         for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
-                text_parts.push(t.to_string());
+                text.push_str(t);
                 if let Some(sig) = part
                     .get("thoughtSignature")
                     .and_then(Value::as_str)
@@ -1216,6 +1216,7 @@ pub fn gemini_resp_to_openai_with_store(
                     text_thought_sig = Some(sig.to_string());
                 }
             }
+            super::native_tools::gemini_code_text(part, &mut text);
             if let Some(fc) = part.get("functionCall") {
                 let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -1260,11 +1261,10 @@ pub fn gemini_resp_to_openai_with_store(
 
     let mut message = Map::new();
     message.insert("role".to_string(), json!("assistant"));
-    let joined_text = text_parts.join("");
-    if text_parts.is_empty() && !tool_calls.is_empty() {
+    if text.is_empty() && !tool_calls.is_empty() {
         message.insert("content".to_string(), Value::Null);
     } else {
-        message.insert("content".to_string(), json!(joined_text));
+        message.insert("content".to_string(), json!(text));
     }
     if let Some(sig) = text_thought_sig {
         message.insert(
@@ -1275,6 +1275,10 @@ pub fn gemini_resp_to_openai_with_store(
     if !tool_calls.is_empty() {
         message.insert("tool_calls".to_string(), Value::Array(tool_calls));
     }
+
+    let mut grounding = super::native_tools::GeminiGrounding::default();
+    grounding.observe(cand);
+    message.extend(grounding.fields());
 
     let out = json!({
         "id": format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
@@ -1444,6 +1448,48 @@ pub fn translate_chat_request_with_storage(
     upstream_model: &str,
     storage: Option<&Storage>,
 ) -> anyhow::Result<Value> {
+    if ingress == IngressFormat::OpenAi {
+        return translate_openai_with_native_tools(
+            req,
+            provider_fmt,
+            upstream_model,
+            &[],
+            true,
+            storage,
+        )
+        .map(|(payload, _)| payload);
+    }
+    translate_chat_request_wire(ingress, provider_fmt, req, upstream_model, storage)
+}
+
+pub(super) fn translate_openai_with_native_tools(
+    req: &Value,
+    format: ProviderFormat,
+    model: &str,
+    defaults: &[String],
+    supports_tools: bool,
+    storage: Option<&Storage>,
+) -> anyhow::Result<(Value, Vec<String>)> {
+    let (cleaned, native) = super::native_tools::NativeTools::extract(req, defaults);
+    let mut payload =
+        translate_chat_request_wire(IngressFormat::OpenAi, format, &cleaned, model, storage)?;
+    let skipped = native.inject(
+        &mut payload,
+        format,
+        model,
+        supports_tools,
+        super::native_tools::uses_client_tools(&cleaned),
+    );
+    Ok((payload, skipped))
+}
+
+fn translate_chat_request_wire(
+    ingress: IngressFormat,
+    provider_fmt: ProviderFormat,
+    req: &Value,
+    upstream_model: &str,
+    storage: Option<&Storage>,
+) -> anyhow::Result<Value> {
     match (ingress, provider_fmt) {
         (
             IngressFormat::GeminiDecision,
@@ -1495,6 +1541,9 @@ pub fn translate_chat_request_with_storage(
                 "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
             )
         }
+        (IngressFormat::OpenAi, ProviderFormat::GeminiInteractions) => {
+            crate::llm::interactions::openai_chat_to_interaction_create(req, upstream_model)
+        }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
@@ -1522,6 +1571,11 @@ pub fn translate_chat_request_with_storage(
         (IngressFormat::Anthropic, ProviderFormat::CloudflareClef) => {
             anyhow::bail!(
                 "Provider uses Cloudflare Clef format; send structured decisions to /decisions"
+            )
+        }
+        (IngressFormat::Anthropic, ProviderFormat::GeminiInteractions) => {
+            anyhow::bail!(
+                "Provider uses Gemini Interactions format; use /v1beta/interactions or /chat/completions"
             )
         }
     }
@@ -1579,6 +1633,9 @@ pub fn translate_chat_response_with_storage(
         (IngressFormat::OpenAi, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
             gemini_resp_to_openai_with_store(resp, requested_model, storage)
         }
+        (IngressFormat::OpenAi, ProviderFormat::GeminiInteractions) => {
+            crate::llm::interactions::interaction_to_openai_chat(resp, requested_model)
+        }
         (IngressFormat::Anthropic, ProviderFormat::Anthropic) => {
             let mut out = resp.clone();
             if let Some(obj) = out.as_object_mut() {
@@ -1591,7 +1648,12 @@ pub fn translate_chat_response_with_storage(
             IngressFormat::Anthropic,
             ProviderFormat::Openai | ProviderFormat::Jev | ProviderFormat::CloudflareClef,
         ) => openai_resp_to_anthropic(resp, requested_model),
-        (IngressFormat::Anthropic, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
+        (
+            IngressFormat::Anthropic,
+            ProviderFormat::Gemini
+            | ProviderFormat::GeminiDecision
+            | ProviderFormat::GeminiInteractions,
+        ) => {
             let (openai_ir, usage) =
                 gemini_resp_to_openai_with_store(resp, requested_model, storage);
             let (translated, _) = openai_resp_to_anthropic(&openai_ir, requested_model);

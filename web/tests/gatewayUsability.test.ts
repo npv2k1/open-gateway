@@ -168,6 +168,21 @@ describe('U3 presets, target reorder, and playground endpoints', () => {
     expect(decIds[1]).toBe('gemini');
   });
 
+  test('Gemini Live Transcribe is offered as a streaming STT preset', () => {
+    const preset = {
+      id: 'gemini-live-transcribe', format: 'gemini', base_url: 'https://generativelanguage.googleapis.com',
+      models: [{ id: 'gemini-3.5-transcribe-live', modality: 'audio', supports_audio: true }],
+    };
+    const catalog = [...sampleCatalog, preset];
+    expect(getPresetsForKind(catalog, 'llm').map((item) => item.id)).not.toContain(preset.id);
+    expect(getPresetsForKind(catalog, 'live').map((item) => item.id)).not.toContain(preset.id);
+    expect(getPresetsForKind(catalog, 'stt').find((item) => item.id === preset.id)?.format)
+      .toBe('gemini_live_transcribe_stt');
+    expect(suggestModelsForKind(
+      catalog, 'stt', 'renamed-gemini-provider', preset.base_url, [], 'gemini_live_transcribe_stt',
+    ).ids).toEqual(['gemini-3.5-transcribe-live']);
+  });
+
   test('reorderTargetsWithPriority swaps items and renumbers priority sequentially', () => {
     const targets = [
       { model: 'a', priority: 5 },
@@ -281,5 +296,47 @@ describe('kind-aware catalog, presets and capability flags', () => {
 
   test('decision format is valid for rerank kind', () => {
     expect(GATEWAY_KIND_META.rerank.validFormats).toContain('decision');
+  });
+
+  test('edge_tts and google_tts formats and presets are wired for tts kind', () => {
+    expect(GATEWAY_KIND_META.tts.validFormats).toContain('edge_tts');
+    expect(GATEWAY_KIND_META.tts.validFormats).toContain('google_tts');
+    const ttsCatalog = [
+      ...catalog,
+      {
+        id: 'edge-tts',
+        format: 'openai',
+        base_url: 'https://speech.platform.bing.com',
+        models: [{ id: 'en-US-AriaNeural', model_type: 'audio' }],
+      },
+      {
+        id: 'google-tts',
+        format: 'gemini',
+        base_url: 'https://texttospeech.googleapis.com',
+        models: [{ id: 'vi-VN-Wavenet-A', model_type: 'audio' }],
+      },
+    ];
+    expect(filterCatalogForKind(ttsCatalog, 'llm').some((p) => p.id === 'edge-tts' || p.id === 'google-tts')).toBe(false);
+    const ttsPresets = getPresetsForKind(ttsCatalog, 'tts');
+    expect(ttsPresets.find((p) => p.id === 'edge-tts')?.format).toBe('edge_tts');
+    expect(ttsPresets.find((p) => p.id === 'google-tts')?.format).toBe('google_tts');
+  });
+
+  test('gemini_interactions format and preset are wired for llm kind only', () => {
+    expect(GATEWAY_KIND_META.llm.validFormats).toContain('gemini_interactions');
+    const agCatalog = [
+      ...catalog,
+      {
+        id: 'gemini-antigravity',
+        format: 'gemini_interactions',
+        base_url: 'https://generativelanguage.googleapis.com/v1beta',
+        models: [
+          { id: 'antigravity-preview-09-2026', model_type: 'chat' },
+          { id: 'gemini-4-hydrogen', model_type: 'chat' },
+        ],
+      },
+    ];
+    expect(filterCatalogForKind(agCatalog, 'llm').some((p) => p.id === 'gemini-antigravity')).toBe(true);
+    expect(filterCatalogForKind(agCatalog, 'decision').some((p) => p.id === 'gemini-antigravity')).toBe(false);
   });
 });
