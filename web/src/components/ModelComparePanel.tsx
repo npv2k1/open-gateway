@@ -44,7 +44,7 @@ export function ModelComparePanel({
   llmPrefix: string;
   format: 'openai' | 'anthropic';
   temperature: number;
-  maxTokens: number;
+  maxTokens: number | null;
   systemPrompt: string;
   targetOptions: string[];
   currentTarget: string;
@@ -144,7 +144,7 @@ export function ModelComparePanel({
             model: cell.target,
             stream: false,
             temperature,
-            max_tokens: maxTokens,
+            ...(maxTokens ? { max_tokens: maxTokens } : {}),
             messages: [
               ...(sys ? [{ role: 'system', content: sys }] : []),
               { role: 'user', content: prompt },
@@ -154,7 +154,7 @@ export function ModelComparePanel({
             model: cell.target,
             stream: false,
             temperature,
-            max_tokens: maxTokens,
+            ...(maxTokens ? { max_tokens: maxTokens } : {}),
             ...(sys ? { system: sys } : {}),
             messages: [{ role: 'user', content: prompt }],
           };
