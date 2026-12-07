@@ -263,8 +263,9 @@ supports_tools = true
     let parent = list
         .items
         .iter()
-        .find(|item| item.traffic_type == "responses")
+        .find(|item| item.request_id == parsed["id"].as_str().unwrap())
         .expect("responses parent capture");
+    assert_eq!(parent.traffic_type, "responses");
     let parent_detail = storage.get_capture(&parent.id).unwrap().unwrap();
     assert!(
         parent_detail
@@ -584,4 +585,278 @@ fn provider_presets_include_realtime_live_models() {
             "{provider_id} should include gpt-realtime-mini preset, found {live_models:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn responses_json_guard_preserves_usage_errors_and_mcp_repair_capture() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let mock_tool_calls = tool_calls.clone();
+    let provider = spawn_server(
+        Router::new()
+            .route("/mcp/tools", post(move |Json(rpc): Json<Value>| {
+                let tool_calls = mock_tool_calls.clone();
+                async move {
+                    let result = match rpc["method"].as_str() {
+                        Some("tools/list") => json!({"tools":[{
+                            "name":"lookup","inputSchema":{"type":"object","properties":{}}
+                        }]}),
+                        Some("tools/call") => {
+                            tool_calls.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(rpc["params"]["name"], "lookup");
+                            json!({"content":[{"type":"text","text":"record-value=42"}]})
+                        }
+                        _ => panic!("unexpected MCP method"),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}))
+                }
+            }))
+            .route("/mock/chat/completions", post(|Json(req): Json<Value>| async move {
+                assert!(req.get("og_json_guard").is_none());
+                assert!(req.get("mcp").is_none());
+                let messages = req["messages"].as_array().unwrap();
+                let prompt = messages.iter().find(|message| message["role"] == "user")
+                    .unwrap()["content"].to_string();
+                let tool_result = messages.iter().find(|message| message["role"] == "tool");
+                let repair = messages.last().unwrap()["content"].as_str().unwrap_or_default()
+                    .starts_with("The previous output failed");
+                let (content, finish_reason) = if prompt.contains("json_object") {
+                    assert_eq!(req["response_format"]["type"], "json_object");
+                    ("```json\n{\"value\":42}\n```", "stop")
+                } else {
+                    assert_eq!(req["response_format"]["type"], "json_schema");
+                    assert_eq!(req["response_format"]["json_schema"]["schema"]["properties"]["value"]["type"], "integer");
+                    if repair {
+                        assert_eq!(req["temperature"], 0);
+                        assert_eq!(req["stream"], false);
+                        assert!(req.get("tools").is_none());
+                    }
+                    if prompt.contains("always invalid") {
+                        ("{\"value\":\"wrong\"}", "length")
+                    } else if let Some(tool_result) = tool_result {
+                        assert!(tool_result["content"].to_string().contains("record-value=42"));
+                        if repair { ("{\"value\":42}", "stop") } else { ("{\"value\":\"42\"}", "stop") }
+                    } else {
+                        assert!(!repair);
+                        assert_eq!(req["tools"][0]["function"]["name"], "mock__lookup");
+                        return Json(json!({
+                            "choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                                "role":"assistant","content":null,"tool_calls":[{
+                                    "id":"lookup-1","type":"function","function":{"name":"mock__lookup","arguments":"{}"}
+                                }]
+                            }}],
+                            "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+                        })).into_response();
+                    }
+                };
+                let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+                if req["stream"] == true {
+                    return ([(header::CONTENT_TYPE,"text/event-stream")], format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":content},
+                            "finish_reason":finish_reason}],"usage":usage})
+                    )).into_response();
+                }
+                Json(json!({
+                    "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":finish_reason}],
+                    "usage":usage
+                })).into_response()
+            })),
+    ).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("bundle-json.db");
+    let config = GatewayConfig::parse(&format!(
+        r#"
+[llm]
+db_path = "{}"
+[master_access_token]
+enabled = true
+tokens = ["Bearer bundle-master"]
+[capture]
+enabled = true
+[mcp]
+enabled = true
+[mcp.servers.mock]
+url = "http://{}/mcp/tools"
+[gateways.chat]
+kind = "llm"
+path = "/chat/v1"
+default = true
+[gateways.chat.providers.mock]
+format = "openai"
+base_url = "http://{}/mock"
+api_key = "mock"
+[[gateways.chat.combos]]
+id = "structured"
+cache = {{ enabled = true }}
+json_guard = {{ max_repairs = 1 }}
+[[gateways.chat.combos.targets]]
+provider = "mock"
+model = "gpt-mock"
+supports_tools = true
+input_cost_per_million = 1.0
+output_cost_per_million = 2.0
+"#,
+        db.display(),
+        provider.addr,
+        provider.addr
+    ))
+    .unwrap();
+    let (tx, _) = watch::channel(false);
+    let live = LiveGateway::new("bundle-json.toml".into(), config, None, tx).unwrap();
+    let app = live.outer_router();
+    let storage = Storage::open(db.to_str().unwrap()).unwrap();
+    let send = |path, body| post_json(&app, path, "bundle-master", body);
+    let schema = json!({"format":{"type":"json_schema","name":"value","strict":true,
+        "schema":{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}
+    }});
+    let output_text = |body: &Value| body["output"][0]["content"][0]["text"].clone();
+    let collect_sse = async |response: Response| {
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data:")?).ok())
+            .collect::<Vec<_>>()
+    };
+
+    let valid = send(
+        "/v1/responses",
+        json!({"model":"structured","input":"json_object",
+        "text":{"format":{"type":"json_object"}}}),
+    )
+    .await;
+    assert_eq!(valid.headers()["x-og-json-guard"], "valid");
+    let valid: Value =
+        serde_json::from_slice(&to_bytes(valid.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(output_text(&valid), r#"{"value":42}"#);
+    assert_eq!(valid["og_json_guard"]["status"], "valid");
+
+    let failed = send(
+        "/v1/responses",
+        json!({"model":"structured","input":"always invalid",
+        "stream":true,"text":schema}),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::OK);
+    assert_eq!(failed.headers()["x-og-json-guard"], "failed");
+    let events = collect_sse(failed).await;
+    let failed = &events.last().unwrap()["response"];
+    assert_eq!(events.last().unwrap()["type"], "response.incomplete");
+    assert_eq!(failed["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(failed["og_json_guard"]["status"], "failed");
+    assert!(!failed["og_json_guard"]["errors"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(failed["usage"]["total_tokens"], 30);
+    assert_eq!(output_text(failed), r#"{"value":"wrong"}"#);
+
+    let mcp_request = |store| {
+        json!({"model":"structured","input":"Use the lookup tool",
+            "text":schema,"mcp":{"servers":["mock"]},"stream":true,"store":store
+        })
+    };
+    let repaired = send("/chat/v1/responses", mcp_request(true)).await;
+    assert_eq!(repaired.status(), StatusCode::OK);
+    assert_eq!(repaired.headers()["x-og-cache"], "bypass");
+    assert_eq!(repaired.headers()["x-og-json-guard"], "repaired");
+    let events = collect_sse(repaired).await;
+    let repaired = &events.last().unwrap()["response"];
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert_eq!(repaired["og_json_guard"]["status"], "repaired");
+    assert_eq!(repaired["og_json_guard"]["repairs"], 1);
+    assert_eq!(repaired["og_json_guard"]["usage"]["total_tokens"], 30);
+    assert_eq!(repaired["usage"]["input_tokens"], 30);
+    assert_eq!(repaired["usage"]["output_tokens"], 15);
+    assert_eq!(repaired["usage"]["total_tokens"], 45);
+    assert_eq!(output_text(repaired), r#"{"value":42}"#);
+    assert!(events
+        .iter()
+        .filter_map(|event| event["delta"].as_str())
+        .all(|delta| !delta.contains(r#""42""#)));
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+
+    let id = repaired["id"].as_str().unwrap();
+    let logs = storage
+        .query_usage_logs(&UsageLogFilter {
+            search: Some(id.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let provider_rows: Vec<_> = logs
+        .rows
+        .iter()
+        .filter(|row| row.repair_of.is_some())
+        .collect();
+    assert_eq!(provider_rows.len(), 3);
+    assert!(logs
+        .rows
+        .iter()
+        .all(|row| row.ingress_format == "responses"));
+    let cost: f64 = logs.rows.iter().map(|row| row.cost_usd).sum();
+    assert!((cost - 0.00006).abs() < 1e-9);
+    assert_eq!(
+        logs.rows.iter().map(|row| row.total_tokens).sum::<u64>(),
+        45
+    );
+    let repair_capture = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let captures = storage.list_captures(&CaptureFilter::default()).unwrap();
+            if let Some(found) = captures.items.iter().find_map(|item| {
+                let detail = storage.get_capture(&item.id).unwrap().unwrap();
+                (provider_rows
+                    .iter()
+                    .any(|row| row.request_id == item.request_id)
+                    && detail.parts.iter().any(|part| {
+                        part.kind == "attempt_request"
+                            && part.body.contains("The previous output failed")
+                    }))
+                .then(|| item.clone())
+            }) {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("repair upstream attempt capture");
+    assert_eq!(repair_capture.traffic_type, "responses");
+    let attempt = provider_rows
+        .iter()
+        .find(|row| row.request_id == repair_capture.request_id)
+        .unwrap();
+    assert_eq!(
+        repair_capture.split_parent_id.as_deref(),
+        attempt.repair_of.as_deref()
+    );
+
+    let ephemeral = send("/v1/responses", mcp_request(false)).await;
+    assert_eq!(ephemeral.headers()["x-og-json-guard"], "repaired");
+    let events = collect_sse(ephemeral).await;
+    let id = events.last().unwrap()["response"]["id"].as_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let captures = storage.list_captures(&CaptureFilter::default()).unwrap();
+    assert!(captures
+        .items
+        .iter()
+        .all(|item| !item.request_id.contains(id)));
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 2);
+
+    let opted_out = send(
+        "/v1/responses",
+        json!({"model":"structured","input":"json_object",
+        "text":{"format":{"type":"json_object"}},"og_json_guard":false}),
+    )
+    .await;
+    assert!(!opted_out.headers().contains_key("x-og-json-guard"));
+    let opted_out: Value =
+        serde_json::from_slice(&to_bytes(opted_out.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(output_text(&opted_out)
+        .as_str()
+        .unwrap()
+        .starts_with("```json"));
 }

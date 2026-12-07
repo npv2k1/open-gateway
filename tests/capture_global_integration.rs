@@ -309,6 +309,7 @@ async fn wait_for_captures(
     gw_base: &str,
     master: &str,
     min_total: usize,
+    required_types: &[&str],
 ) -> Value {
     for _ in 0..40 {
         let resp = http
@@ -319,15 +320,17 @@ async fn wait_for_captures(
             .unwrap();
         assert_eq!(resp.status(), 200);
         let page: Value = resp.json().await.unwrap();
-        if page["items"]
-            .as_array()
-            .is_some_and(|arr| arr.len() >= min_total)
-        {
+        if page["items"].as_array().is_some_and(|items| {
+            items.len() >= min_total
+                && required_types
+                    .iter()
+                    .all(|kind| items.iter().any(|item| item["traffic_type"] == *kind))
+        }) {
             return page;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("Timed out waiting for >= {min_total} captures");
+    panic!("Timed out waiting for >= {min_total} captures with traffic types {required_types:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -839,31 +842,28 @@ db_path = "{db}"
     assert_eq!(bin_echo.into_data(), vec![0x01, 0x02, 0x03, 0x04]);
     let _ = ws_stream.close(None).await;
 
-    // Wait for async capture writer to persist all traces
-    let page = wait_for_captures(&http, &gw_base, master, 15).await;
+    // Live writes its capture after the WebSocket closes, so count alone is insufficient.
+    let page = wait_for_captures(
+        &http,
+        &gw_base,
+        master,
+        15,
+        &[
+            "chat",
+            "embedding",
+            "tts",
+            "stt",
+            "image",
+            "rerank",
+            "decision",
+            "agent",
+            "split",
+            "mcp",
+            "live",
+        ],
+    )
+    .await;
     let items = page["items"].as_array().unwrap();
-    let types: std::collections::HashSet<&str> = items
-        .iter()
-        .filter_map(|it| it["traffic_type"].as_str())
-        .collect();
-    for expected in [
-        "chat",
-        "embedding",
-        "tts",
-        "stt",
-        "image",
-        "rerank",
-        "decision",
-        "agent",
-        "split",
-        "mcp",
-        "live",
-    ] {
-        assert!(
-            types.contains(expected),
-            "Missing traffic_type '{expected}' in captures: {types:?}"
-        );
-    }
 
     // Verify Split parent + children linked by split_parent_id
     let split_children: Vec<&Value> = items
@@ -1047,6 +1047,7 @@ db_path = "{db}"
         &gw_base,
         master,
         stats_on["total_count"].as_u64().unwrap() as usize + 1,
+        &[],
     )
     .await;
     let newest_tts = page_bin["items"]

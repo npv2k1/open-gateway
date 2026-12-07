@@ -549,6 +549,15 @@ impl CompletionAssembler {
                     append_field(&mut choice.message, field, text);
                 }
             }
+            if let Some(annotations) = delta["annotations"].as_array() {
+                let entry = choice
+                    .message
+                    .entry("annotations")
+                    .or_insert_with(|| json!([]));
+                if let Some(accumulated) = entry.as_array_mut() {
+                    accumulated.extend(annotations.iter().cloned());
+                }
+            }
             if let Some(calls) = delta["tool_calls"].as_array() {
                 for call in calls {
                     let Some(index) = call["index"].as_u64().and_then(|i| u32::try_from(i).ok())

@@ -892,15 +892,17 @@ export function PlaygroundPage({
     setMcpSteps([]);
     setMcpTrace(undefined);
     let responseFormat: Record<string, unknown> | undefined;
-    if (format === 'openai' && structuredFormat === 'json_object') {
+    if (format !== 'anthropic' && structuredFormat === 'json_object') {
       responseFormat = { type: 'json_object' };
-    } else if (format === 'openai' && structuredFormat === 'json_schema') {
+    } else if (format !== 'anthropic' && structuredFormat === 'json_schema') {
       try {
         const schema: unknown = JSON.parse(schemaText);
         if (typeof schema !== 'boolean' && (!schema || typeof schema !== 'object' || Array.isArray(schema))) {
           throw new Error('A JSON Schema must be an object or boolean.');
         }
-        responseFormat = { type: 'json_schema', json_schema: { name: 'playground', schema } };
+        responseFormat = format === 'responses'
+          ? { type: 'json_schema', name: 'playground', schema }
+          : { type: 'json_schema', json_schema: { name: 'playground', schema } };
       } catch (error) {
         onToast(`Invalid JSON Schema: ${(error as Error).message}`);
         return;
@@ -941,7 +943,11 @@ export function PlaygroundPage({
       const body = buildChatPayload(effectiveModel, stream, nextHistory, undefined, undefined, true);
       const override = mcpRequestOverride(enabledMcp, mcpServerOverride);
       if (override) Object.assign(body, { mcp: override });
-      if (responseFormat) Object.assign(body, { response_format: responseFormat });
+      if (responseFormat) {
+        Object.assign(body, format === 'responses'
+          ? { text: { format: responseFormat } }
+          : { response_format: responseFormat });
+      }
 
       const res = await fetch(url, {
         method: 'POST',
@@ -1013,7 +1019,9 @@ export function PlaygroundPage({
             try {
               const parsed = JSON.parse(payload);
               if (parsed.split) split = parsed.split;
-              if (Array.isArray(parsed.og_json_guard?.errors)) meta.jsonGuardErrors = parsed.og_json_guard.errors;
+              const guard = parsed.response?.og_json_guard ?? parsed.og_json_guard;
+              if (typeof guard?.status === 'string') meta.jsonGuard = guard.status;
+              if (Array.isArray(guard?.errors)) meta.jsonGuardErrors = guard.errors;
               let piece = '';
               let citations: SourceCitation[] = [];
               if (format === 'responses') {
@@ -1089,6 +1097,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
           addResponseId(json);
         }
         if (Array.isArray(json?.og_trace?.steps)) setMcpTrace(json.og_trace);
+        if (typeof json.og_json_guard?.status === 'string') meta.jsonGuard = json.og_json_guard.status;
         if (Array.isArray(json.og_json_guard?.errors)) meta.jsonGuardErrors = json.og_json_guard.errors;
         const reply =
           responses
@@ -2260,7 +2269,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                 onChange={setNativeTools}
               />
             )}
-            {format === 'openai' && (
+            {format !== 'anthropic' && (
               <>
                 <label className="block text-xs font-medium">
                   Response format

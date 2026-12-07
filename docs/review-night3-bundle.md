@@ -217,3 +217,18 @@ All Rust commands executed with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DE
 - **Per-request `mcp` overrides on `/v1/responses`**: `mcp_tool_loop::Override` accepts `servers` and `max_steps` (`deny_unknown_fields`); setting `expose_trace = true` remains a combo-level `[gateways.<id>.combos.mcp_tools]` option (though `mcp_tool_loop_trace` capture parts are always recorded when capture persistence is active).
 - **Web build toolchain**: `web/node_modules` was installed with `bun install` and `vite build` ran via `bun ./node_modules/vite/bin/vite.js build` because `node` was not installed on `PATH`.
 - **Git cleanliness**: Only the 6 required `--no-ff` merge commits were committed (`88c028d` is `HEAD`); all cross-feature integration fixes and this review doc remain uncommitted, and nothing was pushed.
+
+## 7. JSON Guard merge and integration
+
+Merge `f6287a6` joins bundle commit `8fd1dcd` with the reviewed JSON Guard commit `9509366`. The conflict resolution retains JSON Guard and MCP combo policies, the existing usage and capture migrations, Gemini reasoning options, response cache bypasses, and the Playground controls from each branch. The integration below is left uncommitted.
+
+- Responses uses its normalized `text.format` mapping for `json_schema` and `json_object`. Foreground callers receive `x-og-json-guard`. The response object carries the `og_json_guard` report in JSON, terminal SSE events, and stored results. A failed validation returns the last text with errors and preserves the standard Responses completion status derived from the model finish reason. `og_json_guard: false` opts out per request.
+- MCP runs the tool loop first. Tool-call turns pass through to MCP or to the caller, then JSON Guard validates the final text. Repairs run as non-stream completions using the available tool results and no MCP tool declarations. Repairs share the MCP turn deadline. Top-level usage includes all model calls across MCP and repairs. The guard report covers the final model turn and its repairs.
+- Usage and capture link a guard attempt to its immediate parent. In MCP requests, that parent links to the Responses root. The gateway bills only the provider calls. Each repair capture contains the normalized request and its upstream attempt. `store: false` suppresses capture for the entire Responses request tree.
+- The Playground’s response format control works with Chat Completions and Responses. It shows the guard status and validation errors from JSON or the terminal SSE event.
+
+The combined integration test exercises a fenced JSON response, failed validation with a preserved truncation status, MCP execution followed by a successful schema repair, summed token and cost accounting, the repair capture linkage, and both ephemeral capture suppression and per-request opt-out.
+
+The Live capture test now waits for the expected traffic types because the Live row is written asynchronously after WebSocket teardown. The shared gateway mock listener tries available ports in the approved range, so parallel fixtures can use the same allocator.
+
+Verification passed with debug info disabled for Rust builds. `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, and the full Rust suite passed. The suite ran 291 tests with the loopback runner restricting listeners to `127.0.0.1:18800–18899`. The web suite passed 73 tests, TypeScript reported no errors, and the Vite build passed with a chunk-size warning.

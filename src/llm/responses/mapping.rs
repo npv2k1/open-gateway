@@ -21,6 +21,7 @@ pub(super) struct Create {
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
     pub text: Option<Value>,
+    pub og_json_guard: Option<bool>,
     pub reasoning: Option<Value>,
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
@@ -157,7 +158,8 @@ impl Create {
                 Some("text") => {}
                 Some("json_object") => chat["response_format"] = json!({"type":"json_object"}),
                 Some("json_schema")
-                    if format["schema"].is_object() && format["name"].as_str().is_some() =>
+                    if (format["schema"].is_object() || format["schema"].is_boolean())
+                        && format["name"].as_str().is_some_and(|name| !name.is_empty()) =>
                 {
                     let mut schema = format.clone();
                     schema
@@ -170,6 +172,9 @@ impl Create {
                     return Err("text.format must specify text, json_object or a named json_schema")
                 }
             }
+        }
+        if let Some(enabled) = self.og_json_guard {
+            chat["og_json_guard"] = json!(enabled);
         }
         if let Some(tools) = &self.tools {
             let mut converted = Vec::new();

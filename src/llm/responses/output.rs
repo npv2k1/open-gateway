@@ -8,6 +8,7 @@ pub(super) struct Output {
     pub items: Vec<Value>,
     pub usage: Value,
     pub finish: Option<String>,
+    pub guard: Option<Value>,
     message: Option<usize>,
     text: Option<usize>,
     refusal: Option<usize>,
@@ -21,6 +22,7 @@ impl Default for Output {
             items: Vec::new(),
             usage: Value::Null,
             finish: None,
+            guard: None,
             message: None,
             text: None,
             refusal: None,
@@ -193,6 +195,12 @@ impl Output {
         let mut events = Vec::new();
         if value["usage"].is_object() {
             self.usage = usage(&value["usage"]);
+        }
+        if let Some(report) = value
+            .get("og_json_guard")
+            .filter(|report| report.is_object())
+        {
+            self.guard = Some(report.clone());
         }
         let choice = &value["choices"][0];
         if let Some(reason) = choice["finish_reason"].as_str() {

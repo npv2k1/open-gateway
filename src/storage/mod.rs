@@ -1430,6 +1430,15 @@ impl Storage {
         self.linked_usage(&pattern, &split_pattern)
     }
 
+    pub(crate) fn mcp_loop_usage(
+        &self,
+        parent: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let pattern = format!("{}{parent}_*", crate::llm::mcp_tool_loop::CHILD_PREFIX);
+        let guard_pattern = format!("{}{pattern}", crate::llm::json_guard::CHILD_PREFIX);
+        self.linked_usage(&pattern, &guard_pattern)
+    }
+
     fn linked_usage(
         &self,
         pattern: &str,

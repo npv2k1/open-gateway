@@ -43,9 +43,14 @@ pub(super) fn request_id(ingress: IngressFormat) -> Option<String> {
         .flatten()
 }
 
-pub(super) fn capture_request(ingress: IngressFormat) -> Option<Bytes> {
+pub(super) fn capture_request(ingress: IngressFormat, request_id: &str) -> Option<Bytes> {
     (ingress == IngressFormat::Responses)
-        .then(|| CAPTURE_INPUT.try_with(|input| input.body.clone()).ok())
+        .then(|| {
+            CAPTURE_INPUT
+                .try_with(|input| (input.id == request_id).then(|| input.body.clone()))
+                .ok()
+                .flatten()
+        })
         .flatten()
 }
 
@@ -660,6 +665,9 @@ impl Job {
         let item_events = output.finish_items(if result.is_ok() { status } else { "failed" });
         self.response["output"] = json!(output.items);
         self.response["usage"] = output.usage.clone();
+        if let Some(report) = output.guard.take() {
+            self.response["og_json_guard"] = report;
+        }
         if let Err(message) = result {
             self.fail("upstream_error", message);
         } else {

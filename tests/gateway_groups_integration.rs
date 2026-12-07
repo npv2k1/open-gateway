@@ -28,7 +28,14 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 async fn spawn_mock_upstream(app: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut listener = None;
+    for port in 18800..=18899 {
+        if let Ok(bound) = TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(bound);
+            break;
+        }
+    }
+    let listener = listener.expect("a loopback port in 18800–18899");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -2479,16 +2486,7 @@ async fn json_guard_validates_repairs_and_replays_structured_chat() {
                 "usage":usage})).into_response()
         }
     }));
-    let mut listener = None;
-    for port in 18800..=18899 {
-        if let Ok(bound) = TcpListener::bind(("127.0.0.1", port)).await {
-            listener = Some(bound);
-            break;
-        }
-    }
-    let listener = listener.expect("expected an open Night 3 loopback port");
-    let upstream = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let upstream = spawn_mock_upstream(mock).await;
 
     let (app, storage) = build_app_from_toml(&format!(
         r#"
@@ -2507,7 +2505,7 @@ default = true
 
 [gateways.llm.providers.local]
 format = "openai"
-base_url = "http://{upstream}/v1"
+base_url = "{upstream}/v1"
 api_key = "mock"
 
 [[gateways.llm.combos]]

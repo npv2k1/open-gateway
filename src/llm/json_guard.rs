@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const CHILD_PREFIX: &str = "req_json_guard_child_";
@@ -213,7 +214,8 @@ fn extract_json(content: &str) -> Result<(&str, Value), String> {
 }
 
 pub(super) struct Request<'a> {
-    pub rule: Rule,
+    pub ingress: IngressFormat,
+    pub rule: Arc<Rule>,
     pub policy: JsonGuardConfig,
     pub route: ResolvedRoute,
     pub request_id: String,
@@ -241,6 +243,18 @@ impl Candidate {
             .iter()
             .position(|t| t.provider == provider && t.model == model)
     }
+}
+
+fn is_tool_turn(completion: &Value) -> bool {
+    completion["choices"].as_array().is_some_and(|choices| {
+        !choices.is_empty()
+            && choices.iter().all(|choice| {
+                choice["message"]["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                    || choice["message"]["function_call"].is_object()
+            })
+    })
 }
 
 async fn read_completion(
@@ -345,7 +359,7 @@ impl LlmRouter {
             .scope(child, async {
                 let response = self
                     .execute_chat_inner(
-                        IngressFormat::OpenAi,
+                        request.ingress,
                         request.ingress_headers,
                         request.ingress_path,
                         request.client.clone(),
@@ -377,9 +391,23 @@ impl LlmRouter {
             let mut original = request.body.clone();
             if !retail {
                 if let Some(messages) = original["messages"].as_array_mut() {
+                    let leading_instructions = messages
+                        .iter()
+                        .take_while(|message| {
+                            matches!(message["role"].as_str(), Some("system" | "developer"))
+                        })
+                        .count();
+                    let instruction = if super::mcp_tool_loop::is_child() {
+                        format!(
+                            "Use the available tools when needed. For your final answer: {}",
+                            request.rule.instruction
+                        )
+                    } else {
+                        request.rule.instruction.clone()
+                    };
                     messages.insert(
-                        0,
-                        json!({"role": "system", "content": request.rule.instruction}),
+                        leading_instructions,
+                        json!({"role": "system", "content": instruction}),
                     );
                 }
             }
@@ -424,7 +452,13 @@ impl LlmRouter {
                         .await
                 }
             };
-            let mut validation = request.rule.validate(&mut candidate.completion);
+            // Let the outer MCP loop or the client consume tool calls before checking final text.
+            let tool_turn = is_tool_turn(&candidate.completion);
+            let mut validation = if tool_turn {
+                Ok(())
+            } else {
+                request.rule.validate(&mut candidate.completion)
+            };
 
             let initial_index = candidate.target_index(&route);
             let start = initial_index.unwrap_or(0)
@@ -445,6 +479,13 @@ impl LlmRouter {
                     )
                     .await;
                 match read_completion(response, &request.requested_model, choices).await {
+                    Ok(next) if is_tool_turn(&next.completion) => {
+                        if let Err(invalid) = &mut validation {
+                            invalid.errors.push(format!(
+                                "Repair attempt {attempts} returned a tool call instead of JSON"
+                            ));
+                        }
+                    }
                     Ok(next) => {
                         candidate = next;
                         validation = request.rule.validate(&mut candidate.completion);
@@ -465,33 +506,35 @@ impl LlmRouter {
                 (Ok(()), _) => "repaired",
                 (Err(_), _) => "failed",
             };
-            let usage = if retail {
-                super::translate::extract_openai_usage(&candidate.completion)
-            } else {
-                let (usage, cost, _) = self
-                    .storage
-                    .json_guard_usage(&request.request_id)
-                    .unwrap_or_default();
-                candidate.completion["og_json_guard"] = json!({
-                    "status": status, "repairs": attempts, "cost_usd": cost,
-                });
-                if attempts > 0 {
-                    candidate.completion["usage"] = json!({
-                        "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
-                        "total_tokens": usage.total_tokens,
+            if !tool_turn {
+                let usage = if retail {
+                    super::translate::extract_openai_usage(&candidate.completion)
+                } else {
+                    let (usage, cost, _) = self
+                        .storage
+                        .json_guard_usage(&request.request_id)
+                        .unwrap_or_default();
+                    candidate.completion["og_json_guard"] = json!({
+                        "status": status, "repairs": attempts, "cost_usd": cost,
                     });
+                    if attempts > 0 {
+                        candidate.completion["usage"] = json!({
+                            "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+                            "total_tokens": usage.total_tokens,
+                        });
+                    }
+                    usage
+                };
+                let report = &mut candidate.completion["og_json_guard"];
+                report["status"] = json!(status);
+                report["repairs"] = json!(attempts);
+                report["usage"] = json!({
+                    "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+                    "total_tokens": usage.total_tokens,
+                });
+                if let Err(invalid) = validation {
+                    report["errors"] = json!(invalid.errors);
                 }
-                usage
-            };
-            let report = &mut candidate.completion["og_json_guard"];
-            report["status"] = json!(status);
-            report["repairs"] = json!(attempts);
-            report["usage"] = json!({
-                "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
-                "total_tokens": usage.total_tokens,
-            });
-            if let Err(invalid) = validation {
-                report["errors"] = json!(invalid.errors);
             }
 
             if stream {
@@ -534,9 +577,11 @@ impl LlmRouter {
             if let Some(outcome) = auto_outcome {
                 response.headers_mut().insert(AUTO_OUTCOME, outcome);
             }
-            response
-                .headers_mut()
-                .insert(STATUS, HeaderValue::from_static(status));
+            if !tool_turn {
+                response
+                    .headers_mut()
+                    .insert(STATUS, HeaderValue::from_static(status));
+            }
             self.finish_json_guard(request, response, stream, retail, attempts)
                 .await
         })
@@ -584,7 +629,7 @@ impl LlmRouter {
                 gateway: self.gateway_id.clone(),
                 virtual_key_id: request.client.virtual_key().map(|key| key.id.clone()),
                 virtual_key_name: request.client.virtual_key().map(|key| key.name.clone()),
-                ingress_format: "openai".to_owned(),
+                ingress_format: request.ingress.as_str().to_owned(),
                 requested_model: request.route.virtual_model_id,
                 resolved_provider: "json_guard".to_owned(),
                 resolved_model: request.requested_model,
@@ -624,6 +669,17 @@ fn repair_body(original: &Value, invalid: Option<&Invalid>, prompt_only: bool) -
         object.remove("stream_options");
         if prompt_only {
             object.remove("response_format");
+        }
+        if invalid.is_some() {
+            for field in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "functions",
+                "function_call",
+            ] {
+                object.remove(field);
+            }
         }
     }
     if let (Some(messages), Some(invalid)) = (body["messages"].as_array_mut(), invalid) {

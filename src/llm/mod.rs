@@ -1399,8 +1399,8 @@ impl LlmRouter {
             .as_ref()
             .map(|h| h.id.clone())
             .or_else(split::child_request_id)
-            .or_else(mcp_tool_loop::child_request_id)
             .or_else(json_guard::child_request_id)
+            .or_else(mcp_tool_loop::child_request_id)
             .or_else(|| responses::request_id(ingress))
             .unwrap_or_else(crate::arena::request_id);
         let guard_disabled = req_body
@@ -1488,6 +1488,7 @@ impl LlmRouter {
             &client,
             mcp_override.clone(),
             allow_modality_bridge
+                && !json_guard::is_child()
                 && !crate::arena::is_arena_request(&request_id)
                 && !ingress_headers
                     .get("x-og-replay")
@@ -1506,7 +1507,7 @@ impl LlmRouter {
             .get(&route.virtual_model_id)
             .copied()
             .unwrap_or_default();
-        let guard = if ingress == IngressFormat::OpenAi
+        let guard = if usage_ingress.wire() == IngressFormat::OpenAi
             && allow_modality_bridge
             && !guard_disabled
             && policy.enabled
@@ -1514,7 +1515,12 @@ impl LlmRouter {
             && !json_guard::is_child()
             && !split::is_child()
         {
-            match json_guard::Rule::from_request(&req_body) {
+            let rule = if mcp_tool_loop::is_child() {
+                Ok(mcp_tool_loop::guard_rule())
+            } else {
+                json_guard::Rule::from_request(&req_body).map(|rule| rule.map(Arc::new))
+            };
+            match rule {
                 Ok(rule) => rule,
                 Err(message) => {
                     if let Some(hold) = shop_hold.take() {
@@ -1563,7 +1569,7 @@ impl LlmRouter {
             },
             ingress_headers,
         );
-        collector.set_traffic_type(if ingress == IngressFormat::Responses {
+        collector.set_traffic_type(if usage_ingress == IngressFormat::Responses {
             "responses"
         } else if !split::is_child() && route.strategy == crate::config::LlmRoutingStrategy::Split {
             "split"
@@ -1571,15 +1577,16 @@ impl LlmRouter {
             "chat"
         });
         if collector.is_active() {
-            let body_bytes = responses::capture_request(ingress).unwrap_or_else(|| {
-                if let Some(ref override_value) = mcp_override {
-                    let mut original = req_body.clone();
-                    original["mcp"] = override_value.clone();
-                    serde_json::to_vec(&original).unwrap_or_default().into()
-                } else {
-                    serde_json::to_vec(&req_body).unwrap_or_default().into()
-                }
-            });
+            let body_bytes =
+                responses::capture_request(ingress, &request_id).unwrap_or_else(|| {
+                    if let Some(ref override_value) = mcp_override {
+                        let mut original = req_body.clone();
+                        original["mcp"] = override_value.clone();
+                        serde_json::to_vec(&original).unwrap_or_default().into()
+                    } else {
+                        serde_json::to_vec(&req_body).unwrap_or_default().into()
+                    }
+                });
             collector.record_ingress_request(
                 "POST",
                 ingress_path,
@@ -1603,6 +1610,7 @@ impl LlmRouter {
                     started: started_at,
                     collector,
                     config,
+                    guard,
                 })
                 .await;
         }
@@ -1610,6 +1618,7 @@ impl LlmRouter {
         if let Some(rule) = guard {
             return self
                 .run_json_guard(json_guard::Request {
+                    ingress,
                     rule,
                     policy,
                     route,

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::{timeout_at, Instant as Deadline};
 
@@ -31,6 +32,7 @@ struct ChildScope {
     parent: String,
     next_id: Cell<Option<String>>,
     ingress: IngressFormat,
+    guard: Option<Arc<super::json_guard::Rule>>,
 }
 tokio::task_local! { static CHILD: ChildScope; }
 
@@ -55,6 +57,10 @@ pub(super) fn child_request_id() -> Option<String> {
 
 pub(super) fn usage_ingress(ingress: IngressFormat) -> IngressFormat {
     CHILD.try_with(|scope| scope.ingress).unwrap_or(ingress)
+}
+
+pub(super) fn guard_rule() -> Option<Arc<super::json_guard::Rule>> {
+    CHILD.try_with(|scope| scope.guard.clone()).ok().flatten()
 }
 
 pub(crate) fn parent_id(id: &str) -> Option<&str> {
@@ -165,6 +171,7 @@ pub(super) struct LoopInput<'a> {
     pub started: Instant,
     pub collector: CaptureCollector,
     pub config: McpToolLoopConfig,
+    pub guard: Option<Arc<super::json_guard::Rule>>,
 }
 
 #[derive(Serialize)]
@@ -395,12 +402,17 @@ impl LlmRouter {
             parent: input.id.clone(),
             next_id: Cell::new(Some(id.clone())),
             ingress: input.ingress,
+            guard: input.guard.clone(),
         };
         let result = timeout_at(
             deadline,
             CHILD.scope(scope, async {
                 let response = Box::pin(self.execute_chat_inner(
-                    IngressFormat::OpenAi,
+                    if input.ingress == IngressFormat::Responses {
+                        IngressFormat::Responses
+                    } else {
+                        IngressFormat::OpenAi
+                    },
                     input.headers,
                     input.path,
                     input.client.clone(),
@@ -468,8 +480,7 @@ impl LlmRouter {
             let mut result = self
                 .mcp_rounds(&input, deadline, &mut steps, &mut captured_tools)
                 .await;
-            let pattern = format!("{CHILD_PREFIX}{}_*", input.id);
-            let (usage, cost, _) = self.storage.usage_totals(&pattern).unwrap_or_default();
+            let (usage, cost, _) = self.storage.mcp_loop_usage(&input.id).unwrap_or_default();
             let report = json!({"model_calls":steps.len(),"cost_usd":cost,"total_tokens":usage.total_tokens,"steps":steps});
             if result.status.is_success() {
                 result.body["id"] = json!(input.id);
@@ -493,7 +504,10 @@ impl LlmRouter {
             let mut client_headers = HeaderMap::new();
             for (name, value) in &result.headers {
                 if name.as_str().starts_with("x-open-gateway-")
-                    || name.as_str() == "x-og-native-tools-skipped"
+                    || matches!(
+                        name.as_str(),
+                        "x-og-native-tools-skipped" | "x-og-json-guard"
+                    )
                 {
                     client_headers.insert(name.clone(), value.clone());
                 }

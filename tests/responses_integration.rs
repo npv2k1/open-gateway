@@ -375,9 +375,19 @@ async fn responses_rebuilds_three_turns_across_openai_anthropic_and_gemini_and_e
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(logs.total, 3);
-    assert_eq!(logs.rows[0].request_id, third_id);
-    assert!(logs.rows[0].grounded);
+    assert_eq!(logs.total, 4);
+    let parent = logs
+        .rows
+        .iter()
+        .find(|row| row.request_id == third_id)
+        .unwrap();
+    assert_eq!(parent.cost_usd, 0.0);
+    let generation = logs
+        .rows
+        .iter()
+        .find(|row| row.repair_of.as_deref() == Some(third_id))
+        .unwrap();
+    assert!(generation.grounded);
     let capture = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let captures = storage.list_captures(&Default::default()).unwrap();
