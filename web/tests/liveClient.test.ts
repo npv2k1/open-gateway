@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { dispatchLiveFrame, LiveClient, type LiveEvent } from '../src/lib/live/liveClient';
+import { dispatchLiveFrame, GEMINI_LIVE_PATH, LiveClient, type LiveEvent } from '../src/lib/live/liveClient';
 
 async function eventsFor(frame: string | ArrayBuffer | Blob) {
   const events: LiveEvent[] = [];
@@ -87,6 +87,7 @@ describe('Live Playground WebSocket', () => {
       const close = new Promise<LiveEvent>((resolve) => { closed = resolve; });
       const client = new LiveClient('wss://example.test/custom/v1', 'token& x', {
         model: 'gemini-live',
+        protocol: 'gemini',
         voice: 'Kore',
         instruction: 'Be brief.',
       }, (event) => {
@@ -94,7 +95,7 @@ describe('Live Playground WebSocket', () => {
         if (event.type === 'close') closed(event);
       });
       const socket = Socket.latest;
-      expect(socket.url.pathname).toBe('/custom/v1/realtime');
+      expect(socket.url.pathname).toBe(`/custom/v1${GEMINI_LIVE_PATH}`);
       expect(socket.url.searchParams.get('token')).toBe('token& x');
       expect(client.sendText('early')).toBe(false);
       socket.onopen?.();
@@ -130,4 +131,63 @@ describe('Live Playground WebSocket', () => {
       globalThis.WebSocket = original;
     }
   });
+  test('defaults to GA Realtime with model routing, browser authentication, and PCM24 input', async () => {
+    class Socket {
+      static OPEN = 1;
+      static latest: Socket;
+      readyState = Socket.OPEN;
+      sent: unknown[] = [];
+      onopen?: () => void;
+      onmessage?: (message: { data: string }) => void;
+      constructor(readonly url: URL, readonly protocols: string[]) {
+        Socket.latest = this;
+      }
+      send(message: string) {
+        this.sent.push(JSON.parse(message));
+      }
+    }
+
+    const original = globalThis.WebSocket;
+    globalThis.WebSocket = Socket as unknown as typeof WebSocket;
+    try {
+      const events: LiveEvent[] = [];
+      let ready!: () => void;
+      const setupComplete = new Promise<void>((resolve) => { ready = resolve; });
+      const client = new LiveClient('wss://example.test/live/v1', 'mock-key', {
+        model: 'voice alias', voice: '', instruction: 'Be brief.',
+      }, (event) => {
+        events.push(event);
+        if (event.type === 'setupComplete') ready();
+      });
+      const socket = Socket.latest;
+      expect(socket.url.pathname).toBe('/live/v1/realtime');
+      expect(socket.url.searchParams.get('model')).toBe('voice alias');
+      expect(socket.url.searchParams.has('token')).toBe(false);
+      expect(socket.protocols).toEqual(['realtime', 'openai-insecure-api-key.mock-key']);
+      expect(client.sampleRate).toBe(24_000);
+      socket.onopen?.();
+      socket.onmessage?.({ data: JSON.stringify({ type: 'session.created' }) });
+      expect(client.sendText('early')).toBe(false);
+      expect(socket.sent[0]).toMatchObject({
+        type: 'session.update',
+        session: { instructions: 'Be brief.', audio: { input: { format: { type: 'audio/pcm', rate: 24000 } } } },
+      });
+      socket.onmessage?.({ data: JSON.stringify({ type: 'session.updated' }) });
+      await setupComplete;
+      expect(client.sendAudio(Uint8Array.of(0, 128))).toBe(true);
+      expect(client.sendText('Hello')).toBe(true);
+      expect(client.sendVideo('/9j/')).toBe(false);
+      expect(socket.sent.slice(1)).toEqual([
+        { type: 'input_audio_buffer.append', audio: 'AIA=' },
+        { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hello' }] } },
+        { type: 'response.create' },
+      ]);
+      expect(events.map((event) => event.type)).toEqual(['setup', 'message', 'message', 'setupComplete']);
+      expect(await eventsFor(JSON.stringify({ type: 'response.output_audio.delta', delta: 'AIA=' })))
+        .toContainEqual({ type: 'audio', pcm: Uint8Array.of(0, 128) });
+    } finally {
+      globalThis.WebSocket = original;
+    }
+  });
+
 });

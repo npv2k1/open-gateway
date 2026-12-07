@@ -4,7 +4,7 @@ use crate::api_key::SharedApiKeySelector;
 use crate::config::{
     GatewayConfig, GatewayGroupConfig, GatewayKind, LiveGatewayConfig, LlmConfig, TaskGatewayConfig,
 };
-use crate::live::routes::{dispatch_live_ws, LiveWsQuery};
+use crate::live::routes::{dispatch_live_ws, dispatch_realtime_ws, LiveWsQuery};
 use crate::live::LiveSessionTracker;
 use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
@@ -1111,7 +1111,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                                   Query(query): Query<LiveWsQuery>,
                                   headers: HeaderMap,
                                   ws: WebSocketUpgrade| async move {
-                                dispatch_live_ws(state, Some(gid.clone()), query, headers, ws).await
+                                dispatch_realtime_ws(state, Some(gid.clone()), query, headers, ws)
+                                    .await
                             },
                         ),
                     );
@@ -1337,6 +1338,22 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         );
     }
 
+    for path in [join_prefix(&v1, "/realtime"), "/v1/realtime".to_owned()] {
+        if registered.insert(path.clone()) {
+            app = app.route(
+                &path,
+                get(
+                    |State(state): State<AppState>,
+                     Query(query): Query<LiveWsQuery>,
+                     headers: HeaderMap,
+                     ws: WebSocketUpgrade| {
+                        dispatch_realtime_ws(state, None, query, headers, ws)
+                    },
+                ),
+            );
+        }
+    }
+
     let v1_live = join_prefix(&v1, "/live");
     if registered.insert(v1_live.clone()) {
         app = app.route(
@@ -1476,6 +1493,8 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         || path == join_prefix(&v1, "/images/generations")
         || path == join_prefix(&v1, "/rerank")
         || path == join_prefix(&v1, "/live")
+        || path == join_prefix(&v1, "/realtime")
+        || path == "/v1/realtime"
         || path == join_prefix(&v1, "/v1beta/interactions")
         || path.starts_with(&join_prefix(&v1, "/v1beta/interactions/"))
         || path == "/v1beta/interactions"

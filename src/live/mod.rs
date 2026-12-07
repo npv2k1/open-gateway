@@ -6,6 +6,7 @@
 //! - Global, per-virtual-key, and per-target concurrency limits
 //! - Bounded backpressure channel & read-only server metadata tapping
 
+pub(super) mod realtime;
 pub mod routes;
 pub mod session;
 pub mod upstream;

@@ -219,6 +219,10 @@ pub struct UsageLogRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_cost_usd: Option<f64>,
     pub grounded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_output_seconds: Option<f64>,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -268,7 +272,7 @@ pub struct UsageLogFilter {
 pub const USAGE_EXPORT_MAX_ROWS: u64 = 200_000;
 
 /// Header line of the usage CSV export.
-pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd,uncached_input_tokens,cache_read_input_tokens,cache_write_input_tokens,cache_write_long_input_tokens,upstream_cost_estimate_usd,cache_savings_estimate_usd,ttft_ms";
+pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd,uncached_input_tokens,cache_read_input_tokens,cache_write_input_tokens,cache_write_long_input_tokens,upstream_cost_estimate_usd,cache_savings_estimate_usd,ttft_ms,audio_input_seconds,audio_output_seconds";
 
 /// Why a usage log query or export was rejected.
 #[derive(Debug)]
@@ -415,6 +419,10 @@ pub fn usage_logs_to_csv(rows: &[UsageLogRow]) -> String {
             out.push_str(",,,,,,");
         }
         out.push_str(&csv_number(r.ttft_ms));
+        out.push(',');
+        out.push_str(&csv_number(r.audio_input_seconds));
+        out.push(',');
+        out.push_str(&csv_number(r.audio_output_seconds));
         out.push_str("\r\n");
     }
     out
@@ -812,6 +820,8 @@ impl Storage {
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
             ("llm_usage_logs", "saved_cost_usd", "REAL"),
             ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
+            ("llm_usage_logs", "audio_input_seconds", "REAL"),
+            ("llm_usage_logs", "audio_output_seconds", "REAL"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
             ("captures", "traffic_type", "TEXT NOT NULL DEFAULT ''"),
@@ -1289,13 +1299,14 @@ impl Storage {
     }
 
     pub fn insert_usage_log(&self, entry: &NewUsageLog) -> anyhow::Result<i64> {
-        self.insert_usage_log_with_savings(entry, None)
+        self.insert_usage_log_with_metadata(entry, None, None)
     }
 
-    pub(crate) fn insert_usage_log_with_savings(
+    pub(crate) fn insert_usage_log_with_metadata(
         &self,
         entry: &NewUsageLog,
         saved_cost_usd: Option<f64>,
+        audio_seconds: Option<(f64, f64)>,
     ) -> anyhow::Result<i64> {
         let conn = self
             .conn
@@ -1309,8 +1320,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -1335,6 +1346,8 @@ impl Storage {
                 entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
                 saved_cost_usd,
                 entry.grounded,
+                audio_seconds.map(|(input, _)| input),
+                audio_seconds.map(|(_, output)| output),
             ],
         )?;
 
@@ -1562,7 +1575,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -1616,7 +1629,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -1664,6 +1677,8 @@ impl Storage {
             capture_id: row.get(24)?,
             saved_cost_usd: row.get(25)?,
             grounded: row.get(26)?,
+            audio_input_seconds: row.get(27)?,
+            audio_output_seconds: row.get(28)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))

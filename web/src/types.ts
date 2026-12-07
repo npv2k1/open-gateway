@@ -923,6 +923,8 @@ export interface UsageLogRow {
   resolved_provider: string;
   resolved_model: string;
   upstream_key_label: string | null;
+  audio_input_seconds?: number;
+  audio_output_seconds?: number;
   fallback_count: number;
   stream: boolean;
   status_code: number;

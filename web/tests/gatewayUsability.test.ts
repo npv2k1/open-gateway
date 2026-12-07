@@ -273,7 +273,7 @@ describe('kind-aware catalog, presets and capability flags', () => {
       },
     ];
     const presets = getPresetsForKind(liveCatalog, 'live');
-    expect(presets.map((p) => p.id)).toEqual(['gemini']);
+    expect(presets.map((p) => p.id)).toEqual(['openai', 'gemini']);
     expect(suggestModelsForKind(liveCatalog, 'live', 'gemini', '', []).ids).toEqual([
       'gemini-4-live',
       'gemini-3.8-live',

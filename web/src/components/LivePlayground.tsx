@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Copy, Mic, MicOff, Monitor, Send } from 'lucide-react';
 import { getAuthHeaders } from '../lib/api';
-import { LiveClient, type LiveEvent } from '../lib/live/liveClient';
+import { GEMINI_LIVE_PATH, LiveClient, type LiveEvent, type LiveProtocol } from '../lib/live/liveClient';
 import { captureMic, captureVideo, type VideoMode } from '../lib/live/media';
 import { LiveAudioPlayer } from '../lib/live/player';
 import { Badge } from './Badges';
@@ -55,7 +55,8 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
 }) {
   const [selectedCombo, setSelectedCombo] = useState(combos[0]?.id ?? '');
   const combo = combos.some(({ id }) => id === selectedCombo) ? selectedCombo : (combos[0]?.id ?? '');
-  const [voice, setVoice] = useState('Puck');
+  const [protocol, setProtocol] = useState<LiveProtocol>('realtime');
+  const [voice, setVoice] = useState('');
   const [instruction, setInstruction] = useState('');
   const [phase, setPhase] = useState<Phase>('idle');
   const [closed, setClosed] = useState<{ code: number; reason: string }>();
@@ -171,7 +172,7 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
         addEvent(event);
         break;
       case 'error':
-        setConnectionError('Live WebSocket error. Check the gateway URL, credentials, and network.');
+        setConnectionError(event.message ?? 'Live WebSocket error. Check the gateway URL, credentials, and network.');
         break;
       case 'close':
         finish(session);
@@ -204,6 +205,7 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
         || (Object.values(getAuthHeaders())[0] ?? '').replace(/^Bearer\s+/i, '').trim();
       const client = new LiveClient(wsBase, credential, {
         model: combo,
+        protocol,
         voice: voice.trim(),
         instruction: instruction.trim(),
       }, (event) => handleEvent(session, event));
@@ -258,7 +260,7 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
         if (controller.signal.aborted) return;
         stopMic(session, controller);
         setMicError('Microphone audio processing stopped.');
-      });
+      }, session.client.sampleRate);
       if (!controller.signal.aborted) setMic('on');
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -319,7 +321,7 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold">Live Playground</h3>
-          <p className="mt-0.5 break-all font-mono text-[11px] text-slate-500">{wsBase}/realtime</p>
+          <p className="mt-0.5 break-all font-mono text-[11px] text-slate-500">{wsBase}{protocol === 'realtime' ? `/realtime?model=${encodeURIComponent(combo)}` : GEMINI_LIVE_PATH}</p>
         </div>
         <div className="flex items-center gap-2">
           <span role="status">
@@ -334,7 +336,14 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
         {closed?.reason && <p className="w-full break-words text-slate-500">Close reason: {closed.reason}</p>}
       </div>
 
-      <div className="grid gap-2.5 sm:grid-cols-3">
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        <label className="space-y-1">
+          <span>Protocol</span>
+          <select className={field} value={protocol} disabled={active} onChange={(e) => setProtocol(e.target.value as LiveProtocol)}>
+            <option value="realtime">OpenAI Realtime (standard)</option>
+            <option value="gemini">Gemini native</option>
+          </select>
+        </label>
         <label className="space-y-1">
           <span>Combo</span>
           <select className={field} value={combo} disabled={active} onChange={(e) => setSelectedCombo(e.target.value)}>
@@ -343,7 +352,7 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
         </label>
         <label className="space-y-1">
           <span>Voice</span>
-          <input className={field} list="live-voices" value={voice} disabled={active} onChange={(e) => setVoice(e.target.value)} placeholder="Default voice" />
+          <input className={field} list={protocol === 'gemini' ? 'live-voices' : undefined} value={voice} disabled={active} onChange={(e) => setVoice(e.target.value)} placeholder="Default voice" />
           <datalist id="live-voices">
             {voices.map((name) => <option key={name} value={name} />)}
           </datalist>
@@ -374,10 +383,10 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
               if (session && !session.stopped) session.player.setVolume(next);
             }} />
           </label>
-          <button className={button} aria-pressed={videoMode === 'camera'} type="button" disabled={!live} onClick={() => void toggleVideo('camera')}>
+          <button className={button} aria-pressed={videoMode === 'camera'} type="button" disabled={!live || protocol !== 'gemini'} onClick={() => void toggleVideo('camera')}>
             <Camera size={14} /> {videoMode === 'camera' ? 'Stop camera' : 'Camera'}
           </button>
-          <button className={button} aria-pressed={videoMode === 'screen'} type="button" disabled={!live} onClick={() => void toggleVideo('screen')}>
+          <button className={button} aria-pressed={videoMode === 'screen'} type="button" disabled={!live || protocol !== 'gemini'} onClick={() => void toggleVideo('screen')}>
             <Monitor size={14} /> {videoMode === 'screen' ? 'Stop sharing' : 'Share screen'}
           </button>
         </div>
