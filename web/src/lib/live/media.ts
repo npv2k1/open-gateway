@@ -31,6 +31,7 @@ export async function captureMic(
   onChunk: (pcm: Uint8Array, level: number) => void,
   onEnded: () => void,
   onProcessorError: () => void,
+  captureRate: number,
 ) {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone capture is unavailable.');
   const context = new AudioContext();
@@ -57,6 +58,7 @@ export async function captureMic(
   worklet = new AudioWorkletNode(context, 'pcm-capture', {
     channelCount: 1,
     channelCountMode: 'explicit',
+    processorOptions: { captureRate },
   });
   worklet.port.onmessage = ({ data }: MessageEvent<{ pcm: ArrayBuffer; level: number }>) => {
     onChunk(new Uint8Array(data.pcm), data.level);

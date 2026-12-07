@@ -90,7 +90,7 @@ impl GatewayKind {
             ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
             Self::Rerank => &[CohereRerank, JinaRerank, Decision, Template],
-            Self::Live => &[Gemini],
+            Self::Live => &[Gemini, Openai],
         }
     }
 }

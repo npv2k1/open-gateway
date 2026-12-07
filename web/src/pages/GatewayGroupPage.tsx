@@ -696,7 +696,7 @@ function GroupOverviewTab({
     setTimeout(() => setCopiedKey((cur) => (cur === id ? null : cur)), 1600);
   };
 
-  const curlSnippet = useMemo(() => {
+  const quickStartSnippet = useMemo(() => {
     switch (group.kind) {
       case 'llm':
         return `curl ${fullBase}/chat/completions \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","messages":[{"role":"user","content":"Hello"}]}'`;
@@ -713,7 +713,14 @@ function GroupOverviewTab({
       case 'rerank':
         return `curl ${fullBase}/rerank \\\n  -H "Authorization: Bearer YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleCombo}","query":"fast gateway","documents":["doc A","doc B"]}'`;
       case 'live':
-        return `wscat -c "${wsBase}/realtime?key=YOUR_KEY" -x '{"setup":{"model":"models/${sampleCombo}"}}'\n# Or Gemini SDK BidiGenerateContent path:\n# ${wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=YOUR_KEY`;
+        return `const ws = new WebSocket(${JSON.stringify(`${wsBase}/realtime?model=${encodeURIComponent(sampleCombo)}`)}, [
+  'realtime', 'openai-insecure-api-key.YOUR_VIRTUAL_KEY',
+]);
+ws.onopen = () => ws.send(JSON.stringify({
+  type: 'session.update',
+  session: { type: 'realtime', output_modalities: ['audio'] },
+}));
+ws.onmessage = ({ data }) => console.log(JSON.parse(data).type);`;
     }
   }, [group.kind, fullBase, wsBase, sampleCombo]);
 
@@ -832,16 +839,16 @@ function GroupOverviewTab({
           <div className={`grid grid-cols-1 ${group.kind === 'llm' ? 'lg:grid-cols-2' : ''} gap-3 text-xs`}>
             <div>
               <div className="flex items-center justify-between mb-1">
-                <span className="text-slate-500 font-medium">cURL</span>
+                <span className="text-slate-500 font-medium">{group.kind === 'live' ? 'JavaScript WebSocket' : 'cURL'}</span>
                 <button
-                  onClick={() => copy('curl', curlSnippet)}
+                  onClick={() => copy('curl', quickStartSnippet)}
                   className="text-[#1155CB] hover:underline"
                 >
                   {copiedKey === 'curl' ? 'Copied' : 'Copy'}
                 </button>
               </div>
               <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono overflow-x-auto">
-                {curlSnippet}
+                {quickStartSnippet}
               </pre>
             </div>
             {group.kind === 'llm' && (

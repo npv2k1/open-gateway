@@ -39,7 +39,14 @@ use tokio_tungstenite::tungstenite::protocol::{
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 async fn spawn_tcp_router(app: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut listener = None;
+    for port in 18800..=18899 {
+        if let Ok(socket) = TcpListener::bind(("127.0.0.1", port)).await {
+            listener = Some(socket);
+            break;
+        }
+    }
+    let listener = listener.expect("a loopback test port in 18800–18899");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -177,9 +184,9 @@ transparent_resume = true
 kind = "live"
 path = "/live/v1"
 
-[gateways.live.providers.oa]
-format = "openai"
-base_url = "https://api.openai.com/v1"
+[gateways.live.providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
 "#;
     assert!(GatewayConfig::parse(bad_format).is_err());
 
@@ -460,10 +467,10 @@ priority = 2
     .expect_err("disallowed gateway must fail 403");
     assert!(format!("{err_acl:?}").contains("403"));
 
-    // 3. Test all 3 routes: BidiGenerateContent, /realtime, and /v1/live
+    // 3. Test native Gemini paths and auth query aliases
     for (idx, path) in [
         "/live/v1/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=live-master",
-        "/live/v1/realtime?token=live-master",
+        "/live/v1/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?token=live-master",
         "/v1/live?access_token=live-master",
     ]
     .iter()
@@ -520,7 +527,7 @@ priority = 2
 
         // Concurrency limit (max_sessions = 1): second concurrent connection gets HTTP 429
         if idx == 0 {
-            let mut req2 = format!("ws://{gw_addr}/live/v1/realtime")
+            let mut req2 = format!("ws://{gw_addr}/live/v1/realtime?model=gemini-live")
                 .into_client_request()
                 .unwrap();
             req2.headers_mut()
@@ -563,7 +570,7 @@ priority = 2
     // 4. Connect-time failover: target 1 rejects setup -> succeeds on target 2 (gemini-3.8-live)
     reject_primary.store(true, Ordering::SeqCst);
     seen_setups.lock().await.clear();
-    let (mut ws_fo, _) = connect_async(format!("ws://{gw_addr}/live/v1/realtime?key=live-master"))
+    let (mut ws_fo, _) = connect_async(format!("ws://{gw_addr}/live/v1/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=live-master"))
         .await
         .unwrap();
     ws_fo
@@ -726,7 +733,7 @@ output_cost_per_million = 2.0
         .unwrap();
 
     let (mut ws, _) = connect_async(format!(
-        "ws://{gw_addr}/live/v1/realtime?key={}",
+        "ws://{gw_addr}/live/v1/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={}",
         vk.raw_key
     ))
     .await
@@ -784,10 +791,404 @@ output_cost_per_million = 2.0
 
     // 3. Subsequent live WS connect with exhausted budget is rejected with 429 before upgrade
     let err = connect_async(format!(
-        "ws://{gw_addr}/live/v1/realtime?key={}",
+        "ws://{gw_addr}/live/v1/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={}",
         vk.raw_key
     ))
     .await
     .expect_err("over-budget virtual key must be rejected");
     assert!(format!("{err:?}").contains("429"));
+}
+
+type TestClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn client_event(ws: &mut TestClient, kind: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = ws.next().await {
+            let frame = frame.unwrap();
+            if let WsMsg::Text(text) = frame {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] == kind {
+                    assert!(event["event_id"].is_string(), "{event}");
+                    return event;
+                }
+                assert_ne!(event["type"], "error", "{event}");
+            } else if frame.is_close() {
+                panic!("closed before {kind}: {frame:?}");
+            }
+        }
+        panic!("stream ended before {kind}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {kind}"))
+}
+
+async fn server_recv(ws: &mut axum::extract::ws::WebSocket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let AxumWsMsg::Text(text) = frame else {
+        panic!("expected JSON text, got {frame:?}")
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn server_send(ws: &mut axum::extract::ws::WebSocket, value: Value) {
+    ws.send(AxumWsMsg::Binary(value.to_string().into_bytes()))
+        .await
+        .unwrap();
+}
+
+async fn client_send(ws: &mut TestClient, value: Value) {
+    ws.send(WsMsg::Text(value.to_string())).await.unwrap();
+}
+
+const LIVE_TEST_BIDI: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+#[tokio::test]
+async fn realtime_gemini_translates_turns_audio_tools_cancel_and_resumes() {
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancelled = Arc::new(Notify::new());
+    let mock = Router::new().route(LIVE_TEST_BIDI, get({
+        let served = served.clone();
+        let cancelled = cancelled.clone();
+        move |ws: WebSocketUpgrade| {
+            let served = served.clone();
+            let cancelled = cancelled.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let setup = server_recv(&mut socket).await;
+                    if served.fetch_add(1, Ordering::SeqCst) == 1 {
+                        assert_eq!(setup["setup"]["sessionResumption"]["handle"], "mock-resume");
+                        server_send(&mut socket, json!({"setupComplete":{}})).await;
+                        let turn = server_recv(&mut socket).await;
+                        assert_eq!(turn["clientContent"]["turns"][0]["parts"][0]["text"], "After resume");
+                        server_send(&mut socket, json!({"serverContent":{"modelTurn":{"parts":[{"text":"Continued"}]},"turnComplete":true}})).await;
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if matches!(msg, AxumWsMsg::Close(_)) { break; }
+                        }
+                        return;
+                    }
+                    let setup = &setup["setup"];
+                    assert_eq!(setup["model"], "models/gemini-2.5-mock-live");
+                    assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "Be brief");
+                    assert_eq!(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore");
+                    assert_eq!(setup["inputAudioTranscription"]["languageCodes"], json!(["en"]));
+                    assert_eq!(setup["tools"][0]["functionDeclarations"][0]["name"], "lookup");
+                    assert_eq!(setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 350);
+                    server_send(&mut socket, json!({"setupComplete":{}})).await;
+
+                    let audio = server_recv(&mut socket).await;
+                    assert_eq!(audio["realtimeInput"]["audio"], json!({"mimeType":"audio/pcm;rate=16000","data":"kAEgAw=="}));
+                    let commit = server_recv(&mut socket).await;
+                    assert_eq!(commit["realtimeInput"]["audioStreamEnd"], true);
+                    server_send(&mut socket, json!({"serverContent":{
+                        "inputTranscription":{"text":"microphone fixture","finished":true},
+                        "outputTranscription":{"text":"spoken fixture"},
+                        "modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AIAAfg=="}}]},
+                        "turnComplete":true
+                    },"usageMetadata":{"promptTokenCount":12,"responseTokenCount":5,"totalTokenCount":17}})).await;
+
+                    let turn = server_recv(&mut socket).await;
+                    assert_eq!(turn["clientContent"]["turnComplete"], true);
+                    assert_eq!(turn["clientContent"]["turns"][0]["parts"][0]["text"], "Look it up");
+                    server_send(&mut socket, json!({"toolCall":{"functionCalls":[{
+                        "id":"tool-1","name":"lookup","args":{"query":"fixture"}
+                    }]}})).await;
+                    let result = server_recv(&mut socket).await;
+                    assert_eq!(result["toolResponse"]["functionResponses"][0], json!({
+                        "id":"tool-1","name":"lookup","response":{"ok":true}
+                    }));
+                    server_send(&mut socket, json!({"serverContent":{"modelTurn":{"parts":[{"text":"Found it"}]},"turnComplete":true}})).await;
+
+                    let turn = server_recv(&mut socket).await;
+                    assert_eq!(turn["clientContent"]["turns"][0]["parts"][0]["text"], "Cancel me");
+                    tokio::time::timeout(Duration::from_secs(3), cancelled.notified()).await.unwrap();
+                    server_send(&mut socket, json!({"serverContent":{"modelTurn":{"parts":[{"text":"Discarded"}]},"turnComplete":true}})).await;
+                    server_send(&mut socket, json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"mock-resume"},"goAway":{"timeLeft":"2s"}})).await;
+                })
+            }
+        }
+    }));
+    let upstream = spawn_tcp_router(mock).await;
+    let bad_upstream = spawn_tcp_router(Router::new()).await;
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[master_access_token]
+enabled = true
+tokens = ["Bearer live-master"]
+[gateways.live]
+kind = "live"
+path = "/live/v1"
+default = true
+[gateways.live.providers.bad]
+format = "gemini"
+base_url = "http://{bad_upstream}"
+api_key = "mock-old-key"
+[gateways.live.providers.gemini]
+format = "gemini"
+base_url = "http://{upstream}"
+api_key = "mock-gemini-key"
+[[gateways.live.combos]]
+id = "speech"
+aliases = ["voice"]
+max_retries = 1
+[[gateways.live.combos.targets]]
+provider = "bad"
+model = "bad-model"
+priority = 1
+[[gateways.live.combos.targets]]
+provider = "gemini"
+model = "gemini-2.5-mock-live"
+priority = 2
+"#
+    ));
+    let addr = spawn_tcp_router(app).await;
+    let (mut ws, _) = connect_async(format!(
+        "ws://{addr}/live/v1/realtime?model=voice&key=live-master"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        client_event(&mut ws, "session.created").await["session"]["model"],
+        "voice"
+    );
+    client_send(&mut ws, json!({"type":"session.update","session":{
+        "type":"realtime","instructions":"Be brief","output_modalities":["audio"],
+        "audio":{"input":{"transcription":{"model":"whisper-1","language":"en"},
+            "turn_detection":{"type":"server_vad","silence_duration_ms":350}},"output":{"voice":"Kore"}},
+        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+    }})).await;
+    client_event(&mut ws, "session.updated").await;
+
+    client_send(
+        &mut ws,
+        json!({"event_id":"invalid-1","type":"not_implemented"}),
+    )
+    .await;
+    let bad = client_event(&mut ws, "error").await;
+    assert_eq!(bad["error"]["event_id"], "invalid-1");
+    assert_eq!(bad["error"]["type"], "invalid_request_error");
+    client_send(
+        &mut ws,
+        json!({"type":"session.update","session":{"instructions":"Late"}}),
+    )
+    .await;
+    assert_eq!(
+        client_event(&mut ws, "error").await["error"]["type"],
+        "invalid_request_error"
+    );
+
+    client_send(
+        &mut ws,
+        json!({"type":"input_audio_buffer.append","audio":"LAFYAoQD"}),
+    )
+    .await;
+    client_send(&mut ws, json!({"type":"input_audio_buffer.commit"})).await;
+    client_event(&mut ws, "input_audio_buffer.committed").await;
+    assert_eq!(
+        client_event(&mut ws, "conversation.item.input_audio_transcription.delta").await["delta"],
+        "microphone fixture"
+    );
+    assert_eq!(
+        client_event(
+            &mut ws,
+            "conversation.item.input_audio_transcription.completed"
+        )
+        .await["transcript"],
+        "microphone fixture"
+    );
+    assert_eq!(
+        client_event(&mut ws, "response.output_audio.delta").await["delta"],
+        "AIAAfg=="
+    );
+    assert_eq!(
+        client_event(&mut ws, "response.output_audio_transcript.delta").await["delta"],
+        "spoken fixture"
+    );
+    assert_eq!(
+        client_event(&mut ws, "response.done").await["response"]["usage"]["total_tokens"],
+        17
+    );
+
+    let text_turn = |text: &str| {
+        json!({"type":"conversation.item.create","item":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+        }})
+    };
+    client_send(&mut ws, text_turn("Look it up")).await;
+    client_send(&mut ws, json!({"type":"response.create"})).await;
+    let function = client_event(&mut ws, "response.function_call_arguments.done").await;
+    assert_eq!(function["call_id"], "tool-1");
+    assert_eq!(function["arguments"], r#"{"query":"fixture"}"#);
+    client_event(&mut ws, "response.done").await;
+    client_send(
+        &mut ws,
+        json!({"type":"conversation.item.create","item":{
+            "type":"function_call_output","call_id":"tool-1","output":"{\"ok\":true}"
+        }}),
+    )
+    .await;
+    assert_eq!(
+        client_event(&mut ws, "response.output_text.delta").await["delta"],
+        "Found it"
+    );
+    client_event(&mut ws, "response.done").await;
+
+    client_send(&mut ws, text_turn("Cancel me")).await;
+    client_send(&mut ws, json!({"type":"response.create"})).await;
+    let active = client_event(&mut ws, "response.created").await;
+    client_send(
+        &mut ws,
+        json!({"type":"response.cancel","response_id":active["response"]["id"]}),
+    )
+    .await;
+    assert_eq!(
+        client_event(&mut ws, "response.done").await["response"]["status"],
+        "cancelled"
+    );
+    cancelled.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while served.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client_send(&mut ws, text_turn("After resume")).await;
+    client_send(&mut ws, json!({"type":"response.create"})).await;
+    assert_eq!(
+        client_event(&mut ws, "response.output_text.delta").await["delta"],
+        "Continued"
+    );
+    client_event(&mut ws, "response.done").await;
+    ws.close(None).await.unwrap();
+
+    let row = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = storage
+                .query_usage_logs(&UsageLogFilter::default())
+                .unwrap();
+            if let Some(row) = result.rows.into_iter().next() {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.requested_model, "voice");
+    assert_eq!(row.resolved_provider, "gemini");
+    assert_eq!(row.fallback_count, 1);
+    assert_eq!(row.total_tokens, 17);
+    assert_eq!(row.audio_input_seconds, Some(6.0 / 48_000.0));
+    assert_eq!(row.audio_output_seconds, Some(4.0 / 48_000.0));
+    let log = serde_json::to_string(&row).unwrap();
+    for payload in ["microphone fixture", "spoken fixture", "AIAAfg=="] {
+        assert!(!log.contains(payload));
+    }
+}
+
+#[tokio::test]
+async fn realtime_openai_alias_negotiates_auth_and_preserves_ga_events() {
+    let upstream = spawn_tcp_router(Router::new().route(
+        "/openai/v1/realtime",
+        get(|headers: axum::http::HeaderMap,
+            axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+            ws: WebSocketUpgrade| async move {
+            assert_eq!(query.get("model").unwrap(), "upstream-deployment");
+            assert_eq!(headers["api-key"], "mock-azure-key");
+            assert!(!headers.contains_key("sec-websocket-protocol"));
+            ws.on_upgrade(|mut socket| async move {
+                server_send(&mut socket, json!({"type":"session.created","event_id":"evt-upstream","session":{"model":"upstream-deployment"}})).await;
+                let session = server_recv(&mut socket).await;
+                assert_eq!(session["session"]["model"], "upstream-deployment");
+                assert_eq!(session["session"]["instructions"], "Round trip");
+                server_send(&mut socket, json!({"type":"session.updated","event_id":"evt-update","session":session["session"]})).await;
+                assert_eq!(server_recv(&mut socket).await["type"], "response.create");
+                server_send(&mut socket, json!({"type":"rate_limits.updated","event_id":"evt-limits","rate_limits":[]})).await;
+                server_send(&mut socket, json!({"type":"response.done","event_id":"evt-end","response":{
+                    "usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}
+                }})).await;
+                let _ = socket.recv().await;
+            })
+        }))).await;
+    let (app, storage) = build_app_from_toml(&format!(
+        r#"
+[master_access_token]
+enabled = true
+tokens = ["Bearer live-master"]
+[gateways.live]
+kind = "live"
+path = "/live/v1"
+default = true
+[api_key_pools.azure]
+header_name = "api-key"
+[[api_key_pools.azure.keys]]
+label = "mock"
+key = "mock-azure-key"
+[gateways.live.providers.upstream]
+format = "openai"
+base_url = "http://{upstream}/openai/v1"
+api_key_pool = "azure"
+[[gateways.live.combos]]
+id = "standard"
+[[gateways.live.combos.targets]]
+provider = "upstream"
+model = "upstream-deployment"
+"#
+    ));
+    let addr = spawn_tcp_router(app).await;
+    let denied = storage
+        .create_virtual_key(CreateVirtualKeyRequest {
+            name: "model denied".into(),
+            allowed_models: vec!["unrelated".into()],
+            allowed_gateways: vec!["live".into()],
+            capture: None,
+            max_budget_usd: None,
+            rpm_limit: None,
+            tpm_limit: None,
+            enabled: true,
+            expires_at: None,
+            metadata: None,
+        })
+        .unwrap();
+    let uri = format!("ws://{addr}/v1/realtime?model=standard");
+    assert!(
+        matches!(connect_async(&uri).await.unwrap_err(), tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 401)
+    );
+    assert!(
+        matches!(connect_async(format!("{uri}&key={}", denied.raw_key)).await.unwrap_err(),
+        tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403)
+    );
+    let mut request = uri.into_client_request().unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "realtime, openai-insecure-api-key.live-master"
+            .parse()
+            .unwrap(),
+    );
+    let (mut ws, response) = connect_async(request).await.unwrap();
+    assert_eq!(response.headers()["sec-websocket-protocol"], "realtime");
+    let created = client_event(&mut ws, "session.created").await;
+    assert_eq!(created["session"]["model"], "standard");
+    assert_eq!(created["event_id"], "evt-upstream");
+    client_send(&mut ws,json!({"type":"session.update","session":{"type":"realtime","model":"standard","instructions":"Round trip"}})).await;
+    assert_eq!(
+        client_event(&mut ws, "session.updated").await["session"]["model"],
+        "standard"
+    );
+    client_send(&mut ws, json!({"type":"response.create"})).await;
+    assert_eq!(
+        client_event(&mut ws, "rate_limits.updated").await["event_id"],
+        "evt-limits"
+    );
+    assert_eq!(
+        client_event(&mut ws, "response.done").await["response"]["usage"]["total_tokens"],
+        7
+    );
+    ws.close(None).await.unwrap();
 }

@@ -561,6 +561,7 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
                     error_message: Some("Client disconnected before setupComplete delivery".into()),
                 },
                 usage,
+                None,
             );
             return;
         }
@@ -802,6 +803,7 @@ pub async fn run_live_session(mut client_ws: WebSocket, ctx: LiveSessionContext)
             error_message: close_error,
         },
         usage,
+        None,
     );
 }
 

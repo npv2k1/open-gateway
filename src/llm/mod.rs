@@ -1542,6 +1542,7 @@ impl LlmRouter {
                 },
                 capture_id,
                 Some(hit.saved_cost_usd),
+                None,
             );
             return response;
         }
@@ -4240,11 +4241,12 @@ impl LlmRouter {
         quota: Option<UpstreamQuotaCharge>,
         entry: NewUsageLog,
         usage: UsageInfo,
+        audio_seconds: Option<(f64, f64)>,
     ) {
         if let Some(q) = quota {
             q.finish(&self.storage, usage.normalize());
         }
-        self.record_completed_usage(client, None, entry);
+        self.record_completion(client, None, entry, None, None, audio_seconds);
     }
 
     fn record_completed_usage(
@@ -4291,7 +4293,7 @@ impl LlmRouter {
         entry: NewUsageLog,
         capture_id: Option<String>,
     ) {
-        self.record_completion(client, reservation, entry, capture_id, None);
+        self.record_completion(client, reservation, entry, capture_id, None, None);
     }
 
     fn record_completion(
@@ -4301,6 +4303,7 @@ impl LlmRouter {
         entry: NewUsageLog,
         capture_id: Option<String>,
         saved_cost_usd: Option<f64>,
+        audio_seconds: Option<(f64, f64)>,
     ) {
         self.metrics.record_llm_usage(
             &entry.requested_model,
@@ -4324,7 +4327,7 @@ impl LlmRouter {
 
         let _ = self
             .storage
-            .insert_usage_log_with_savings(&entry, saved_cost_usd);
+            .insert_usage_log_with_metadata(&entry, saved_cost_usd, audio_seconds);
         self.live_logs.emit(LiveLogEvent::RequestFinished {
             request_id: entry.request_id,
             timestamp: now_iso(),

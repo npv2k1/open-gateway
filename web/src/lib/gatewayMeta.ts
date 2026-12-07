@@ -93,8 +93,8 @@ export const GATEWAY_KIND_META: Record<GatewayKind, GatewayKindMeta> = {
     kind: 'live',
     label: 'Live Realtime (WebSocket)',
     shortLabel: 'Live',
-    description: 'Bidirectional Gemini Live WebSocket passthrough (audio/video/text/tools)',
-    validFormats: ['gemini'],
+    description: 'OpenAI Realtime WebSocket for Gemini and OpenAI targets, plus Gemini native access',
+    validFormats: ['gemini', 'openai'],
     endpoints: [
       'WS /realtime',
       'WS /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
@@ -494,7 +494,7 @@ export function filterCatalogForKind<
       case 'rerank':
         return id === 'cohere' || id === 'jina' || id === 'together' || mods.has('rerank');
       case 'live':
-        return id === 'gemini' || mods.has('live');
+        return validFormats.includes(fmt) && (id === 'gemini' || id === 'openai' || mods.has('live'));
     }
   });
   if (kind === 'decision') {
