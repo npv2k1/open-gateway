@@ -26,8 +26,15 @@ import { Badge, FormatBadge, StatusCodeBadge, StrategyBadge } from '../component
 import { Drawer } from '../components/Drawer';
 import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import { ProviderKeyDiagnostics } from '../components/ProviderKeyDiagnostics';
+import { ProviderSetupWizardModal } from '../components/ProviderSetupWizardModal';
 import { formatCachedAgo, useProviderModels } from '../hooks/useProviderModels';
 import { api } from '../lib/api';
+import {
+  effectiveUrlFields,
+  getMissingUrlFields,
+  pickPrimaryTestModel,
+  resolveTemplatedBaseUrl,
+} from '../lib/providerWizard';
 import {
   defaultVirtualGroup,
   ensureDefaultGatewayGroup,
@@ -334,6 +341,7 @@ export function GatewayGroupPage({
           editId={query.edit || null}
           onEditIdChange={onEditIdChange}
           onUpdateGroup={updateGroup}
+          onChangeDraft={onChangeDraft}
           onToast={onToast}
         />
       )}
@@ -954,6 +962,7 @@ function GroupProvidersTab({
   editId,
   onEditIdChange,
   onUpdateGroup,
+  onChangeDraft,
   onToast,
 }: {
   nativeTools?: NativeToolCapabilities;
@@ -963,12 +972,16 @@ function GroupProvidersTab({
   editId: string | null;
   onEditIdChange: (id: string | null) => void;
   onUpdateGroup: (fn: (g: GatewayGroupConfig) => void) => void;
+  onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
   const [keyHealth, setKeyHealth] = useState<ProviderKeyHealthSnapshot[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [selectedPreset, setSelectedPreset] = useState<CatalogProvider | null>(null);
+  const [urlValues, setUrlValues] = useState<Record<string, string>>({});
   const [nameInput, setNameInput] = useState('');
   const [credMode, setCredMode] = useState<CredMode>('single');
   const [form, setForm] = useState<GatewayProviderConfig>(() => emptyProvider(group.kind));
@@ -1017,15 +1030,29 @@ function GroupProvidersTab({
     if (!editingKey && !nameInput.trim()) {
       setNameInput(preset.id === 'cloudflare-clef' ? 'cloudflare' : preset.id);
     }
+    const initUrlValues: Record<string, string> = {};
+    for (const f of preset.url_fields ?? []) {
+      if (f.default_value) initUrlValues[f.name] = f.default_value;
+    }
+    setSelectedPreset(preset);
+    setUrlValues(initUrlValues);
+    const presetHeaders: Record<string, string> = {};
+    for (const h of preset.default_headers ?? []) {
+      presetHeaders[h.name] = h.value;
+    }
     setCredMode('single');
     setForm((f) => ({
       ...f,
-      base_url: preset.base_url,
+      base_url: resolveTemplatedBaseUrl(preset.base_url, initUrlValues, preset.url_fields),
       format: validFormats.includes(fmt) ? fmt : validFormats[0],
       account_id:
         fmt === 'cloudflare_clef' ? f.account_id || '${CLOUDFLARE_ACCOUNT_ID}' : f.account_id || null,
       description: f.description || preset.description,
       api_key: f.api_key || (preset.env_var ? `\${${preset.env_var}}` : f.api_key || null),
+      auth_header: preset.auth_header ?? null,
+      auth_prefix: preset.auth_prefix ?? null,
+      api_key_limits: preset.default_key_limits ?? f.api_key_limits,
+      headers: Object.keys(presetHeaders).length > 0 ? { ...presetHeaders, ...f.headers } : f.headers,
     }));
     setTestConnResult(null);
     setDiscoverResult(null);
@@ -1034,15 +1061,29 @@ function GroupProvidersTab({
   const openNew = (preset?: CatalogProvider) => {
     setEditingKey(null);
     const p = emptyProvider(group.kind);
+    const initUrlValues: Record<string, string> = {};
     if (preset) {
+      for (const f of preset.url_fields ?? []) {
+        if (f.default_value) initUrlValues[f.name] = f.default_value;
+      }
+      setSelectedPreset(preset);
+      setUrlValues(initUrlValues);
       setNameInput(preset.id === 'cloudflare-clef' ? 'cloudflare' : preset.id);
-      p.base_url = preset.base_url;
+      p.base_url = resolveTemplatedBaseUrl(preset.base_url, initUrlValues, preset.url_fields);
       const fmt = preset.format as GatewayProviderFormat;
       p.format = validFormats.includes(fmt) ? fmt : validFormats[0];
       p.description = preset.description;
+      p.auth_header = preset.auth_header ?? null;
+      p.auth_prefix = preset.auth_prefix ?? null;
+      if (preset.default_key_limits) p.api_key_limits = { ...preset.default_key_limits };
+      if (preset.default_headers?.length) {
+        p.headers = Object.fromEntries(preset.default_headers.map((h) => [h.name, h.value]));
+      }
       if (fmt === 'cloudflare_clef') p.account_id = '${CLOUDFLARE_ACCOUNT_ID}';
       if (preset.env_var) p.api_key = `\${${preset.env_var}}`;
     } else {
+      setSelectedPreset(null);
+      setUrlValues({});
       setNameInput('');
     }
     setCredMode('single');
@@ -1060,6 +1101,8 @@ function GroupProvidersTab({
     const p = JSON.parse(JSON.stringify(group.providers[name])) as GatewayProviderConfig;
     setEditingKey(name);
     setNameInput(name);
+    setSelectedPreset(catalog.find((c) => c.id === name) || null);
+    setUrlValues({});
     setCredMode(
       p.oauth_pool
         ? 'oauth'
@@ -1171,10 +1214,12 @@ function GroupProvidersTab({
     setFormErr(null);
     setTestConnResult(null);
     try {
+      const testModel = selectedPreset ? pickPrimaryTestModel(selectedPreset, group.kind) : undefined;
       const res = await api.testGatewayProvider(
         gatewayId,
         nameInput.trim() || 'draft-provider',
         buildDraftPayload(),
+        testModel,
       );
       setTestConnResult(res);
     } catch (e) {
@@ -1224,6 +1269,16 @@ function GroupProvidersTab({
     const cleanName = nameInput.trim();
     if (!cleanName) return setFormErr('Provider name is required.');
     if (!hasValidEndpoint()) return setFormErr('Base URL is required.');
+    const missingUrlFields = getMissingUrlFields(
+      form.base_url,
+      urlValues,
+      selectedPreset?.url_fields,
+    );
+    if (missingUrlFields.length > 0) {
+      return setFormErr(
+        `Fill templated URL field(s): ${missingUrlFields.map((f) => f.label).join(', ')}`,
+      );
+    }
     if (!editingKey && group.providers[cleanName]) {
       return setFormErr(`Provider "${cleanName}" already exists in "${gatewayId}".`);
     }
@@ -1257,18 +1312,36 @@ function GroupProvidersTab({
         <p className="text-xs text-slate-500">
           Providers scoped to <b>{gatewayId}</b> ({group.kind}). Combos inside this group can only target these providers.
         </p>
-        <button
-          onClick={() => openNew()}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
-        >
-          <Plus className="w-4 h-4" /> Add Provider
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[#1155CB] text-[#1155CB] dark:text-blue-400 hover:bg-blue-50/50 dark:hover:bg-blue-950/30"
+          >
+            <Sparkles className="w-3.5 h-3.5" /> Add common providers
+          </button>
+          <button
+            onClick={() => openNew()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+          >
+            <Plus className="w-4 h-4" /> Add Provider
+          </button>
+        </div>
       </div>
 
       {providers.length === 0 ? (
         <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
           <div className="text-sm font-medium text-center text-slate-500">
             No providers in "{gatewayId}" ({group.kind}) yet.
+          </div>
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={() => setWizardOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Setup Wizard: Add common providers
+            </button>
           </div>
           {kindPresets.length > 0 && (
             <div className="flex flex-wrap justify-center gap-2">
@@ -1728,6 +1801,82 @@ function GroupProvidersTab({
             />
           </label>
 
+          {(() => {
+            const tplBase = selectedPreset?.base_url?.includes('{')
+              ? selectedPreset.base_url
+              : form.base_url;
+            const urlFields = effectiveUrlFields(tplBase, selectedPreset?.url_fields);
+            if (urlFields.length === 0) return null;
+            return (
+              <div className="p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 space-y-2">
+                <div className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                  Templated Base URL Parameters
+                </div>
+                <div className="grid sm:grid-cols-2 gap-2">
+                  {urlFields.map((field) => (
+                    <label key={field.name} className="block">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {field.label}
+                        {field.env_var ? ` (${field.env_var})` : ''}
+                      </span>
+                      <input
+                        value={urlValues[field.name] ?? ''}
+                        onChange={(e) => {
+                          const nextVals = { ...urlValues, [field.name]: e.target.value };
+                          setUrlValues(nextVals);
+                          setForm((f) => ({
+                            ...f,
+                            base_url: resolveTemplatedBaseUrl(
+                              tplBase,
+                              nextVals,
+                              selectedPreset?.url_fields,
+                            ),
+                          }));
+                        }}
+                        placeholder={field.placeholder}
+                        className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {(form.format === 'openai' || !!form.auth_header) && (
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Header Override
+                </span>
+                <input
+                  value={form.auth_header || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, auth_header: e.target.value || null }))
+                  }
+                  placeholder="Authorization (or api-key for Azure)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Prefix Override
+                </span>
+                <input
+                  value={form.auth_prefix ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      auth_prefix: e.target.value === '' && !f.auth_header ? null : e.target.value,
+                    }))
+                  }
+                  placeholder="Bearer  (empty string for raw key)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
+
           {form.format === 'edge_tts' && (
             <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 space-y-2">
               <div className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -2117,6 +2266,16 @@ function GroupProvidersTab({
           {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
         </div>
       </Drawer>
+
+      <ProviderSetupWizardModal
+        open={wizardOpen}
+        gatewayId={gatewayId}
+        gatewayKind={group.kind}
+        draft={draft}
+        onClose={() => setWizardOpen(false)}
+        onChangeDraft={onChangeDraft}
+        onToast={onToast}
+      />
     </div>
   );
 }

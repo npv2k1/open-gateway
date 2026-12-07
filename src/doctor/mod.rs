@@ -285,6 +285,8 @@ mod tests {
                 key_strategy: Default::default(),
                 api_key_pool: None,
                 oauth_pool: None,
+                auth_header: None,
+                auth_prefix: None,
                 headers: Default::default(),
                 code_assist: false,
                 native_tools: Vec::new(),

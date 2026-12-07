@@ -466,6 +466,12 @@ pub struct LlmProviderConfig {
     /// Reference to `[oauth_pools.<name>]` (mutually exclusive with API keys / key pool)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_pool: Option<String>,
+    /// Optional header name used when injecting `api_key` / `api_keys` (e.g. `"api-key"` for Azure OpenAI)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    /// Optional prefix applied before key value when injecting `auth_header` (e.g. `""` or `"Bearer "`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
     /// Extra headers added when calling this provider
     #[serde(default)]
     pub headers: HashMap<String, String>,
