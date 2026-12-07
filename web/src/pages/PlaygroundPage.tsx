@@ -244,7 +244,7 @@ export function PlaygroundPage({
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
   const [nativeTools, setNativeTools] = useState<string[]>([]);
-  const [maxTokens, setMaxTokens] = useState(1024);
+  const [maxTokens, setMaxTokens] = useState<number | null>(null);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [sending, setSending] = useState(false);
@@ -535,6 +535,7 @@ export function PlaygroundPage({
   ) => {
     const sys = overrideSystem !== undefined ? overrideSystem : systemPrompt.trim();
     const maxT = overrideMaxTokens ?? maxTokens;
+    const limit = maxT ? { max_tokens: maxT } : {};
     const serializeMsg = (m: ChatMsg) => {
       if (format === 'openai') {
         if (!m.imageDataUrl && !m.audioDataB64) {
@@ -587,7 +588,7 @@ export function PlaygroundPage({
           model: modelId,
           stream: useStream,
           temperature,
-          max_tokens: maxT,
+          ...limit,
           messages: [...(sys ? [{ role: 'system', content: sys }] : []), ...encodedMsgs],
           ...(nativeTools.length > 0 ? { tools: nativeTools.map((type) => ({ type })) } : {}),
         }
@@ -595,7 +596,7 @@ export function PlaygroundPage({
           model: modelId,
           stream: useStream,
           temperature,
-          max_tokens: maxT,
+          ...limit,
           ...(sys ? { system: sys } : {}),
           messages: encodedMsgs,
         };
@@ -2146,8 +2147,9 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
                 <input
                   type="number"
                   min={1}
-                  value={maxTokens}
-                  onChange={(e) => setMaxTokens(Number(e.target.value) || 256)}
+                  placeholder="No limit"
+                  value={maxTokens ?? ''}
+                  onChange={(e) => setMaxTokens(Number(e.target.value) > 0 ? Number(e.target.value) : null)}
                   className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </label>

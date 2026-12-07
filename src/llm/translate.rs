@@ -141,6 +141,19 @@ fn extract_text_from_content(val: &Value) -> String {
 }
 
 /// Convert an OpenAI Chat Completions request JSON into an Anthropic `/v1/messages` request JSON
+/// Anthropic requires `max_tokens`. When the client sends none ("no limit"), use the
+/// model's maximum output instead of a small cap. Older Claude 3 models have lower limits.
+pub fn anthropic_default_max_tokens(upstream_model: &str) -> u64 {
+    let m = upstream_model.to_ascii_lowercase();
+    if m.contains("claude-3-5") {
+        8192
+    } else if m.contains("claude-3-") && !m.contains("claude-3-7") {
+        4096
+    } else {
+        32_000
+    }
+}
+
 pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Result<Value> {
     let messages = req
         .get("messages")
@@ -222,7 +235,7 @@ pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Res
         .get("max_tokens")
         .or_else(|| req.get("max_completion_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(4096);
+        .unwrap_or_else(|| anthropic_default_max_tokens(upstream_model));
 
     let mut body = Map::new();
     body.insert("model".to_string(), json!(upstream_model));
@@ -1548,6 +1561,8 @@ fn translate_chat_request_wire(
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("model".to_string(), json!(upstream_model));
+                obj.entry("max_tokens")
+                    .or_insert_with(|| json!(anthropic_default_max_tokens(upstream_model)));
             }
             Ok(body)
         }
@@ -2367,6 +2382,22 @@ mod tests {
         assert_eq!(
             gem_from_ant["toolConfig"]["functionCallingConfig"]["mode"],
             "NONE"
+        );
+    }
+
+    #[test]
+    fn anthropic_max_tokens_defaults_to_model_max_when_absent() {
+        let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let ant = openai_req_to_anthropic(&req, "claude-sonnet-4-5").unwrap();
+        assert_eq!(ant["max_tokens"], 32_000);
+        let ant = openai_req_to_anthropic(&req, "claude-3-5-haiku-latest").unwrap();
+        assert_eq!(ant["max_tokens"], 8192);
+        let ant = openai_req_to_anthropic(&req, "claude-3-haiku-20240307").unwrap();
+        assert_eq!(ant["max_tokens"], 4096);
+        let explicit = json!({"model": "m", "max_tokens": 100, "messages": []});
+        assert_eq!(
+            openai_req_to_anthropic(&explicit, "claude-sonnet-4-5").unwrap()["max_tokens"],
+            100
         );
     }
 }
