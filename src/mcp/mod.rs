@@ -437,7 +437,13 @@ pub struct McpGateway {
     tool_route_cache: RwLock<HashMap<String, (String, String)>>,
     /// Cached upstream `Mcp-Session-Id` per `(server_name, key_label)`
     session_ids: RwLock<HashMap<(String, String), String>>,
+    tool_schemas: RwLock<HashMap<String, CachedTools>>,
     oauth: Option<Arc<crate::oauth::OAuthManager>>,
+}
+
+struct CachedTools {
+    fetched: Instant,
+    tools: Vec<AggregatedToolInfo>,
 }
 
 impl McpGateway {
@@ -448,6 +454,18 @@ impl McpGateway {
         let key_balancer = Arc::new(McpKeyBalancer::new(&config));
         let client = reqwest::Client::builder()
             .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10
+                    || attempt
+                        .previous()
+                        .last()
+                        .is_some_and(|url| url.origin() != attempt.url().origin())
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -457,6 +475,7 @@ impl McpGateway {
             client,
             tool_route_cache: RwLock::new(HashMap::new()),
             session_ids: RwLock::new(HashMap::new()),
+            tool_schemas: RwLock::new(HashMap::new()),
             oauth: None,
         }
     }
@@ -616,11 +635,11 @@ impl McpGateway {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp = req
+        let mut resp = req
             .json(rpc_body)
             .send()
             .await
-            .map_err(|e| (None, e.to_string(), true))?;
+            .map_err(|e| (None, e.without_url().to_string(), true))?;
 
         let status = resp.status();
         let sc = status.as_u16();
@@ -635,10 +654,36 @@ impl McpGateway {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body_text = resp
-            .text()
-            .await
-            .map_err(|e| (Some(sc), format!("Failed reading MCP body: {}", e), true))?;
+        const RPC_BODY_LIMIT: usize = 4 * 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            (
+                Some(sc),
+                format!("Failed reading MCP body: {}", e.without_url()),
+                true,
+            )
+        })? {
+            if body.len().saturating_add(chunk.len()) > RPC_BODY_LIMIT {
+                return Err((
+                    Some(sc),
+                    "MCP response exceeded the transport limit".into(),
+                    false,
+                ));
+            }
+            body.extend_from_slice(&chunk);
+            if content_type.contains("text/event-stream")
+                && (body.ends_with(b"\n\n") || body.ends_with(b"\r\n\r\n"))
+            {
+                if let Ok(text) = std::str::from_utf8(&body) {
+                    if let Ok(message) = extract_json_rpc_from_sse(text) {
+                        if rpc_body.get("id").is_some_and(|id| message["id"] == *id) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let body_text = String::from_utf8_lossy(&body);
 
         if let Some(ref sid) = new_session_id {
             if let Ok(mut guard) = self.session_ids.write() {
@@ -684,6 +729,18 @@ impl McpGateway {
         server: &McpServerConfig,
         method: &str,
         params: Option<Value>,
+    ) -> Result<(Value, String), String> {
+        self.call_upstream_rpc_with_policy(server_name, server, method, params, true)
+            .await
+    }
+
+    async fn call_upstream_rpc_with_policy(
+        &self,
+        server_name: &str,
+        server: &McpServerConfig,
+        method: &str,
+        params: Option<Value>,
+        retry_ambiguous: bool,
     ) -> Result<(Value, String), String> {
         let keys = self.resolve_keys(server_name, server).await?;
         let req_id = uuid::Uuid::new_v4().simple().to_string();
@@ -777,11 +834,15 @@ impl McpGateway {
                 }
                 Err((status_opt, err_msg, retryable)) => {
                     last_err = err_msg.clone();
-                    let should_failover = retryable || key.oauth_connection_id.is_some();
+                    let should_failover = if retry_ambiguous {
+                        retryable || key.oauth_connection_id.is_some()
+                    } else {
+                        matches!(status_opt, Some(401 | 403 | 429))
+                    };
                     if should_failover {
                         warn!(
-                            "MCP server '{}' key '{}' failed ({}), failing over",
-                            server_name, key.label, err_msg
+                            server = server_name, key_label = key.label, status = ?status_opt,
+                            "MCP upstream key failed, failing over"
                         );
                         self.key_balancer.record_failure(
                             server_name,
@@ -798,6 +859,79 @@ impl McpGateway {
         }
 
         Err(last_err)
+    }
+
+    pub(crate) fn tool_server_enabled(&self, name: &str) -> bool {
+        self.config.enabled
+            && self
+                .config
+                .servers
+                .get(name)
+                .is_some_and(|server| server.enabled)
+    }
+
+    /// Discover only the selected server. The chat ACL is checked before this method is called.
+    pub(crate) async fn chat_tools(&self, name: &str) -> Result<Vec<AggregatedToolInfo>, String> {
+        if !self.tool_server_enabled(name) {
+            return Err("MCP server is unavailable".into());
+        }
+        if let Some(tools) = self.tool_schemas.read().ok().and_then(|cache| {
+            cache
+                .get(name)
+                .filter(|entry| entry.fetched.elapsed() < Duration::from_secs(60))
+                .map(|entry| entry.tools.clone())
+        }) {
+            return Ok(tools);
+        }
+        let server = &self.config.servers[name];
+        let prefix = Self::effective_prefix(name, server);
+        let mut tools = Vec::new();
+        let mut cursor = Value::Null;
+        for _ in 0..8 {
+            let params = if cursor.is_null() {
+                json!({})
+            } else {
+                json!({"cursor":cursor})
+            };
+            let (page, _) = self
+                .call_upstream_rpc(name, server, "tools/list", Some(params))
+                .await?;
+            tools.extend(
+                Self::extract_tools_from_result(name, server, &prefix, &page)
+                    .into_iter()
+                    .filter(|tool| tool.enabled && tool.input_schema.is_object())
+                    .take(256usize.saturating_sub(tools.len())),
+            );
+            let next = &page["nextCursor"];
+            if !next.is_string() || next == &cursor || tools.len() >= 256 {
+                break;
+            }
+            cursor = next.clone();
+        }
+        if let Ok(mut cache) = self.tool_schemas.write() {
+            cache.insert(
+                name.into(),
+                CachedTools {
+                    fetched: Instant::now(),
+                    tools: tools.clone(),
+                },
+            );
+        }
+        Ok(tools)
+    }
+
+    pub(crate) async fn call_chat_tool(
+        &self,
+        tool: &AggregatedToolInfo,
+        arguments: Value,
+    ) -> Result<McpToolCallResult, String> {
+        if !self.tool_server_enabled(&tool.server)
+            || !Self::is_tool_allowed(&tool.original_name, &self.config.servers[&tool.server])
+        {
+            return Err("MCP tool is disabled by server policy".into());
+        }
+        self.call_tool_with_policy(&tool.server, &tool.original_name, arguments, None, false)
+            .await
     }
 
     /// Discover & inspect all tools across all enabled upstream MCP servers in parallel.
@@ -1082,6 +1216,18 @@ impl McpGateway {
         arguments: Value,
         override_cfg: Option<McpServerConfig>,
     ) -> Result<McpToolCallResult, String> {
+        self.call_tool_with_policy(server_name, original_tool, arguments, override_cfg, true)
+            .await
+    }
+
+    async fn call_tool_with_policy(
+        &self,
+        server_name: &str,
+        original_tool: &str,
+        arguments: Value,
+        override_cfg: Option<McpServerConfig>,
+        retry_ambiguous: bool,
+    ) -> Result<McpToolCallResult, String> {
         let started = Instant::now();
         let is_preview = override_cfg.is_some();
         let srv = override_cfg
@@ -1092,7 +1238,7 @@ impl McpGateway {
         }
 
         match self
-            .call_upstream_rpc(
+            .call_upstream_rpc_with_policy(
                 server_name,
                 &srv,
                 "tools/call",
@@ -1100,6 +1246,7 @@ impl McpGateway {
                     "name": original_tool,
                     "arguments": arguments
                 })),
+                retry_ambiguous,
             )
             .await
         {

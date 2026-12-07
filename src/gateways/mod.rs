@@ -53,6 +53,12 @@ pub struct GatewayRegistry {
     live_tracker: Arc<LiveSessionTracker>,
 }
 
+pub(crate) struct GatewayServices {
+    pub capture: Arc<crate::capture::CaptureService>,
+    pub oauth: Option<Arc<crate::oauth::OAuthManager>>,
+    pub mcp: Arc<crate::mcp::McpGateway>,
+}
+
 impl GatewayRegistry {
     pub fn empty() -> Self {
         Self {
@@ -127,6 +133,39 @@ impl GatewayRegistry {
         capture: Arc<crate::capture::CaptureService>,
         oauth: Option<Arc<crate::oauth::OAuthManager>>,
     ) -> Self {
+        let mcp = crate::mcp::McpGateway::new(config.mcp.clone(), api_key_selectors.clone());
+        let mcp = Arc::new(if let Some(manager) = &oauth {
+            mcp.with_oauth(manager.clone())
+        } else {
+            mcp
+        });
+        Self::from_config_with_services(
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+            live_logs,
+            GatewayServices {
+                capture,
+                oauth,
+                mcp,
+            },
+        )
+    }
+
+    pub(crate) fn from_config_with_services(
+        config: &GatewayConfig,
+        api_key_selectors: &HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+        live_logs: Arc<LiveLogHub>,
+        services: GatewayServices,
+    ) -> Self {
+        let GatewayServices {
+            capture,
+            oauth,
+            mcp,
+        } = services;
         let mut groups = IndexMap::new();
         for (id, group) in &config.gateways {
             let llm_cfg = LlmConfig::from_gateway_group(id, group, &config.llm);
@@ -139,7 +178,8 @@ impl GatewayRegistry {
             )
             .with_live_logs(live_logs.clone())
             .with_capture(capture.clone())
-            .with_response_caches(group);
+            .with_response_caches(group)
+            .with_mcp(mcp.clone(), Some(group));
             if let Some(ref oauth_mgr) = oauth {
                 llm_router = llm_router.with_oauth(oauth_mgr.clone());
             }

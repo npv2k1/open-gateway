@@ -757,6 +757,36 @@ impl Default for ResponseCacheConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpToolLoopConfig {
+    pub servers: Vec<String>,
+    pub tools: Vec<String>,
+    pub max_steps: u32,
+    pub step_timeout_seconds: u64,
+    pub parallel_tool_calls: bool,
+    pub expose_trace: bool,
+}
+
+impl McpToolLoopConfig {
+    pub(crate) const MAX_STEPS: u32 = 32;
+    pub(crate) const MAX_SERVERS: usize = 16;
+    pub(crate) const MAX_STEP_TIMEOUT_SECONDS: u64 = 120;
+}
+
+impl Default for McpToolLoopConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            tools: Vec::new(),
+            max_steps: 8,
+            step_timeout_seconds: 60,
+            parallel_tool_calls: true,
+            expose_trace: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayComboConfig {
     pub id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -771,6 +801,8 @@ pub struct GatewayComboConfig {
     pub split: Option<ComboSplitConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ResponseCacheConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools: Option<McpToolLoopConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,6 +831,7 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             auto: m.auto.clone(),
             split: m.split.clone(),
             cache: None,
+            mcp_tools: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
             vision_bridge_prompt: m.vision_bridge_prompt.clone(),

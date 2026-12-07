@@ -1,3 +1,5 @@
+import { McpToolTrace } from '../components/McpToolTrace';
+import { mcpRequestOverride, parseMcpTraceComment } from '../lib/mcpTrace';
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
 import { SplitStages } from '../components/SplitStages';
 import type { SplitReport } from '../types';
@@ -52,6 +54,8 @@ import type {
   CatalogProvider,
   GatewayConfig,
   GatewayGroupConfig,
+  McpStepTrace,
+  McpToolLoopTrace,
   TtsVoiceItem,
   UiStatus,
 } from '../types';
@@ -244,6 +248,10 @@ export function PlaygroundPage({
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
   const [nativeTools, setNativeTools] = useState<string[]>([]);
+  const [mcpEnabledOverride, setMcpEnabledOverride] = useState<boolean>();
+  const [mcpServerOverride, setMcpServerOverride] = useState<string[]>();
+  const [mcpSteps, setMcpSteps] = useState<McpStepTrace[]>([]);
+  const [mcpTrace, setMcpTrace] = useState<McpToolLoopTrace>();
   const [maxTokens, setMaxTokens] = useState(1024);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -471,6 +479,16 @@ export function PlaygroundPage({
     return p && m ? `${p}/${m}` : '';
   })();
 
+  const mcpCombo = activeGroup.combos.find((combo) => combo.id === effectiveModel || combo.aliases?.includes(effectiveModel));
+  const mcpServers = Object.entries(draft?.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name);
+  const enabledMcp = mcpEnabledOverride ?? Boolean(mcpCombo?.mcp_tools?.servers.length);
+  const selectedMcpServers = mcpServerOverride ?? mcpCombo?.mcp_tools?.servers ?? [];
+  useEffect(() => {
+    setMcpEnabledOverride(undefined);
+    setMcpServerOverride(undefined);
+    setMcpSteps([]);
+    setMcpTrace(undefined);
+  }, [activeGatewayId, effectiveModel]);
   const isGeminiDecision =
     groupKind === 'llm' && isGeminiDecisionTarget(effectiveModel, activeGroup);
   const activeTab = isGeminiDecision && playTab !== 'compare' ? 'jev' : playTab;
@@ -640,7 +658,7 @@ export function PlaygroundPage({
       const res = await fetch(url, {
         method: 'POST',
         headers: buildRequestHeaders(),
-        body: JSON.stringify(payload),
+        body: JSON.stringify(verifyDecision ? payload : { ...payload, mcp: { servers: [] } }),
       });
 
       const latencyMs = performance.now() - t0;
@@ -829,6 +847,12 @@ export function PlaygroundPage({
       return;
     }
 
+    if (enabledMcp && !selectedMcpServers.length) {
+      onToast('Select an MCP server first.');
+      return;
+    }
+    setMcpSteps([]);
+    setMcpTrace(undefined);
     const userMsg: ChatMsg = {
       role: 'user',
       content:
@@ -861,6 +885,8 @@ export function PlaygroundPage({
     try {
       const url = resolvePlaygroundEndpoint('llm', basePath, format);
       const body = buildChatPayload(effectiveModel, stream, nextHistory);
+      const override = mcpRequestOverride(enabledMcp, mcpServerOverride);
+      if (override) Object.assign(body, { mcp: override });
 
       const res = await fetch(url, {
         method: 'POST',
@@ -883,6 +909,10 @@ export function PlaygroundPage({
 
       if (!res.ok) {
         const errText = await res.text();
+        try {
+          const trace = JSON.parse(errText)?.og_trace;
+          if (Array.isArray(trace?.steps)) setMcpTrace(trace);
+        } catch { /* A gateway can return plain-text errors. */ }
         let failure: { split?: SplitReport; error?: { message?: string } } | undefined;
         try { failure = JSON.parse(errText); } catch { /* Plain-text gateway errors. */ }
         setMessages((prev) => {
@@ -915,6 +945,12 @@ export function PlaygroundPage({
           buffer = lines.pop() || '';
           for (const rawLine of lines) {
             const line = rawLine.trim();
+            const mcpEvent = parseMcpTraceComment(line);
+            if (mcpEvent) {
+              if ('step' in mcpEvent) setMcpSteps((current) => [...current, mcpEvent.step]);
+              else setMcpTrace(mcpEvent.trace);
+              continue;
+            }
             if (!line.startsWith('data:')) continue;
             const payload = line.slice(5).trim();
             if (!payload || payload === '[DONE]') continue;
@@ -975,6 +1011,7 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
         setTelemetry(meta);
       } else {
         const json = await res.json();
+        if (Array.isArray(json?.og_trace?.steps)) setMcpTrace(json.og_trace);
         const reply =
           format === 'openai'
             ? json?.choices?.[0]?.message?.content || JSON.stringify(json, null, 2)
@@ -2088,6 +2125,23 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
           </div>
         )}
 
+        {groupKind === 'llm' && !isGeminiDecision && mcpCombo?.strategy !== 'split' && (mcpServers.length > 0 || enabledMcp) && (
+          <div className="space-y-1.5 text-xs">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={enabledMcp} disabled={sending}
+                onChange={(event) => setMcpEnabledOverride(event.target.checked)} />
+              Use MCP tools
+            </label>
+            {enabledMcp && (
+              <select aria-label="MCP servers" multiple value={selectedMcpServers} disabled={sending}
+                onChange={(event) => setMcpServerOverride(Array.from(event.target.selectedOptions, (option) => option.value))}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                {[...new Set([...mcpServers, ...selectedMcpServers])].sort().map((server) => <option key={server}>{server}</option>)}
+              </select>
+            )}
+          </div>
+        )}
+
         {groupKind === 'llm' && (
           <button
             type="button"
@@ -2370,6 +2424,8 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               <button
                 onClick={() => {
                   setMessages([]);
+                  setMcpSteps([]);
+                  setMcpTrace(undefined);
                   setTelemetry(null);
                   setVerifyResult(null);
                 }}
@@ -2380,6 +2436,7 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              <McpToolTrace trace={mcpTrace} steps={mcpTrace?.steps ?? mcpSteps} />
               {messages.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-slate-400 text-center px-6">
                   Click <b>Verify Connection</b> to run a quick health prompt against the selected{' '}

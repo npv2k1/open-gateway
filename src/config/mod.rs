@@ -2457,6 +2457,30 @@ impl GatewayConfig {
 
             let mut seen_names = std::collections::HashSet::new();
             for combo in &group.combos {
+                if let Some(tools) = &combo.mcp_tools {
+                    use gateways::McpToolLoopConfig;
+                    if group.kind != GatewayKind::Llm || combo.strategy == LlmRoutingStrategy::Split
+                    {
+                        anyhow::bail!("Gateway '{}' combo '{}' supports MCP tools only on non-Split LLM combos", group_id, combo.id);
+                    }
+                    if !(1..=McpToolLoopConfig::MAX_STEPS).contains(&tools.max_steps)
+                        || !(1..=McpToolLoopConfig::MAX_STEP_TIMEOUT_SECONDS)
+                            .contains(&tools.step_timeout_seconds)
+                        || tools.servers.len() > McpToolLoopConfig::MAX_SERVERS
+                        || tools
+                            .servers
+                            .iter()
+                            .any(|server| !self.mcp.servers.contains_key(server))
+                        || tools.tools.iter().any(|tool| tool.trim().is_empty())
+                    {
+                        anyhow::bail!(
+                            "Gateway '{}' combo '{}' has invalid MCP tool loop settings",
+                            group_id,
+                            combo.id
+                        );
+                    }
+                }
+
                 let cid = combo.id.trim();
                 if cid.is_empty() {
                     anyhow::bail!("Gateway '{}' combo id cannot be empty", group_id);

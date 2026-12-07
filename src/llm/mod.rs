@@ -15,6 +15,7 @@ pub mod code_assist;
 pub mod interactions;
 pub mod jev;
 pub mod key_balancer;
+pub(crate) mod mcp_tool_loop;
 pub mod multimodal;
 pub(crate) mod native_tools;
 mod response_cache;
@@ -228,6 +229,8 @@ pub struct LlmRouter {
     shop: Option<shop::Shop>,
     config: LlmConfig,
     response_caches: HashMap<String, crate::config::ResponseCacheConfig>,
+    mcp: Option<Arc<crate::mcp::McpGateway>>,
+    mcp_combos: HashMap<String, crate::config::gateways::McpToolLoopConfig>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     selector: Arc<LlmSelector>,
     key_balancer: Arc<ProviderKeyBalancer>,
@@ -301,6 +304,8 @@ impl LlmRouter {
             oauth: None,
             gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             response_caches: HashMap::new(),
+            mcp: None,
+            mcp_combos: HashMap::new(),
             client,
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
@@ -538,6 +543,22 @@ impl LlmRouter {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         Ok((status, text, started.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    pub(crate) fn with_mcp(
+        mut self,
+        mcp: Arc<crate::mcp::McpGateway>,
+        group: Option<&crate::config::GatewayGroupConfig>,
+    ) -> Self {
+        self.mcp = Some(mcp);
+        if let Some(group) = group.filter(|group| group.kind == crate::config::GatewayKind::Llm) {
+            self.mcp_combos = group
+                .combos
+                .iter()
+                .filter_map(|combo| Some((combo.id.clone(), combo.mcp_tools.clone()?)))
+                .collect();
+        }
+        self
     }
 
     pub(crate) fn with_response_caches(
@@ -1312,15 +1333,17 @@ impl LlmRouter {
         ingress_headers: &HeaderMap,
         ingress_path: &str,
         client: AuthenticatedClient,
-        req_body: Value,
+        mut req_body: Value,
         allow_modality_bridge: bool,
         mut shop_hold: Option<shop::Hold>,
     ) -> Response {
         let started_at = Instant::now();
-        let request_id = shop_hold
-            .as_ref()
-            .map(|h| h.id.clone())
-            .unwrap_or_else(|| split::child_request_id().unwrap_or_else(crate::arena::request_id));
+        let request_id = shop_hold.as_ref().map(|h| h.id.clone()).unwrap_or_else(|| {
+            split::child_request_id()
+                .or_else(mcp_tool_loop::child_request_id)
+                .unwrap_or_else(crate::arena::request_id)
+        });
+        let mcp_override = req_body.as_object_mut().and_then(|body| body.remove("mcp"));
 
         let requested_model = req_body
             .get("model")
@@ -1381,13 +1404,32 @@ impl LlmRouter {
             return format_error_response(ingress, status, err_type, &msg);
         }
 
+        let mcp_loop = match self.mcp_loop_config(
+            &route,
+            ingress,
+            &client,
+            mcp_override.clone(),
+            allow_modality_bridge
+                && !crate::arena::is_arena_request(&request_id)
+                && !ingress_headers
+                    .get("x-og-replay")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+        ) {
+            Ok(config) => config,
+            Err((status, kind, message)) => {
+                self.emit_early_rejection(&request_id, &requested_model, status, message, 0.0);
+                return format_error_response(ingress, status, kind, message);
+            }
+        };
+        let usage_ingress = mcp_tool_loop::usage_ingress(ingress);
         self.live_logs.emit(LiveLogEvent::RequestStarted {
             request_id: request_id.clone(),
             timestamp: now_iso(),
             gateway: self.gateway_id.clone(),
             combo: route.virtual_model_id.clone(),
             client: client_display_name(&client),
-            ingress: ingress.as_str().to_string(),
+            ingress: usage_ingress.as_str().to_string(),
         });
 
         let mut collector = self.capture.begin_request(
@@ -1399,7 +1441,13 @@ impl LlmRouter {
             ingress_headers,
         );
         if collector.is_active() {
-            let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+            let body_bytes = if let Some(override_value) = mcp_override {
+                let mut original = req_body.clone();
+                original["mcp"] = override_value;
+                serde_json::to_vec(&original).unwrap_or_default()
+            } else {
+                serde_json::to_vec(&req_body).unwrap_or_default()
+            };
             collector.record_ingress_request(
                 "POST",
                 ingress_path,
@@ -1407,6 +1455,24 @@ impl LlmRouter {
                 &body_bytes,
                 "application/json",
             );
+        }
+
+        if let Some(config) = mcp_loop {
+            return self
+                .run_mcp_loop(mcp_tool_loop::LoopInput {
+                    ingress,
+                    headers: ingress_headers,
+                    path: ingress_path,
+                    client,
+                    request: req_body,
+                    id: request_id,
+                    model: requested_model,
+                    combo: route.virtual_model_id,
+                    started: started_at,
+                    collector,
+                    config,
+                })
+                .await;
         }
 
         let stream = req_body
@@ -1478,6 +1544,7 @@ impl LlmRouter {
         let (mut cache_write, cache_hit) = if ingress == IngressFormat::OpenAi
             && !bypass_response_cache
             && !split::is_child()
+            && !mcp_tool_loop::is_child()
             && allow_modality_bridge
             && shop_hold.is_none()
             && !self.response_caches.is_empty()
@@ -1522,7 +1589,7 @@ impl LlmRouter {
                     gateway: self.gateway_id.clone(),
                     virtual_key_id: client.virtual_key().map(|key| key.id.clone()),
                     virtual_key_name: client.virtual_key().map(|key| key.name.clone()),
-                    ingress_format: ingress.as_str().to_owned(),
+                    ingress_format: usage_ingress.as_str().to_owned(),
                     requested_model: route.virtual_model_id,
                     resolved_provider: "cache".to_owned(),
                     resolved_model: requested_model,
@@ -1542,6 +1609,7 @@ impl LlmRouter {
                 },
                 capture_id,
                 Some(hit.saved_cost_usd),
+                None,
             );
             return response;
         }
@@ -1745,9 +1813,10 @@ impl LlmRouter {
             if ingress == IngressFormat::OpenAi
                 && interactions::is_antigravity_target(provider_cfg, &target.model)
             {
-                if split::is_child() {
+                if split::is_child() || mcp_tool_loop::is_child() {
                     last_status = StatusCode::BAD_REQUEST;
-                    last_error = "Split stages cannot execute Antigravity targets".into();
+                    last_error =
+                        "Split and MCP tool stages cannot execute Antigravity targets".into();
                     continue;
                 }
                 let target_owned = target.clone();
@@ -2116,7 +2185,7 @@ impl LlmRouter {
                                 combo: route.virtual_model_id.clone(),
                                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                                ingress_format: ingress,
+                                ingress_format: usage_ingress,
                                 requested_model: requested_model.clone(),
                                 resolved_provider: target.provider.clone(),
                                 resolved_model: target.model.clone(),
@@ -2315,7 +2384,7 @@ impl LlmRouter {
                             gateway: self.gateway_id.clone(),
                             virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                             virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                            ingress_format: ingress.as_str().to_string(),
+                            ingress_format: usage_ingress.as_str().to_string(),
                             requested_model: requested_model.clone(),
                             resolved_provider: target.provider.clone(),
                             resolved_model: target.model.clone(),
@@ -2452,7 +2521,7 @@ impl LlmRouter {
                         gateway: self.gateway_id.clone(),
                         virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                         virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                        ingress_format: ingress.as_str().to_string(),
+                        ingress_format: usage_ingress.as_str().to_string(),
                         requested_model: requested_model.clone(),
                         resolved_provider: target.provider.clone(),
                         resolved_model: target.model.clone(),
@@ -2528,7 +2597,7 @@ impl LlmRouter {
                 gateway: self.gateway_id.clone(),
                 virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
                 virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
-                ingress_format: ingress.as_str().to_string(),
+                ingress_format: usage_ingress.as_str().to_string(),
                 requested_model: requested_model.clone(),
                 resolved_provider: last_provider,
                 resolved_model: last_model,
@@ -4291,7 +4360,7 @@ impl LlmRouter {
         entry: NewUsageLog,
         capture_id: Option<String>,
     ) {
-        self.record_completion(client, reservation, entry, capture_id, None);
+        self.record_completion(client, reservation, entry, capture_id, None, None);
     }
 
     fn record_completion(
@@ -4301,6 +4370,7 @@ impl LlmRouter {
         entry: NewUsageLog,
         capture_id: Option<String>,
         saved_cost_usd: Option<f64>,
+        tool_loop: Option<&Value>,
     ) {
         self.metrics.record_llm_usage(
             &entry.requested_model,
@@ -4324,7 +4394,7 @@ impl LlmRouter {
 
         let _ = self
             .storage
-            .insert_usage_log_with_savings(&entry, saved_cost_usd);
+            .insert_usage_log_with_metadata(&entry, saved_cost_usd, tool_loop);
         self.live_logs.emit(LiveLogEvent::RequestFinished {
             request_id: entry.request_id,
             timestamp: now_iso(),
@@ -4804,6 +4874,20 @@ async fn handle_openai_chat(
                     "permission_error",
                     "Auto routing requires a gateway master token or virtual key",
                 );
+            }
+        }
+        if let Some(route) = parsed["model"]
+            .as_str()
+            .and_then(|model| llm.resolve_targets_or_empty_gateway_msg(model).ok())
+        {
+            if let Err((status, kind, message)) = llm.mcp_loop_config(
+                &route,
+                IngressFormat::OpenAi,
+                &AuthenticatedClient::Retail,
+                parsed.get("mcp").cloned(),
+                true,
+            ) {
+                return openai_error_response(status, kind, message);
             }
         }
         let id = format!("req_{}", uuid::Uuid::new_v4().simple());

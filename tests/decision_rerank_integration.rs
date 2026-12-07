@@ -376,6 +376,7 @@ priority = 1
             name: "vk-rerank".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: Some(5.0),
             rpm_limit: None,
@@ -444,6 +445,7 @@ priority = 1
 
     let rerank_logs = storage
         .query_usage_logs(&UsageLogFilter {
+            tool_loop_parent_id: None,
             split_parent_id: None,
             gateway: Some("rerank".into()),
             limit: Some(10),
@@ -464,6 +466,7 @@ priority = 1
 
     let dec_logs = storage
         .query_usage_logs(&UsageLogFilter {
+            tool_loop_parent_id: None,
             split_parent_id: None,
             gateway: Some("decision".into()),
             limit: Some(20),

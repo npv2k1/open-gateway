@@ -240,6 +240,10 @@ impl LiveGateway {
         self.capture.update_config(config.capture.clone());
         self.oauth.update_config(&config);
         let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let mcp = Arc::new(
+            McpGateway::new(config.mcp.clone(), api_key_selectors.clone())
+                .with_oauth(self.oauth.clone()),
+        );
         let llm = Arc::new(
             LlmRouter::new(
                 config.llm.clone(),
@@ -249,11 +253,8 @@ impl LiveGateway {
             )
             .with_live_logs(live_logs.clone())
             .with_capture(self.capture.clone())
-            .with_oauth(self.oauth.clone()),
-        );
-        let mcp = Arc::new(
-            McpGateway::new(config.mcp.clone(), api_key_selectors.clone())
-                .with_oauth(self.oauth.clone()),
+            .with_oauth(self.oauth.clone())
+            .with_mcp(mcp.clone(), None),
         );
         let tasks = Arc::new(
             TaskGateway::new(
@@ -267,14 +268,17 @@ impl LiveGateway {
             .with_capture(self.capture.clone())
             .with_oauth(self.oauth.clone()),
         );
-        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_full(
+        let gateways = Arc::new(crate::gateways::GatewayRegistry::from_config_with_services(
             &config,
             &api_key_selectors,
             storage.clone(),
             self.metrics.clone(),
             live_logs.clone(),
-            self.capture.clone(),
-            Some(self.oauth.clone()),
+            crate::gateways::GatewayServices {
+                capture: self.capture.clone(),
+                oauth: Some(self.oauth.clone()),
+                mcp: mcp.clone(),
+            },
         ));
         self.alerts
             .update_runtime(&config, gateways.clone(), llm.clone());

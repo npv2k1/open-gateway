@@ -623,6 +623,7 @@ targets = [{{ provider = "rr_up", model = "rerank-v3.5", unit_cost = 0.0005 }}]
             name: "only-llm".into(),
             allowed_models: vec![],
             allowed_gateways: vec!["llm".into()],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,

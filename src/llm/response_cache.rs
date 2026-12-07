@@ -361,7 +361,7 @@ impl CacheHit {
     }
 }
 
-fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
+pub(super) fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
     let mut output = String::new();
     let mut emit = |choices: Value, usage: Option<&Value>| {
         let mut chunk = json!({
