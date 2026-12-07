@@ -760,7 +760,9 @@ impl CaptureService {
             combo: combo.to_string(),
             virtual_key_id: virtual_key_id.map(str::to_string),
             traffic_type: String::new(),
-            split_parent_id: crate::llm::split::parent_id(request_id).map(str::to_owned),
+            split_parent_id: crate::llm::split::parent_id(request_id)
+                .or_else(|| crate::llm::mcp_tool_loop::parent_id(request_id))
+                .map(str::to_owned),
             decision: CaptureDecision {
                 session_id: active_session.map(|s| s.id),
                 matched_rule,

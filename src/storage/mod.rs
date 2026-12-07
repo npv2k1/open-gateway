@@ -1472,7 +1472,7 @@ impl Storage {
             let Some(parent) = parent.map(str::trim) else {
                 continue;
             };
-            if !parent.starts_with("req_")
+            if (!parent.starts_with("req_") && !parent.starts_with("resp_"))
                 || parent.len() > 200
                 || !parent
                     .bytes()

@@ -177,6 +177,14 @@ struct ToolTrace {
     error: Option<&'static str>,
 }
 
+struct ToolCaptureEvent {
+    step: u32,
+    server: String,
+    tool: String,
+    ok: bool,
+    payload: Vec<u8>,
+}
+
 #[derive(Serialize)]
 struct StepTrace {
     step: u32,
@@ -280,11 +288,21 @@ async fn call_tool(
     call: Value,
     deadline: Deadline,
     position: usize,
-) -> (Value, ToolTrace) {
+    step: u32,
+) -> (Value, ToolTrace, ToolCaptureEvent) {
     let started = Instant::now();
     let name = call["function"]["name"].as_str().unwrap_or("unknown");
     let raw = &call["function"]["arguments"];
     let args_bytes = raw.as_str().map_or_else(|| raw.to_string().len(), str::len);
+    let server = tools
+        .get(name)
+        .map(|tool| tool.server.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let original_name = tools
+        .get(name)
+        .map(|tool| tool.original_name.as_str())
+        .unwrap_or(name)
+        .to_string();
     let result = async {
         let tool = tools
             .get(name)
@@ -329,14 +347,37 @@ async fn call_tool(
         ),
     };
     let value = json!({"role":"tool","tool_call_id":call["id"],"content":content});
+    let duration_ms = ms(started);
+    let ok = error.is_none();
+    let capture_payload = json!({
+        "step": step,
+        "server": &server,
+        "tool": &original_name,
+        "portable_name": name,
+        "tool_call_id": &call["id"],
+        "arguments": raw,
+        "output": serde_json::from_str::<Value>(&content).unwrap_or_else(|_| Value::String(content.clone())),
+        "ok": ok,
+        "duration_ms": duration_ms,
+        "error": error,
+    })
+    .to_string()
+    .into_bytes();
     (
         value,
         ToolTrace {
             tool: name.chars().take(64).collect(),
             args_bytes,
-            duration_ms: ms(started),
-            ok: error.is_none(),
+            duration_ms,
+            ok,
             error,
+        },
+        ToolCaptureEvent {
+            step,
+            server,
+            tool: original_name,
+            ok,
+            payload: capture_payload,
         },
     )
 }
@@ -423,7 +464,10 @@ impl LlmRouter {
                 .min(TOTAL_TIMEOUT_SECONDS);
             let deadline = Deadline::now() + Duration::from_secs(total_budget);
             let mut steps = Vec::new();
-            let mut result = self.mcp_rounds(&input, deadline, &mut steps).await;
+            let mut captured_tools = Vec::new();
+            let mut result = self
+                .mcp_rounds(&input, deadline, &mut steps, &mut captured_tools)
+                .await;
             let pattern = format!("{CHILD_PREFIX}{}_*", input.id);
             let (usage, cost, _) = self.storage.usage_totals(&pattern).unwrap_or_default();
             let report = json!({"model_calls":steps.len(),"cost_usd":cost,"total_tokens":usage.total_tokens,"steps":steps});
@@ -469,6 +513,28 @@ impl LlmRouter {
                 input.started,
             );
             let capture_id = if input.collector.is_active() {
+                for ev in &captured_tools {
+                    input.collector.record_custom_part(
+                        "mcp_tool_call",
+                        ev.step,
+                        Some(&ev.server),
+                        Some(&ev.tool),
+                        Some(if ev.ok { 200 } else { 502 }),
+                        "{}".to_string(),
+                        &ev.payload,
+                        "application/json",
+                    );
+                }
+                input.collector.record_custom_part(
+                    "mcp_tool_loop_trace",
+                    0,
+                    Some("mcp_tool_loop"),
+                    Some(&input.model),
+                    Some(status.as_u16()),
+                    "{}".to_string(),
+                    report.to_string().as_bytes(),
+                    "application/json",
+                );
                 input.collector.record_ingress_response(
                     status.as_u16(),
                     &client_headers,
@@ -529,6 +595,7 @@ impl LlmRouter {
         input: &LoopInput<'_>,
         deadline: Deadline,
         steps: &mut Vec<StepTrace>,
+        captured_tools: &mut Vec<ToolCaptureEvent>,
     ) -> ChatResult {
         let Some(mcp) = &self.mcp else {
             return ChatResult::error(StatusCode::BAD_REQUEST, "MCP is unavailable");
@@ -675,7 +742,7 @@ impl LlmRouter {
                 };
                 let results =
                     stream::iter(calls.iter().cloned().enumerate().map(|(position, call)| {
-                        call_tool(mcp, &catalog, call, step_deadline, position)
+                        call_tool(mcp, &catalog, call, step_deadline, position, step)
                     }))
                     .buffered(concurrency)
                     .collect::<Vec<_>>()
@@ -684,9 +751,10 @@ impl LlmRouter {
                     .as_array_mut()
                     .expect("validated messages");
                 messages.push(choice["message"].clone());
-                for (message, tool) in results {
+                for (message, tool, capture_event) in results {
                     messages.push(message);
                     trace.tools.push(tool);
+                    captured_tools.push(capture_event);
                 }
                 trace.duration_ms = ms(started);
                 if Deadline::now() >= deadline {

@@ -339,4 +339,36 @@ describe('kind-aware catalog, presets and capability flags', () => {
     expect(filterCatalogForKind(agCatalog, 'llm').some((p) => p.id === 'gemini-antigravity')).toBe(true);
     expect(filterCatalogForKind(agCatalog, 'decision').some((p) => p.id === 'gemini-antigravity')).toBe(false);
   });
+
+  test('openai and azure-openai with live models appear in live gateway presets', () => {
+    const liveCatalog = [
+      ...catalog,
+      {
+        id: 'gemini',
+        format: 'gemini',
+        base_url: 'https://generativelanguage.googleapis.com',
+        models: [{ id: 'gemini-4-live', model_type: 'live' }],
+      },
+      {
+        id: 'azure-openai',
+        format: 'openai',
+        base_url: 'https://{resource}.openai.azure.com/openai/deployments/{deployment}?api-version={api_version}',
+        models: [
+          { id: 'gpt-4.1', model_type: 'chat' },
+          { id: 'gpt-realtime', model_type: 'live' },
+        ],
+      },
+      {
+        id: 'openai-rt',
+        format: 'openai',
+        base_url: 'https://api.openai.com/v1',
+        models: [{ id: 'gpt-realtime-mini', model_type: 'live' }],
+      },
+    ];
+    const liveIds = filterCatalogForKind(liveCatalog, 'live').map((p) => p.id);
+    expect(liveIds).toContain('gemini');
+    expect(liveIds).toContain('openai');
+    expect(liveIds).toContain('azure-openai');
+    expect(liveIds).toContain('openai-rt');
+  });
 });

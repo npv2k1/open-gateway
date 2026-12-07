@@ -8,7 +8,7 @@ export function buildResponsesTurn(
     store: boolean;
     previous?: string;
     instructions: string;
-    maxTokens: number;
+    maxTokens?: number | null;
     temperature: number;
     webSearch: boolean;
   },
@@ -24,7 +24,7 @@ export function buildResponsesTurn(
     input,
     stream: options.stream,
     store: options.store,
-    max_output_tokens: options.maxTokens,
+    ...(options.maxTokens ? { max_output_tokens: options.maxTokens } : {}),
     temperature: options.temperature,
     ...(options.previous && { previous_response_id: options.previous }),
     ...(options.instructions && { instructions: options.instructions }),

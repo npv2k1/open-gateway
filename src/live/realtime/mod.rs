@@ -9,6 +9,7 @@ use super::session::{estimate_live_session_cost_usd, LiveSessionContext, Session
 use super::upstream::{
     await_gemini_setup, build_gemini_live_ws_url, connect_ws, UpstreamSetupError, UpstreamWsStream,
 };
+use crate::capture::{redact::redact_headers, CaptureCollector, CaptureService};
 use crate::config::{GatewayTargetConfig, LlmProviderConfig, ProviderFormat};
 use crate::llm::key_balancer::ResolvedProviderKey;
 use crate::llm::selector::{ResolvedRoute, ResolvedTarget};
@@ -16,12 +17,146 @@ use crate::llm::types::UsageInfo;
 use crate::llm::UpstreamQuotaCharge;
 use crate::storage::NewUsageLog;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::http::HeaderMap;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message as Frame};
+
+const LIVE_MAX_CAPTURED_FRAMES: usize = 64;
+
+fn realtime_audio_payload_bytes(value: &Value) -> Option<usize> {
+    match value["type"].as_str() {
+        Some("input_audio_buffer.append") => value["audio"].as_str().map(str::len),
+        Some("response.output_audio.delta" | "response.audio.delta") => {
+            value["delta"].as_str().map(str::len)
+        }
+        _ => None,
+    }
+}
+
+struct RealtimeCapture {
+    collector: CaptureCollector,
+    frame_parts_recorded: usize,
+    frame_bytes_buffered: usize,
+    max_frame_capture_budget: usize,
+    client_text_frames: u64,
+    server_text_frames: u64,
+    client_binary_frames: u64,
+    client_binary_bytes: u64,
+    server_binary_frames: u64,
+    server_binary_bytes: u64,
+}
+
+impl RealtimeCapture {
+    fn new(collector: CaptureCollector) -> Self {
+        let max_frame_capture_budget = collector.max_body_bytes().saturating_mul(4);
+        Self {
+            collector,
+            frame_parts_recorded: 0,
+            frame_bytes_buffered: 0,
+            max_frame_capture_budget,
+            client_text_frames: 0,
+            server_text_frames: 0,
+            client_binary_frames: 0,
+            client_binary_bytes: 0,
+            server_binary_frames: 0,
+            server_binary_bytes: 0,
+        }
+    }
+
+    fn record_event(&mut self, kind: &str, value: &Value, is_client: bool) {
+        let audio_bytes = realtime_audio_payload_bytes(value);
+        if let Some(bytes_len) = audio_bytes {
+            if is_client {
+                self.client_binary_frames += 1;
+                self.client_binary_bytes += bytes_len as u64;
+            } else {
+                self.server_binary_frames += 1;
+                self.server_binary_bytes += bytes_len as u64;
+            }
+            if !self.collector.include_binary() {
+                return;
+            }
+        } else if is_client {
+            self.client_text_frames += 1;
+        } else {
+            self.server_text_frames += 1;
+        }
+        if !self.collector.is_active()
+            || self.frame_parts_recorded >= LIVE_MAX_CAPTURED_FRAMES
+            || self.frame_bytes_buffered >= self.max_frame_capture_budget
+        {
+            return;
+        }
+        let encoded = value.to_string();
+        let bytes = encoded.as_bytes();
+        self.collector.record_custom_part(
+            kind,
+            0,
+            None,
+            None,
+            None,
+            "{}".to_string(),
+            bytes,
+            "application/json",
+        );
+        self.frame_parts_recorded += 1;
+        self.frame_bytes_buffered += bytes.len();
+    }
+
+    fn record_client_event(&mut self, value: &Value) {
+        self.record_event("ws_client_frame", value, true);
+    }
+
+    fn record_server_event(&mut self, value: &Value) {
+        self.record_event("ws_server_frame", value, false);
+    }
+
+    fn finish(
+        mut self,
+        service: &CaptureService,
+        status: u16,
+        latency_ms: f64,
+        fallbacks: u32,
+        usage: &UsageInfo,
+        cost_usd: f64,
+        close_error: Option<&str>,
+    ) -> Option<String> {
+        if !self.collector.is_active() {
+            return None;
+        }
+        let summary_json = json!({
+            "status": status,
+            "error": close_error,
+            "latency_ms": latency_ms,
+            "client_text_frames": self.client_text_frames,
+            "server_text_frames": self.server_text_frames,
+            "client_binary_frames": self.client_binary_frames,
+            "client_binary_bytes": self.client_binary_bytes,
+            "server_binary_frames": self.server_binary_frames,
+            "server_binary_bytes": self.server_binary_bytes,
+            "frames_captured": self.frame_parts_recorded,
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cost_usd": cost_usd,
+            },
+        })
+        .to_string();
+        self.collector.record_ingress_response(
+            status,
+            &HeaderMap::new(),
+            summary_json.as_bytes(),
+            "application/json",
+        );
+        self.collector
+            .finish(service, status, latency_ms, fallbacks)
+    }
+}
 
 #[derive(Default)]
 struct Meter {
@@ -162,9 +297,35 @@ pub(super) async fn run(
         .iter()
         .find(|combo| combo.id == route.virtual_model_id);
     let llm = &ctx.runtime.llm;
+    let session_request_id = format!("live_{}", uuid::Uuid::new_v4());
+    let mut collector = llm.capture().begin_request(
+        &session_request_id,
+        &ctx.gateway_id,
+        &route.virtual_model_id,
+        ctx.client.virtual_key().map(|k| k.id.as_str()),
+        ctx.client.virtual_key().map(|k| k.capture.as_str()),
+        &ctx.ingress_headers,
+    );
+    collector.set_traffic_type("live");
+    if collector.is_active() {
+        let init_body = json!({
+            "protocol": "openai_realtime",
+            "model": &model,
+            "combo": &route.virtual_model_id,
+        });
+        collector.record_ingress_request(
+            "GET",
+            &ctx.ingress_path,
+            &ctx.ingress_headers,
+            init_body.to_string().as_bytes(),
+            "application/json",
+        );
+    }
+    let mut capture = RealtimeCapture::new(collector);
     let mut first = None;
     let mut announced = false;
     let mut attempts = 0u32;
+    let mut attempt_ordinal = 0u32;
     let mut busy = false;
     let mut failed = false;
 
@@ -213,19 +374,43 @@ pub(super) async fn run(
                 attempts += 1;
                 target_attempted = true;
             }
+            attempt_ordinal += 1;
+            if capture.collector.is_active() {
+                let hdr_json = serde_json::to_string(&redact_headers(
+                    headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    capture.collector.redact_headers_config(),
+                ))
+                .unwrap_or_else(|_| "{}".to_string());
+                capture.collector.record_attempt_request(
+                    attempt_ordinal,
+                    &target.provider,
+                    &target.model,
+                    &url,
+                    hdr_json,
+                    b"",
+                    "application/json",
+                );
+            }
             let result = match connect_ws(&url, &headers, setup_timeout, Some(config)).await {
                 Ok(mut ws) => {
                     if provider.format == ProviderFormat::Gemini {
                         let mut adapter = gemini::Gemini::new(&model, &target.model, target_cfg);
                         if !announced {
-                            if send_client(
-                                &mut client,
-                                adapter.session_event("session.created"),
-                                setup_timeout,
-                            )
-                            .await
-                            .is_err()
+                            let created_evt = adapter.session_event("session.created");
+                            capture.record_server_event(&created_evt);
+                            if send_client(&mut client, created_evt, setup_timeout)
+                                .await
+                                .is_err()
                             {
+                                capture.finish(
+                                    llm.capture(),
+                                    499,
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                    attempts.saturating_sub(1),
+                                    &UsageInfo::default(),
+                                    0.0,
+                                    Some("Realtime client disconnected during setup"),
+                                );
                                 return;
                             }
                             announced = true;
@@ -237,21 +422,46 @@ pub(super) async fn run(
                             )
                             .await
                             else {
-                                let _ = close(
-                                    &mut client,
-                                    1008,
-                                    "Timed out waiting for the first Realtime event",
-                                )
-                                .await;
+                                let msg = "Timed out waiting for the first Realtime event";
+                                let _ = close(&mut client, 1008, msg).await;
+                                capture.finish(
+                                    llm.capture(),
+                                    408,
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                    attempts.saturating_sub(1),
+                                    &UsageInfo::default(),
+                                    0.0,
+                                    Some(msg),
+                                );
                                 return;
                             };
-                            let Some(value) = value else { return };
+                            let Some(value) = value else {
+                                capture.finish(
+                                    llm.capture(),
+                                    499,
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                    attempts.saturating_sub(1),
+                                    &UsageInfo::default(),
+                                    0.0,
+                                    Some("Realtime client disconnected before first event"),
+                                );
+                                return;
+                            };
                             first = Some(value);
                         } else if let Some(value) = first
                             .as_ref()
                             .filter(|value| value["type"] == "session.update")
                         {
                             if adapter.configure(&value["session"]).is_err() {
+                                capture.finish(
+                                    llm.capture(),
+                                    400,
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                    attempts.saturating_sub(1),
+                                    &UsageInfo::default(),
+                                    0.0,
+                                    Some("Invalid Realtime session.update event"),
+                                );
                                 return;
                             }
                         }
@@ -280,6 +490,15 @@ pub(super) async fn run(
             };
             match result {
                 Ok((ws, adapter, created, setup)) => {
+                    capture.collector.record_attempt_response(
+                        attempt_ordinal,
+                        &target.provider,
+                        &target.model,
+                        Some(101),
+                        "{}".to_string(),
+                        b"",
+                        "application/json",
+                    );
                     llm.selector()
                         .record_success(&target.provider, &target.model);
                     llm.key_balancer()
@@ -294,6 +513,7 @@ pub(super) async fn run(
                         adapter,
                         setup,
                         meter: Meter::default(),
+                        capture,
                         timeout: idle,
                         setup_timeout,
                     };
@@ -310,10 +530,42 @@ pub(super) async fn run(
                         .relay(&mut client, created.filter(|_| !announced), first.take())
                         .await;
                     active.adapter.finalize(&mut active.meter);
-                    record(&ctx, model, selected, active.meter, start, setup_ms, status);
+                    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let (usage, cost_usd) =
+                        compute_usage_and_cost(&active.meter, selected.target, selected.config);
+                    active.capture.finish(
+                        llm.capture(),
+                        status,
+                        latency_ms,
+                        selected.fallbacks,
+                        &usage,
+                        cost_usd,
+                        status_error_message(status).as_deref(),
+                    );
+                    record(
+                        &ctx,
+                        session_request_id,
+                        model,
+                        selected,
+                        usage,
+                        cost_usd,
+                        active.meter,
+                        latency_ms,
+                        setup_ms,
+                        status,
+                    );
                     return;
                 }
                 Err(err) => {
+                    capture.collector.record_attempt_response(
+                        attempt_ordinal,
+                        &target.provider,
+                        &target.model,
+                        err.status_code,
+                        "{}".to_string(),
+                        err.reason.as_bytes(),
+                        "text/plain",
+                    );
                     failed = true;
                     // Neither upstream frames nor WebSocket errors may enter logs: they can contain credentials or audio.
                     llm.key_balancer().record_key_failure(
@@ -345,8 +597,22 @@ pub(super) async fn run(
             "Could not establish a Realtime upstream session",
         )
     };
-    let _ = send_client(&mut client, error(None, kind, message), setup_timeout).await;
+    if let Some(ev) = first.as_ref() {
+        capture.record_client_event(ev);
+    }
+    let err_evt = error(None, kind, message);
+    capture.record_server_event(&err_evt);
+    let _ = send_client(&mut client, err_evt, setup_timeout).await;
     let _ = close(&mut client, code, message).await;
+    capture.finish(
+        llm.capture(),
+        if busy && !failed { 429 } else { 502 },
+        start.elapsed().as_secs_f64() * 1000.0,
+        attempts.saturating_sub(1),
+        &UsageInfo::default(),
+        0.0,
+        Some(message),
+    );
 }
 
 async fn initial_client_event(
@@ -469,6 +735,7 @@ struct Active {
     adapter: Box<dyn Adapter>,
     setup: Option<Value>,
     meter: Meter,
+    capture: RealtimeCapture,
     timeout: Duration,
     setup_timeout: Duration,
 }
@@ -488,6 +755,7 @@ impl Active {
             .map_err(|_| 502u16)?;
         }
         for frame in events.client {
+            self.capture.record_server_event(&frame);
             send_client(client, frame, self.timeout)
                 .await
                 .map_err(|_| 499u16)?;
@@ -496,6 +764,7 @@ impl Active {
     }
 
     async fn handle_client(&mut self, client: &mut WebSocket, value: Value) -> Result<(), u16> {
+        self.capture.record_client_event(&value);
         let id = value.get("event_id").cloned();
         let events = self
             .adapter
@@ -610,15 +879,20 @@ impl Active {
     }
 }
 
-fn record(
-    ctx: &LiveSessionContext,
-    model: String,
-    selected: Selected<'_>,
-    meter: Meter,
-    start: Instant,
-    setup_ms: f64,
-    status: u16,
-) {
+fn status_error_message(status: u16) -> Option<String> {
+    match status {
+        200 => None,
+        408 => Some("Realtime session idle timeout".into()),
+        499 => Some("Realtime client disconnected".into()),
+        _ => Some("Realtime upstream connection ended".into()),
+    }
+}
+
+fn compute_usage_and_cost(
+    meter: &Meter,
+    target: &ResolvedTarget,
+    config: Option<&GatewayTargetConfig>,
+) -> (UsageInfo, f64) {
     let usage = UsageInfo {
         prompt_tokens: meter.tokens.input_tokens,
         completion_tokens: meter.tokens.output_tokens,
@@ -630,13 +904,29 @@ fn record(
         ),
         ..UsageInfo::default()
     };
-    let cost = estimate_live_session_cost_usd(&meter.tokens, selected.target, selected.config);
+    let cost = estimate_live_session_cost_usd(&meter.tokens, target, config);
+    (usage, cost)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(
+    ctx: &LiveSessionContext,
+    request_id: String,
+    model: String,
+    selected: Selected<'_>,
+    usage: UsageInfo,
+    cost: f64,
+    meter: Meter,
+    latency_ms: f64,
+    setup_ms: f64,
+    status: u16,
+) {
     let vk = ctx.client.virtual_key();
     ctx.runtime.llm.record_live_session_usage(
         &ctx.client,
         selected.quota,
         NewUsageLog {
-            request_id: format!("live_{}", uuid::Uuid::new_v4()),
+            request_id,
             gateway: ctx.gateway_id.clone(),
             virtual_key_id: vk.map(|key| key.id.clone()),
             virtual_key_name: vk.map(|key| key.name.clone()),
@@ -654,14 +944,9 @@ fn record(
             cost_usd: cost,
             grounded: false,
             prompt_cache: None,
-            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            latency_ms,
             ttft_ms: Some(setup_ms),
-            error_message: match status {
-                200 => None,
-                408 => Some("Realtime session idle timeout".into()),
-                499 => Some("Realtime client disconnected".into()),
-                _ => Some("Realtime upstream connection ended".into()),
-            },
+            error_message: status_error_message(status),
         },
         usage,
         Some((meter.audio_in, meter.audio_out)),

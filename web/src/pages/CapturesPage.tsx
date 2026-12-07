@@ -39,6 +39,7 @@ const DEFAULT_GLOBAL_CAPTURE: CaptureConfig = {
 
 const TRAFFIC_TYPES = [
   'chat',
+  'responses',
   'embedding',
   'tts',
   'stt',

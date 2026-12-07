@@ -1507,13 +1507,13 @@ impl LlmRouter {
             },
             ingress_headers,
         );
-        collector.set_traffic_type(
-            if !split::is_child() && route.strategy == crate::config::LlmRoutingStrategy::Split {
-                "split"
-            } else {
-                "chat"
-            },
-        );
+        collector.set_traffic_type(if ingress == IngressFormat::Responses {
+            "responses"
+        } else if !split::is_child() && route.strategy == crate::config::LlmRoutingStrategy::Split {
+            "split"
+        } else {
+            "chat"
+        });
         if collector.is_active() {
             let body_bytes = responses::capture_request(ingress).unwrap_or_else(|| {
                 if let Some(ref override_value) = mcp_override {

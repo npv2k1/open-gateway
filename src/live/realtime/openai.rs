@@ -26,9 +26,16 @@ pub(super) fn endpoint(
     let azure = url.host_str().is_some_and(|host| {
         host.ends_with(".openai.azure.com") || host.ends_with(".services.ai.azure.com")
     });
+    let legacy_azure = url.query_pairs().any(|(name, _)| name == "api-version");
     let path = url.path().trim_end_matches('/');
     let path = if path.ends_with("/realtime") {
         path.to_owned()
+    } else if azure && path.starts_with("/openai/deployments/") {
+        if legacy_azure {
+            "/openai/realtime".into()
+        } else {
+            "/openai/v1/realtime".into()
+        }
     } else if path.is_empty() {
         if azure {
             "/openai/v1/realtime".into()
@@ -39,7 +46,6 @@ pub(super) fn endpoint(
         format!("{path}/realtime")
     };
     url.set_path(&path);
-    let legacy_azure = url.query_pairs().any(|(name, _)| name == "api-version");
     let param = if legacy_azure { "deployment" } else { "model" };
     let query: Vec<_> = url
         .query_pairs()
@@ -138,5 +144,57 @@ impl Adapter for OpenAi {
             _ => {}
         }
         Events::client(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn azure_deployment_url_normalizes_to_realtime_endpoint() {
+        let mut headers = HashMap::new();
+        let legacy: LlmProviderConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "https://myres.openai.azure.com/openai/deployments/unused?api-version=2025-04-01-preview"
+        }))
+        .unwrap();
+        let key = ResolvedProviderKey {
+            key_index: None,
+            pool: None,
+            label: "azure-key".into(),
+            secret: Some("az-secret".into()),
+            account_id: None,
+            header_name: None,
+            query_param_name: None,
+            quota: None,
+            oauth_connection_id: None,
+            oauth_header_prefix: None,
+            oauth_extra_headers: HashMap::new(),
+        };
+        let url = endpoint(&legacy, &key, "gpt-realtime", &mut headers).unwrap();
+        assert_eq!(
+            url,
+            "wss://myres.openai.azure.com/openai/realtime?api-version=2025-04-01-preview&deployment=gpt-realtime"
+        );
+        assert_eq!(
+            headers.get("api-key").map(String::as_str),
+            Some("az-secret")
+        );
+
+        let mut nextgen_headers = HashMap::new();
+        let nextgen: LlmProviderConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "https://myres.openai.azure.com/openai/v1"
+        }))
+        .unwrap();
+        let nextgen_url =
+            endpoint(&nextgen, &key, "gpt-realtime-mini", &mut nextgen_headers).unwrap();
+        assert_eq!(
+            nextgen_url,
+            "wss://myres.openai.azure.com/openai/v1/realtime?model=gpt-realtime-mini"
+        );
+        assert_eq!(
+            nextgen_headers.get("api-key").map(String::as_str),
+            Some("az-secret")
+        );
     }
 }

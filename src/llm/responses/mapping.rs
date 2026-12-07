@@ -25,6 +25,8 @@ pub(super) struct Create {
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub metadata: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub mcp: Option<Value>,
 }
 
 fn default_store() -> bool {
@@ -205,6 +207,9 @@ impl Create {
                     .expect("tools array")
                     .retain(|tool| tool["type"] != "web_search");
             }
+        }
+        if let Some(mcp) = &self.mcp {
+            chat["mcp"] = mcp.clone();
         }
         Ok(chat)
     }

@@ -71,6 +71,7 @@ fn key(storage: &Storage, name: &str, allowed_models: Vec<String>) -> String {
             name: name.into(),
             allowed_models,
             allowed_gateways: vec!["chat".into()],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,

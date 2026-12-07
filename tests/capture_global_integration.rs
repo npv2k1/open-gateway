@@ -810,12 +810,10 @@ db_path = "{db}"
         .unwrap();
     assert_eq!(mcp_resp.status(), 200);
 
-    // 3l. Live WebSocket session (1 capture per session; text + binary frame)
-    let (mut ws_stream, _) = connect_async(format!(
-        "ws://{gw_addr}/live/v1/realtime?token=master-global"
-    ))
-    .await
-    .unwrap();
+    // 3l. Live WebSocket session (Gemini-native protocol on /v1/live: 1 capture per session; text + binary frame)
+    let (mut ws_stream, _) = connect_async(format!("ws://{gw_addr}/v1/live?token=master-global"))
+        .await
+        .unwrap();
     ws_stream
         .send(ClientWsMsg::Text(
             json!({"setup": {"model": "gemini-live"}}).to_string(),

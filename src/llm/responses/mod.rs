@@ -50,8 +50,9 @@ pub(super) fn capture_request(ingress: IngressFormat) -> Option<Bytes> {
 }
 
 pub(super) fn allow_persistence(ingress: IngressFormat) -> bool {
-    ingress != IngressFormat::Responses
-        || CAPTURE_INPUT.try_with(|input| input.store).unwrap_or(false)
+    CAPTURE_INPUT
+        .try_with(|input| input.store)
+        .unwrap_or(ingress != IngressFormat::Responses)
 }
 
 pub(crate) fn matches_path(path: &str, base: &str) -> bool {

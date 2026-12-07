@@ -183,16 +183,23 @@ async fn dispatch(
     };
 
     let max_frame_bytes = tracker.config().max_frame_bytes.max(1024);
-    let ingress_path = gw_id
-        .as_deref()
-        .map(|id| format!("/g/{id}/live"))
-        .unwrap_or_else(|| {
-            runtime
-                .config
-                .path
-                .clone()
-                .unwrap_or_else(|| "/v1/live".to_string())
-        });
+    let ingress_path = if realtime {
+        gw_id
+            .as_deref()
+            .map(|id| format!("/g/{id}/realtime"))
+            .unwrap_or_else(|| "/v1/realtime".to_string())
+    } else {
+        gw_id
+            .as_deref()
+            .map(|id| format!("/g/{id}/live"))
+            .unwrap_or_else(|| {
+                runtime
+                    .config
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| "/v1/live".to_string())
+            })
+    };
     let ctx = LiveSessionContext {
         gateway_id: runtime.id.clone(),
         group_config: runtime.config.clone(),

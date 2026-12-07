@@ -42,6 +42,30 @@ const fn chat_model(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+const fn live_model(
+    id: &'static str,
+    name: &'static str,
+    context_window: u32,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+    supports_tools: bool,
+    supports_vision: bool,
+    supports_audio: bool,
+) -> CatalogModel {
+    CatalogModel {
+        id,
+        name,
+        context_window,
+        input_cost_per_million,
+        output_cost_per_million,
+        supports_tools,
+        supports_vision,
+        supports_audio,
+        model_type: "live",
+    }
+}
+
 pub(crate) const GEMINI_LIVE_TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
 
 pub(super) const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
@@ -172,6 +196,8 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 typed_model("gpt-4o-mini-tts", "GPT-4o Mini TTS", 4_096, 0.6, 12.0, "audio"),
                 typed_model("whisper-1", "Whisper STT", 4_096, 0.0, 0.0, "audio"),
                 typed_model("gpt-image-1", "GPT Image 1", 4_096, 5.0, 0.0, "image"),
+                live_model("gpt-realtime", "GPT Realtime", 128_000, 4.0, 16.0, true, true, true),
+                live_model("gpt-realtime-mini", "GPT Realtime Mini", 128_000, 0.6, 2.4, true, true, true),
             ],
         },
         CatalogProvider {
@@ -887,6 +913,8 @@ pub fn builtin_provider_catalog() -> Vec<CatalogProvider> {
                 chat_model("gpt-4.1-mini", "GPT-4.1 Mini (Azure)", 1_047_576, 0.4, 1.6, true, true, false),
                 chat_model("gpt-4o", "GPT-4o (Azure)", 128_000, 2.5, 10.0, true, true, false),
                 embed_model("text-embedding-3-small", "Text Embedding 3 Small (Azure)", 8_191, 0.02),
+                live_model("gpt-realtime", "GPT Realtime (Azure)", 128_000, 4.0, 16.0, true, true, true),
+                live_model("gpt-realtime-mini", "GPT Realtime Mini (Azure)", 128_000, 0.6, 2.4, true, true, true),
             ],
         },
         CatalogProvider {

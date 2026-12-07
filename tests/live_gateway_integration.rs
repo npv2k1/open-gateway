@@ -1151,6 +1151,7 @@ model = "upstream-deployment"
             name: "model denied".into(),
             allowed_models: vec!["unrelated".into()],
             allowed_gateways: vec!["live".into()],
+            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,
