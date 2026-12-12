@@ -6,6 +6,7 @@ pub mod captures;
 mod combo_slo;
 pub mod forecast;
 pub mod interactions;
+pub mod mcp_tool_logs;
 pub mod oauth;
 mod provider_models;
 pub mod response_cache;
@@ -22,6 +23,7 @@ pub use combo_slo::{
     SloStatus, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
 };
 pub use forecast::{DailyCostRow, DimensionDailyCostRow, ForecastDimension};
+pub use mcp_tool_logs::{McpToolCallLog, McpToolLogQuery, McpToolStat};
 pub use oauth::{
     OAuthAuditEntry, OAuthConnectionRow, OAuthConnectionSecret, OAuthConnectionSummary,
     OAUTH_STATE_ACTIVE, OAUTH_STATE_ERROR, OAUTH_STATE_EXPIRING, OAUTH_STATE_NEEDS_REAUTH,

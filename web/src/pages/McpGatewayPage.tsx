@@ -23,6 +23,9 @@ import {
 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { McpCombosPanel } from '../components/mcp/McpCombosPanel';
+import { McpLogsPanel } from '../components/mcp/McpLogsPanel';
+import { McpWorkflowsPanel } from '../components/mcp/McpWorkflowsPanel';
 import { api } from '../lib/api';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import type {
@@ -158,6 +161,7 @@ export function McpGatewayPage({
   const [argsJson, setArgsJson] = useState('{}');
   const [calling, setCalling] = useState(false);
   const [callResult, setCallResult] = useState<McpToolCallResult | null>(null);
+  const [tab, setTab] = useState<'servers' | 'combos' | 'workflows' | 'logs'>('servers');
 
   const refreshData = async () => {
     setLoadingTools(true);
@@ -678,6 +682,48 @@ export function McpGatewayPage({
         </div>
       </div>
 
+      <div className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+        {(
+          [
+            ['servers', 'Servers & Tools'],
+            ['combos', `Combos (${Object.keys(mcp.combos || {}).length})`],
+            ['workflows', `Workflows (${Object.keys(mcp.workflows || {}).length})`],
+            ['logs', 'Tool call log'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            onClick={() => setTab(id)}
+            className={`px-3 py-2 text-xs font-medium border-b-2 -mb-px ${
+              tab === id
+                ? 'border-[#1155CB] text-[#1155CB]'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'combos' && (
+        <McpCombosPanel
+          mcp={mcp}
+          tools={toolsSnap?.tools || []}
+          endpointUrl={`${window.location.origin}${mcp.path}`}
+          updateMcp={(fn) => onChangeDraft((d) => fn(ensureMcp(d)))}
+          onToast={onToast}
+        />
+      )}
+      {tab === 'workflows' && (
+        <McpWorkflowsPanel
+          mcp={mcp}
+          updateMcp={(fn) => onChangeDraft((d) => fn(ensureMcp(d)))}
+          onToast={onToast}
+        />
+      )}
+      {tab === 'logs' && <McpLogsPanel combos={Object.keys(mcp.combos || {}).sort()} onToast={onToast} />}
+
+      <div className={tab === 'servers' ? 'space-y-5' : 'hidden'}>
       {/* Configured Upstream MCP Servers */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -1008,6 +1054,7 @@ export function McpGatewayPage({
               : 'No tools match your current search/filter.'}
           </div>
         )}
+      </div>
       </div>
 
       {/* Add/Edit MCP Server Drawer (with inline Test Connection & Inspect!) */}
