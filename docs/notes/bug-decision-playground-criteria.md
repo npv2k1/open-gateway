@@ -21,13 +21,13 @@ UI lại gửi prompt dạng chuỗi vào `criteria`:
 - `web/src/pages/PlaygroundPage.tsx:997-1007`: `JSON.parse` thất bại thì gửi luôn chuỗi làm `criteria`.
 - `web/src/pages/PlaygroundPage.tsx:568`: payload "verify decision" dùng `criteria: 'Did the mug arrive damaged?'` cho noul. Lỗi tương tự.
 - `web/src/pages/GatewayGroupPage.tsx:656`: curl mẫu của nhóm decision dùng `"urgent":{"type":"noul","criteria":"Needs immediate attention"}`. Mẫu sai nên người dùng copy về cũng lỗi.
-- `docs/plan-decision-capture.md:33`: ví dụ cũng sai như trên.
+- `docs/notes/plan-decision-capture.md:33`: ví dụ cũng sai như trên.
 - Backend `src/llm/jev.rs` (`normalize_decision_input` / `validate_decision_request`) không chuẩn hoá trường hợp này.
 
 ## Cần sửa (thay đổi tối thiểu, đúng root cause)
 1. **Backend (để mọi client đều chạy, không chỉ UI):** trong `normalize_decision_input` (`src/llm/jev.rs`), với mỗi question có `criteria` là **chuỗi**: nếu chưa có `instructions` thì chuyển chuỗi đó sang `instructions`, sau đó bỏ `criteria`. `choice` vẫn bắt buộc có criteria là object hoặc array như hiện tại. Kiểm tra cả đường emulation qua LLM (openai/anthropic/gemini fallback): prompt sinh ra phải đưa `instructions` của câu hỏi vào cho model.
 2. **Playground:** score/noul gửi `{type, instructions: <text>}`. choice parse JSON thành object `criteria`, parse lỗi thì báo lỗi ngay trên UI thay vì gửi chuỗi. Cập nhật các giá trị mặc định (dòng 248-256, 568, 1230), đổi placeholder và nhãn cho rõ: với choice là "criteria JSON", với score/noul là "instructions".
-3. **Curl mẫu** ở `GatewayGroupPage.tsx:656` và ví dụ trong `docs/plan-decision-capture.md`: đổi sang `instructions`.
+3. **Curl mẫu** ở `GatewayGroupPage.tsx:656` và ví dụ trong `docs/notes/plan-decision-capture.md`: đổi sang `instructions`.
 4. **Test:** thêm unit test Rust trong `jev.rs`: question noul/score có `criteria` chuỗi thì sau normalize thành `instructions`, request hợp lệ. Nếu có tách helper TS thì thêm test bun trong `web/tests`.
 
 ## Verify
@@ -47,7 +47,7 @@ UI lại gửi prompt dạng chuỗi vào `criteria`:
    - Mặc định Playground dùng `instructions` cho `risk` (`score`) và `urgent` (`noul`), `criteria` object JSON cho `route` (`choice`), và sửa payload "verify decision" sang `{ type: 'noul', instructions: 'Did the mug arrive damaged?' }`.
    - Khi gửi request từ Playground, `choice` bắt buộc parse thành JSON object khác rỗng — parse lỗi thì báo lỗi ngay trên UI (`decisionError`) và không gửi request; `score`/`noul` chỉ gửi `instructions` (bỏ qua nếu rỗng).
    - Cập nhật nhãn và placeholder từng câu hỏi: `criteria JSON` cho `choice`, `instructions` cho `score`/`noul`.
-3. **Curl mẫu & docs (`web/src/pages/GatewayGroupPage.tsx`, `docs/plan-decision-capture.md`):**
+3. **Curl mẫu & docs (`web/src/pages/GatewayGroupPage.tsx`, `docs/notes/plan-decision-capture.md`):**
    - Đổi câu hỏi `urgent` (và `risk` trong doc) từ `criteria` chuỗi sang `instructions`.
 4. **Unit tests frontend (`web/tests/decisionQuestions.test.ts`):**
    - Thêm test cho `DEFAULT_DECISION_QUESTIONS`, `createDefaultDecisionQuestion`, `score`/`noul` có và không có `instructions`, cùng các case `choice` invalid JSON / non-object / empty object / blank key.
@@ -102,7 +102,7 @@ Kết quả gọi thử thật:
   - `noul` không có criteria.
   - Preset mặc định dùng đúng request mẫu đã chạy được ở trên.
   - Cập nhật `decisionQuestions.ts` và test bun.
-- Curl mẫu và `docs/plan-decision-capture.md` dùng request mẫu đã chạy được.
+- Curl mẫu và `docs/notes/plan-decision-capture.md` dùng request mẫu đã chạy được.
 - Verify:
   - `cargo test`, `bun test`, `tsc`, `vite build`.
   - Smoke test thật được phép (chỉ đọc, chi phí rất nhỏ): chạy bản dev trên port riêng, không dùng 18089, không đụng prod, gửi request mẫu tới combo `gemini-decision` và xác nhận nhận về đủ `answers`.
@@ -122,7 +122,7 @@ Kết quả gọi thử thật:
    - `choice` có thêm ô `criteria JSON` (parse JSON object 2..255 option); `score` có thêm `<textarea>` `levels` (mỗi dòng 1 mức, ≥2 mức); `noul` chỉ có `instructions` (không gửi `criteria`).
    - Preset mặc định dùng đúng request mẫu đã chạy được trong review (`route`, `risk`, `urgent`).
    - Cập nhật unit tests trong `web/tests/decisionQuestions.test.ts`.
-3. **Curl mẫu & docs (`web/src/pages/GatewayGroupPage.tsx`, `docs/plan-decision-capture.md`):**
+3. **Curl mẫu & docs (`web/src/pages/GatewayGroupPage.tsx`, `docs/notes/plan-decision-capture.md`):**
    - Cập nhật sang request mẫu 3 câu hỏi đầy đủ (`route` có `instructions` + `criteria` object, `risk` có `instructions` + `criteria` array `["low","medium","high"]`, `urgent` có `instructions`).
 
 ### Kết quả verify (Task 1)

@@ -34,5 +34,5 @@ Nguyên wakes up to ONE tree containing every approved feature, conflicts alread
 
 ## Rules
 - No commit/push/deploy, no prod, no port 18089. No secrets.
-- When done write `docs/review-bundle.md` (what was merged, every conflict and how it was resolved, integration
+- When done write `docs/notes/review-bundle.md` (what was merged, every conflict and how it was resolved, integration
   fixes, verification) and say "DONE bundle".

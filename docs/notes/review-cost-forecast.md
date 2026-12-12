@@ -44,7 +44,7 @@ Branch: `feat/cost-forecast` (worktree `/work/workspace/apps/open-gateway-cost-f
 - `src/forecast/mod.rs`
 - `tests/cost_forecast_integration.rs`
 - `web/src/pages/CostForecastPage.tsx`
-- `docs/review-cost-forecast.md`
+- `docs/notes/review-cost-forecast.md`
 
 **Modified:**
 - `src/config/mod.rs`, `src/config/preview.rs`, `src/lib.rs`, `src/storage/mod.rs`, `src/ui/mod.rs`

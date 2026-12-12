@@ -59,5 +59,5 @@ cooldown, an OAuth connection fails to refresh, or an upstream quota/budget cros
   Telegram + webhook server proving firing → cooldown suppression → resolved.
 - Before finishing run: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, `cd web && bun test`,
   `bun ./node_modules/typescript/bin/tsc --noEmit`, `bun ./node_modules/vite/bin/vite.js build`.
-- When done, write `docs/review-alerts.md` (what changed, files, how to test, known limits) and end with
+- When done, write `docs/notes/review-alerts.md` (what changed, files, how to test, known limits) and end with
   "DONE alerts".

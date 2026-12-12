@@ -19,6 +19,6 @@ All of these are committed and pushed (each reviewed + green on its own):
   response cache bypass rules from both native-tools and split; usage `grounded` on split children.
 - After each merge run `cargo build` quickly; at the end the full suite: `cargo fmt`, `cargo clippy -- -D warnings`,
   `cargo test`, `cd web && bun test`, tsc, vite build.
-- Do NOT push. Write `docs/review-night2-bundle.md` (conflicts + resolutions, interactions, verification), then
+- Do NOT push. Write `docs/notes/review-night2-bundle.md` (conflicts + resolutions, interactions, verification), then
   print `DONE night2-bundle` on its own line.
 - Rules: never touch prod or port 18089; build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`.

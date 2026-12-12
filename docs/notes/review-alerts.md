@@ -58,7 +58,7 @@ Branch: `feat/alerts` (worktree `/work/workspace/apps/open-gateway-alerts`)
 - `src/storage/alerts.rs`
 - `tests/alerts_integration.rs`
 - `web/src/pages/AlertsPage.tsx`
-- `docs/review-alerts.md`
+- `docs/notes/review-alerts.md`
 
 **Modified:**
 - `src/config/mod.rs`

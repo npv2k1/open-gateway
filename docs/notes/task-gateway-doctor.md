@@ -40,4 +40,4 @@ target `gpt-x` model not found upstream → pick one of: …"). Clicking a findi
   where one key 401s, one model 404s and one combo fails over successfully, asserting the findings.
 - Before finishing run: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, `cd web && bun test`,
   `bun ./node_modules/typescript/bin/tsc --noEmit`, `bun ./node_modules/vite/bin/vite.js build`.
-- When done write `docs/review-gateway-doctor.md` and end with "DONE doctor".
+- When done write `docs/notes/review-gateway-doctor.md` and end with "DONE doctor".

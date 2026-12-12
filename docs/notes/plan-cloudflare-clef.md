@@ -2,7 +2,7 @@
 
 Ngày: 2026-12-06. Người yêu cầu: Nguyên.
 Repo: /work/workspace/apps/open-gateway.
-**Điều kiện:** làm sau khi xong `docs/bug-decision-playground-criteria.md` (mục review), vì plan này dùng schema câu hỏi đã được sửa ở đó.
+**Điều kiện:** làm sau khi xong `docs/notes/bug-decision-playground-criteria.md` (mục review), vì plan này dùng schema câu hỏi đã được sửa ở đó.
 
 ## Quy ước
 - Không tạo branch, không commit, không deploy. Nguyên sẽ review.

@@ -50,7 +50,7 @@ Branch: `feat/gateway-doctor` (worktree `/work/workspace/apps/open-gateway-docto
 - `src/doctor/live_probes.rs`
 - `tests/doctor_integration.rs`
 - `web/src/pages/DoctorPage.tsx`
-- `docs/review-gateway-doctor.md`
+- `docs/notes/review-gateway-doctor.md`
 
 **Modified:**
 - `src/lib.rs`, `src/server.rs`, `src/ui/mod.rs`, `src/llm/key_balancer.rs`

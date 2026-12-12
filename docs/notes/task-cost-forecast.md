@@ -45,4 +45,4 @@ a projection to month end per gateway / combo / virtual key / provider, and whic
   crossing-date; integration test seeding usage logs over several days and asserting `/api/forecast`.
 - Before finishing run: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, `cd web && bun test`,
   `bun ./node_modules/typescript/bin/tsc --noEmit`, vite build.
-- When done write `docs/review-cost-forecast.md` and end with "DONE forecast".
+- When done write `docs/notes/review-cost-forecast.md` and end with "DONE forecast".

@@ -1,7 +1,7 @@
 # Task: Interactive Live Playground (Phase F, phần Playground)
 
 Ngày: 2026-12-06. Người yêu cầu: Nguyên. Người làm: codex (home vdaily).
-Bối cảnh đầy đủ nằm trong `docs/plan-live-models.md`. Backend WS passthrough (Phase A+B) đã xong và đang chạy trên prod.
+Bối cảnh đầy đủ nằm trong `docs/notes/plan-live-models.md`. Backend WS passthrough (Phase A+B) đã xong và đang chạy trên prod.
 
 ## Quy ước
 - **Chỉ làm trong worktree `/work/workspace/apps/open-gateway-live-playground`**, branch `feat/live-playground`. Không đụng `/work/workspace/apps/open-gateway`: agent khác đang sửa ở đó.

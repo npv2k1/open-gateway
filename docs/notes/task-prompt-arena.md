@@ -40,4 +40,4 @@ lower cost → safe to switch". Each pair can be opened to read both answers sid
   is excluded from combo SLO.
 - Before finishing run: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, `cd web && bun test`,
   `bun ./node_modules/typescript/bin/tsc --noEmit`, vite build.
-- When done write `docs/review-prompt-arena.md` and end with "DONE arena".
+- When done write `docs/notes/review-prompt-arena.md` and end with "DONE arena".

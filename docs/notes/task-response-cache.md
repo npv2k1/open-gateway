@@ -54,5 +54,5 @@ upstream again. Saves money and latency; the UI shows how much was saved.
   exact hit (upstream called once for two identical requests), semantic hit, bypass header, TTL expiry, streaming.
 - Before finishing run: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, `cd web && bun test`,
   `bun ./node_modules/typescript/bin/tsc --noEmit`, `bun ./node_modules/vite/bin/vite.js build`.
-- When done, write `docs/review-response-cache.md` (what changed, files, how to test, known limits) and reply
+- When done, write `docs/notes/review-response-cache.md` (what changed, files, how to test, known limits) and reply
   "DONE response-cache" in your pane summary.

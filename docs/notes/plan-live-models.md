@@ -232,7 +232,7 @@ Mốc dùng được đầu tiên: xong A và B. SDK `google-genai` kết nối 
    - Trong `writer_task`, khi gửi khung `AxumWsMsg::Close` mà `cl_tx.send(...)` báo lỗi (do `tungstenite` bên dưới đã tự đẩy khung Close phản hồi vào hàng đợi khi `cl_rx` đọc Close từ client), vẫn gọi `cl_tx.flush().await` trước khi thoát; đồng thời đóng gọn ở nhánh pre-setup close. Client nhận lại đúng `Close(1000)` thay vì `1006 ResetWithoutClosingHandshake` (đã assert trong `phase_b_live_ws_passthrough_failover_auth_close_and_limits`).
 5. **Gộp `build_gemini_live_ws_url` (`src/tasks/realtime.rs`):**
    - Xoá hàm trùng trong `src/tasks/realtime.rs`, thay bằng `pub use crate::live::upstream::build_gemini_live_ws_url;`.
-6. **Ghi chú `setup.sessionResumption.handle` (`docs/plan-live-models.md`):**
+6. **Ghi chú `setup.sessionResumption.handle` (`docs/notes/plan-live-models.md`):**
    - Đã cập nhật lưu ý ở mục "Rủi ro và lưu ý" về việc ở Phase B, client tự gửi `sessionResumption.handle` khi reconnect có thể trúng key/target khác; Phase C sẽ bind handle theo key.
 
 ### Kết quả verify (Fix review)
