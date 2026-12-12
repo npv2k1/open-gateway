@@ -34,6 +34,11 @@ import type {
   McpToolCallResult,
   NativeToolCapabilities,
   McpToolsSnapshot,
+  McpToolCallLog,
+  McpToolStat,
+  McpWorkflowConfig,
+  McpWorkflowRunResult,
+  McpWorkflowSuggestion,
   OAuthAuditEntry,
   OAuthConnectionSummary,
   OAuthPoolSummary,
@@ -312,6 +317,27 @@ export const api = {
     }),
   getMcpKeyHealth: () =>
     requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`),
+  getMcpLogs: (q: Partial<Record<'tool' | 'server' | 'combo' | 'status' | 'parent_id', string>> & { limit?: number; before_id?: number } = {}) => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) {
+      if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
+    }
+    const qs = params.toString();
+    return requestJson<McpToolCallLog[]>(`${getBasePath()}/api/mcp/logs${qs ? `?${qs}` : ''}`);
+  },
+  getMcpLogStats: () => requestJson<McpToolStat[]>(`${getBasePath()}/api/mcp/logs/stats`),
+  clearMcpLogs: () =>
+    requestJson<{ ok: boolean; deleted: number }>(`${getBasePath()}/api/mcp/logs`, {
+      method: 'DELETE',
+    }),
+  testMcpWorkflow: (name: string, workflow: McpWorkflowConfig, argumentsObj: unknown, combo?: string) =>
+    requestJson<McpWorkflowRunResult>(`${getBasePath()}/api/mcp/workflows/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, workflow, arguments: argumentsObj, combo: combo || null }),
+    }),
+  getMcpWorkflowSuggestions: () =>
+    requestJson<McpWorkflowSuggestion[]>(`${getBasePath()}/api/mcp/workflows/suggestions`),
   resetMcpKeyCooldown: (server?: string) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/mcp/keys/reset`, {
       method: 'POST',
@@ -321,7 +347,7 @@ export const api = {
   callMcpTool: (
     name: string,
     argumentsObj: unknown,
-    opts?: { server?: string; original_tool?: string; config?: McpServerConfig },
+    opts?: { server?: string; original_tool?: string; config?: McpServerConfig; combo?: string },
   ) =>
     requestJson<McpToolCallResult>(`${getBasePath()}/api/mcp/call`, {
       method: 'POST',
@@ -332,6 +358,7 @@ export const api = {
         server: opts?.server || null,
         original_tool: opts?.original_tool || null,
         config: opts?.config || null,
+        combo: opts?.combo || null,
       }),
     }),
   getGatewayHealth: (gw: string) =>

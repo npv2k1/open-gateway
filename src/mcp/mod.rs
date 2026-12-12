@@ -7,13 +7,20 @@
 //! - Prefix namespacing & allow/deny tool filtering
 //! - Session initialization & SSE/JSON upstream transport handling
 
+pub mod codemode;
+pub mod combo;
+
+pub use combo::McpCallContext;
+
 use crate::api_key::SharedApiKeySelector;
 use crate::config::{
-    ApiKeyStrategy, GatewayConfig, McpGatewayConfig, McpServerConfig, ProviderApiKeyConfig,
+    ApiKeyStrategy, GatewayConfig, McpGatewayConfig, McpServerConfig, McpWorkflowConfig,
+    ProviderApiKeyConfig,
 };
 use crate::llm::resolve_env_value;
 use crate::llm::selector::is_retryable_status;
 use crate::llm::types::openai_error_response;
+use crate::storage::{McpToolCallLog, Storage};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::State;
@@ -438,6 +445,8 @@ pub struct McpGateway {
     /// Cached upstream `Mcp-Session-Id` per `(server_name, key_label)`
     session_ids: RwLock<HashMap<(String, String), String>>,
     oauth: Option<Arc<crate::oauth::OAuthManager>>,
+    /// Tool call log sink (`None` disables logging)
+    storage: Option<Arc<Storage>>,
 }
 
 impl McpGateway {
@@ -458,6 +467,101 @@ impl McpGateway {
             tool_route_cache: RwLock::new(HashMap::new()),
             session_ids: RwLock::new(HashMap::new()),
             oauth: None,
+            storage: None,
+        }
+    }
+
+    /// Record tool calls in `storage` (when `log_tool_calls` is on)
+    pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    pub fn config(&self) -> &McpGatewayConfig {
+        &self.config
+    }
+
+    /// Workflow name when `tool_name` is a saved workflow tool (`<prefix>__<name>`)
+    fn workflow_name<'a>(&self, tool_name: &'a str) -> Option<&'a str> {
+        if !self.config.codemode.enabled {
+            return None;
+        }
+        let (prefix, name) = tool_name.split_once("__")?;
+        (prefix == self.config.codemode.workflow_prefix.trim()
+            && self.config.workflows.contains_key(name))
+        .then_some(name)
+    }
+
+    fn is_runner_tool(&self, tool_name: &str) -> bool {
+        self.config.codemode.enabled
+            && self.config.codemode.expose_runner
+            && tool_name == self.config.codemode.runner_tool
+    }
+
+    /// Whether `tool_name` is a workflow tool or the ad-hoc runner
+    pub fn is_codemode_tool(&self, tool_name: &str) -> bool {
+        self.workflow_name(tool_name).is_some() || self.is_runner_tool(tool_name)
+    }
+
+    fn record_call(
+        &self,
+        ctx: &McpCallContext,
+        call_id: &str,
+        tool: &str,
+        arguments: &Value,
+        outcome: &Result<McpToolCallResult, String>,
+        latency_ms: f64,
+    ) {
+        if !self.config.log_tool_calls {
+            return;
+        }
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let (server, original_tool, key_label, ok, error, result_preview) = match outcome {
+            Ok(r) => {
+                let tool_err = r.result.as_ref().filter(|v| codemode::result_is_error(v));
+                (
+                    r.server.clone(),
+                    r.original_tool.clone(),
+                    r.key_label.clone(),
+                    r.ok && tool_err.is_none(),
+                    r.error.clone().or_else(|| {
+                        tool_err.map(|v| truncate_chars(&codemode::extract_text(v), 500))
+                    }),
+                    r.result
+                        .as_ref()
+                        .map(|v| truncate_chars(&v.to_string(), 2000)),
+                )
+            }
+            Err(e) => (
+                String::new(),
+                String::new(),
+                None,
+                false,
+                Some(e.clone()),
+                None,
+            ),
+        };
+        let entry = McpToolCallLog {
+            id: 0,
+            call_id: call_id.to_string(),
+            parent_id: ctx.parent_id.clone(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            tool: tool.to_string(),
+            server,
+            original_tool,
+            combo: ctx.combo_name(),
+            source: ctx.source.to_string(),
+            key_label,
+            ok,
+            latency_ms,
+            error,
+            arguments: Some(truncate_chars(&arguments.to_string(), 4000)),
+            result_preview,
+        };
+        if let Err(e) = storage.insert_mcp_tool_call(&entry, self.config.log_retention) {
+            warn!("Failed to record MCP tool call: {}", e);
         }
     }
 
@@ -1091,7 +1195,8 @@ impl McpGateway {
             return Err(format!("MCP server '{}' is disabled", server_name));
         }
 
-        match self
+        let log_args = arguments.clone();
+        let out = match self
             .call_upstream_rpc(
                 server_name,
                 &srv,
@@ -1121,7 +1226,19 @@ impl McpGateway {
                 result: None,
                 error: Some(e),
             }),
+        };
+        if !is_preview {
+            let prefix = Self::effective_prefix(server_name, &srv);
+            self.record_call(
+                &McpCallContext::dashboard(None),
+                &new_call_id(),
+                &Self::namespace_name(&prefix, original_tool),
+                &log_args,
+                &out,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
         }
+        out
     }
 
     async fn resolve_tool_target(&self, tool_name: &str) -> Result<(String, String), String> {
@@ -1153,14 +1270,146 @@ impl McpGateway {
         Err(format!("Unknown or disabled MCP tool '{}'", tool_name))
     }
 
-    /// Invoke an aggregated MCP tool directly (used by Dashboard API and JSON-RPC `tools/call`)
+    /// Invoke an aggregated MCP tool from the Dashboard (no combo, logged as `dashboard`)
     pub async fn call_tool_direct(
         &self,
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpToolCallResult, String> {
+        self.call_tool_ctx(tool_name, arguments, &McpCallContext::dashboard(None))
+            .await
+    }
+
+    /// Invoke any exposed tool (upstream, workflow or runner) under `ctx`, with logging
+    pub async fn call_tool_ctx(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        ctx: &McpCallContext,
+    ) -> Result<McpToolCallResult, String> {
+        if let Some(wf_name) = self.workflow_name(tool_name) {
+            if !ctx.allows_workflow(wf_name) {
+                let out = Err(format!(
+                    "Workflow '{}' is not available in this combo",
+                    wf_name
+                ));
+                self.record_call(ctx, &new_call_id(), tool_name, &arguments, &out, 0.0);
+                return out;
+            }
+            let wf = self.config.workflows[wf_name].clone();
+            if !wf.enabled {
+                return Err(format!("Workflow '{}' is disabled", wf_name));
+            }
+            return Ok(self
+                .run_workflow_logged(tool_name, wf_name, &wf, arguments, ctx)
+                .await);
+        }
+        if self.is_runner_tool(tool_name) {
+            let wf: McpWorkflowConfig = match serde_json::from_value(json!({
+                "steps": arguments.get("steps").cloned().unwrap_or_else(|| json!([])),
+                "output": arguments.get("output").cloned(),
+            })) {
+                Ok(wf) => wf,
+                Err(e) => return Err(format!("Invalid codemode steps: {}", e)),
+            };
+            let input = arguments.get("input").cloned().unwrap_or_else(|| json!({}));
+            let started = Instant::now();
+            let call_id = new_call_id();
+            let run = self.run_workflow(&wf, input, ctx, &call_id).await;
+            let out = Ok(Self::workflow_call_result(tool_name, run, started));
+            self.record_call(
+                ctx,
+                &call_id,
+                tool_name,
+                &arguments,
+                &out,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return out;
+        }
+        self.call_upstream_tool_logged(tool_name, arguments, ctx)
+            .await
+    }
+
+    /// Run a saved or draft workflow and log the workflow call itself
+    pub async fn run_workflow_logged(
+        &self,
+        tool_name: &str,
+        _wf_name: &str,
+        wf: &McpWorkflowConfig,
+        arguments: Value,
+        ctx: &McpCallContext,
+    ) -> McpToolCallResult {
+        let started = Instant::now();
+        let call_id = new_call_id();
+        let run = self
+            .run_workflow(wf, arguments.clone(), ctx, &call_id)
+            .await;
+        let result = Self::workflow_call_result(tool_name, run, started);
+        self.record_call(
+            ctx,
+            &call_id,
+            tool_name,
+            &arguments,
+            &Ok(result.clone()),
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+        result
+    }
+
+    fn workflow_call_result(
+        tool_name: &str,
+        run: codemode::WorkflowRunResult,
+        started: Instant,
+    ) -> McpToolCallResult {
+        McpToolCallResult {
+            ok: true,
+            server: String::new(),
+            original_tool: tool_name.to_string(),
+            key_label: None,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            result: Some(run.result),
+            error: None,
+        }
+    }
+
+    /// Call an upstream tool after checking the combo, and log it
+    async fn call_upstream_tool_logged(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        ctx: &McpCallContext,
+    ) -> Result<McpToolCallResult, String> {
+        let started = Instant::now();
+        let call_id = new_call_id();
+        let args_for_log = arguments.clone();
+        let out = self.call_upstream_tool(tool_name, arguments, ctx).await;
+        self.record_call(
+            ctx,
+            &call_id,
+            tool_name,
+            &args_for_log,
+            &out,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+        out
+    }
+
+    async fn call_upstream_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        ctx: &McpCallContext,
+    ) -> Result<McpToolCallResult, String> {
         let started = Instant::now();
         let (server_name, original_tool) = self.resolve_tool_target(tool_name).await?;
+        if !ctx.allows_tool(&server_name, tool_name) {
+            return Err(format!(
+                "Tool '{}' is not available in combo '{}'",
+                tool_name,
+                ctx.combo_name().unwrap_or_default()
+            ));
+        }
         let srv = self
             .config
             .servers
@@ -1209,80 +1458,133 @@ impl McpGateway {
         }
     }
 
-    async fn aggregate_resources_list(&self) -> Value {
-        let futures =
-            self.config
-                .servers
-                .iter()
-                .filter(|(_, s)| s.enabled)
-                .map(|(s_name, srv)| async move {
-                    let Ok((res, _)) = self
-                        .call_upstream_rpc(s_name, srv, "resources/list", Some(json!({})))
-                        .await
-                    else {
-                        return Vec::new();
-                    };
-                    res.get("resources")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|mut item| {
-                            if let Some(uri) = item.get("uri").and_then(Value::as_str) {
-                                item["uri"] = json!(format!("mcp://{}/{}", s_name, uri));
-                            }
-                            item
-                        })
-                        .collect::<Vec<_>>()
-                });
+    async fn aggregate_resources_list(&self, ctx: &McpCallContext) -> Value {
+        let futures = self
+            .config
+            .servers
+            .iter()
+            .filter(|(n, s)| s.enabled && ctx.allows_server(n))
+            .map(|(s_name, srv)| async move {
+                let Ok((res, _)) = self
+                    .call_upstream_rpc(s_name, srv, "resources/list", Some(json!({})))
+                    .await
+                else {
+                    return Vec::new();
+                };
+                res.get("resources")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                            item["uri"] = json!(format!("mcp://{}/{}", s_name, uri));
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            });
         let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
         json!({ "resources": merged })
     }
 
-    async fn aggregate_prompts_list(&self) -> Value {
-        let futures =
-            self.config
-                .servers
-                .iter()
-                .filter(|(_, s)| s.enabled)
-                .map(|(s_name, srv)| async move {
-                    let prefix = Self::effective_prefix(s_name, srv);
-                    let Ok((res, _)) = self
-                        .call_upstream_rpc(s_name, srv, "prompts/list", Some(json!({})))
-                        .await
-                    else {
-                        return Vec::new();
-                    };
-                    res.get("prompts")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|mut item| {
-                            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                item["name"] = json!(Self::namespace_name(&prefix, name));
-                            }
-                            item
-                        })
-                        .collect::<Vec<_>>()
-                });
+    async fn aggregate_prompts_list(&self, ctx: &McpCallContext) -> Value {
+        let futures = self
+            .config
+            .servers
+            .iter()
+            .filter(|(n, s)| s.enabled && ctx.allows_server(n))
+            .map(|(s_name, srv)| async move {
+                let prefix = Self::effective_prefix(s_name, srv);
+                let Ok((res, _)) = self
+                    .call_upstream_rpc(s_name, srv, "prompts/list", Some(json!({})))
+                    .await
+                else {
+                    return Vec::new();
+                };
+                res.get("prompts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(name) = item.get("name").and_then(Value::as_str) {
+                            item["name"] = json!(Self::namespace_name(&prefix, name));
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            });
         let merged: Vec<Value> = join_all(futures).await.into_iter().flatten().collect();
         json!({ "prompts": merged })
     }
 
+    /// Tools visible under `ctx`: upstream tools, workflow tools and the runner tool
+    pub async fn list_tools_json(&self, ctx: &McpCallContext) -> Vec<Value> {
+        let snap = self.aggregated_tools_snapshot().await;
+        let mut tools: Vec<Value> = snap
+            .tools
+            .into_iter()
+            .filter(|t| t.enabled && ctx.allows_tool(&t.server, &t.name))
+            .map(|t| {
+                let mut obj = json!({
+                    "name": t.name,
+                    "inputSchema": t.input_schema
+                });
+                if let Some(d) = t.description {
+                    obj["description"] = json!(d);
+                }
+                obj
+            })
+            .collect();
+        if self.config.codemode.enabled {
+            let prefix = self.config.codemode.workflow_prefix.trim();
+            let mut names: Vec<&String> = self.config.workflows.keys().collect();
+            names.sort();
+            for name in names {
+                let wf = &self.config.workflows[name];
+                if !wf.enabled || !ctx.allows_workflow(name) {
+                    continue;
+                }
+                tools.push(json!({
+                    "name": Self::namespace_name(prefix, name),
+                    "description": wf.description.clone().unwrap_or_else(|| format!(
+                        "Workflow: {}",
+                        wf.steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>().join(" → ")
+                    )),
+                    "inputSchema": wf.input_schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }));
+            }
+            if self.config.codemode.expose_runner {
+                tools.push(json!({
+                    "name": self.config.codemode.runner_tool,
+                    "description": codemode::RUNNER_DESCRIPTION,
+                    "inputSchema": codemode::runner_input_schema(),
+                }));
+            }
+        }
+        tools
+    }
+
     /// Handle incoming MCP JSON-RPC 2.0 request at `/mcp`
     pub async fn handle_rpc_request(&self, body: Value) -> Response {
+        self.handle_rpc_request_ctx(body, &McpCallContext::rpc(None))
+            .await
+    }
+
+    /// Handle an MCP JSON-RPC 2.0 request under a combo context
+    pub async fn handle_rpc_request_ctx(&self, body: Value, ctx: &McpCallContext) -> Response {
         if let Some(arr) = body.as_array() {
             let mut responses = Vec::new();
             for item in arr {
-                if let Some(r) = self.dispatch_single_rpc(item).await.0 {
+                if let Some(r) = self.dispatch_single_rpc(item, ctx).await.0 {
                     responses.push(r);
                 }
             }
             return (StatusCode::OK, Json(Value::Array(responses))).into_response();
         }
 
-        let (resp_opt, diag) = self.dispatch_single_rpc(&body).await;
+        let (resp_opt, diag) = self.dispatch_single_rpc(&body, ctx).await;
         match resp_opt {
             Some(payload) => {
                 let mut http = (StatusCode::OK, Json(payload)).into_response();
@@ -1302,7 +1604,11 @@ impl McpGateway {
         }
     }
 
-    async fn dispatch_single_rpc(&self, req: &Value) -> (Option<Value>, Option<(String, String)>) {
+    async fn dispatch_single_rpc(
+        &self,
+        req: &Value,
+        ctx: &McpCallContext,
+    ) -> (Option<Value>, Option<(String, String)>) {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1338,22 +1644,7 @@ impl McpGateway {
                 None,
             ),
             "tools/list" => {
-                let snap = self.aggregated_tools_snapshot().await;
-                let tools_json: Vec<Value> = snap
-                    .tools
-                    .into_iter()
-                    .filter(|t| t.enabled)
-                    .map(|t| {
-                        let mut obj = json!({
-                            "name": t.name,
-                            "inputSchema": t.input_schema
-                        });
-                        if let Some(d) = t.description {
-                            obj["description"] = json!(d);
-                        }
-                        obj
-                    })
-                    .collect();
+                let tools_json = self.list_tools_json(ctx).await;
                 (
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -1379,10 +1670,14 @@ impl McpGateway {
                         None,
                     );
                 }
-                match self.call_tool_direct(tool_name, arguments).await {
+                match self.call_tool_ctx(tool_name, arguments, ctx).await {
                     Ok(call_res) if call_res.ok => {
                         let diag = (
-                            call_res.server,
+                            if call_res.server.is_empty() {
+                                "codemode".to_string()
+                            } else {
+                                call_res.server
+                            },
                             call_res.key_label.unwrap_or_else(|| "default".to_string()),
                         );
                         (
@@ -1408,7 +1703,7 @@ impl McpGateway {
                 }
             }
             "resources/list" => {
-                let result = self.aggregate_resources_list().await;
+                let result = self.aggregate_resources_list(ctx).await;
                 (
                     Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": result })),
                     None,
@@ -1436,7 +1731,12 @@ impl McpGateway {
                         None,
                     );
                 };
-                let Some(srv) = self.config.servers.get(s_name).filter(|s| s.enabled) else {
+                let Some(srv) = self
+                    .config
+                    .servers
+                    .get(s_name)
+                    .filter(|s| s.enabled && ctx.allows_server(s_name))
+                else {
                     return (
                         Some(jsonrpc_error(
                             req_id,
@@ -1463,7 +1763,7 @@ impl McpGateway {
                 }
             }
             "prompts/list" => {
-                let result = self.aggregate_prompts_list().await;
+                let result = self.aggregate_prompts_list(ctx).await;
                 (
                     Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": result })),
                     None,
@@ -1474,7 +1774,10 @@ impl McpGateway {
                 let mut found: Option<(String, &McpServerConfig, String)> = None;
                 if let Some((prefix, orig)) = pname.split_once("__") {
                     for (s_name, srv) in &self.config.servers {
-                        if srv.enabled && Self::effective_prefix(s_name, srv) == prefix {
+                        if srv.enabled
+                            && ctx.allows_server(s_name)
+                            && Self::effective_prefix(s_name, srv) == prefix
+                        {
                             found = Some((s_name.clone(), srv, orig.to_string()));
                             break;
                         }
@@ -1524,6 +1827,18 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
             "message": message
         }
     })
+}
+
+fn new_call_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Truncate to at most `max` characters on a char boundary, adding `…`
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
+    }
 }
 
 fn truncate_msg(s: &str) -> String {
@@ -1602,13 +1917,20 @@ async fn mcp_info_handler(State(state): State<AppState>) -> Response {
         })
         .collect();
     servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut combos: Vec<&String> = state.config.mcp.combos.keys().collect();
+    combos.sort();
+    let mut workflows: Vec<&String> = state.config.mcp.workflows.keys().collect();
+    workflows.sort();
 
     Json(json!({
         "name": state.config.mcp.server_name,
         "version": state.config.mcp.server_version,
         "protocol": "mcp-jsonrpc-2.0",
         "endpoint": state.config.mcp.base_path(),
-        "servers": servers
+        "servers": servers,
+        "combo_header": state.config.mcp.combo_header_name(),
+        "combos": combos,
+        "workflows": workflows
     }))
     .into_response()
 }
@@ -1639,7 +1961,27 @@ async fn mcp_rpc_handler(
         }
     };
 
-    state.mcp.handle_rpc_request(parsed).await
+    let combo = match combo::resolve_combo(&state.config.mcp, &headers) {
+        Ok(c) => c,
+        Err(msg) => {
+            let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(id, -32602, &msg)),
+            )
+                .into_response();
+        }
+    };
+    let combo_name = combo.as_ref().map(|(n, _)| n.clone());
+    let mut resp = state
+        .mcp
+        .handle_rpc_request_ctx(parsed, &McpCallContext::rpc(combo))
+        .await;
+    if let Some(v) = combo_name.and_then(|n| HeaderValue::from_str(&n).ok()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-open-gateway-mcp-combo"), v);
+    }
+    resp
 }
 
 /// Keep unused `Body` import satisfied if needed in tests

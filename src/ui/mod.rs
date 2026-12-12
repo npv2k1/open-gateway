@@ -228,6 +228,22 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     )
     .route(&format!("{}/api/mcp/call", base), post(mcp_call_handler))
     .route(
+        &format!("{}/api/mcp/logs", base),
+        get(mcp_logs_handler).delete(mcp_logs_clear_handler),
+    )
+    .route(
+        &format!("{}/api/mcp/logs/stats", base),
+        get(mcp_logs_stats_handler),
+    )
+    .route(
+        &format!("{}/api/mcp/workflows/test", base),
+        post(mcp_workflow_test_handler),
+    )
+    .route(
+        &format!("{}/api/mcp/workflows/suggestions", base),
+        get(mcp_workflow_suggestions_handler),
+    )
+    .route(
         &format!("{}/api/gateways/:gw/health", base),
         get(gw_health_handler),
     )

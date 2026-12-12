@@ -431,6 +431,97 @@ export interface McpGatewayConfig {
   default_timeout_seconds: number;
   default_cooldown_seconds: number;
   servers: Record<string, McpServerConfig>;
+  /** Request header that selects a combo (default "x-mcp-combo") */
+  combo_header?: string;
+  combos?: Record<string, McpComboConfig>;
+  codemode?: McpCodemodeConfig;
+  workflows?: Record<string, McpWorkflowConfig>;
+  log_tool_calls?: boolean;
+  log_retention?: number;
+}
+
+export interface McpComboConfig {
+  description?: string | null;
+  enabled: boolean;
+  /** Upstream servers in this combo (empty = all) */
+  servers: string[];
+  /** Namespaced allow-list (empty = all tools of the servers) */
+  allowed_tools: string[];
+  /** Namespaced tools turned off in this combo (trailing * wildcard) */
+  disabled_tools: string[];
+  /** Workflows exposed (empty = all) */
+  workflows: string[];
+}
+
+export interface McpCodemodeConfig {
+  enabled: boolean;
+  workflow_prefix: string;
+  expose_runner: boolean;
+  runner_tool: string;
+  max_calls: number;
+}
+
+export interface McpWorkflowStep {
+  id?: string | null;
+  tool: string;
+  arguments?: Record<string, unknown> | null;
+  when?: string | null;
+  foreach?: string | null;
+  continue_on_error?: boolean;
+}
+
+export interface McpWorkflowConfig {
+  description?: string | null;
+  enabled: boolean;
+  input_schema?: Record<string, unknown> | null;
+  steps: McpWorkflowStep[];
+  output?: unknown;
+}
+
+export interface McpToolCallLog {
+  id: number;
+  call_id: string;
+  parent_id: string | null;
+  timestamp: string;
+  tool: string;
+  server: string;
+  original_tool: string;
+  combo: string | null;
+  source: 'rpc' | 'dashboard' | 'workflow' | string;
+  key_label: string | null;
+  ok: boolean;
+  latency_ms: number;
+  error: string | null;
+  arguments: string | null;
+  result_preview: string | null;
+}
+
+export interface McpToolStat {
+  tool: string;
+  server: string;
+  calls: number;
+  errors: number;
+  avg_latency_ms: number;
+  last_at: string;
+}
+
+export interface McpWorkflowRunResult {
+  name?: string | null;
+  ok: boolean;
+  call_id: string;
+  result: unknown;
+  steps: Record<string, unknown>;
+  calls: number;
+  error: string | null;
+  latency_ms: number;
+}
+
+export interface McpWorkflowSuggestion {
+  name: string;
+  tools: string[];
+  count: number;
+  combo: string | null;
+  workflow: McpWorkflowConfig;
 }
 
 export interface TaskTargetConfig {

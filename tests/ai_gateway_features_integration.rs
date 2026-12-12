@@ -1317,7 +1317,8 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         storage.clone(),
         metrics.clone(),
     ));
-    let mcp = Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new()));
+    let mcp =
+        Arc::new(McpGateway::new(cfg.mcp.clone(), HashMap::new()).with_storage(storage.clone()));
     let tasks = Arc::new(TaskGateway::new(
         cfg.tasks.clone(),
         cfg.llm.clone(),
@@ -3443,4 +3444,269 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
         .unwrap();
     assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
     assert_eq!(groq_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_mcp_combo_codemode_workflow_and_tool_call_log() {
+    // Upstream "github": search returns JSON text, get_issue echoes its number, delete_repo fails
+    let gh_url = spawn_mock_server(Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let id = body["id"].clone();
+            let method = body["method"].as_str().unwrap_or("");
+            let result = if method == "tools/list" {
+                json!({ "tools": [
+                    { "name": "search", "inputSchema": {"type":"object"} },
+                    { "name": "get_issue", "inputSchema": {"type":"object"} },
+                    { "name": "delete_repo", "inputSchema": {"type":"object"} }
+                ]})
+            } else {
+                let tool = body["params"]["name"].as_str().unwrap_or("");
+                let args = body["params"]["arguments"].clone();
+                match tool {
+                    "search" => json!({ "content": [{ "type": "text",
+                        "text": json!({ "ids": [3, 5], "q": args["q"] }).to_string() }] }),
+                    "get_issue" => json!({ "content": [{ "type": "text",
+                        "text": format!("issue {}", args["number"]) }] }),
+                    _ => {
+                        json!({ "isError": true, "content": [{ "type": "text", "text": "nope" }] })
+                    }
+                }
+            };
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        }),
+    ))
+    .await;
+    let pg_url = spawn_mock_server(Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let id = body["id"].clone();
+            let result = if body["method"] == "tools/list" {
+                json!({ "tools": [{ "name": "query", "inputSchema": {"type":"object"} }] })
+            } else {
+                json!({ "content": [{ "type": "text", "text": "rows" }] })
+            };
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        }),
+    ))
+    .await;
+
+    let server = |url: String, prefix: &str| McpServerConfig {
+        url: format!("{}/mcp", url),
+        auth_header: "Authorization".into(),
+        auth_prefix: "Bearer ".into(),
+        api_key: None,
+        api_keys: vec![],
+        key_strategy: ApiKeyStrategy::RoundRobin,
+        api_key_pool: None,
+        oauth_pool: None,
+        headers: HashMap::new(),
+        tool_prefix: Some(prefix.into()),
+        allowed_tools: vec![],
+        denied_tools: vec![],
+        timeout_seconds: Some(5),
+        description: None,
+        enabled: true,
+    };
+    let mut cfg = GatewayConfig::default();
+    cfg.ui.enabled = true;
+    cfg.ui.path = "/_gateway".into();
+    cfg.mcp.enabled = true;
+    cfg.mcp
+        .servers
+        .insert("github".into(), server(gh_url, "gh"));
+    cfg.mcp.servers.insert("pg".into(), server(pg_url, "pg"));
+    cfg.mcp.combos.insert(
+        "dev".into(),
+        open_gateway::config::McpComboConfig {
+            servers: vec!["github".into()],
+            disabled_tools: vec!["gh__delete_*".into()],
+            ..Default::default()
+        },
+    );
+    cfg.mcp.workflows.insert(
+        "triage".into(),
+        serde_json::from_value(json!({
+            "description": "Search then read every issue",
+            "input_schema": { "type": "object", "properties": { "q": { "type": "string" } } },
+            "steps": [
+                { "id": "found", "tool": "gh__search", "arguments": { "q": "{{input.q}}" } },
+                { "id": "issues", "tool": "gh__get_issue",
+                  "foreach": "{{steps.found.json.ids}}", "arguments": { "number": "{{item}}" } }
+            ],
+            "output": { "query": "{{steps.found.json.q}}", "issues": "{{steps.issues.text}}" }
+        }))
+        .unwrap(),
+    );
+    cfg.mcp.codemode.expose_runner = true;
+    cfg.validate().unwrap();
+
+    let (app, storage) = build_gateway_router_with_state(cfg);
+    let rpc = |combo: Option<&str>, body: Value| {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("content-type", "application/json");
+        if let Some(c) = combo {
+            b = b.header("x-mcp-combo", c);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    };
+    async fn read(resp: axum::response::Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    }
+
+    // Combo "dev": only github tools, delete_repo turned off, workflow + runner listed
+    let (_, list) = read(
+        app.clone()
+            .oneshot(rpc(
+                Some("dev"),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["gh__search", "gh__get_issue", "wf__triage", "codemode__run"]
+    );
+
+    // Without a combo every server is visible
+    let (_, all) = read(
+        app.clone()
+            .oneshot(rpc(
+                None,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(all["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "pg__query"));
+
+    // Tools outside the combo are refused; unknown combos are a 400
+    let (_, refused) = read(
+        app.clone()
+            .oneshot(rpc(
+                Some("dev"),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pg__query","arguments":{}}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not available in combo"));
+    let (status, _) = read(
+        app.clone()
+            .oneshot(rpc(
+                Some("nope"),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // One workflow call runs search + 2 get_issue calls
+    let (_, wf) = read(
+        app.clone()
+            .oneshot(rpc(
+                Some("dev"),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wf__triage","arguments":{"q":"bug"}}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        wf["result"]["structuredContent"],
+        json!({ "query": "bug", "issues": ["issue 3", "issue 5"] })
+    );
+
+    // Ad-hoc runner: two steps in one call, second reads the first
+    let (_, run) = read(
+        app.clone()
+            .oneshot(rpc(
+                None,
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codemode__run","arguments":{
+                    "steps": [
+                        { "id": "s", "tool": "gh__search", "arguments": { "q": "x" } },
+                        { "tool": "gh__get_issue", "arguments": { "number": "{{steps.s.json.ids.1}}" } }
+                    ]
+                }}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(run["result"]["content"][0]["text"], "issue 5");
+
+    // A failing step ends the workflow with an isError result
+    let (_, failed) = read(
+        app.clone()
+            .oneshot(rpc(
+                None,
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codemode__run","arguments":{
+                    "steps": [{ "tool": "gh__delete_repo" }]
+                }}}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(failed["result"]["isError"], true);
+
+    // Every call is logged: workflow steps carry the workflow's call id
+    let logs = storage
+        .list_mcp_tool_calls(&open_gateway::storage::McpToolLogQuery::default())
+        .unwrap();
+    let wf_row = logs.iter().find(|r| r.tool == "wf__triage").unwrap();
+    assert!(wf_row.ok);
+    assert_eq!(wf_row.combo.as_deref(), Some("dev"));
+    let steps: Vec<_> = logs
+        .iter()
+        .filter(|r| r.parent_id.as_deref() == Some(wf_row.call_id.as_str()))
+        .collect();
+    assert_eq!(steps.len(), 3);
+    assert!(steps
+        .iter()
+        .all(|r| r.source == "workflow" && r.server == "github"));
+    let refused_row = logs.iter().find(|r| r.tool == "pg__query").unwrap();
+    assert!(!refused_row.ok);
+    assert!(logs
+        .iter()
+        .any(|r| r.tool == "gh__delete_repo" && !r.ok && r.error.as_deref() == Some("nope")));
+
+    // Dashboard log API
+    let (status, api_rows) = read(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_gateway/api/mcp/logs?tool=wf__triage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api_rows.as_array().unwrap().len(), 1);
 }

@@ -384,6 +384,7 @@ impl GatewayConfig {
         }
 
         // Validate MCP gateway configuration
+        self.mcp.validate_combos_and_workflows()?;
         if self.mcp.enabled {
             let base = self.mcp.base_path();
             if !self.mcp.path.starts_with('/') || base.is_empty() {
