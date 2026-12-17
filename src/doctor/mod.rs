@@ -113,6 +113,42 @@ impl DoctorService {
 
         let mut findings = static_checks::run_static_checks(&state.config, &state.oauth, gw_filter);
 
+        for name in state.config.hosts.keys() {
+            if gw_filter.is_some_and(|id| {
+                !state.config.gateways.get(id).is_some_and(|g| {
+                    g.providers
+                        .values()
+                        .any(|p| p.host.as_deref() == Some(name))
+                })
+            }) {
+                continue;
+            }
+            let status = state
+                .llm
+                .selector()
+                .hosts
+                .get(name)
+                .map_or(crate::hosts::Status::Unpinned, |t| t.status());
+            let ready = status == crate::hosts::Status::Connected;
+            findings.push(DoctorFinding {
+                id: format!("compute_host.{name}"),
+                severity: if ready {
+                    DoctorSeverity::Ok
+                } else {
+                    DoctorSeverity::Warn
+                },
+                area: "compute_hosts".into(),
+                subject: name.clone(),
+                title: format!("Compute host {name}"),
+                detail: format!("SSH tunnel {status:?}"),
+                fix: if ready {
+                    String::new()
+                } else {
+                    "Verify the SSH fingerprint, credential and Ollama endpoint in Settings.".into()
+                },
+                ui_path: "/observe/compute-hosts".into(),
+            });
+        }
         if req.live {
             let live_findings = live_probes::run_live_probes(state, gw_filter).await;
             findings.extend(live_findings);

@@ -1,5 +1,9 @@
 //! Shared, loopback-only OpenSSH direct-tcpip forwards for Ollama.
+mod monitor;
+mod parse;
 mod ssh;
+use monitor::Monitor;
+pub(crate) use parse::Sample;
 
 use crate::{
     config::{ComputeHost, GatewayConfig, HostAuth},
@@ -66,6 +70,7 @@ pub(crate) struct Tunnel {
     storage: Arc<Storage>,
     status: watch::Receiver<Status>,
     refresh: watch::Sender<()>,
+    pub monitor: Arc<Monitor>,
     pub url: String,
     pub client: reqwest::Client,
 }
@@ -124,17 +129,33 @@ impl Tunnel {
             .build()?;
         let (tx, status) = watch::channel(Status::Connecting);
         let (refresh, rx) = watch::channel(());
-        runtime.spawn(run(name, config.clone(), storage.clone(), listener, tx, rx));
+        let monitor = Arc::new(Monitor::default());
+        runtime.spawn(run(
+            name,
+            config.clone(),
+            storage.clone(),
+            listener,
+            tx,
+            rx,
+            monitor.clone(),
+        ));
         Ok(Self {
             config,
             storage,
             status,
             refresh,
+            monitor,
             url,
             client,
         })
     }
 
+    pub async fn history(&self, name: &str) -> anyhow::Result<Vec<Sample>> {
+        let db = self.storage.clone();
+        let host = self.config.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || db.host_history(&name, &host)).await?
+    }
     pub fn status(&self) -> Status {
         if self.status.has_changed().is_err() {
             Status::Disconnected
@@ -187,6 +208,7 @@ async fn run(
     listener: TcpListener,
     status: watch::Sender<Status>,
     mut refresh: watch::Receiver<()>,
+    monitor: Arc<Monitor>,
 ) {
     let mut delay = 1;
     loop {
@@ -199,7 +221,11 @@ async fn run(
             };
             status.send_replace(Status::Connected);
             let started = tokio::time::Instant::now();
-            let result = forward(session, &host, &listener).await;
+            let session = Arc::new(session);
+            let result = tokio::select! {
+                status=forward(session.clone(), &host, &listener)=>status,
+                _=monitor.poll(&session,&name,&host,&storage)=>Status::Disconnected,
+            };
             if started.elapsed() >= Duration::from_secs(30) {
                 delay = 1;
             }
@@ -236,8 +262,7 @@ async fn run(
     }
 }
 
-async fn forward(session: ssh::Session, host: &ComputeHost, listener: &TcpListener) -> Status {
-    let session = Arc::new(session);
+async fn forward(session: Arc<ssh::Session>, host: &ComputeHost, listener: &TcpListener) -> Status {
     let mut channels = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {

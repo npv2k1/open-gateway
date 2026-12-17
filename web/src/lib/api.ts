@@ -1,5 +1,6 @@
 import type {
   ComputeHost,
+  HostMetrics,
   KeyPoolStats,
   ActiveAlertState,
   AgentInteractionRecord,
@@ -128,6 +129,12 @@ export const api = {
     requestJson<{ revision: string; hosts: { name: string; config: ComputeHost; status: string }[]; secret_key_configured: boolean }>(
       `${getBasePath()}/api/hosts`, { signal },
     ),
+  hostMetrics: (name: string, signal?: AbortSignal) =>
+    requestJson<HostMetrics>(
+      `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/metrics`, { signal },
+    ),
+  detectHost: (name: string) =>
+    request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/detect`, { method: 'POST' }),
   testHost: (name: string) =>
     requestJson<{ status: string; fingerprint?: string; ollama_reachable?: boolean }>(
       `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/test`, { method: 'POST' },

@@ -21,6 +21,8 @@ pub(super) fn routes(
             &format!("{base}/api/hosts/:name"),
             get(get_host).put(update).delete(remove),
         )
+        .route(&format!("{base}/api/hosts/:name/metrics"), get(metrics))
+        .route(&format!("{base}/api/hosts/:name/detect"), post(detect))
         .route(&format!("{base}/api/hosts/:name/test"), post(test))
         .route(
             &format!("{base}/api/hosts/:name/secret"),
@@ -69,6 +71,34 @@ async fn list(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({"hosts":hosts, "revision":crate::config::preview::revision(&state.config), "secret_key_configured": state.oauth.is_secret_key_configured()}))
         .into_response()
+}
+
+async fn metrics(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    let Some(host) = state.config.hosts.get(&name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tunnel = state.llm.selector().hosts.get(&name);
+    let history = match tunnel {
+        Some(t) => t.history(&name).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Json(json!({
+        "status": status(&state, &name, host),
+        "latest": tunnel.and_then(|t| t.monitor.latest()),
+        "history": history
+    }))
+    .into_response()
+}
+
+async fn detect(State(state): State<AppState>, Path(name): Path<String>) -> StatusCode {
+    if !state.config.hosts.contains_key(&name) {
+        return StatusCode::NOT_FOUND;
+    }
+    let Some(tunnel) = state.llm.selector().hosts.ready(&name) else {
+        return StatusCode::CONFLICT;
+    };
+    tunnel.monitor.request_detection();
+    StatusCode::ACCEPTED
 }
 
 async fn get_host(State(state): State<AppState>, Path(name): Path<String>) -> Response {

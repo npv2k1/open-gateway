@@ -1,5 +1,9 @@
 use super::*;
-use crate::{config::ComputeHost, hosts::HostSecret, oauth::OAuthCipher};
+use crate::{
+    config::ComputeHost,
+    hosts::{HostSecret, Sample},
+    oauth::OAuthCipher,
+};
 
 // A name reused for a different SSH identity must not inherit its credentials.
 fn aad(name: &str, host: &ComputeHost) -> anyhow::Result<Vec<u8>> {
@@ -106,4 +110,73 @@ fn rejected_config_write_keeps_credentials() {
         )
         .unwrap();
     assert_eq!(count, 1);
+}
+
+impl Storage {
+    pub(crate) fn record_host_sample(
+        &self,
+        name: &str,
+        host: &ComputeHost,
+        sample: &Sample,
+    ) -> anyhow::Result<()> {
+        let key = aad(name, host)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO host_metrics(identity,at,sample) VALUES (?1,?2,?3)",
+            params![key, sample.at, serde_json::to_string(sample)?],
+        )?;
+        tx.execute(
+            "DELETE FROM host_metrics WHERE at < ?1",
+            [sample.at - 3_600_000],
+        )?;
+        tx.execute(
+            "DELETE FROM host_metrics WHERE identity=?1 AND at <= (
+                SELECT at FROM host_metrics WHERE identity=?1 ORDER BY at DESC LIMIT 1 OFFSET 240
+            )",
+            [key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn host_history(
+        &self,
+        name: &str,
+        host: &ComputeHost,
+    ) -> anyhow::Result<Vec<Sample>> {
+        let conn = self.conn.lock().unwrap();
+        let mut query = conn
+            .prepare("SELECT sample FROM host_metrics WHERE identity=?1 AND at>=?2 ORDER BY at")?;
+        let rows = query.query_map(
+            params![
+                aad(name, host)?,
+                chrono::Utc::now().timestamp_millis() - 3600000
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+    }
+}
+
+#[test]
+fn history_is_bounded_and_scoped_to_ssh_identity() {
+    let db = Storage::open_in_memory().unwrap();
+    let mut host: ComputeHost = toml::from_str("host='gpu.local'\nuser='runner'").unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    for n in 0..242 {
+        db.record_host_sample(
+            "gpu",
+            &host,
+            &Sample {
+                at: now - 241 + n,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let history = db.host_history("gpu", &host).unwrap();
+    assert_eq!(history.len(), 240);
+    assert_eq!(history[0].at, now - 239);
+    host.user = "other".into();
+    assert!(db.host_history("gpu", &host).unwrap().is_empty());
 }

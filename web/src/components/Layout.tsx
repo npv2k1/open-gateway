@@ -91,6 +91,7 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
   {
     label: 'OBSERVE',
     items: [
+      { id: 'compute-hosts', label: 'Compute Hosts', icon: Server, keywords: ['ssh', 'ollama', 'gpu'] },
       { id: 'doctor', label: 'Doctor', icon: Stethoscope, keywords: ['health', 'checkup', 'doctor', 'probe'] },
       { id: 'usage', label: 'Usage & Logs', icon: BarChart3 },
       { id: 'agents', label: 'Agents', icon: Bot, keywords: ['antigravity', 'interactions', 'agent'] },

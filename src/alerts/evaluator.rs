@@ -111,6 +111,38 @@ impl AlertManager {
             ));
         }
 
+        if enabled_rules
+            .iter()
+            .any(|r| r.kind == AlertRuleKind::ComputeHost)
+        {
+            if let Some(llm) = legacy_llm {
+                let mut active = self.firing_subjects_for_kind(AlertRuleKind::ComputeHost);
+                for (name, config) in &gw_cfg.hosts {
+                    if config.fingerprint.is_none() {
+                        continue;
+                    }
+                    let tunnel = llm.selector().hosts.get(name);
+                    let status = tunnel.map_or(crate::hosts::Status::Disconnected, |t| t.status());
+                    let latest = tunnel.and_then(|t| t.monitor.latest());
+                    let sample = latest
+                        .as_ref()
+                        .map(|s| &s.sample)
+                        .filter(|s| chrono::Utc::now().timestamp_millis() - s.at < 60000);
+                    for (metric, condition) in host_conditions(status, sample) {
+                        let subject = format!("{name}/{metric}");
+                        let firing = active.contains(&subject);
+                        active.retain(|s| s != &subject);
+                        if let Some(breach) = condition {
+                            if breach || firing {
+                                events.push(host_event(subject, breach));
+                            }
+                        }
+                    }
+                }
+                events.extend(active.into_iter().map(|subject| host_event(subject, false)));
+            }
+        }
+
         for ev in events {
             self.process_event(ev).await;
         }
@@ -522,4 +554,79 @@ fn evaluate_gateway_error_rate(
         }
     }
     out
+}
+
+fn host_conditions(
+    status: crate::hosts::Status,
+    sample: Option<&crate::hosts::Sample>,
+) -> [(&'static str, Option<bool>); 4] {
+    use crate::hosts::Status;
+    let connected = status == Status::Connected;
+    let sample = sample.filter(|_| connected);
+    [
+        (
+            "disconnected",
+            match status {
+                Status::Connecting | Status::MissingSecret | Status::Unpinned => None,
+                _ => Some(!connected),
+            },
+        ),
+        (
+            "VRAM > 95%",
+            sample.and_then(|s| {
+                Some(s.vram_used_mib? as f64 > s.vram_mib.filter(|n| *n > 0)? as f64 * 0.95)
+            }),
+        ),
+        (
+            "disk >= 95%",
+            sample.and_then(|s| s.disk_pct).map(|v| v >= 95.),
+        ),
+        (
+            "GPU >= 85 C",
+            sample.and_then(|s| s.temp_c).map(|v| v >= 85.),
+        ),
+    ]
+}
+
+fn host_event(subject: String, breach: bool) -> AlertEventInput {
+    let status = if breach {
+        AlertStatus::Firing
+    } else {
+        AlertStatus::Resolved
+    };
+    AlertEventInput {
+        kind: AlertRuleKind::ComputeHost,
+        status,
+        message: format!("Compute host {subject} {}", status.as_str()),
+        details: json!({"subject":subject}),
+        subject,
+        target_channels: None,
+        alert_key_scope: None,
+    }
+}
+
+#[test]
+fn compute_host_thresholds_and_unknowns() {
+    use crate::hosts::{Sample, Status};
+    let mut s = Sample {
+        vram_mib: Some(100),
+        vram_used_mib: Some(95),
+        disk_pct: Some(95.),
+        temp_c: Some(85.),
+        ..Default::default()
+    };
+    let flags = |status, s| host_conditions(status, s).map(|(_, v)| v);
+    assert_eq!(
+        flags(Status::Connected, Some(&s)),
+        [Some(false), Some(false), Some(true), Some(true)]
+    );
+    assert_eq!(
+        flags(Status::Disconnected, Some(&s)),
+        [Some(true), None, None, None]
+    );
+    s.vram_used_mib = Some(96);
+    assert_eq!(
+        host_conditions(Status::Connected, Some(&s))[1].1,
+        Some(true)
+    );
 }

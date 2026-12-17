@@ -36,6 +36,7 @@ struct Ssh {
     port: u16,
     logins: Arc<AtomicUsize>,
     reject: Arc<AtomicBool>,
+    platform: Arc<AtomicUsize>,
 }
 
 impl server::Handler for Ssh {
@@ -66,6 +67,57 @@ impl server::Handler for Ssh {
             },
         )
     }
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+    async fn exec_request(
+        &mut self,
+        id: russh::ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let platform = self.platform.load(Ordering::SeqCst);
+        let out = match std::str::from_utf8(data).unwrap() {
+            "uname -sm" if platform == 2 => "Darwin x86_64",
+            "uname -sm" if platform == 1 => "Darwin arm64",
+            "uname -sm" => "Linux x86_64",
+            "df -Pk /" => "/dev/sda 100 88 12 88% /",
+            "ollama ps" => "NAME ID SIZE\nllama:8b abc 3GB",
+            "command -v ollama" => "/usr/bin/ollama",
+            "ollama --version" => "ollama version is 0.13.1",
+            "cat /etc/os-release" => "PRETTY_NAME=\"Debian\"",
+            "cat /proc/meminfo" => "MemTotal: 8388608 kB\nMemAvailable: 1048576 kB",
+            "cat /proc/loadavg" => "1.5 1.2 1.1",
+            "nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits" => if platform == 0 { "RTX, 8192, 6000, 75, 71, 220" } else { "" },
+            "rocm-smi --showmeminfo vram --showuse --showtemp --showpower --json" => if platform == 3 {r#"{"card0":{"GPU use (%)":"36"}}"#} else { "" },
+            "systemctl show ollama.service -p LoadState --value" => "loaded",
+            "sysctl -n hw.memsize" => "8589934592",
+            "vm_stat" => "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 512.\nPages inactive: 512.",
+            "sysctl -n vm.loadavg" => "{ 0.5 0.7 1.0 }",
+            "system_profiler SPDisplaysDataType" if platform == 2 => "Chipset Model: Intel Iris",
+            "system_profiler SPDisplaysDataType" => "Chipset Model: Apple M2\nTotal Number of Cores: 10",
+            "brew services list" if platform == 2 => "",
+            "test -d /Applications/Ollama.app && echo installed" if platform == 2 => "installed",
+            "brew services list" => "ollama started runner",
+            "test -d /Applications/Ollama.app && echo installed" => "",
+            other => panic!("unexpected command {other}"),
+        };
+        session.channel_success(id)?;
+        if !out.is_empty() {
+            session.data(id, out.as_bytes())?;
+        }
+        session.exit_status_request(id, 0)?;
+        session.eof(id)?;
+        session.close(id)?;
+        Ok(())
+    }
+
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<server::Msg>,
@@ -137,6 +189,22 @@ async fn call(app: &Router, method: &str, path: &str, body: Value, expected: u16
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
+async fn wait_metrics(app: &Router, os: &str, count: usize) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let value = call(app, "GET", &format!("{HOST}/metrics"), Value::Null, 200).await;
+            if value["latest"]["profile"]["os"] == os
+                && value["history"].as_array().unwrap().len() >= count
+            {
+                return value["latest"].clone();
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 async fn wait_state(app: &Router, expected: &str) {
     timeout(Duration::from_secs(10), async {
         loop {
@@ -202,7 +270,9 @@ async fn pinned_tunnel_routes_reconnects_and_fails_over() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_port = listener.local_addr().unwrap().port();
     let logins = Arc::new(AtomicUsize::new(0));
+    let platform = Arc::new(AtomicUsize::new(0));
     let handler = Ssh {
+        platform: platform.clone(),
         port,
         logins: logins.clone(),
         reject: reject.clone(),
@@ -281,6 +351,8 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     let list = call(&app, "GET", "/_gateway/api/hosts", Value::Null, 200).await;
     assert_eq!(list["hosts"][0]["status"], "unpinned");
     assert_eq!(list["secret_key_configured"], true);
+    let detect = format!("{HOST}/detect");
+    call(&app, "POST", &detect, Value::Null, 409).await;
     let test = format!("{HOST}/test");
     let secret = format!("{HOST}/secret");
     let password = json!({"password":"test-only-password"});
@@ -321,6 +393,35 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     chat(&app, "ollama").await;
     chat(&app, "ollama").await;
     assert_eq!(logins.load(Ordering::SeqCst), 1);
+    let linux = wait_metrics(&app, "Linux", 1).await;
+    assert_eq!(linux["profile"]["gpu_kind"], "nvidia");
+    assert_eq!(linux["profile"]["service_manager"], "systemd");
+    assert_eq!(linux["profile"]["ollama_port"], port);
+    assert_eq!(linux["sample"]["vram_used_mib"], 6000);
+    assert_eq!(linux["models"][0], "llama:8b");
+    platform.store(1, Ordering::SeqCst);
+    call(&app, "POST", &detect, Value::Null, 202).await;
+    let apple = wait_metrics(&app, "macOS", 2).await;
+    assert_eq!(apple["profile"]["gpu_kind"], "apple_silicon");
+    assert_eq!(apple["profile"]["gpu_cores"], 10);
+    assert_eq!(apple["profile"]["service_manager"], "brew");
+    assert!(apple["sample"]["gpu_pct"].is_null());
+    for (index, os, kind, manager) in [
+        (2, "macOS", "cpu", "app"),
+        (3, "Linux", "amd", "systemd"),
+        (4, "Linux", "cpu", "systemd"),
+    ] {
+        platform.store(index, Ordering::SeqCst);
+        call(&app, "POST", &detect, Value::Null, 202).await;
+        let snapshot = wait_metrics(&app, os, index + 1).await;
+        assert_eq!(snapshot["profile"]["gpu_kind"], kind);
+        assert_eq!(snapshot["profile"]["service_manager"], manager);
+        assert_eq!(
+            snapshot["sample"]["gpu_pct"],
+            if index == 3 { json!(36.0) } else { Value::Null }
+        );
+        assert!(snapshot["sample"]["vram_used_mib"].is_null());
+    }
     // An unrelated config reload must reuse the established SSH connection.
     call(
         &app,

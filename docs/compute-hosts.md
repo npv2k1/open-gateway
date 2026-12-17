@@ -52,12 +52,26 @@ Use the configured master token header. The default prefix is `/_gateway/api/hos
 | POST | / | Create a host with a JSON object containing `name` and `config` |
 | GET, PUT | /{name} | Read a host or replace its config with a host object |
 | POST | /{name}/test | Discover an unpinned fingerprint or test a saved connection |
+| GET | /{name}/metrics | Read tunnel status, the latest snapshot and numeric history |
+| POST | /{name}/detect | Queue a profile refresh on a connected tunnel (202) |
 | PUT | /{name}/secret | Submit `private_key` and optional `passphrase`, or `password` |
 | DELETE | /{name}/secret | Disconnect and clear the stored credential |
 | DELETE | /{name} | Remove an unreferenced host and its credential |
 
 Send the revision from the list response as `If-Match` when updating credentials. Secret values are write-only. When removing a host through Settings or TOML, clear the credential separately. Do not put SSH secrets in TOML, provider headers or draft JSON.
 
+## Monitoring
+
+Open **Observe → Compute Hosts** to select an applied host, inspect its profile or use **Detect again** after a hardware or Ollama change. Expand **Manage hosts and credentials** to edit the draft. Changing the SSH address, port, user, authentication method or fingerprint clears the saved credential on apply. Enter the credential again after checking the fingerprint.
+
+The monitor shares the pinned SSH session. It uses fixed read-only commands without a terminal or sudo. The SSH account needs permission to execute these commands to see metrics. Forwarding can still work if command execution is disabled. Each command has a timeout and a 64 KiB stdout limit. Missing measurements are null.
+
+The gateway samples every 15 seconds while connected and keeps the latest profile and readings in memory. It checks the OS, architecture and Linux GPU on each sample and refreshes the full profile on connection, on request and every 20 samples. SQLite holds up to 240 numeric samples per SSH identity. History covers the last hour. The next sample prunes older rows. Model names stay in memory.
+
+Linux uses MemAvailable to estimate RAM use. For multiple GPUs the monitor sums memory and power, averages utilization and reports the hottest card. Apple Silicon shows unified memory. On macOS, used RAM is estimated from free and inactive pages and GPU utilization is unavailable. The disk value refers to the root filesystem. The Ollama port is the configured SSH forwarding destination. The version and loaded models come from the remote CLI, so make sure its PATH and OLLAMA_HOST match the forwarded instance.
+
+Enable **Compute Host** in **Alerts** (rule kind `compute_host`) and select delivery channels. Separate conditions cover a disconnected tunnel, VRAM above 95%, root disk at or above 95% and GPU temperature at or above 85 °C. Missing and stale measurements do not trigger recovery notifications. Doctor reports tunnel status and Flow Graph shows the compute host for each SSH-backed gateway provider.
+
 ## Local verification
 
-Run `cargo test --test compute_hosts`. The test uses loopback SSH and HTTP fixtures, a temporary SQLite database and a test-only encryption key. It exercises first contact, host key mismatch, password and Ed25519 authentication, config reload, connection loss, fallback and recovery.
+Run `cargo test --test compute_hosts`. The test uses loopback SSH and HTTP fixtures, a temporary SQLite database and a test-only encryption key. It exercises first contact, host key mismatch, password and Ed25519 authentication, config reload, connection loss, fallback, recovery, concurrent channel rejection and profile changes across Linux NVIDIA, AMD, CPU, Apple Silicon and Intel Mac fixtures.

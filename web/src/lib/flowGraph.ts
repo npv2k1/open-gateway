@@ -243,13 +243,13 @@ export function buildTopologyGraph(
           const pNode = g.node(`gw:${gwId}:provider:${t.provider}`, 3, {
             kind: 'provider',
             title: `${gwId}/${t.provider}`,
-            subtitle: pcfg ? `${pcfg.format} · ${hostOf(pcfg.base_url)}` : 'missing provider',
+            subtitle: pcfg ? `${pcfg.format} · ${pcfg.host ? 'SSH · ' + pcfg.host : hostOf(pcfg.base_url)}` : 'missing provider',
             health: !pcfg ? 'error' : pcfg.enabled ? 'ok' : 'disabled',
             details: pcfg
               ? [
                   ['Gateway', gwId],
                   ['Format', pcfg.format],
-                  ['Base URL', pcfg.base_url],
+                  [pcfg.host ? 'Compute host' : 'Base URL', pcfg.host || pcfg.base_url],
                   ...(pcfg.api_key_pool ? ([['Key pool', pcfg.api_key_pool]] as [string, string][]) : []),
                 ]
               : [['Error', 'Provider missing from group']],

@@ -52,6 +52,11 @@ const ALL_RULE_KINDS: { kind: AlertRuleKind; label: string; help: string }[] = [
     help: 'Fires when upstream key usage reaches >= threshold_pct % of its configured limit.',
   },
   {
+    kind: 'compute_host',
+    label: 'Compute Host',
+    help: 'SSH disconnected, VRAM above 95%, root disk at 95% or GPU at 85°C.',
+  },
+  {
     kind: 'gateway_error_rate',
     label: 'Gateway Error Rate',
     help: 'Fires when gateway 4xx/5xx ratio over window_secs meets error_rate with min_requests.',
