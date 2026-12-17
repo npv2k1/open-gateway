@@ -252,16 +252,6 @@ async fn test(State(state): State<AppState>, Path(name): Path<String>) -> Respon
     if current != Status::Connected {
         current = tunnel.retry().await;
     }
-    let ok = current == Status::Connected
-        && tunnel
-            .client
-            .get(format!(
-                "{}/api/version",
-                tunnel.url.trim_end_matches("/v1")
-            ))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .is_ok_and(|res| res.status().is_success());
+    let ok = current == Status::Connected && tunnel.monitor.test_ollama().await;
     Json(json!({"status":current,"ollama_reachable":ok})).into_response()
 }

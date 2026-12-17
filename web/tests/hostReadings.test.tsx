@@ -10,7 +10,7 @@ const sample: HostSample = {
 
 test('Apple Silicon uses unified memory and hides unsupported GPU readings', () => {
   const latest: NonNullable<HostMetrics['latest']> = {
-    sample, models: ['qwen:7b'],
+    ollama_up: true, sample, models: ['qwen:7b'],
     profile: {
       os: 'macOS', arch: 'arm64', distro: null, gpu_kind: 'apple_silicon', chip: 'Apple M2',
       gpu_cores: 10, service_manager: 'brew', ollama_version: '0.13', ollama_port: 11434,

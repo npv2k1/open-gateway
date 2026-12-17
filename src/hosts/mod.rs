@@ -1,5 +1,7 @@
 //! Shared, loopback-only OpenSSH direct-tcpip forwards for Ollama.
 mod monitor;
+mod ollama;
+pub(crate) use ollama::Ollama;
 mod parse;
 mod ssh;
 use monitor::Monitor;
@@ -129,7 +131,10 @@ impl Tunnel {
             .build()?;
         let (tx, status) = watch::channel(Status::Connecting);
         let (refresh, rx) = watch::channel(());
-        let monitor = Arc::new(Monitor::default());
+        let monitor = Arc::new(Monitor::new(Ollama {
+            client: client.clone(),
+            base: url.trim_end_matches("/v1").to_owned(),
+        }));
         runtime.spawn(run(
             name,
             config.clone(),
@@ -219,6 +224,7 @@ async fn run(
                 Ok(Err(error)) => return error,
                 Err(_) => return Status::Disconnected,
             };
+            monitor.reset();
             status.send_replace(Status::Connected);
             let started = tokio::time::Instant::now();
             let session = Arc::new(session);

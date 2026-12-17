@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { EChart, chartTheme, useDarkMode } from '../components/EChart';
 import { HostReadings, historySeries } from '../features/hosts/HostReadings';
-import { HostSettings } from '../features/hosts/HostSettings';
+import { sameConfig } from '../features/configuration/draft';
+import { HostConnection, HostSettings } from '../features/hosts/HostSettings';
 import { api } from '../lib/api';
 import { Button } from '../shared/ui';
 import type { GatewayConfig, HostMetrics } from '../types';
@@ -28,7 +29,18 @@ function History({ data }: { data: HostMetrics }) {
   );
 }
 
-function HostDetail({ name }: { name: string }) {
+const guidance: Record<string, string> = {
+  unpinned: 'Get the SSH fingerprint and compare it with the server before confirming.',
+  auth_failed: 'Check the SSH user, password or key, and authorized_keys on the server.',
+  fingerprint_mismatch: 'The SSH host key changed. Verify the change independently before clearing the pin. Apply the draft, then get the new fingerprint.',
+  forward_failed: 'Check that Ollama is listening at the configured address and port, and sshd allows TCP forwarding (AllowTcpForwarding).',
+  missing_secret: 'Enter the SSH credential below to connect.',
+  invalid_secret: 'Check the gateway encryption key or replace the stored SSH credential.',
+  disconnected: 'Check the network and SSH port. The gateway will retry automatically.',
+  connecting: 'Opening the SSH tunnel…',
+};
+
+function HostDetail({ name, children }: { name: string; children: ReactNode }) {
   const [since, setSince] = useState<number | null>(null);
   const metrics = useQuery({
     queryKey: ['gateway', 'hosts', name, 'metrics'],
@@ -38,6 +50,14 @@ function HostDetail({ name }: { name: string }) {
   });
   const data = metrics.data;
   const latest = data?.latest;
+  const [expired, setExpired] = useState(false);
+  const at = latest?.sample.at;
+  useEffect(() => {
+    setExpired(false);
+    if (!at) return;
+    const timer = setTimeout(() => setExpired(true), Math.max(0, at + 45000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [at]);
   const connected = data?.status === 'connected';
   const detect = useMutation({
     mutationFn: () => api.detectHost(name),
@@ -56,12 +76,20 @@ function HostDetail({ name }: { name: string }) {
       {metrics.error && <p role="alert">Could not refresh metrics. Check admin access.</p>}
       {detect.error && <p role="alert">Detection failed. Check the SSH connection.</p>}
       {metrics.isPending && <p>Loading metrics…</p>}
-      {data && !connected && <p role="status">Tunnel {data.status.replaceAll('_', ' ')}. Live metrics paused.</p>}
+      {data && !connected && <p role="status">{guidance[data.status] ?? 'Live metrics paused.'}</p>}
+      {connected && latest && !latest.ollama_up && (
+        <p role="alert">SSH connected. Ollama is unavailable on port {latest.profile.ollama_port}. Check the service and test again.</p>
+      )}
+      {children}
       {connected && !latest && <p role="status">Waiting for the first sample…</p>}
       {latest && (
         <>
-          <p className="text-xs text-muted-text">Last sample · {new Date(latest.sample.at).toLocaleString()}</p>
-          <HostReadings latest={latest} />
+          <p className="text-xs text-muted-text">
+            {expired || !connected ? 'Stale data · ' : ''}Updated at {new Date(latest.sample.at).toLocaleTimeString()}
+          </p>
+          <div className={expired || !connected ? 'opacity-60' : undefined}>
+            <HostReadings latest={latest} />
+          </div>
         </>
       )}
       {data && <History data={data} />}
@@ -102,12 +130,18 @@ export default function ComputeHostsPage({ draft, update }: {
               </button>
             ))}
           </nav>
-          <HostDetail key={active.name} name={active.name} />
+          <HostDetail key={active.name} name={active.name}>
+            {query.data && sameConfig(draft.hosts?.[active.name], active.config) ? (
+              <HostConnection key={JSON.stringify(active.config)} name={active.name} host={active.config}
+                status={active.status} revision={query.data.revision} update={update}
+                canStore={query.data.secret_key_configured} />
+            ) : <p>Apply your host changes before testing the connection.</p>}
+          </HostDetail>
         </div>
       ) : enabled && query.isSuccess && <p>No active hosts. Add a host below and apply your changes.</p>}
       <details open={!active}>
         <summary className="mb-3 cursor-pointer font-medium">Manage hosts and credentials</summary>
-        <HostSettings draft={draft} update={update} />
+        <HostSettings draft={draft} update={update} inlineHost={active?.name} />
       </details>
     </div>
   );

@@ -128,7 +128,13 @@ impl AlertManager {
                         .as_ref()
                         .map(|s| &s.sample)
                         .filter(|s| chrono::Utc::now().timestamp_millis() - s.at < 60000);
-                    for (metric, condition) in host_conditions(status, sample) {
+                    let ollama_down = (status == crate::hosts::Status::Connected)
+                        .then(|| latest.as_ref().map(|s| !s.ollama_up))
+                        .flatten();
+                    for (metric, condition) in host_conditions(status, sample)
+                        .into_iter()
+                        .chain([("Ollama unavailable", ollama_down)])
+                    {
                         let subject = format!("{name}/{metric}");
                         let firing = active.contains(&subject);
                         active.retain(|s| s != &subject);

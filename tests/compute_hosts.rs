@@ -88,9 +88,7 @@ impl server::Handler for Ssh {
             "uname -sm" if platform == 1 => "Darwin arm64",
             "uname -sm" => "Linux x86_64",
             "df -Pk /" => "/dev/sda 100 88 12 88% /",
-            "ollama ps" => "NAME ID SIZE\nllama:8b abc 3GB",
-            "command -v ollama" => "/usr/bin/ollama",
-            "ollama --version" => "ollama version is 0.13.1",
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH command -v ollama" => "/usr/bin/ollama",
             "cat /etc/os-release" => "PRETTY_NAME=\"Debian\"",
             "cat /proc/meminfo" => "MemTotal: 8388608 kB\nMemAvailable: 1048576 kB",
             "cat /proc/loadavg" => "1.5 1.2 1.1",
@@ -102,9 +100,9 @@ impl server::Handler for Ssh {
             "sysctl -n vm.loadavg" => "{ 0.5 0.7 1.0 }",
             "system_profiler SPDisplaysDataType" if platform == 2 => "Chipset Model: Intel Iris",
             "system_profiler SPDisplaysDataType" => "Chipset Model: Apple M2\nTotal Number of Cores: 10",
-            "brew services list" if platform == 2 => "",
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH brew services list" if platform == 2 => "",
             "test -d /Applications/Ollama.app && echo installed" if platform == 2 => "installed",
-            "brew services list" => "ollama started runner",
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH brew services list" => "ollama started runner",
             "test -d /Applications/Ollama.app && echo installed" => "",
             other => panic!("unexpected command {other}"),
         };
@@ -145,6 +143,7 @@ impl server::Handler for Ssh {
 
 #[derive(Clone, Default)]
 struct Gate {
+    offline: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -152,7 +151,11 @@ struct Gate {
 async fn mock_http(text: &'static str, gate: Gate) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app=Router::new().route("/api/version",get(||async{Json(json!({"version":"test"}))}))
+    let offline = gate.offline.clone();
+    let app=Router::new().route("/api/version",get(move ||{
+        let down=offline.load(Ordering::SeqCst);
+        async move {if down {Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)}else{Ok(Json(json!({"version":"test"})))}}
+    })).route("/api/ps",get(|| async {Json(json!({"models":[{"name":"llama:8b"}]}))}))
         .route("/v1/chat/completions",post(move |Json(req):Json<Value>| {
             let gate=gate.clone();
             async move {
@@ -422,6 +425,15 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
         );
         assert!(snapshot["sample"]["vram_used_mib"].is_null());
     }
+    assert_eq!(linux["profile"]["ollama_version"], "test");
+    assert_eq!(linux["ollama_up"], true);
+    gate.offline.store(true, Ordering::SeqCst);
+    call(&app, "POST", &detect, Value::Null, 202).await;
+    assert_eq!(wait_metrics(&app, "Linux", 6).await["ollama_up"], false);
+    chat(&app, "cloud").await;
+    gate.offline.store(false, Ordering::SeqCst);
+    call(&app, "POST", &test, Value::Null, 200).await;
+    chat(&app, "ollama").await;
     // An unrelated config reload must reuse the established SSH connection.
     call(
         &app,

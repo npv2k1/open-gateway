@@ -657,6 +657,7 @@ export interface HostSample {
 export interface HostMetrics {
   status: string;
   latest: {
+    ollama_up: boolean;
     profile: {
       os: string | null;
       arch: string | null;

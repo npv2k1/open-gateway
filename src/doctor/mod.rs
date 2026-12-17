@@ -129,7 +129,14 @@ impl DoctorService {
                 .hosts
                 .get(name)
                 .map_or(crate::hosts::Status::Unpinned, |t| t.status());
-            let ready = status == crate::hosts::Status::Connected;
+            let down = status == crate::hosts::Status::Connected
+                && state
+                    .llm
+                    .selector()
+                    .hosts
+                    .get(name)
+                    .is_some_and(|t| !t.monitor.ollama_up());
+            let ready = status == crate::hosts::Status::Connected && !down;
             findings.push(DoctorFinding {
                 id: format!("compute_host.{name}"),
                 severity: if ready {
@@ -140,7 +147,11 @@ impl DoctorService {
                 area: "compute_hosts".into(),
                 subject: name.clone(),
                 title: format!("Compute host {name}"),
-                detail: format!("SSH tunnel {status:?}"),
+                detail: if down {
+                    "SSH connected. Ollama is unavailable.".into()
+                } else {
+                    format!("SSH tunnel {status:?}")
+                },
                 fix: if ready {
                     String::new()
                 } else {

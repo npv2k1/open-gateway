@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { Button, Dialog, Input, Textarea } from '../../shared/ui';
 import { RemoveFromDraft } from '../../shared/ui/DraftActions';
@@ -8,7 +8,7 @@ import { sameConfig } from '../configuration/draft';
 
 type Update = (change: (draft: GatewayConfig) => void) => void;
 
-export function HostSettings({ draft, update }: { draft: GatewayConfig; update: Update }) {
+export function HostSettings({ draft, update, inlineHost }: { draft: GatewayConfig; update: Update; inlineHost?: string }) {
   const enabled = draft.master_access_token.enabled && draft.ui.enabled;
   const active = useQuery({
     queryKey: ['gateway', 'hosts'],
@@ -74,7 +74,7 @@ export function HostSettings({ draft, update }: { draft: GatewayConfig; update: 
                 warning="Remove provider references first. Clear the stored credential separately before removing this host."
               />
             </div>
-            {enabled && active.data && saved && sameConfig(saved.config, host) ? (
+            {inlineHost === name ? null : enabled && active.data && saved && sameConfig(saved.config, host) ? (
               <HostConnection
                 key={JSON.stringify(host)}
                 revision={active.data.revision}
@@ -82,7 +82,6 @@ export function HostSettings({ draft, update }: { draft: GatewayConfig; update: 
                 host={host}
                 status={saved.status}
                 canStore={!!active.data?.secret_key_configured}
-                refresh={() => void active.refetch()}
                 update={update}
               />
             ) : (
@@ -216,14 +215,13 @@ export function HostSettings({ draft, update }: { draft: GatewayConfig; update: 
   );
 }
 
-function HostConnection({
+export function HostConnection({
   revision,
   name,
   host,
   update,
   status,
   canStore,
-  refresh,
 }: {
   revision: string;
   name: string;
@@ -231,8 +229,8 @@ function HostConnection({
   update: Update;
   status: string;
   canStore: boolean;
-  refresh: () => void;
 }) {
+  const client = useQueryClient();
   const [clearing, setClearing] = useState(false);
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
@@ -260,7 +258,7 @@ function HostConnection({
       setMessage('Could not complete the request. Check the active host and gateway secret key.');
     } finally {
       setBusy(false);
-      refresh();
+      void client.invalidateQueries({ queryKey: ['gateway', 'hosts'] });
     }
   }
   return (
@@ -271,6 +269,11 @@ function HostConnection({
         </Button>
         <span role="status">{busy ? 'Checking…' : message || status.replaceAll('_', ' ')}</span>
       </div>
+      {status === 'fingerprint_mismatch' && (
+        <Button size="sm" variant="secondary" onClick={() => update((d) => {
+          if (d.hosts?.[name]) delete d.hosts[name].fingerprint;
+        })}>Clear pin in draft to verify again</Button>
+      )}
       {(host.fingerprint || pin) && (
         <code className="block break-all">{host.fingerprint || pin}</code>
       )}
@@ -296,7 +299,7 @@ function HostConnection({
         <p role="status">Enter or re-enter the SSH credential for this host to connect.</p>
       )}
       {host.fingerprint && (
-        <details>
+        <details open={status === 'missing_secret'}>
           <summary className="cursor-pointer text-action-text">Manage SSH credential</summary>
           <form
             className="mt-2 space-y-2"

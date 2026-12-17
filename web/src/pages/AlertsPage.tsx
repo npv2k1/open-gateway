@@ -54,7 +54,7 @@ const ALL_RULE_KINDS: { kind: AlertRuleKind; label: string; help: string }[] = [
   {
     kind: 'compute_host',
     label: 'Compute Host',
-    help: 'SSH disconnected, VRAM above 95%, root disk at 95% or GPU at 85°C.',
+    help: 'SSH disconnected, Ollama unavailable, VRAM above 95%, root disk at 95% or GPU at 85°C.',
   },
   {
     kind: 'gateway_error_rate',

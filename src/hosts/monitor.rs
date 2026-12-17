@@ -1,7 +1,7 @@
 use super::{
     parse::{self, Sample},
     ssh::Session,
-    ComputeHost, Storage,
+    ComputeHost, Ollama, Storage,
 };
 use russh::ChannelMsg;
 use serde::Serialize;
@@ -34,11 +34,12 @@ struct Profile {
 pub(crate) struct Snapshot {
     profile: Profile,
     pub sample: Sample,
+    pub ollama_up: bool,
     models: Option<Vec<String>>,
 }
 
-#[derive(Default)]
 pub(crate) struct Monitor {
+    pub ollama: Ollama,
     latest: RwLock<Option<Snapshot>>,
     detect: Notify,
 }
@@ -125,7 +126,7 @@ impl Profile {
         if detect || self.ram_mib != sample.ram_mib {
             let (display, brew, app) = tokio::join!(
                 read(session, "system_profiler SPDisplaysDataType"),
-                read(session, "brew services list"),
+                read(session, "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH brew services list"),
                 read(
                     session,
                     "test -d /Applications/Ollama.app && echo installed"
@@ -147,6 +148,35 @@ impl Profile {
 }
 
 impl Monitor {
+    pub(super) fn new(ollama: Ollama) -> Self {
+        Self {
+            ollama,
+            latest: Default::default(),
+            detect: Notify::new(),
+        }
+    }
+    pub(super) fn reset(&self) {
+        *self.latest.write().unwrap() = None;
+    }
+    pub fn ollama_up(&self) -> bool {
+        self.latest
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|s| s.ollama_up)
+    }
+    pub async fn test_ollama(&self) -> bool {
+        let version = self.ollama.version().await;
+        let up = version.is_some();
+        if let Some(snapshot) = self.latest.write().unwrap().as_mut() {
+            snapshot.ollama_up = up;
+            snapshot.profile.ollama_version = version;
+            if !up {
+                snapshot.models = None;
+            }
+        }
+        up
+    }
     pub fn latest(&self) -> Option<Snapshot> {
         self.latest.read().unwrap().clone()
     }
@@ -171,10 +201,11 @@ impl Monitor {
                 _ = self.detect.notified() => true,
             };
             rounds = (rounds + 1) % 20;
-            let (uname, df, ps) = tokio::join!(
+            let (uname, df, ps, version) = tokio::join!(
                 read(session, "uname -sm"),
                 read(session, "df -Pk /"),
-                read(session, "ollama ps")
+                self.ollama.get("ps"),
+                self.ollama.version()
             );
             let mut parts = uname.split_whitespace();
             let os = match parts.next() {
@@ -191,17 +222,10 @@ impl Monitor {
                     ollama_port: host.ollama.port,
                     ..Default::default()
                 };
-                let (path, version) = tokio::join!(
-                    read(session, "command -v ollama"),
-                    read(session, "ollama --version")
-                );
+                let path=read(session,"PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH command -v ollama").await;
                 profile.ollama_in_path = os.map(|_| !path.trim().is_empty());
-                profile.ollama_version = version
-                    .lines()
-                    .find_map(|s| s.split_once("version is ")?.1.split_whitespace().next())
-                    .filter(|v| v.len() < 64)
-                    .map(str::to_owned);
             }
+            profile.ollama_version = version;
             let mut sample = Sample {
                 disk_pct: parse::disk(&df),
                 ..Default::default()
@@ -217,7 +241,18 @@ impl Monitor {
             *self.latest.write().unwrap() = Some(Snapshot {
                 profile: profile.clone(),
                 sample: sample.clone(),
-                models: parse::models(&ps),
+                ollama_up: profile.ollama_version.is_some(),
+                models: ps
+                    .as_ref()
+                    .and_then(|v| v["models"].as_array())
+                    .map(|models| {
+                        models
+                            .iter()
+                            .take(64)
+                            .filter_map(|m| m["name"].as_str())
+                            .map(|name| name.chars().take(160).collect())
+                            .collect()
+                    }),
             });
             let db = storage.clone();
             let host = host.clone();

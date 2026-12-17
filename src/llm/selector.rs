@@ -93,7 +93,11 @@ impl LlmSelector {
             .providers
             .get(provider)
             .and_then(|p| p.host.as_deref())
-            .is_none_or(|name| self.hosts.ready(name).is_some())
+            .is_none_or(|name| {
+                self.hosts
+                    .ready(name)
+                    .is_some_and(|t| t.monitor.ollama_up())
+            })
     }
 
     /// Resolve a requested model string (ID, alias, or `provider/model`) into ordered candidate targets

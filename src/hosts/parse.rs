@@ -47,19 +47,6 @@ pub(super) fn display(s: &str) -> (Option<String>, Option<u64>) {
 pub(super) fn distro(s: &str) -> Option<String> {
     field(s, "PRETTY_NAME=").map(|v| v.trim_matches('"').chars().take(96).collect())
 }
-pub(super) fn models(s: &str) -> Option<Vec<String>> {
-    let mut lines = s.lines();
-    if lines.next()?.split_whitespace().next()? != "NAME" {
-        return None;
-    }
-    Some(
-        lines
-            .filter_map(|l| l.split_whitespace().next())
-            .take(64)
-            .map(|m| m.chars().take(160).collect())
-            .collect(),
-    )
-}
 pub(super) fn disk(s: &str) -> Option<f64> {
     pct(s
         .lines()
@@ -225,10 +212,5 @@ mod tests {
         assert!(s.ram_used_mib.is_none());
         assert_eq!(disk("disk 20 10 10 50% /"), Some(50.));
         assert_eq!(disk("unexpected"), None);
-        assert_eq!(models("not installed"), None);
-        assert_eq!(
-            models("NAME ID SIZE\nqwen:7b abc 5GB").unwrap(),
-            ["qwen:7b"]
-        );
     }
 }
