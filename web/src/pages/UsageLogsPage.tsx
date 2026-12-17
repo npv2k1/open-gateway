@@ -1,9 +1,11 @@
+import { UsageLogsTable } from '../features/usage/UsageLogsTable';
+import { useQuery } from '@tanstack/react-query';
 import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
-import { groupSplitRows } from '../lib/splitLogs';
+import { formatTokens } from '../shared/lib/format';
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
-import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
+import { Badge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
 import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import {
@@ -16,13 +18,8 @@ import { api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   ProviderAttempt,
-  TimeSeriesBucket,
-  UsageLogPage,
   UsageLogRow,
-  UsageSummary,
 } from '../types';
-
-const formatTokens = (value: number | null | undefined) => value?.toLocaleString() ?? '—';
 
 type ChartScopeMode = 'all' | 'account' | 'key' | 'provider';
 type AccountMetric = 'requests' | 'tokens' | 'embedding_tokens' | 'errors';
@@ -112,8 +109,6 @@ export function UsageLogsPage({
 }) {
   const activeTab: 'analytics' | 'live' = query?.tab === 'live' ? 'live' : 'analytics';
   const [hours, setHours] = useState(24);
-  const [summary, setSummary] = useState<UsageSummary | null>(null);
-  const [logs, setLogs] = useState<UsageLogPage | null>(null);
 
   // Scoped time-series chart state
   const [scopeMode, setScopeMode] = useState<ChartScopeMode>('all');
@@ -121,8 +116,6 @@ export function UsageLogsPage({
   const [selectedKeyId, setSelectedKeyId] = useState<string>('');
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [tsMetric, setTsMetric] = useState<BarSeriesKey>('requests');
-  const [scopedBuckets, setScopedBuckets] = useState<TimeSeriesBucket[] | null>(null);
-  const [scopedLoading, setScopedLoading] = useState(false);
 
   // Per-account & per-key comparison chart toggles
   const [accountMetric, setAccountMetric] = useState<AccountMetric>('requests');
@@ -138,15 +131,15 @@ export function UsageLogsPage({
   const [keyFailedOnly, setKeyFailedOnly] = useState(query?.upstream_key_failed === 'true');
   const logTableRef = useRef<HTMLDivElement>(null);
 
-  // Deep links (e.g. key pools "Logs") filter the table and scroll to it
+  const scrollToLogs = useRef(false);
   useEffect(() => {
+    scrollToLogs.current = !!query?.upstream_key;
     if (!query?.upstream_key) return;
     setOffset(0);
     setUpstreamKeyFilter(query.upstream_key);
     setKeyFailedOnly(query.upstream_key_failed === 'true');
     if (query.status_class) setStatusClass(query.status_class);
     if (query.from) setFromUtc(query.from);
-    logTableRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [query?.upstream_key, query?.upstream_key_failed, query?.status_class, query?.from]);
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -169,22 +162,25 @@ export function UsageLogsPage({
     to: toUtc || undefined,
   });
 
-  const load = async () => {
-    try {
-      const [s, l] = await Promise.all([
-        api.getUsageSummary(hours),
-        api.getUsageLogs({ limit, offset, ...filterParams() }),
-      ]);
-      setSummary(s);
-      setLogs(l);
-    } catch (e) {
-      onToast('Failed to load usage analytics: ' + (e as Error).message);
-    }
-  };
+  const params = { limit, offset, ...filterParams() };
+  const summaryQuery = useQuery({
+    queryKey: ['usage', 'summary', hours],
+    queryFn: ({signal}) => api.getUsageSummary(hours, signal),
+  });
+  const logsQuery = useQuery({
+    queryKey: ['usage', 'logs', params],
+    queryFn: ({signal}) => api.getUsageLogs(params, signal),
+    gcTime: 0,
+  });
+  const summary = summaryQuery.data;
+  const logs = logsQuery.data;
 
+  // Wait for the analytics above the table to settle, once per deep link.
   useEffect(() => {
-    load();
-  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, keyFailedOnly, offset, appliedSearch, fromUtc, toUtc]);
+    if (!scrollToLogs.current || summaryQuery.isPending || logsQuery.isPending || !logTableRef.current) return;
+    logTableRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scrollToLogs.current = false;
+  });
 
   // Keep default selections aligned with available entities
   useEffect(() => {
@@ -201,55 +197,26 @@ export function UsageLogsPage({
     }
   }, [summary, scopeMode]);
 
-  // Fetch scoped time-series when scope != 'all'
+  const scope = scopeMode === 'account' && selectedAccount ? { account_id: selectedAccount }
+    : scopeMode === 'provider' && selectedProvider ? { provider: selectedProvider }
+    : scopeMode === 'key' ? parseUpstreamKeyId(selectedKeyId) : null;
+  const series = useQuery({
+    queryKey: ['usage', 'series', hours, scope],
+    queryFn: ({ signal }) => api.getUsageTimeSeries({ hours, ...scope }, signal),
+    enabled: !!scope,
+  });
+  const scopedLoading = series.isFetching;
+  const scopedBuckets = series.data?.buckets;
+  const error = summaryQuery.error ?? series.error;
   useEffect(() => {
-    if (scopeMode === 'all') {
-      setScopedBuckets(null);
-      setScopedLoading(false);
-      return;
-    }
-    const params: { hours?: number; account_id?: string; provider?: string; key_label?: string } = {
-      hours,
-    };
-    if (scopeMode === 'account') {
-      if (!selectedAccount) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.account_id = selectedAccount;
-    } else if (scopeMode === 'key') {
-      const parsed = parseUpstreamKeyId(selectedKeyId);
-      if (!parsed) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.provider = parsed.provider;
-      params.key_label = parsed.key_label;
-    } else if (scopeMode === 'provider') {
-      if (!selectedProvider) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.provider = selectedProvider;
-    }
+    if (error) onToast('Failed to load usage analytics: ' + error.message);
+  }, [error, onToast]);
 
-    const controller = new AbortController();
-    setScopedLoading(true);
-    api
-      .getUsageTimeSeries(params, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setScopedBuckets(res.buckets);
-          setScopedLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setScopedLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [hours, scopeMode, selectedAccount, selectedKeyId, selectedProvider]);
+  const load = () => {
+    void summaryQuery.refetch();
+    void logsQuery.refetch();
+    if (scope) void series.refetch();
+  };
 
   const exportCsv = async () => {
     setExporting(true);
@@ -1138,96 +1105,8 @@ export function UsageLogsPage({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="text-left px-4 py-2.5 font-medium">Timestamp</th>
-                <th className="text-left px-4 py-2.5 font-medium">Ingress</th>
-                <th className="text-left px-4 py-2.5 font-medium">Requested → Resolved</th>
-                <th className="text-left px-4 py-2.5 font-medium">Account</th>
-                <th className="text-left px-4 py-2.5 font-medium">Status</th>
-                <th className="text-right px-4 py-2.5 font-medium">Tokens</th>
-                <th className="text-right px-4 py-2.5 font-medium whitespace-nowrap">Cache read / write</th>
-                <th className="text-right px-4 py-2.5 font-medium">Cost</th>
-                <th className="text-right px-4 py-2.5 font-medium">Latency</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {groupSplitRows(logs?.rows || []).map((r) => (
-                <tr
-                  key={r.id}
-                  onClick={() => setSelected(r)}
-                  className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/50"
-                >
-                  <td className="px-4 py-2.5 text-slate-400 whitespace-nowrap">
-                    {new Date(r.timestamp).toISOString().replace('T', ' ').slice(0, 19)} UTC
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <FormatBadge format={r.ingress_format} />
-                  </td>
-                  <td className="px-4 py-2.5 font-mono">
-                    {(r.split_parent_id || r.repair_of) && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id || r.repair_of}>↳</span>}
-                    <span className="font-medium">{r.requested_model}</span>
-                    <span className="text-slate-400"> → </span>
-                    <span className="text-slate-600 dark:text-slate-300">
-                      {r.resolved_provider}/{r.resolved_model}
-                    </span>
-                    {r.upstream_key_label && (
-                      <Badge tone="cyan" className="ml-1.5">
-                        {r.upstream_key_label}
-                      </Badge>
-                    )}
-                    {r.fallback_count > 0 && (
-                      <Badge tone="amber" className="ml-1.5">
-                        +{r.fallback_count} fb
-                      </Badge>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 text-slate-500">{r.virtual_key_name || 'master/anon'}</td>
-                  <td className="px-4 py-2.5">
-                    <div className="inline-flex items-center gap-1.5">
-                      <StatusCodeBadge code={r.status_code} />
-                      {r.capture_id && (
-                        <a
-                          href={buildCaptureDetailHref(r.capture_id)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (isModifiedEvent(e)) return;
-                            e.preventDefault();
-                            window.history.pushState(null, '', buildCaptureDetailHref(r.capture_id!));
-                            window.dispatchEvent(new PopStateEvent('popstate'));
-                          }}
-                          title="Inspect captured payload"
-                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60 hover:border-rose-400"
-                        >
-                          <Camera className="w-2.5 h-2.5" />
-                        </a>
-                      )}
-                    </div>
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">
-                    {formatTokens(r.reported_total_tokens ?? r.total_tokens)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums">
-                    {formatTokens(r.prompt_cache?.cache_read_input_tokens)} / {formatTokens(r.prompt_cache?.cache_write_input_tokens)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">${r.cost_usd.toFixed(5)}</td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">
-                    {r.latency_ms.toFixed(0)} ms
-                  </td>
-                </tr>
-              ))}
-              {(!logs || logs.rows.length === 0) && (
-                <tr>
-                  <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                    No LLM requests logged yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <UsageLogsTable rows={logs?.rows ?? []} loading={logsQuery.isPending} error={logsQuery.error}
+          retry={() => void logsQuery.refetch()} onOpen={setSelected} />
 
         {logs && logs.total > limit && (
           <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">

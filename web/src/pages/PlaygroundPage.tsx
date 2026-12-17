@@ -1,3 +1,8 @@
+import { EmbeddingsPanel, type EmbeddingResult } from '../features/playground/EmbeddingsPanel';
+import { ConnectionResult, type VerifyResult } from '../features/playground/ConnectionResult';
+import { ChatComposer } from '../features/playground/ChatComposer';
+import { createChatPayloadBuilder, readCitations, type ChatIngress, type ChatMsg, type SourceCitation } from '../features/playground/chatPayload';
+import { useCatalog } from '../features/providers/catalog';
 import { McpToolTrace } from '../components/McpToolTrace';
 import { mcpRequestOverride, parseMcpTraceComment } from '../lib/mcpTrace';
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
@@ -8,29 +13,23 @@ import {
   AlertTriangle,
   ArrowRight,
   Bot,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Cpu,
-  ImagePlus,
   Layers,
   ListTree,
   Mic,
   Play,
   Plus,
-  Send,
   ShieldCheck,
   Sparkles,
   Trash2,
   User,
   X,
-  XCircle,
 } from 'lucide-react';
 import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { LivePlayground } from '../components/LivePlayground';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
-import { buildResponsesTurn, readResponsesResult, type ResponsesResult } from '../lib/responses';
+import { readResponsesResult, type ResponsesResult } from '../lib/responses';
 import {
   DEFAULT_DECISION_QUESTIONS,
   buildDecisionQuestionsPayload,
@@ -60,8 +59,6 @@ import type {
   TtsVoiceItem,
   UiStatus,
 } from '../types';
-
-type ChatIngress = 'openai' | 'anthropic' | 'responses';
 
 const GEMINI_DECISION_MODEL = 'gemini-decision-1';
 
@@ -94,33 +91,6 @@ function isGeminiDecisionTarget(
 
 const PLAYGROUND_NATIVE_TOOLS = ['web_search', 'url_context', 'code_execution'];
 
-interface SourceCitation {
-  url: string;
-  title: string;
-}
-
-function readCitations(annotations: unknown): SourceCitation[] {
-  if (!Array.isArray(annotations)) return [];
-  return annotations.flatMap((annotation) => {
-    const citation = annotation?.url_citation ?? annotation;
-    if (annotation?.type !== 'url_citation' || typeof citation?.url !== 'string' || !/^https?:\/\//i.test(citation.url)) {
-      return [];
-    }
-    return [{ url: citation.url, title: typeof citation.title === 'string' ? citation.title : citation.url }];
-  });
-}
-
-interface ChatMsg {
-  citations?: SourceCitation[];
-  split?: SplitReport;
-  role: 'user' | 'assistant';
-  content: string;
-  imageDataUrl?: string;
-  audioName?: string;
-  audioDataB64?: string;
-  audioFormat?: string;
-}
-
 interface Telemetry {
   provider?: string | null;
   model?: string | null;
@@ -140,27 +110,6 @@ interface Telemetry {
     completion_tokens?: number;
     total_tokens?: number;
   };
-}
-
-interface VerifyResult {
-  ok: boolean;
-  targetLabel: string;
-  ingress: ChatIngress | 'gemini_decision';
-  status: number;
-  provider: string | null;
-  model: string | null;
-  keyLabel: string | null;
-  fallbacks: string | null;
-  autoRouting?: string | null;
-  requestId: string | null;
-  latencyMs: number;
-  usage?: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  };
-  replyText: string;
-  rawPayload: string;
 }
 
 export function PlaygroundPage({
@@ -228,7 +177,7 @@ export function PlaygroundPage({
     [activeGroup.providers],
   );
 
-  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
+  const catalog = useCatalog();
   const [liveModels, setLiveModels] = useState<Record<string, string[]>>({});
   const [fetchingModels, setFetchingModels] = useState(false);
 
@@ -281,15 +230,7 @@ export function PlaygroundPage({
     'Open Gateway supports multimodal vision and audio fallback.\nVector embeddings work across OpenAI and Gemini.',
   );
   const [embedDims, setEmbedDims] = useState('');
-  const [embedResult, setEmbedResult] = useState<{
-    ok: boolean;
-    status: number;
-    provider: string | null;
-    model: string | null;
-    latencyMs: number;
-    vectors: number[][];
-    raw: string;
-  } | null>(null);
+  const [embedResult, setEmbedResult] = useState<EmbeddingResult | null>(null);
 
   // Non-LLM kind workspace state (decision / stt / tts / image / rerank)
   const [kindPrompt, setKindPrompt] = useState('Hello from Open Gateway playground!');
@@ -327,18 +268,11 @@ export function PlaygroundPage({
 
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
-  const [showRawVerify, setShowRawVerify] = useState(false);
 
   useEffect(() => {
     setPlayTab(playModeFromQuery(query?.mode));
   }, [query?.mode]);
 
-  useEffect(() => {
-    api
-      .getCatalog()
-      .then(setCatalog)
-      .catch(() => {});
-  }, []);
 
   // Reset selected combo/provider when switching gateway group
   useEffect(() => {
@@ -565,89 +499,9 @@ export function PlaygroundPage({
     }));
   };
 
-  const buildChatPayload = (
-    modelId: string,
-    useStream: boolean,
-    chatMessages: ChatMsg[],
-    overrideMaxTokens?: number,
-    overrideSystem?: string,
-    storedTurn = false,
-  ) => {
-    const sys = overrideSystem !== undefined ? overrideSystem : systemPrompt.trim();
-    const maxT = overrideMaxTokens ?? maxTokens;
-    if (format === 'responses') {
-      return buildResponsesTurn(modelId, chatMessages.at(-1) ?? { content: '' }, {
-        stream: useStream, store: storedTurn, previous: storedTurn ? chainIds.at(-1) : undefined,
-        instructions: sys, maxTokens: maxT, temperature,
-        webSearch: nativeTools.includes('web_search') || nativeTools.includes('google_search'),
-      });
-    }
-    const limit = maxT ? { max_tokens: maxT } : {};
-    const serializeMsg = (m: ChatMsg) => {
-      if (format === 'openai') {
-        if (!m.imageDataUrl && !m.audioDataB64) {
-          return { role: m.role, content: m.content };
-        }
-        const parts: unknown[] = [];
-        if (m.content) parts.push({ type: 'text', text: m.content });
-        if (m.imageDataUrl) {
-          parts.push({ type: 'image_url', image_url: { url: m.imageDataUrl } });
-        }
-        if (m.audioDataB64) {
-          parts.push({
-            type: 'input_audio',
-            input_audio: { data: m.audioDataB64, format: m.audioFormat || 'wav' },
-          });
-        }
-        return { role: m.role, content: parts };
-      }
-
-      if (!m.imageDataUrl && !m.audioDataB64) {
-        return { role: m.role, content: m.content };
-      }
-      const blocks: unknown[] = [];
-      if (m.content) blocks.push({ type: 'text', text: m.content });
-      if (m.imageDataUrl) {
-        const comma = m.imageDataUrl.indexOf(',');
-        const meta = m.imageDataUrl.slice(5, comma).split(';')[0] || 'image/png';
-        const data = m.imageDataUrl.slice(comma + 1);
-        blocks.push({
-          type: 'image',
-          source: { type: 'base64', media_type: meta, data },
-        });
-      }
-      if (m.audioDataB64) {
-        blocks.push({
-          type: 'audio',
-          source: {
-            type: 'base64',
-            media_type: `audio/${m.audioFormat || 'wav'}`,
-            data: m.audioDataB64,
-          },
-        });
-      }
-      return { role: m.role, content: blocks };
-    };
-
-    const encodedMsgs = chatMessages.map(serializeMsg);
-    return format === 'openai'
-      ? {
-          model: modelId,
-          stream: useStream,
-          temperature,
-          ...limit,
-          messages: [...(sys ? [{ role: 'system', content: sys }] : []), ...encodedMsgs],
-          ...(nativeTools.length > 0 ? { tools: nativeTools.map((type) => ({ type })) } : {}),
-        }
-      : {
-          model: modelId,
-          stream: useStream,
-          temperature,
-          ...limit,
-          ...(sys ? { system: sys } : {}),
-          messages: encodedMsgs,
-        };
-  };
+  const buildChatPayload = createChatPayloadBuilder({
+    format, systemPrompt, maxTokens, temperature, nativeTools, chainIds,
+  });
 
   const runVerifyConnection = async (modelOverride?: string) => {
     const targetModel = modelOverride || effectiveModel;
@@ -664,7 +518,6 @@ export function PlaygroundPage({
     const ingress = verifyDecision ? 'gemini_decision' : format;
     setVerifying(true);
     setVerifyResult(null);
-    setShowRawVerify(false);
     const t0 = performance.now();
 
     try {
@@ -797,6 +650,7 @@ export function PlaygroundPage({
     reader.onload = () => {
       if (typeof reader.result === 'string') setPendingImageUrl(reader.result);
     };
+    reader.onerror = () => onToast('Could not read ' + file.name);
     reader.readAsDataURL(file);
   };
 
@@ -811,6 +665,7 @@ export function PlaygroundPage({
         setPendingAudio({ name: file.name, dataB64, format: ext });
       }
     };
+    reader.onerror = () => onToast('Could not read ' + file.name);
     reader.readAsDataURL(file);
   };
 
@@ -1697,7 +1552,8 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                             const reader = new FileReader();
                             reader.onload = () => resolve(String(reader.result || ''));
                             reader.onerror = () => reject(new Error('Failed to read image'));
-                            reader.readAsDataURL(file);
+                            reader.onerror = () => onToast('Could not read ' + file.name);
+    reader.readAsDataURL(file);
                           });
                         const urls = await Promise.all(files.map(readDataUrl));
                         setDecisionImages((prev) => [...prev, ...urls.filter(Boolean)].slice(0, 4));
@@ -2342,9 +2198,9 @@ ${parsed.error.message ?? 'Request failed'}` : '');
       </div>
 
       {/* Right Interactive Workspace Column */}
-      <div className="lg:col-span-8 space-y-4">
+      <div className="min-w-0 lg:col-span-8 space-y-4">
         {groupKind === 'llm' && (
-          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1 gap-1 text-xs">
+          <div className="inline-flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1 gap-1 text-xs">
             {(
               [
                 ['chat', 'Chat & Multimodal (Image/Audio)'],
@@ -2353,7 +2209,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               ] as const
             ).map(([id, label]) => (
               <button
-                key={id}
+                key={id} aria-pressed={effectivePlayTab === id}
                 type="button"
                 onClick={() => {
                   setPlayTab(id);
@@ -2371,84 +2227,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
           </div>
         )}
 
-        {verifyResult && (
-          <div
-            className={`rounded-xl border p-4 space-y-2.5 ${
-              verifyResult.ok
-                ? 'bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/30 dark:border-emerald-800/80'
-                : 'bg-red-50/70 border-red-200 dark:bg-red-950/30 dark:border-red-800/80'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {verifyResult.ok ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-red-600 dark:text-red-400" />
-                )}
-                <span className="text-xs font-semibold">
-                  {verifyResult.ok ? 'Connection Verified' : 'Connection Verification Failed'}
-                </span>
-                <span className="font-mono text-xs text-slate-500">{verifyResult.targetLabel}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <Badge tone={verifyResult.ok ? 'emerald' : 'red'}>
-                  HTTP {verifyResult.status || 'ERR'}
-                </Badge>
-                {verifyResult.provider && (
-                  <Badge tone="blue">
-                    {verifyResult.provider}/{verifyResult.model}
-                  </Badge>
-                )}
-                {verifyResult.keyLabel && (
-                  <Badge tone="purple">key: {verifyResult.keyLabel}</Badge>
-                )}
-                {verifyResult.fallbacks && Number(verifyResult.fallbacks) > 0 && (
-                  <Badge tone="amber">fallbacks: {verifyResult.fallbacks}</Badge>
-                )}
-                {verifyResult.autoRouting && <Badge tone="cyan">Routing: {verifyResult.autoRouting}</Badge>}
-                <Badge tone="neutral">{verifyResult.latencyMs.toFixed(0)} ms</Badge>
-                {verifyResult.usage && (
-                  <Badge tone="cyan">{verifyResult.usage.total_tokens} tok</Badge>
-                )}
-              </div>
-            </div>
-
-            <div className="text-xs bg-white/80 dark:bg-slate-900/80 rounded-lg p-2.5 border border-slate-200/70 dark:border-slate-800 font-mono whitespace-pre-wrap break-words max-h-28 overflow-auto">
-              {verifyResult.replyText || '(empty response)'}
-            </div>
-
-            <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span>
-                {verifyResult.requestId ? `req: ${verifyResult.requestId}` : ''}
-                {verifyResult.usage
-                  ? ` · in ${verifyResult.usage.prompt_tokens} / out ${verifyResult.usage.completion_tokens}`
-                  : ''}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowRawVerify((v) => !v)}
-                className="inline-flex items-center gap-1 text-[#1155CB] dark:text-blue-400 hover:underline"
-              >
-                {showRawVerify ? (
-                  <>
-                    Hide Raw JSON <ChevronUp className="w-3 h-3" />
-                  </>
-                ) : (
-                  <>
-                    Show Raw JSON <ChevronDown className="w-3 h-3" />
-                  </>
-                )}
-              </button>
-            </div>
-
-            {showRawVerify && (
-              <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-56">
-                {verifyResult.rawPayload}
-              </pre>
-            )}
-          </div>
-        )}
+        {verifyResult && <ConnectionResult verifyResult={verifyResult} />}
 
         {effectivePlayTab === 'compare' && (
           <ModelComparePanel
@@ -2465,67 +2244,9 @@ ${parsed.error.message ?? 'Request failed'}` : '');
         )}
 
         {effectivePlayTab === 'embeddings' && (
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">
-                POST {basePath}/embeddings — Batch Vectors &amp; Dimensions
-              </span>
-              {effectiveModel && <Badge tone="blue">{effectiveModel}</Badge>}
-            </div>
-            <textarea
-              rows={4}
-              value={embedLines}
-              onChange={(e) => setEmbedLines(e.target.value)}
-              placeholder="One text input per line…"
-              className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-            <div className="flex items-center gap-3">
-              <input
-                type="number"
-                value={embedDims}
-                onChange={(e) => setEmbedDims(e.target.value)}
-                placeholder="Optional dimensions (e.g. 512)"
-                className="w-56 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-              <button
-                type="button"
-                onClick={runEmbeddingsTest}
-                disabled={sending || !effectiveModel}
-                className="px-4 py-1.5 rounded-lg bg-[#1155CB] text-white font-medium disabled:opacity-50"
-              >
-                {sending ? 'Embedding…' : 'Generate Embeddings'}
-              </button>
-            </div>
-            {embedResult && (
-              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Badge tone={embedResult.ok ? 'emerald' : 'red'}>HTTP {embedResult.status}</Badge>
-                  {embedResult.provider && (
-                    <Badge tone="blue">
-                      {embedResult.provider}/{embedResult.model}
-                    </Badge>
-                  )}
-                  <Badge tone="neutral">{embedResult.vectors.length} vector(s)</Badge>
-                  {embedResult.vectors[0] && (
-                    <Badge tone="purple">{embedResult.vectors[0].length} dims</Badge>
-                  )}
-                  <Badge tone="neutral">{embedResult.latencyMs.toFixed(0)} ms</Badge>
-                </div>
-                {embedResult.vectors.length >= 2 &&
-                  embedResult.vectors[0].length === embedResult.vectors[1].length && (
-                    <div className="text-[11px] text-slate-500">
-                      Cosine similarity (line 1 vs line 2):{' '}
-                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                        {cosineSim(embedResult.vectors[0], embedResult.vectors[1]).toFixed(4)}
-                      </span>
-                    </div>
-                  )}
-                <pre className="p-2.5 rounded bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-56">
-                  {embedResult.raw.slice(0, 4000)}
-                </pre>
-              </div>
-            )}
-          </div>
+          <EmbeddingsPanel basePath={basePath} effectiveModel={effectiveModel} embedLines={embedLines}
+            setEmbedLines={setEmbedLines} embedDims={embedDims} setEmbedDims={setEmbedDims} embedResult={embedResult}
+            sending={sending} runEmbeddingsTest={runEmbeddingsTest} />
         )}
 
         {effectivePlayTab === 'chat' && (
@@ -2543,6 +2264,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               <button
                 disabled={sending}
                 onClick={() => {
+                  if (messages.length && !window.confirm('Clear this conversation and its response history?')) return;
                   setMessages([]);
                   setResponsesChain({ scope: '', ids: [] });
                   setMcpSteps([]);
@@ -2552,7 +2274,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-red-600"
               >
-                <Trash2 className="w-3.5 h-3.5" /> Clear
+                <Trash2 className="w-3.5 h-3.5" /> Clear chat
               </button>
             </div>
 
@@ -2671,98 +2393,19 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               </div>
             )}
 
-            {(pendingImageUrl || pendingAudio) && (
-              <div className="px-3 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-3 flex-wrap text-xs">
-                {pendingImageUrl && (
-                  <div className="relative inline-flex items-center gap-1.5 p-1 rounded border border-slate-200 dark:border-slate-700">
-                    <img src={pendingImageUrl} alt="Preview" className="h-10 w-10 object-cover rounded" />
-                    <button
-                      type="button"
-                      onClick={() => setPendingImageUrl(null)}
-                      className="text-slate-400 hover:text-red-500"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-                {pendingAudio && (
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-50 dark:bg-cyan-950/40 border border-cyan-200 dark:border-cyan-800 text-cyan-800 dark:text-cyan-200">
-                    <Mic className="w-3.5 h-3.5" />
-                    <span className="font-mono text-[11px]">{pendingAudio.name}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPendingAudio(null)}
-                      className="hover:text-red-500"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex gap-2 items-center">
-              <label
-                title="Attach image"
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
-              >
-                <ImagePlus className="w-4 h-4" />
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => onPickImage(e.target.files?.[0])}
-                />
-              </label>
-              <label
-                title="Attach audio"
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] cursor-pointer text-slate-500"
-              >
-                <Mic className="w-4 h-4" />
-                <input
-                  type="file"
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={(e) => onPickAudio(e.target.files?.[0])}
-                />
-              </label>
-              <input
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    sendMessage();
-                  }
-                }}
-                placeholder={`Send text, image, or audio to ${effectiveModel || 'selected target'}…`}
-                className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-              <button
-                onClick={sendMessage}
-                disabled={sending}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white disabled:opacity-50"
-              >
-                <Send className="w-3.5 h-3.5" />
-                {sending ? 'Sending…' : 'Send'}
-              </button>
-            </div>
+            <ChatComposer input={input} setInput={setInput} model={effectiveModel}
+              sending={sending} image={pendingImageUrl} audio={pendingAudio?.name}
+              allowAudio={format !== 'responses'}
+              onImage={file => file ? onPickImage(file) : setPendingImageUrl(null)}
+              onAudio={file => file ? onPickAudio(file) : setPendingAudio(null)}
+              onSend={sendMessage}
+              blockedReason={format === 'responses' && pendingAudio ? 'Remove the audio attachment or choose Chat Completions.'
+                : !effectiveModel ? targetMode === 'provider' ? 'Choose a provider and model.' : 'Choose or create a combo.'
+                : enabledMcp && !selectedMcpServers.length ? 'Select an MCP server first.' : undefined}
+            />
           </div>
         )}
       </div>
     </div>
   );
-}
-
-function cosineSim(a: number[], b: number[]): number {
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom > 0 ? dot / denom : 0;
 }

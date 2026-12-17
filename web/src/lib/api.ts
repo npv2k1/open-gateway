@@ -123,11 +123,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getStatus: () => requestJson<UiStatus>(`${getBasePath()}/api/status`),
+  getStatus: (signal?: AbortSignal) => requestJson<UiStatus>(`${getBasePath()}/api/status`, { signal }),
   getNativeToolCapabilities: () =>
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),
-  getConfig: async (adminPath: string) => {
-    const res = await request(adminPath);
+  getConfig: async (adminPath: string, signal?: AbortSignal) => {
+    const res = await request(adminPath, { signal });
     return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag')?.replace(/^W\//, '') ?? null };
   },
   previewConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
@@ -154,20 +154,20 @@ export const api = {
       headers: { 'Content-Type': 'application/json', 'If-Match': revision },
       body: JSON.stringify(cfg),
     }),
-  getLlmHealth: () =>
-    requestJson<TargetHealthSnapshot[]>(`${getBasePath()}/api/llm/health`),
-  getProviderKeyHealth: () =>
-    requestJson<ProviderKeyHealthSnapshot[]>(`${getBasePath()}/api/llm/provider-keys/health`),
-  getKeyPoolStats: (hours: number) =>
-    requestJson<KeyPoolStats>(`${getBasePath()}/api/key-pools/stats?hours=${hours}`),
+  getLlmHealth: (signal?: AbortSignal) =>
+    requestJson<TargetHealthSnapshot[]>(`${getBasePath()}/api/llm/health`, { signal }),
+  getProviderKeyHealth: (signal?: AbortSignal) =>
+    requestJson<ProviderKeyHealthSnapshot[]>(`${getBasePath()}/api/llm/provider-keys/health`, { signal }),
+  getKeyPoolStats: (hours: number, signal?: AbortSignal) =>
+    requestJson<KeyPoolStats>(`${getBasePath()}/api/key-pools/stats?hours=${hours}`, { signal }),
   resetUpstreamQuota: (quotaId: string, counter: UpstreamCounter) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/provider-keys/quota/reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ quota_id: quotaId, counter }),
     }),
-  getCatalog: () =>
-    requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`),
+  getCatalog: (signal?: AbortSignal) =>
+    requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`, { signal }),
   getCatalogEnv: () =>
     requestJson<CatalogEnvDetection>(`${getBasePath()}/api/llm/catalog/env`),
   discoverModels: (provider: string) =>
@@ -194,8 +194,8 @@ export const api = {
       body: JSON.stringify({ provider, key_index: keyIndex }),
       signal,
     }),
-  getUsageSummary: (hours = 24) =>
-    requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`),
+  getUsageSummary: (hours = 24, signal?: AbortSignal) =>
+    requestJson<UsageSummary>(`${getBasePath()}/api/llm/usage/summary?hours=${hours}`, { signal }),
   getUsageTimeSeries: (
     params: { hours?: number; gateway?: string; account_id?: string; provider?: string; key_label?: string },
     signal?: AbortSignal,
@@ -208,12 +208,12 @@ export const api = {
       signal,
     });
   },
-  getUsageLogs: (params: Record<string, string | number | undefined>) => {
+  getUsageLogs: (params: Record<string, string | number | undefined>, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== '') qs.set(k, String(v));
     }
-    return requestJson<UsageLogPage>(`${getBasePath()}/api/llm/logs?${qs.toString()}`);
+    return requestJson<UsageLogPage>(`${getBasePath()}/api/llm/logs?${qs.toString()}`, { signal });
   },
   exportUsageLogsCsv: async (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
@@ -230,8 +230,8 @@ export const api = {
       `${getBasePath()}/api/llm/logs/${encodeURIComponent(requestId)}/attempts`,
       { signal },
     ),
-  listVirtualKeys: () =>
-    requestJson<VirtualKeyRecord[]>(`${getBasePath()}/api/llm/keys`),
+  listVirtualKeys: (signal?: AbortSignal) =>
+    requestJson<VirtualKeyRecord[]>(`${getBasePath()}/api/llm/keys`, { signal }),
   createVirtualKey: (payload: {
     name: string;
     allowed_models: string[];
@@ -316,25 +316,26 @@ export const api = {
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  getMcpTools: () =>
-    requestJson<McpToolsSnapshot>(`${getBasePath()}/api/mcp/tools`),
-  inspectMcpServer: (server: string, config?: McpServerConfig) =>
+  getMcpTools: (signal?: AbortSignal) =>
+    requestJson<McpToolsSnapshot>(`${getBasePath()}/api/mcp/tools`, { signal }),
+  inspectMcpServer: (server: string, config?: McpServerConfig, signal?: AbortSignal) =>
     requestJson<McpServerInspectResult>(`${getBasePath()}/api/mcp/servers/inspect`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({ server, config: config || null }),
     }),
-  getMcpKeyHealth: () =>
-    requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`),
-  getMcpLogs: (q: Partial<Record<'tool' | 'server' | 'combo' | 'status' | 'parent_id', string>> & { limit?: number; before_id?: number } = {}) => {
+  getMcpKeyHealth: (signal?: AbortSignal) =>
+    requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`, { signal }),
+  getMcpLogs: (q: Partial<Record<'tool' | 'server' | 'combo' | 'status' | 'parent_id', string>> & { limit?: number; before_id?: number } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) {
       if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
     }
     const qs = params.toString();
-    return requestJson<McpToolCallLog[]>(`${getBasePath()}/api/mcp/logs${qs ? `?${qs}` : ''}`);
+    return requestJson<McpToolCallLog[]>(`${getBasePath()}/api/mcp/logs${qs ? `?${qs}` : ''}`, { signal });
   },
-  getMcpLogStats: () => requestJson<McpToolStat[]>(`${getBasePath()}/api/mcp/logs/stats`),
+  getMcpLogStats: (signal?: AbortSignal) => requestJson<McpToolStat[]>(`${getBasePath()}/api/mcp/logs/stats`, { signal }),
   clearMcpLogs: () =>
     requestJson<{ ok: boolean; deleted: number }>(`${getBasePath()}/api/mcp/logs`, {
       method: 'DELETE',
@@ -411,9 +412,9 @@ export const api = {
       `${getBasePath()}/api/agents/interactions/${encodeURIComponent(id)}/cancel`,
       { method: 'POST' },
     ),
-  getGatewayProviderKeysHealth: (gw: string) =>
+  getGatewayProviderKeysHealth: (gw: string, signal?: AbortSignal) =>
     requestJson<ProviderKeyHealthSnapshot[]>(
-      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`,
+      `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/provider-keys/health`, { signal },
     ),
   resetGatewayUpstreamQuota: (gw: string, quotaId: string, counter: UpstreamCounter) =>
     requestJson<{ ok: boolean }>(
@@ -486,9 +487,10 @@ export const api = {
         ),
       },
     ),
-  getGatewayProviderModels: (gw: string, provider: string, refresh = false) =>
+  getGatewayProviderModels: (gw: string, provider: string, refresh = false, signal?: AbortSignal) =>
     requestJson<CachedProviderModelsResponse>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=1' : ''}`,
+      { signal },
     ),
   buildLogsStreamUrl: (params: {
     gateway?: string;

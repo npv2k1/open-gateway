@@ -1,13 +1,15 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { BarChart3, Eye, EyeOff, FileText, Plus, Trash2 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
-import { Modal } from '../components/Drawer';
+import { useQuery } from '@tanstack/react-query';
+import { Button, EmptyState, ErrorState, Skeleton } from '../shared/ui';
+import { CreatePoolDialog } from '../features/key-pools/CreatePoolDialog';
 import { UpstreamQuota, quotaKeyMatches } from '../components/UpstreamQuota';
 import { api } from '../lib/api';
 import { keyStat, poolKeyLabel } from '../lib/keyPoolStats';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import { buildHref, isModifiedEvent } from '../lib/router';
-import type { ApiKeyStrategy, GatewayConfig, KeyPoolStats, ProviderKeyHealthSnapshot } from '../types';
+import type { ApiKeyStrategy, GatewayConfig } from '../types';
 
 // ECharts is large; load it only when the key pools page shows charts
 const KeyPoolCharts = lazy(() =>
@@ -44,27 +46,22 @@ export function KeyPoolsPage({
   const [bulkVal, setBulkVal] = useState<Record<string, string>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [newPoolName, setNewPoolName] = useState('');
-  const [newPoolKeysText, setNewPoolKeysText] = useState('');
-
-  const [keyHealth, setKeyHealth] = useState<ProviderKeyHealthSnapshot[]>([]);
-  const refreshKeyHealth = () => { void api.getProviderKeyHealth().then(setKeyHealth).catch(() => {}); };
-  useEffect(() => {
-    refreshKeyHealth();
-    const interval = window.setInterval(refreshKeyHealth, 5000);
-    return () => window.clearInterval(interval);
-  }, []);
+  const { data: keyHealth = [], refetch: refreshKeyHealth, error: healthError } = useQuery({
+    queryKey: ['gateway', 'key-health'],
+    queryFn: ({signal}) => api.getProviderKeyHealth(signal),
+    enabled: !!draft,
+    refetchInterval: 5000,
+  });
 
   const [statHours, setStatHours] = useState(24);
   const [statPool, setStatPool] = useState<string>('');
-  const [stats, setStats] = useState<KeyPoolStats | null>(null);
   const [showCharts, setShowCharts] = useState(true);
-  useEffect(() => {
-    const load = () => { void api.getKeyPoolStats(statHours).then(setStats).catch(() => {}); };
-    load();
-    const interval = window.setInterval(load, 15000);
-    return () => window.clearInterval(interval);
-  }, [statHours]);
+  const { data: stats = null, error: statsError, refetch: refreshStats } = useQuery({
+    queryKey: ['gateway', 'key-stats', statHours],
+    queryFn: ({signal}) => api.getKeyPoolStats(statHours, signal),
+    enabled: !!draft,
+    refetchInterval: 15000,
+  });
 
   if (!draft) {
     return (
@@ -94,15 +91,8 @@ export function KeyPoolsPage({
     const k = draft.api_key_pools[pool]?.keys[idx];
     return `${pool} #${idx + 1}${k ? ` ${maskKey(k.key)}` : ' (removed)'}`;
   };
-  const parsedModalKeys = parseBulkKeys(newPoolKeysText);
-
-  const createPool = () => {
-    const n = newPoolName.trim();
-    if (!n) return onToast('Pool name is required.');
-    if (draft.api_key_pools[n]) return onToast(`Pool "${n}" already exists.`);
-    if (!parsedModalKeys.length) {
-      return onToast('Enter at least one API key (one per line).');
-    }
+  const createPool = ({ name: n, keys: parsedModalKeys }: { name: string; keys: ReturnType<typeof parseBulkKeys> }) => {
+    if (n in draft.api_key_pools) return false;
     onChangeDraft((d) => {
       d.api_key_pools[n] = {
         keys: parsedModalKeys.map((k) => ({ key: k.key, weight: k.weight, enabled: true })),
@@ -112,9 +102,7 @@ export function KeyPoolsPage({
       };
     });
     onToast(`Created pool "${n}" with ${parsedModalKeys.length} key(s).`);
-    setModalOpen(false);
-    setNewPoolName('');
-    setNewPoolKeysText('');
+    return true;
   };
 
   return (
@@ -126,12 +114,7 @@ export function KeyPoolsPage({
             Rotate multiple upstream credentials across Gateway Routes and LLM Providers.
           </p>
         </div>
-        <button
-          onClick={() => setModalOpen(true)}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white"
-        >
-          <Plus className="w-4 h-4" /> Add Pool
-        </button>
+        <Button onClick={() => setModalOpen(true)}><Plus className="size-4" /> Add Pool</Button>
       </div>
 
       {pools.length > 0 && (
@@ -175,7 +158,7 @@ export function KeyPoolsPage({
             </div>
           </div>
           {showCharts && stats && (
-            <Suspense fallback={<div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 animate-pulse" />}>
+            <Suspense fallback={<Skeleton className="h-64" />}>
               <KeyPoolCharts
                 stats={stats}
                 pool={statPool || null}
@@ -187,10 +170,10 @@ export function KeyPoolsPage({
         </div>
       )}
 
+      {healthError && <ErrorState message="Key health unavailable." onRetry={() => void refreshKeyHealth()} />}
+      {statsError && <ErrorState message="Traffic statistics unavailable." onRetry={() => void refreshStats()} />}
       {pools.length === 0 ? (
-        <div className="p-10 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
-          No API key pools configured.
-        </div>
+        <EmptyState title="No API key pools configured." />
       ) : (
         pools.map(([name, pool]) => {
           const usedRoutes = draft.routes
@@ -569,58 +552,7 @@ export function KeyPoolsPage({
         })
       )}
 
-      <Modal
-        open={modalOpen}
-        title="Add API Key Pool"
-        onClose={() => setModalOpen(false)}
-        footer={
-          <>
-            <button
-              onClick={() => setModalOpen(false)}
-              className="px-3 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={createPool}
-              className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
-            >
-              Create Pool ({parsedModalKeys.length} key{parsedModalKeys.length === 1 ? '' : 's'})
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <label className="block">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Pool Name
-            </span>
-            <input
-              value={newPoolName}
-              onChange={(e) => setNewPoolName(e.target.value)}
-              placeholder="openai_pool"
-              className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
-          <label className="block">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                API Keys (one per line, optional <code className="font-mono">key,weight</code>)
-              </span>
-              <span className="text-[11px] text-slate-400">
-                {parsedModalKeys.length} detected
-              </span>
-            </div>
-            <textarea
-              rows={5}
-              value={newPoolKeysText}
-              onChange={(e) => setNewPoolKeysText(e.target.value)}
-              placeholder={'sk-key-1\nsk-key-2,3\nBearer sk-key-3'}
-              className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-            />
-          </label>
-        </div>
-      </Modal>
+      <CreatePoolDialog open={modalOpen} onOpenChange={setModalOpen} onCreate={createPool} />
     </div>
   );
 }

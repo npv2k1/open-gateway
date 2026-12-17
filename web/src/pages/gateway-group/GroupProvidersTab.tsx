@@ -1,7 +1,14 @@
+import { EditorSections } from '../../shared/ui/EditorSections';
+import { useEditorGuard } from '../../hooks/useEditorGuard';
+import { providerNameTaken } from '../../features/providers/credentials';
+import { Button, EmptyState, ErrorState, Input } from '../../shared/ui';
+import { ProviderCard } from '../../features/providers/ProviderCard';
+import { DraftActions } from '../../shared/ui/DraftActions';
+import { useQuery } from '@tanstack/react-query';
+import { useCatalog } from '../../features/providers/catalog';
 import { NativeToolsPicker } from '../../components/NativeToolsPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Edit2, Eye, EyeOff, Plus, Sparkles, Trash2, Wifi } from 'lucide-react';
-import { Badge, FormatBadge } from '../../components/Badges';
+import { Plus, Sparkles, Wifi } from 'lucide-react';
 import { Drawer } from '../../components/Drawer';
 import { ProviderKeyDiagnostics } from '../../components/ProviderKeyDiagnostics';
 import { ProviderSetupWizardModal } from '../../components/ProviderSetupWizardModal';
@@ -13,9 +20,9 @@ import {
   resolveTemplatedBaseUrl,
 } from '../../lib/providerWizard';
 import { GATEWAY_KIND_META, getPresetsForKind } from '../../lib/gatewayMeta';
-import { parseBulkKeys } from '../../lib/parseBulkKeys';
-import { type ApiKeyStrategy, type CatalogProvider, type DecisionRerankConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayProviderFormat, type NativeToolCapabilities, type ProviderKeyHealthSnapshot, type ProviderTestResult } from '../../types';
-import { ProviderModelCountBadge } from './TargetModelInput';
+import { ProviderCredentials } from '../../features/providers/ProviderCredentials';
+import { type CatalogProvider, type DecisionRerankConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayProviderFormat, type NativeToolCapabilities, type ProviderTestResult } from '../../types';
+
 import { type CredMode, DEFAULT_DECISION_RERANK, GEMINI_CLI_BASE_URL, emptyProvider } from './helpers';
 
 export function GroupProvidersTab({
@@ -39,8 +46,9 @@ export function GroupProvidersTab({
   onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
-  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
-  const [keyHealth, setKeyHealth] = useState<ProviderKeyHealthSnapshot[]>([]);
+  const [bulkText, setBulkText] = useState('');
+  const catalog = useCatalog();
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -49,11 +57,8 @@ export function GroupProvidersTab({
   const [nameInput, setNameInput] = useState('');
   const [credMode, setCredMode] = useState<CredMode>('single');
   const [form, setForm] = useState<GatewayProviderConfig>(() => emptyProvider(group.kind));
-  const [bulkText, setBulkText] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [diagProvider, setDiagProvider] = useState<string | null>(null);
-  const [showSingleKey, setShowSingleKey] = useState(false);
-  const [showMultiKeys, setShowMultiKeys] = useState<Record<number, boolean>>({});
   const [testingConn, setTestingConn] = useState(false);
   const [testConnResult, setTestConnResult] = useState<ProviderTestResult | null>(null);
   const [discovering, setDiscovering] = useState(false);
@@ -62,6 +67,11 @@ export function GroupProvidersTab({
     models: string[];
     error?: string | null;
   } | null>(null);
+  const { requestClose, discardDialog } = useEditorGuard(drawerOpen, { form, nameInput, credMode, urlValues, bulkText });
+  const closeEditor = () => requestClose(() => {
+    setDrawerOpen(false);
+    onEditIdChange(null);
+  });
   const appliedRef = useRef<string | null>(null);
 
   const validFormats = GATEWAY_KIND_META[group.kind].validFormats;
@@ -74,10 +84,10 @@ export function GroupProvidersTab({
     [draft.gateways],
   );
 
-  useEffect(() => {
-    api.getCatalog().then(setCatalog).catch(() => {});
-    api.getGatewayProviderKeysHealth(gatewayId).then(setKeyHealth).catch(() => {});
-  }, [gatewayId]);
+  const { data: keyHealth = [], error: healthError, refetch } = useQuery({
+    queryKey: ['gateway', 'provider-keys', gatewayId],
+    queryFn: ({signal}) => api.getGatewayProviderKeysHealth(gatewayId, signal),
+  });
 
   useEffect(() => {
     if (editId && appliedRef.current !== editId && group.providers[editId]) {
@@ -152,12 +162,10 @@ export function GroupProvidersTab({
     }
     setCredMode('single');
     setForm(p);
-    setBulkText('');
     setFormErr(null);
-    setShowSingleKey(false);
-    setShowMultiKeys({});
     setTestConnResult(null);
     setDiscoverResult(null);
+    setBulkText('');
     setDrawerOpen(true);
   };
 
@@ -177,12 +185,10 @@ export function GroupProvidersTab({
             : 'single',
     );
     setForm(p);
-    setBulkText('');
     setFormErr(null);
-    setShowSingleKey(false);
-    setShowMultiKeys({});
     setTestConnResult(null);
     setDiscoverResult(null);
+    setBulkText('');
     setDrawerOpen(true);
   };
 
@@ -330,6 +336,7 @@ export function GroupProvidersTab({
   };
 
   const saveProvider = () => {
+    if (bulkText.trim() && credMode === 'multi') return setFormErr('Import or clear the pasted keys before saving.');
     const cleanName = nameInput.trim();
     if (!cleanName) return setFormErr('Provider name is required.');
     if (!hasValidEndpoint()) return setFormErr('Base URL is required.');
@@ -343,8 +350,15 @@ export function GroupProvidersTab({
         `Fill templated URL field(s): ${missingUrlFields.map((f) => f.label).join(', ')}`,
       );
     }
-    if (!editingKey && group.providers[cleanName]) {
+    if (providerNameTaken(cleanName, editingKey, group.providers)) {
       return setFormErr(`Provider "${cleanName}" already exists in "${gatewayId}".`);
+    }
+    if (form.format !== 'decision') {
+      if (credMode === 'pool' && !form.api_key_pool) return setFormErr('Select an API key pool.');
+      if (credMode === 'oauth' && !form.oauth_pool) return setFormErr('Select an OAuth pool.');
+      if (credMode === 'multi' && (!form.api_keys?.length || form.api_keys.some(k => !k.key.trim()))) {
+        return setFormErr('Enter an API key for each row or remove empty rows.');
+      }
     }
     const next = buildDraftPayload();
     onUpdateGroup((g) => {
@@ -363,7 +377,11 @@ export function GroupProvidersTab({
     onToast('Added to draft. Review changes to apply.');
   };
 
+  const [search, setSearch] = useState('');
   const providers = Object.entries(group.providers);
+  const visibleProviders = providers.filter(([name,p]) =>
+    [name,p.format,p.description,p.api_key_pool,p.oauth_pool].join(' ').toLowerCase().includes(search.trim().toLowerCase()));
+
   const pools = Object.keys(draft.api_key_pools || {}).sort();
   const oauthPools = Object.entries(draft.oauth_pools || {})
     .filter(([, op]) => op.grant !== 'mcp_discovery')
@@ -393,6 +411,8 @@ export function GroupProvidersTab({
         </div>
       </div>
 
+      {healthError && <ErrorState message="Provider health unavailable." onRetry={() => void refetch()} />}
+      {providers.length > 0 && <Input type="search" aria-label="Filter providers" placeholder="Search by provider, format or pool" value={search} onChange={e => setSearch(e.target.value)} />}
       {providers.length === 0 ? (
         <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
           <div className="text-sm font-medium text-center text-slate-500">
@@ -421,127 +441,20 @@ export function GroupProvidersTab({
             </div>
           )}
         </div>
+      ) : !visibleProviders.length ? (
+        <EmptyState title="No matching providers"><Button variant="secondary" onClick={() => setSearch('')}>Clear search</Button></EmptyState>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-          {providers.map(([name, p]) => {
-            const pHealth = keyHealth.filter((h) => h.provider === name);
-            const cooling = pHealth.filter((h) => !h.healthy).length;
-            const clefAccountCount = (() => {
-              if (p.format !== 'cloudflare_clef') return 0;
-              const fallback = p.account_id?.trim() || '';
-              if (p.api_keys?.length) {
-                const distinct = new Set(
-                  p.api_keys
-                    .filter((k) => k.enabled)
-                    .map((k) => k.account_id?.trim() || fallback)
-                    .filter(Boolean),
-                );
-                return distinct.size;
-              }
-              if (p.api_key_pool && draft.api_key_pools?.[p.api_key_pool]) {
-                const distinct = new Set(
-                  draft.api_key_pools[p.api_key_pool].keys
-                    .filter((k) => k.enabled)
-                    .map((k) => k.account_id?.trim() || fallback)
-                    .filter(Boolean),
-                );
-                return distinct.size;
-              }
-              return fallback ? 1 : 0;
-            })();
-            const credDesc =
-              p.format === 'decision'
-                ? `decision:${p.decision_gateway || 'default'} (${p.decision_rerank?.mode || 'binary'}, ${p.decision_rerank?.isolation || 'per_document'})`
-                : p.oauth_pool
-                  ? `oauth:${p.oauth_pool}`
-                  : p.api_key_pool
-                    ? p.format === 'cloudflare_clef'
-                      ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, pool:${p.api_key_pool}`
-                      : `pool:${p.api_key_pool}`
-                    : p.api_keys?.length
-                      ? p.format === 'cloudflare_clef'
-                        ? `${clefAccountCount} account${clefAccountCount === 1 ? '' : 's'}, ${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys enabled`
-                        : `${p.api_keys.filter((k) => k.enabled).length}/${p.api_keys.length} keys (${p.key_strategy || 'round_robin'})`
-                      : p.api_key
-                        ? p.format === 'cloudflare_clef'
-                          ? `${clefAccountCount || 1} account, 1 inline key`
-                          : '1 inline key'
-                        : 'no key';
-            return (
-              <div
-                key={name}
-                className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-sm">{name}</span>
-                      <FormatBadge format={p.format} />
-                      <Badge tone={p.enabled ? 'emerald' : 'neutral'}>
-                        {p.enabled ? 'enabled' : 'disabled'}
-                      </Badge>
-                      {cooling > 0 && <Badge tone="amber">{cooling} cooling</Badge>}
-                      <ProviderModelCountBadge gatewayId={gatewayId} provider={name} />
-                    </div>
-                    <div className="mt-1 text-xs font-mono text-slate-500 break-all">{p.base_url}</div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      onClick={async () => {
-                        try {
-                          const res = await api.discoverGatewayModels(gatewayId, name, p);
-                          if (res.error && res.source === 'catalog') {
-                            onToast(
-                              `Fetched catalog (${res.models.length}) for "${name}" — upstream note: ${res.error}`,
-                            );
-                          } else {
-                            onToast(`Discovered ${res.models.length} model(s) from "${name}" (${res.source}).`);
-                          }
-                        } catch (e) {
-                          onToast('Discover failed: ' + (e as Error).message);
-                        }
-                      }}
-                      aria-label="Discover models"
-                      title="Discover models"
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Discover</span>
-                    </button>
-                    <button
-                      onClick={() => setDiagProvider(name)}
-                      aria-label="Test connection"
-                      title="Test connection"
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
-                    >
-                      <Wifi className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Test</span>
-                    </button>
-                    <button
-                      onClick={() => onEditIdChange(name)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
-                    >
-                      <Edit2 className="w-3 h-3" /> Edit
-                    </button>
-                    <button
-                      onClick={() => {
-                        onUpdateGroup((g) => {
-                          delete g.providers[name];
-                        });
-                        onToast(`Deleted provider "${name}" from draft.`);
-                      }}
-                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-500">
-                  <span className="font-mono">{credDesc}</span>
-                  {p.description && <span className="truncate max-w-[220px]">{p.description}</span>}
-                </div>
-              </div>
-            );
+          {visibleProviders.map(([name, provider]) => {
+            const references = group.combos.filter(c => c.targets.some(t => t.provider === name));
+            return <ProviderCard key={name} name={name} provider={provider} gatewayId={gatewayId}
+              draft={draft} keyHealth={keyHealth} onToast={onToast}
+              onEditIdChange={onEditIdChange} setDiagProvider={setDiagProvider}
+              warning={references.length ? 'Update these combos before applying the draft: ' + references.map(c => c.id).join(', ') : undefined}
+              onRemove={() => {
+                onUpdateGroup(g => { delete g.providers[name]; });
+                onToast('Removed provider ' + name + ' from draft.');
+              }} />;
           })}
         </div>
       )}
@@ -554,35 +467,16 @@ export function GroupProvidersTab({
         />
       )}
 
+      {discardDialog}
       <Drawer
         open={drawerOpen}
         title={editingKey ? `Edit Provider: ${editingKey}` : `Add Provider to ${gatewayId}`}
         subtitle={`Valid formats for ${group.kind}: ${validFormats.join(', ')}`}
-        onClose={() => {
-          setDrawerOpen(false);
-          onEditIdChange(null);
-        }}
-        footer={
-          <>
-            <button
-              onClick={() => {
-                setDrawerOpen(false);
-                onEditIdChange(null);
-              }}
-              className="px-3.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={saveProvider}
-              className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
-            >
-              Save Provider
-            </button>
-          </>
-        }
+        onClose={closeEditor}
+        footer={<DraftActions error={formErr} onSave={saveProvider} onCancel={closeEditor} />}
       >
-        <div className="space-y-3 text-xs">
+        <EditorSections sections={[
+          { title: 'General', content: <>
           {kindPresets.length > 0 && (
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">
@@ -605,7 +499,7 @@ export function GroupProvidersTab({
               </select>
             </label>
           )}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Provider ID</span>
               <input
@@ -660,15 +554,16 @@ export function GroupProvidersTab({
               </select>
             </label>
           </div>
-
-          {group.kind === 'llm' && (
-            <NativeToolsPicker
-              options={nativeTools?.formats[form.format] ?? []}
-              selected={form.native_tools ?? []}
-              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={form.enabled}
+              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
             />
-          )}
-
+            <span>Provider enabled</span>
+          </label>
+          </> },
+          { title: 'Connection', content: <>
           {form.format === 'decision' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
               <div className="font-semibold text-slate-700 dark:text-slate-200">
@@ -706,7 +601,7 @@ export function GroupProvidersTab({
                   }));
                 return (
                   <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <label
                         className="block"
                         title="binary uses noul (fast, 1 probability); graded uses score expected value over levels (finer ties)"
@@ -744,7 +639,7 @@ export function GroupProvidersTab({
                         </select>
                       </label>
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <label className="block">
                         <span className="text-[11px] text-slate-500">Concurrency</span>
                         <input
@@ -783,7 +678,7 @@ export function GroupProvidersTab({
                       </label>
                     </div>
                     {dr.isolation === 'batch' && (
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <label className="block">
                           <span className="text-[11px] text-slate-500">
                             Batch Max Questions
@@ -907,40 +802,6 @@ export function GroupProvidersTab({
             );
           })()}
 
-          {(form.format === 'openai' || !!form.auth_header) && (
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="block">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  Auth Header Override
-                </span>
-                <input
-                  value={form.auth_header || ''}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, auth_header: e.target.value || null }))
-                  }
-                  placeholder="Authorization (or api-key for Azure)"
-                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-              <label className="block">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  Auth Prefix Override
-                </span>
-                <input
-                  value={form.auth_prefix ?? ''}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      auth_prefix: e.target.value === '' && !f.auth_header ? null : e.target.value,
-                    }))
-                  }
-                  placeholder="Bearer  (empty string for raw key)"
-                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-            </div>
-          )}
-
           {form.format === 'edge_tts' && (
             <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 space-y-2">
               <div className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -1016,6 +877,43 @@ export function GroupProvidersTab({
             </div>
           )}
 
+            </>
+          )}
+          </> },
+          form.format !== 'decision' && { title: 'Authentication', content: <>
+          {(form.format === 'openai' || !!form.auth_header) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Header Override
+                </span>
+                <input
+                  value={form.auth_header || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, auth_header: e.target.value || null }))
+                  }
+                  placeholder="Authorization (or api-key for Azure)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Prefix Override
+                </span>
+                <input
+                  value={form.auth_prefix ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      auth_prefix: e.target.value === '' && !f.auth_header ? null : e.target.value,
+                    }))
+                  }
+                  placeholder="Bearer  (empty string for raw key)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
           {form.format === 'cloudflare_clef' && (
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">
@@ -1032,207 +930,19 @@ export function GroupProvidersTab({
             </label>
           )}
 
-          <div>
-            <span className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Authentication
-            </span>
-            <div className="flex flex-wrap gap-1.5 mb-2">
-              {(['single', 'multi', 'pool', 'oauth'] as CredMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setCredMode(m)}
-                  className={`px-2.5 py-1 rounded border text-[11px] font-medium ${
-                    credMode === m
-                      ? 'bg-[#1155CB] text-white border-[#1155CB]'
-                      : 'border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {m === 'single'
-                    ? 'API Key'
-                    : m === 'multi'
-                      ? 'Multiple Keys'
-                      : m === 'pool'
-                        ? 'Key Pool'
-                        : 'OAuth Pool'}
-                </button>
-              ))}
-            </div>
-
-            {credMode === 'single' && (
-              <div className="flex items-center gap-1.5">
-                <input
-                  type={showSingleKey ? 'text' : 'password'}
-                  value={form.api_key || ''}
-                  onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value || null }))}
-                  placeholder="${OPENAI_API_KEY} or literal key"
-                  className="flex-1 px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSingleKey((v) => !v)}
-                  aria-label={showSingleKey ? 'Hide API key' : 'Show API key'}
-                  title={showSingleKey ? 'Hide API key' : 'Show API key'}
-                  className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                >
-                  {showSingleKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-            )}
-
-            {credMode === 'pool' && (
-              <select
-                value={form.api_key_pool || ''}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, api_key_pool: e.target.value || null }))
-                }
-                className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                <option value="">-- select API key pool --</option>
-                {pools.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            {credMode === 'oauth' && (
-              <select
-                value={form.oauth_pool || ''}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, oauth_pool: e.target.value || null }))
-                }
-                className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                <option value="">-- select OAuth pool --</option>
-                {oauthPools.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            {credMode === 'multi' && (
-              <div className="space-y-2">
-                {(form.api_keys || []).map((k, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
-                    <input
-                      value={k.label || ''}
-                      onChange={(e) => {
-                        const arr = [...(form.api_keys || [])];
-                        arr[idx] = { ...k, label: e.target.value || null };
-                        setForm((f) => ({ ...f, api_keys: arr }));
-                      }}
-                      placeholder="label"
-                      className="w-24 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                    {form.format === 'cloudflare_clef' && (
-                      <input
-                        value={k.account_id || ''}
-                        onChange={(e) => {
-                          const arr = [...(form.api_keys || [])];
-                          arr[idx] = { ...k, account_id: e.target.value || undefined };
-                          setForm((f) => ({ ...f, api_keys: arr }));
-                        }}
-                        placeholder="account_id (or default)"
-                        className="w-36 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                      />
-                    )}
-                    <input
-                      type={showMultiKeys[idx] ? 'text' : 'password'}
-                      value={k.key}
-                      onChange={(e) => {
-                        const arr = [...(form.api_keys || [])];
-                        arr[idx] = { ...k, key: e.target.value };
-                        setForm((f) => ({ ...f, api_keys: arr }));
-                      }}
-                      placeholder="${KEY_VAR}"
-                      className="flex-1 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowMultiKeys((m) => ({ ...m, [idx]: !m[idx] }))}
-                      aria-label={showMultiKeys[idx] ? 'Hide key' : 'Show key'}
-                      className="p-1 text-slate-500"
-                    >
-                      {showMultiKeys[idx] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setForm((f) => ({
-                          ...f,
-                          api_keys: (f.api_keys || []).filter((_, j) => j !== idx),
-                        }))
-                      }
-                      className="p-1 text-red-500"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm((f) => ({
-                        ...f,
-                        api_keys: [
-                          ...(f.api_keys || []),
-                          { label: null, key: '', weight: 1, enabled: true },
-                        ],
-                      }))
-                    }
-                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700"
-                  >
-                    {form.format === 'cloudflare_clef' ? '+ Add account' : '+ Add Key'}
-                  </button>
-                  <select
-                    value={form.key_strategy || 'round_robin'}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, key_strategy: e.target.value as ApiKeyStrategy }))
-                    }
-                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="round_robin">round_robin</option>
-                    <option value="random">random</option>
-                    <option value="weight">weight</option>
-                  </select>
-                </div>
-                <textarea
-                  rows={2}
-                  value={bulkText}
-                  onChange={(e) => setBulkText(e.target.value)}
-                  placeholder="Paste keys (one per line) and click Import"
-                  className="w-full px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-                {bulkText.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const parsed = parseBulkKeys(bulkText).map((entry) => ({
-                        label: entry.label,
-                        key: entry.key,
-                        weight: 1,
-                        enabled: true,
-                      }));
-                      setForm((f) => ({ ...f, api_keys: [...(f.api_keys || []), ...parsed] }));
-                      setBulkText('');
-                    }}
-                    className="px-2.5 py-1 rounded bg-slate-800 text-white"
-                  >
-                    Import Keys
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-            </>
+          <ProviderCredentials bulkText={bulkText} setBulkText={setBulkText} form={form} setForm={setForm} credMode={credMode} setCredMode={setCredMode}
+            pools={pools} oauthPools={oauthPools} />
+          </> },
+          { title: 'Advanced', content: <>
+          {group.kind === 'llm' && (
+            <NativeToolsPicker
+              options={nativeTools?.formats[form.format] ?? []}
+              selected={form.native_tools ?? []}
+              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+            />
           )}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Timeout (sec)</span>
               <input
@@ -1257,17 +967,8 @@ export function GroupProvidersTab({
               />
             </label>
           </div>
-
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.enabled}
-              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
-            />
-            <span>Provider enabled</span>
-          </label>
-
-          {form.format !== 'decision' && (
+          </> },
+          form.format !== 'decision' && { title: 'Diagnostics', content: <>
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1325,10 +1026,8 @@ export function GroupProvidersTab({
               </div>
             )}
           </div>
-          )}
-
-          {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
-        </div>
+          </> },
+        ]} />
       </Drawer>
 
       <ProviderSetupWizardModal

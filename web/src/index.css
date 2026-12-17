@@ -12,6 +12,33 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
+@theme inline {
+  --color-panel: var(--panel);
+  --color-panel-text: var(--panel-text);
+  --color-divider: var(--divider);
+  --color-muted-text: var(--muted-text);
+  --color-row-hover: var(--row-hover);
+  --color-action-text: var(--action-text);
+}
+
+:root {
+  --panel: var(--color-white);
+  --panel-text: var(--color-slate-900);
+  --divider: var(--color-slate-200);
+  --muted-text: var(--color-slate-600);
+  --row-hover: var(--color-slate-50);
+  --action-text: var(--color-kong-blue);
+}
+
+.dark {
+  --panel: var(--color-gray-900);
+  --panel-text: var(--color-slate-100);
+  --divider: var(--color-slate-800);
+  --muted-text: var(--color-slate-300);
+  --row-hover: var(--color-slate-900);
+  --action-text: var(--color-blue-300);
+}
+
 /* Custom thin scrollbars for tables and drawers */
 ::-webkit-scrollbar {
   width: 6px;

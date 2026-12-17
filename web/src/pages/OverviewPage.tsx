@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query';
+import { useRequestRates } from '../features/overview/useRequestRates';
 import {
   Activity,
   AlertTriangle,
@@ -16,14 +18,17 @@ import {
   Stethoscope,
   TrendingUp,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { BarSeries, HorizontalBarChart, SparklineArea } from '../components/MiniCharts';
-import { ProviderSetupWizardModal } from '../components/ProviderSetupWizardModal';
+
 import { api } from '../lib/api';
 import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../lib/gatewayMeta';
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
-import type { DoctorReport, ForecastResponse, GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
+import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
+
+const ProviderSetupWizardModal = lazy(() => import('../components/ProviderSetupWizardModal')
+  .then(m => ({ default: m.ProviderSetupWizardModal })));
 
 export function OverviewPage({
   status,
@@ -31,7 +36,7 @@ export function OverviewPage({
   authError,
   onOpenToken,
   healthSnapshots,
-  rpsSeries,
+  statusUpdatedAt,
   onNavigate,
   onChangeDraft,
   onToast,
@@ -42,7 +47,7 @@ export function OverviewPage({
   authError?: boolean;
   onOpenToken?: () => void;
   healthSnapshots: TargetHealthSnapshot[];
-  rpsSeries: number[];
+  statusUpdatedAt: number;
   onNavigate: (
     tab: NavTab,
     query?: Record<string, string>,
@@ -52,30 +57,20 @@ export function OverviewPage({
   onToast?: (msg: string) => void;
   onResetAllCooldowns: () => void;
 }) {
-  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const rpsSeries = useRequestRates(!!status && !authError, status?.metrics.total_requests, statusUpdatedAt);
   const [wizardOpen, setWizardOpen] = useState(false);
-
-  useEffect(() => {
-    if (!status) return;
-    const ctrl = new AbortController();
-    api
-      .getLastDoctorReport(ctrl.signal)
-      .then((res) => setDoctorReport(res))
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, [status]);
-
-  const [forecast, setForecast] = useState<ForecastResponse | null>(null);
-
-  useEffect(() => {
-    if (!status) return;
-    const ctrl = new AbortController();
-    api
-      .getCostForecast(undefined, ctrl.signal)
-      .then((res) => setForecast(res))
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, [status]);
+  const {data: doctorReport} = useQuery({
+    queryKey: ['gateway','doctor'],
+    queryFn: ({signal}) => api.getLastDoctorReport(signal),
+    enabled: !!status && !authError,
+    refetchInterval: 30000,
+  });
+  const {data: forecast} = useQuery({
+    queryKey: ['gateway','forecast'],
+    queryFn: ({signal}) => api.getCostForecast(undefined, signal),
+    enabled: !!status && !authError,
+    refetchInterval: 60000,
+  });
 
   if (!status) {
     if (authError) {
@@ -488,7 +483,8 @@ export function OverviewPage({
         </div>
       )}
 
-      {draft && onChangeDraft && (
+      {draft && onChangeDraft && wizardOpen && (
+        <Suspense fallback={<p role="status">Loading setup…</p>}>
         <ProviderSetupWizardModal
           open={wizardOpen}
           gatewayId={defaultGatewayId}
@@ -498,6 +494,7 @@ export function OverviewPage({
           onChangeDraft={onChangeDraft}
           onToast={onToast || (() => {})}
         />
+        </Suspense>
       )}
 
       {/* 24h AI Gateway KPIs */}

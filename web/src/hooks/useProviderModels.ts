@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
-import type { CachedProviderModelsResponse, ProviderModelMeta } from '../types';
+import type { ProviderModelMeta } from '../types';
 
 export function formatCachedAgo(fetchedAtSec: number): string {
   if (!fetchedAtSec) return 'catalog';
@@ -11,40 +11,38 @@ export function formatCachedAgo(fetchedAtSec: number): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-export function useProviderModels(gateway: string | undefined, provider: string | undefined) {
-  const [data, setData] = useState<CachedProviderModelsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+export function modelQueryKey(gateway?: string, provider?: string) {
+  return ['gateway', 'models', gateway, provider] as const;
+}
 
-  const load = useCallback(
-    async (refresh = false) => {
-      if (!gateway || !provider) return;
-      setLoading(true);
-      try {
-        const res = await api.getGatewayProviderModels(gateway, provider, refresh);
-        setData(res);
-      } catch {
-        // Ignore transient UI errors; component can retry via refresh
-      } finally {
-        setLoading(false);
-      }
-    },
-    [gateway, provider],
-  );
-
-  useEffect(() => {
-    load(false);
-  }, [load]);
-
-  const refresh = useCallback(() => load(true), [load]);
-
+export function useProviderModels(gateway?: string, provider?: string) {
+  const client = useQueryClient();
+  const query = useQuery({
+    queryKey: modelQueryKey(gateway, provider),
+    queryFn:
+      gateway && provider
+        ? ({ signal }) => api.getGatewayProviderModels(gateway, provider, false, signal)
+        : skipToken,
+    staleTime: 60000,
+    retry: false,
+  });
+  const refresh = useMutation({
+    mutationFn: ({ gateway, provider }: { gateway: string; provider: string }) =>
+      api.getGatewayProviderModels(gateway, provider, true),
+    onSuccess: (data, args) =>
+      client.setQueryData(modelQueryKey(args.gateway, args.provider), data),
+  });
+  const data = query.data;
   return {
-    models: data?.models ?? ([] as string[]),
+    models: data?.models ?? [],
     metadata: data?.metadata ?? ({} as Record<string, ProviderModelMeta>),
     source: data?.source ?? null,
     fetchedAt: data?.fetched_at ?? 0,
     stale: data?.stale ?? false,
-    error: data?.error ?? null,
-    loading,
-    refresh,
+    error: refresh.error?.message ?? query.error?.message ?? data?.error ?? null,
+    loading: query.isFetching || refresh.isPending,
+    refresh: () => {
+      if (gateway && provider) refresh.mutate({ gateway, provider });
+    },
   };
 }

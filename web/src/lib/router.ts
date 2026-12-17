@@ -372,6 +372,12 @@ export function playModeToQuery(tab: PlayMode): string | null {
   return null;
 }
 
+export const leaveEvent = 'open-gateway:before-navigate';
+
+function allowNavigation(resume: () => void) {
+  return window.dispatchEvent(new CustomEvent(leaveEvent, { cancelable: true, detail: resume }));
+}
+
 export function useRouter() {
   const [route, setRoute] = useState<ParsedRoute>(() =>
     parseRoute(window.location.pathname, window.location.search),
@@ -395,7 +401,22 @@ export function useRouter() {
   }, []);
 
   useEffect(() => {
+    let replayingBack = false;
     const onPopState = () => {
+      // Restore the editor URL while the dialog is open. Replay only the approved Back.
+      const resume = () => {
+        replayingBack = true;
+        window.history.back();
+      };
+      if (!replayingBack && !allowNavigation(resume)) {
+        const prev = routeRef.current;
+        const url = buildHref(prev.tab, prev.query, getBasePath(), {
+          id: prev.gatewayId, tab: prev.gatewayTab, captureId: prev.captureId, oauthPoolId: prev.oauthPoolId,
+        });
+        window.history.pushState(prev.query.edit ? { editPushed: true } : null, '', url);
+        return;
+      }
+      replayingBack = false;
       const next = parseRoute(window.location.pathname, window.location.search);
       routeRef.current = next;
       setRoute(next);
@@ -423,25 +444,28 @@ export function useRouter() {
         oauthPoolId: opts?.oauthPoolId,
       });
       const currentUrl = window.location.pathname + window.location.search;
-      if (targetUrl !== currentUrl) {
-        if (opts?.replace) {
-          window.history.replaceState(null, '', targetUrl);
-        } else {
-          window.history.pushState(null, '', targetUrl);
+      const commit = () => {
+        if (targetUrl !== currentUrl) {
+          if (opts?.replace) {
+            window.history.replaceState(null, '', targetUrl);
+          } else {
+            window.history.pushState(null, '', targetUrl);
+          }
         }
-      }
-      const nextQuery = mergeQuery({}, query || {});
-      const nextRoute: ParsedRoute = {
-        tab,
-        gatewayId: opts?.gatewayId,
-        gatewayTab: opts?.gatewayTab,
-        captureId: opts?.captureId,
-        oauthPoolId: opts?.oauthPoolId,
-        query: nextQuery,
-        canonical: true,
+        const nextQuery = mergeQuery({}, query || {});
+        const nextRoute: ParsedRoute = {
+          tab,
+          gatewayId: opts?.gatewayId,
+          gatewayTab: opts?.gatewayTab,
+          captureId: opts?.captureId,
+          oauthPoolId: opts?.oauthPoolId,
+          query: nextQuery,
+          canonical: true,
+        };
+        routeRef.current = nextRoute;
+        setRoute(nextRoute);
       };
-      routeRef.current = nextRoute;
-      setRoute(nextRoute);
+      if (targetUrl === currentUrl || allowNavigation(commit)) commit();
     },
     [],
   );

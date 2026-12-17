@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { CapturesTable } from '../features/captures/CapturesTable';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Download,
-  ExternalLink,
   Lock,
   Play,
   RefreshCw,
@@ -10,15 +11,12 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { Badge, StatusCodeBadge } from '../components/Badges';
+import { Badge } from '../components/Badges';
 import { Modal } from '../components/Drawer';
 import { ApiAuthError, api } from '../lib/api';
-import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
+import { formatBytes } from '../shared/lib/format';
 import type {
   CaptureConfig,
-  CaptureSession,
-  CaptureStats,
-  CaptureSummary,
   GatewayConfig,
 } from '../types';
 
@@ -52,12 +50,6 @@ const TRAFFIC_TYPES = [
   'live',
 ];
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 function formatRemaining(expiresAt: string): string {
   const diffMs = new Date(expiresAt).getTime() - Date.now();
   if (!Number.isFinite(diffMs) || diffMs <= 0) return 'expiring';
@@ -82,17 +74,8 @@ export function CapturesPage({
   onAuthError?: () => void;
   onToast: (msg: string) => void;
 }) {
-  const [items, setItems] = useState<CaptureSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<CaptureSession[]>([]);
-  const [stats, setStats] = useState<CaptureStats | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [authRequired, setAuthRequired] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
 
-  const onToastRef = useRef(onToast);
-  onToastRef.current = onToast;
   const onAuthErrorRef = useRef(onAuthError);
   onAuthErrorRef.current = onAuthError;
 
@@ -140,80 +123,30 @@ export function CapturesPage({
     q: q.trim() || undefined,
   };
 
-  const loadSessions = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const res = await api.listCaptureSessions(signal);
-      setSessions(res.sessions || []);
-    } catch {
-      // Ignore abort/transient polling error
-    }
-  }, []);
-
-  const loadStats = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const s = await api.getCaptureStats(signal);
-      setStats(s);
-    } catch {
-      // Ignore abort/auth error
-    }
-  }, []);
-
-  const loadCaptures = useCallback(
-    async (cursor?: string, signal?: AbortSignal) => {
-      if (cursor) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
-      }
-      setAuthRequired(false);
-      try {
-        const res = await api.listCaptures(
-          {
-            ...filterParams,
-            limit: 50,
-            cursor,
-          },
-          signal,
-        );
-        if (cursor) {
-          setItems((prev) => [...prev, ...res.items]);
-        } else {
-          setItems(res.items);
-        }
-        setNextCursor(res.next_cursor);
-      } catch (e) {
-        if ((e as Error).name === 'AbortError') return;
-        if (e instanceof ApiAuthError) {
-          setAuthRequired(true);
-          onAuthErrorRef.current?.();
-          return;
-        }
-        onToastRef.current('Failed to load captures: ' + (e as Error).message);
-      } finally {
-        setLoading(false);
-        setLoadingMore(false);
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [gatewayFilter, gateway, trafficType, combo, vk, status, fromTs, toTs, q],
-  );
-
+  const {data: sessionPage, refetch: loadSessions} = useQuery({
+    queryKey: ['captures','sessions'],
+    queryFn: ({signal}) => api.listCaptureSessions(signal),
+    refetchInterval: query => query.state.data?.sessions?.length ? 5000 : false,
+  });
+  const sessions = sessionPage?.sessions ?? [];
+  const {data: stats, refetch: loadStats} = useQuery({
+    queryKey: ['captures','stats'],
+    queryFn: ({signal}) => api.getCaptureStats(signal),
+  });
+  const captures = useInfiniteQuery({
+    queryKey: ['captures','list',filterParams],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({pageParam, signal}) => api.listCaptures({ ...filterParams, limit: 50, cursor: pageParam },signal),
+    getNextPageParam: page => page.next_cursor ?? undefined,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const items = captures.data?.pages.flatMap(page => page.items) ?? [];
+  const {isPending: loading, isFetchingNextPage: loadingMore, hasNextPage: hasMore, refetch: loadCaptures} = captures;
+  const authRequired = captures.error instanceof ApiAuthError;
   useEffect(() => {
-    const ac = new AbortController();
-    loadCaptures(undefined, ac.signal);
-    loadSessions(ac.signal);
-    loadStats(ac.signal);
-    return () => ac.abort();
-  }, [loadCaptures, loadSessions, loadStats]);
-
-  // Refresh session timers every 5s when active sessions exist
-  useEffect(() => {
-    if (sessions.length === 0) return;
-    const t = window.setInterval(() => {
-      loadSessions();
-    }, 5000);
-    return () => window.clearInterval(t);
-  }, [sessions.length, loadSessions]);
+    if (authRequired) onAuthErrorRef.current?.();
+  }, [authRequired]);
 
   const handleStartSession = async () => {
     setCreatingSession(true);
@@ -626,9 +559,7 @@ export function CapturesPage({
 
       {/* Captures Table */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
-        {loading ? (
-          <div className="p-8 text-center text-xs text-slate-400">Loading captures…</div>
-        ) : authRequired ? (
+        {authRequired ? (
           <div className="p-8 text-center space-y-2 text-xs">
             <div className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
               <Lock className="w-4 h-4 text-amber-500" />
@@ -638,112 +569,17 @@ export function CapturesPage({
               Set your master access token using the button in the header and refresh.
             </p>
           </div>
-        ) : items.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
-            <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
-              No captured traces matching these filters.
-            </div>
-            <p className="text-xs text-slate-400 max-w-md mx-auto">
-              Capture is opt-in. Start a temporary <b>capture session</b>, configure{' '}
-              <code className="font-mono">[capture]</code> rules in Settings, or send header{' '}
-              <code className="font-mono">x-og-capture: 1</code> on debug requests.
-            </p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="text-left px-4 py-2.5 font-medium">Time</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Type</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Gateway / Combo</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Virtual Key</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Status</th>
-                  <th className="text-left px-4 py-2.5 font-medium">Attempts / Fallbacks</th>
-                  <th className="text-right px-4 py-2.5 font-medium">Size</th>
-                  <th className="text-right px-4 py-2.5 font-medium">Latency</th>
-                  <th className="text-right px-4 py-2.5 font-medium">Open</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {items.map((item) => (
-                  <tr
-                    key={item.id}
-                    onClick={() => onOpenCapture(item.id)}
-                    className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/40"
-                  >
-                    <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap font-mono">
-                      {new Date(item.created_at).toLocaleString()}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono whitespace-nowrap">
-                      <Badge tone="neutral">{item.traffic_type || 'chat'}</Badge>
-                      {item.split_parent_id && (
-                        <Badge tone="purple" className="ml-1">
-                          child
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono">
-                      <span className="text-slate-400">{item.gateway}</span>
-                      <span className="text-slate-400"> / </span>
-                      <span className="font-semibold text-slate-900 dark:text-white">
-                        {item.combo}
-                      </span>
-                      {item.truncated && (
-                        <Badge tone="amber" className="ml-1.5">
-                          truncated
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">
-                      {item.virtual_key_id || 'master/anon'}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <StatusCodeBadge code={item.status} />
-                    </td>
-                    <td className="px-4 py-2.5 font-mono">
-                      <span>{item.attempt_count}</span>
-                      {item.fallback_count > 0 && (
-                        <Badge tone="amber" className="ml-1.5">
-                          +{item.fallback_count} fb
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums text-slate-500">
-                      {formatBytes(item.size_bytes)}
-                    </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums">
-                      {item.latency_ms.toFixed(0)} ms
-                    </td>
-                    <td
-                      className="px-4 py-2.5 text-right"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <a
-                        href={buildCaptureDetailHref(item.id)}
-                        onClick={(e) => {
-                          if (isModifiedEvent(e)) return;
-                          e.preventDefault();
-                          onOpenCapture(item.id);
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-[#1155CB]"
-                      >
-                        Inspect <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+) : (
+        <CapturesTable items={items} loading={loading} error={captures.error} onOpenCapture={onOpenCapture}
+          retry={() => void (captures.isFetchNextPageError ? captures.fetchNextPage() : loadCaptures())} />
+)}
 
-        {nextCursor && (
+        {hasMore && (
           <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
             <button
               type="button"
               disabled={loadingMore}
-              onClick={() => loadCaptures(nextCursor)}
+              onClick={() => void captures.fetchNextPage()}
               className="px-4 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] disabled:opacity-40"
             >
               {loadingMore ? 'Loading…' : 'Load older captures'}
