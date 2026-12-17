@@ -72,6 +72,27 @@ Linux uses MemAvailable to estimate RAM use. For multiple GPUs the monitor sums 
 
 Enable **Compute Host** in **Alerts** (rule kind `compute_host`) and select delivery channels. Separate conditions cover a disconnected tunnel, unreachable Ollama, VRAM above 95%, root disk at or above 95% and GPU temperature at or above 85 °C. Missing and stale measurements do not trigger recovery notifications. Doctor reports tunnel status and Flow Graph shows the compute host for each SSH-backed gateway provider.
 
+## Manage Ollama models
+
+Open **Observe → Compute Hosts**, select a connected host and choose **Ollama**. The catalog and running models come directly from the forwarded Ollama instance. Use **Details** to check capabilities and model metadata.
+
+- **Pull model** downloads a named model on the selected machine. Progress reports individual layers. Closing the tab or stopping tracking disconnects the progress stream. Check the catalog before retrying.
+- **Unload** releases memory while keeping the files. **Delete** removes the model on that machine. Confirm the host and model in the dialog. Both actions take effect immediately. Existing routes remain in the configuration.
+- **Create provider + combo** uses an installed tag and an enabled chat or embedding gateway. The new OpenAI-compatible provider uses the selected host and has no API key. The provider and combo share the chosen name. Review the draft and apply to start routing traffic.
+
+Fit estimates use the installed file size and total VRAM, Apple unified memory or CPU RAM. Above 80% of capacity the UI warns that space is tight. Leave room for context, runtime overhead and concurrent workloads. On CPU machines prefer small or quantized models.
+
+All endpoints below use the same host admin guard. Paths are relative to `/_gateway/api/hosts/{name}/ollama`. Send the host list revision as `If-Match` for mutations. A stale revision returns HTTP 409. Use JSON bodies such as `{"model":"qwen3:4b"}` for requests with a model.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | /tags | Installed models |
+| GET | /ps | Models in memory |
+| POST | /show | Metadata and capabilities |
+| POST | /pull | SSE with JSON data lines containing layer status, digest and byte counts when available. Require a final success status. |
+| POST | /unload | Send keep_alive zero through generate or set `embedding` to true to use embed |
+| DELETE | /delete | Delete the specified local model |
+
 ## Local verification
 
-Run `cargo test --test compute_hosts`. The test uses loopback SSH and HTTP fixtures, a temporary SQLite database and a test-only encryption key. It exercises first contact, host key mismatch, password and Ed25519 authentication, config reload, connection loss, fallback, recovery, concurrent channel rejection and profile changes across Linux NVIDIA, AMD, CPU, Apple Silicon and Intel Mac fixtures.
+Run `cargo test --test compute_hosts`. The test uses loopback SSH and HTTP fixtures, a temporary SQLite database and a test-only encryption key. It exercises first contact, host key mismatch, password and Ed25519 authentication, config reload, connection loss, fallback, recovery, concurrent channel rejection and profile changes across Linux NVIDIA, AMD, CPU, Apple Silicon and Intel Mac fixtures. It also covers admin access, Ollama downtime, model management and split, failed and truncated pull streams. Run `bun test tests/ollama.test.ts` in `web/` to check route creation, memory estimates and progress handling.

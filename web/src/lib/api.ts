@@ -1,3 +1,4 @@
+import type { LocalModel, ModelInfo } from '../features/hosts/ollama';
 import type {
   ComputeHost,
   HostMetrics,
@@ -124,7 +125,26 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await (await request(url, init)).json()) as T;
 }
 
+function ollamaPath(host: string, action: string) {
+  return getBasePath() + '/api/hosts/' + encodeURIComponent(host) + '/ollama/' + action;
+}
+
+function modelRequest(host: string, action: 'delete' | 'pull' | 'unload' | 'show',
+  model: string, options: { signal?: AbortSignal; embedding?: boolean; revision?: string }) {
+  return request(ollamaPath(host, action), {
+    method: action === 'delete' ? 'DELETE' : 'POST',
+    headers: { 'Content-Type': 'application/json', ...(options.revision && { 'If-Match': options.revision }) },
+    body: JSON.stringify({ model, embedding: options.embedding }),
+    signal: options.signal,
+  });
+}
+
 export const api = {
+  ollamaList: (host: string, action: 'tags' | 'ps', signal?: AbortSignal) =>
+    requestJson<{ models: LocalModel[] }>(ollamaPath(host, action), { signal }),
+  ollamaInfo: async (host: string, model: string, signal?: AbortSignal): Promise<ModelInfo> =>
+    (await modelRequest(host, 'show', model, { signal })).json(),
+  modelRequest,
   getHosts: (signal?: AbortSignal) =>
     requestJson<{ revision: string; hosts: { name: string; config: ComputeHost; status: string }[]; secret_key_configured: boolean }>(
       `${getBasePath()}/api/hosts`, { signal },

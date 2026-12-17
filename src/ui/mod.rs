@@ -11,6 +11,7 @@ mod llm_api;
 mod logs;
 mod mcp_api;
 mod oauth_api;
+mod ollama_api;
 mod ops;
 mod response_cache;
 mod status;

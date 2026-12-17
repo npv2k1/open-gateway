@@ -28,6 +28,7 @@ pub(super) fn routes(
             &format!("{base}/api/hosts/:name/secret"),
             put(save_secret).delete(clear_secret),
         );
+    let endpoints = ollama_api::routes(endpoints, base);
     app.merge(endpoints.route_layer(axum::middleware::from_fn_with_state(
         config.master_access_token.clone(),
         require_admin,

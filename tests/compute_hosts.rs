@@ -156,6 +156,32 @@ async fn mock_http(text: &'static str, gate: Gate) -> u16 {
         let down=offline.load(Ordering::SeqCst);
         async move {if down {Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)}else{Ok(Json(json!({"version":"test"})))}}
     })).route("/api/ps",get(|| async {Json(json!({"models":[{"name":"llama:8b"}]}))}))
+        .route("/api/tags",get(||async{Json(json!({"models":[{"name":"llama:8b","size":12345}]}))}))
+        .route("/api/show",post(|Json(req):Json<Value>|async move{
+            assert_eq!(req,json!({"model":"llama:8b"}));
+            Json(json!({"capabilities":["completion"],"details":{"family":"llama"}}))
+        }))
+        .route("/api/delete",axum::routing::delete(|Json(req):Json<Value>|async move{
+            assert_eq!(req,json!({"model":"llama:8b"}));
+            axum::http::StatusCode::NO_CONTENT
+        }))
+        .route("/api/generate",post(|Json(req):Json<Value>|async move{
+            assert_eq!(req,json!({"model":"llama:8b","keep_alive":0,"stream":false}));
+            Json(json!({"done":true}))
+        }))
+        .route("/api/embed",post(|Json(req):Json<Value>|async move{
+            assert_eq!(req,json!({"model":"vector","keep_alive":0,"input":""}));
+            Json(json!({}))
+        }))
+        .route("/api/pull",post(|Json(req):Json<Value>|async move{
+            assert_eq!(req["stream"],true);
+            let last=match req["model"].as_str().unwrap(){
+                "llama:8b"=>r#"{"status":"success"}"#,
+                "bad"=>r#"{"error":"private upstream failure"}"#,
+                _=>""
+            };
+            Body::from_stream(tokio_stream::iter(["{\"sta","tus\":\"pulling\",\"completed\":5,\"total\":10}\n",last].map(Ok::<_,std::convert::Infallible>)))
+        }))
         .route("/v1/chat/completions",post(move |Json(req):Json<Value>| {
             let gate=gate.clone();
             async move {
@@ -474,6 +500,7 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
         .unwrap()
         .unwrap();
     assert_eq!(logins.load(Ordering::SeqCst), 1);
+    exercise_ollama(&app).await;
     drop_conn.send_replace(());
     wait_state(&app, "disconnected").await;
     chat(&app, "cloud").await;
@@ -514,4 +541,85 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     call(&app, "DELETE", HOST, Value::Null, 400).await;
     let saved = std::fs::read_to_string(path).unwrap();
     assert!(!saved.contains("test-only-password") && !saved.contains("PRIVATE KEY"));
+}
+
+async fn exercise_ollama(app: &Router) {
+    let url = |path: &str| format!("{HOST}/ollama/{path}");
+    let unauthorized = app
+        .clone()
+        .oneshot(Request::get(url("tags")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    let stale = app
+        .clone()
+        .oneshot(
+            Request::delete(url("delete"))
+                .header("Authorization", "admin-token")
+                .header("If-Match", "old-config")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"model":"llama:8b"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    for path in ["tags", "ps"] {
+        assert_eq!(
+            call(app, "GET", &url(path), Value::Null, 200).await["models"][0]["name"],
+            "llama:8b"
+        );
+    }
+    let model = json!({"model":"llama:8b"});
+    assert_eq!(
+        call(app, "POST", &url("show"), model.clone(), 200).await["details"]["family"],
+        "llama"
+    );
+    call(app, "POST", &url("show"), json!({"model":"../bad"}), 400).await;
+    call(
+        app,
+        "POST",
+        &url("pull"),
+        json!({"model":"x","insecure":true}),
+        422,
+    )
+    .await;
+    for name in ["llama:8b", "bad", "truncated"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(url("pull"))
+                    .header("Authorization", "admin-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(json!({"model":name}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let body = String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
+            .unwrap();
+        assert!(!body.contains("private upstream"));
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events[0]["completed"], 5);
+        if name == "llama:8b" {
+            assert_eq!(events[1]["status"], "success")
+        } else {
+            assert!(events[1]["error"].is_string())
+        }
+    }
+    call(app, "POST", &url("unload"), model.clone(), 200).await;
+    call(
+        app,
+        "POST",
+        &url("unload"),
+        json!({"model":"vector","embedding":true}),
+        200,
+    )
+    .await;
+    call(app, "DELETE", &url("delete"), model, 200).await;
 }

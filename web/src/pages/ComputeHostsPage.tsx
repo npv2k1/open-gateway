@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { EChart, chartTheme, useDarkMode } from '../components/EChart';
+import { OllamaPanel } from '../features/hosts/OllamaPanel';
 import { HostReadings, historySeries } from '../features/hosts/HostReadings';
 import { sameConfig } from '../features/configuration/draft';
 import { HostConnection, HostSettings } from '../features/hosts/HostSettings';
@@ -40,7 +41,16 @@ const guidance: Record<string, string> = {
   connecting: 'Opening the SSH tunnel…',
 };
 
-function HostDetail({ name, children }: { name: string; children: ReactNode }) {
+type DraftProps = {
+  draft: GatewayConfig;
+  update: (change: (d: GatewayConfig) => void) => void;
+};
+
+function HostDetail({ name, children, config }: {
+  name: string; children: ReactNode; config?: DraftProps & { revision: string };
+}) {
+  const [tab, setTab] = useState<'Metrics' | 'Ollama'>('Metrics');
+  const [visited, setVisited] = useState(false);
   const [since, setSince] = useState<number | null>(null);
   const metrics = useQuery({
     queryKey: ['gateway', 'hosts', name, 'metrics'],
@@ -80,27 +90,41 @@ function HostDetail({ name, children }: { name: string; children: ReactNode }) {
       {connected && latest && !latest.ollama_up && (
         <p role="alert">SSH connected. Ollama is unavailable on port {latest.profile.ollama_port}. Check the service and test again.</p>
       )}
-      {children}
-      {connected && !latest && <p role="status">Waiting for the first sample…</p>}
-      {latest && (
-        <>
-          <p className="text-xs text-muted-text">
-            {expired || !connected ? 'Stale data · ' : ''}Updated at {new Date(latest.sample.at).toLocaleTimeString()}
-          </p>
-          <div className={expired || !connected ? 'opacity-60' : undefined}>
-            <HostReadings latest={latest} />
-          </div>
-        </>
+      <div role="group" aria-label="Host view" className="flex gap-2">
+        {(['Metrics', 'Ollama'] as const).map((item) => (
+          <Button key={item} size="sm" variant={item === tab ? 'primary' : 'secondary'}
+            aria-pressed={item === tab} onClick={() => {
+              setTab(item);
+              if (item === 'Ollama') setVisited(true);
+            }}>{item}</Button>
+        ))}
+      </div>
+      {tab === 'Ollama' && !config && <p>Apply your changes before managing models.</p>}
+      {visited && config && connected && (
+        <div hidden={tab !== 'Ollama'}>
+          <OllamaPanel {...config} visible={tab === 'Ollama'} name={name} latest={expired ? null : latest ?? null} />
+        </div>
       )}
-      {data && <History data={data} />}
+      <div hidden={tab !== 'Metrics' && connected} className="space-y-4">
+        {children}
+        {connected && !latest && <p role="status">Waiting for the first sample…</p>}
+        {latest && (
+          <>
+            <p className="text-xs text-muted-text">
+              {expired || !connected ? 'Stale data · ' : ''}Updated at {new Date(latest.sample.at).toLocaleTimeString()}
+            </p>
+            <div className={expired || !connected ? 'opacity-60' : undefined}>
+              <HostReadings latest={latest} />
+            </div>
+          </>
+        )}
+        {data && tab === 'Metrics' && <History data={data} />}
+      </div>
     </article>
   );
 }
 
-export default function ComputeHostsPage({ draft, update }: {
-  draft: GatewayConfig;
-  update: (change: (d: GatewayConfig) => void) => void;
-}) {
+export default function ComputeHostsPage({ draft, update }: DraftProps) {
   const [selected, setSelected] = useState('');
   const enabled = draft.master_access_token.enabled && draft.ui.enabled;
   const query = useQuery({
@@ -130,7 +154,8 @@ export default function ComputeHostsPage({ draft, update }: {
               </button>
             ))}
           </nav>
-          <HostDetail key={active.name} name={active.name}>
+          <HostDetail key={JSON.stringify([active.name, active.config])} name={active.name}
+            config={query.data && sameConfig(draft.hosts?.[active.name], active.config) ? { draft, update, revision: query.data.revision } : undefined}>
             {query.data && sameConfig(draft.hosts?.[active.name], active.config) ? (
               <HostConnection key={JSON.stringify(active.config)} name={active.name} host={active.config}
                 status={active.status} revision={query.data.revision} update={update}
