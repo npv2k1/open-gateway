@@ -1,3 +1,4 @@
+import { useCatalog } from '../features/providers/catalog';
 import { McpToolTrace } from '../components/McpToolTrace';
 import { mcpRequestOverride, parseMcpTraceComment } from '../lib/mcpTrace';
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
@@ -228,7 +229,7 @@ export function PlaygroundPage({
     [activeGroup.providers],
   );
 
-  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
+  const catalog = useCatalog();
   const [liveModels, setLiveModels] = useState<Record<string, string[]>>({});
   const [fetchingModels, setFetchingModels] = useState(false);
 
@@ -333,12 +334,6 @@ export function PlaygroundPage({
     setPlayTab(playModeFromQuery(query?.mode));
   }, [query?.mode]);
 
-  useEffect(() => {
-    api
-      .getCatalog()
-      .then(setCatalog)
-      .catch(() => {});
-  }, []);
 
   // Reset selected combo/provider when switching gateway group
   useEffect(() => {

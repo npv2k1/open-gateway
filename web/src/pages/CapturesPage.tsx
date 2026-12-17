@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Download,
@@ -16,9 +17,6 @@ import { ApiAuthError, api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   CaptureConfig,
-  CaptureSession,
-  CaptureStats,
-  CaptureSummary,
   GatewayConfig,
 } from '../types';
 
@@ -82,13 +80,6 @@ export function CapturesPage({
   onAuthError?: () => void;
   onToast: (msg: string) => void;
 }) {
-  const [items, setItems] = useState<CaptureSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<CaptureSession[]>([]);
-  const [stats, setStats] = useState<CaptureStats | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [authRequired, setAuthRequired] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
 
   const onToastRef = useRef(onToast);
@@ -140,80 +131,31 @@ export function CapturesPage({
     q: q.trim() || undefined,
   };
 
-  const loadSessions = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const res = await api.listCaptureSessions(signal);
-      setSessions(res.sessions || []);
-    } catch {
-      // Ignore abort/transient polling error
-    }
-  }, []);
-
-  const loadStats = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const s = await api.getCaptureStats(signal);
-      setStats(s);
-    } catch {
-      // Ignore abort/auth error
-    }
-  }, []);
-
-  const loadCaptures = useCallback(
-    async (cursor?: string, signal?: AbortSignal) => {
-      if (cursor) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
-      }
-      setAuthRequired(false);
-      try {
-        const res = await api.listCaptures(
-          {
-            ...filterParams,
-            limit: 50,
-            cursor,
-          },
-          signal,
-        );
-        if (cursor) {
-          setItems((prev) => [...prev, ...res.items]);
-        } else {
-          setItems(res.items);
-        }
-        setNextCursor(res.next_cursor);
-      } catch (e) {
-        if ((e as Error).name === 'AbortError') return;
-        if (e instanceof ApiAuthError) {
-          setAuthRequired(true);
-          onAuthErrorRef.current?.();
-          return;
-        }
-        onToastRef.current('Failed to load captures: ' + (e as Error).message);
-      } finally {
-        setLoading(false);
-        setLoadingMore(false);
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [gatewayFilter, gateway, trafficType, combo, vk, status, fromTs, toTs, q],
-  );
-
+  const {data: sessionPage, refetch: loadSessions} = useQuery({
+    queryKey: ['captures','sessions'],
+    queryFn: ({signal}) => api.listCaptureSessions(signal),
+    refetchInterval: query => query.state.data?.sessions?.length ? 5000 : false,
+  });
+  const sessions = sessionPage?.sessions ?? [];
+  const {data: stats, refetch: loadStats} = useQuery({
+    queryKey: ['captures','stats'],
+    queryFn: ({signal}) => api.getCaptureStats(signal),
+  });
+  const captures = useInfiniteQuery({
+    queryKey: ['captures','list',filterParams],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({pageParam, signal}) => api.listCaptures({ ...filterParams, limit: 50, cursor: pageParam },signal),
+    getNextPageParam: page => page.next_cursor ?? undefined,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const items = captures.data?.pages.flatMap(page => page.items) ?? [];
+  const {isPending: loading, isFetchingNextPage: loadingMore, hasNextPage: hasMore, refetch: loadCaptures} = captures;
+  const authRequired = captures.error instanceof ApiAuthError;
   useEffect(() => {
-    const ac = new AbortController();
-    loadCaptures(undefined, ac.signal);
-    loadSessions(ac.signal);
-    loadStats(ac.signal);
-    return () => ac.abort();
-  }, [loadCaptures, loadSessions, loadStats]);
-
-  // Refresh session timers every 5s when active sessions exist
-  useEffect(() => {
-    if (sessions.length === 0) return;
-    const t = window.setInterval(() => {
-      loadSessions();
-    }, 5000);
-    return () => window.clearInterval(t);
-  }, [sessions.length, loadSessions]);
+    if (authRequired) onAuthErrorRef.current?.();
+    else if (captures.error) onToastRef.current('Failed to load captures: ' + captures.error.message);
+  }, [authRequired, captures.error]);
 
   const handleStartSession = async () => {
     setCreatingSession(true);
@@ -738,12 +680,12 @@ export function CapturesPage({
           </div>
         )}
 
-        {nextCursor && (
+        {hasMore && (
           <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
             <button
               type="button"
               disabled={loadingMore}
-              onClick={() => loadCaptures(nextCursor)}
+              onClick={() => void captures.fetchNextPage()}
               className="px-4 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] disabled:opacity-40"
             >
               {loadingMore ? 'Loading…' : 'Load older captures'}

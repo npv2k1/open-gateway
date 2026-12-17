@@ -155,8 +155,6 @@ export function Layout({
   onOpenToken,
   onDiscard,
   onSave,
-  toastMessage,
-  onClearToast,
   children,
 }: {
   activeTab: NavTab;
@@ -178,8 +176,6 @@ export function Layout({
   onOpenToken: () => void;
   onDiscard: () => void;
   onSave: () => void;
-  toastMessage: string | null;
-  onClearToast: () => void;
   children: React.ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -722,16 +718,6 @@ export function Layout({
               Review changes
             </button>
           </div>
-        </div>
-      )}
-
-      {/* Toast */}
-      {toastMessage && (
-        <div className="fixed right-4 left-4 sm:left-auto sm:right-5 bottom-20 z-50 bg-slate-900 dark:bg-slate-800 text-white text-xs px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-3 max-w-md">
-          <span>{toastMessage}</span>
-          <button onClick={onClearToast} className="text-slate-400 hover:text-white">
-            <X className="w-3.5 h-3.5" />
-          </button>
         </div>
       )}
 

@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
 import { groupSplitRows } from '../lib/splitLogs';
@@ -16,10 +17,7 @@ import { api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
 import type {
   ProviderAttempt,
-  TimeSeriesBucket,
-  UsageLogPage,
   UsageLogRow,
-  UsageSummary,
 } from '../types';
 
 const formatTokens = (value: number | null | undefined) => value?.toLocaleString() ?? '—';
@@ -112,8 +110,6 @@ export function UsageLogsPage({
 }) {
   const activeTab: 'analytics' | 'live' = query?.tab === 'live' ? 'live' : 'analytics';
   const [hours, setHours] = useState(24);
-  const [summary, setSummary] = useState<UsageSummary | null>(null);
-  const [logs, setLogs] = useState<UsageLogPage | null>(null);
 
   // Scoped time-series chart state
   const [scopeMode, setScopeMode] = useState<ChartScopeMode>('all');
@@ -121,8 +117,6 @@ export function UsageLogsPage({
   const [selectedKeyId, setSelectedKeyId] = useState<string>('');
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [tsMetric, setTsMetric] = useState<BarSeriesKey>('requests');
-  const [scopedBuckets, setScopedBuckets] = useState<TimeSeriesBucket[] | null>(null);
-  const [scopedLoading, setScopedLoading] = useState(false);
 
   // Per-account & per-key comparison chart toggles
   const [accountMetric, setAccountMetric] = useState<AccountMetric>('requests');
@@ -169,22 +163,18 @@ export function UsageLogsPage({
     to: toUtc || undefined,
   });
 
-  const load = async () => {
-    try {
-      const [s, l] = await Promise.all([
-        api.getUsageSummary(hours),
-        api.getUsageLogs({ limit, offset, ...filterParams() }),
-      ]);
-      setSummary(s);
-      setLogs(l);
-    } catch (e) {
-      onToast('Failed to load usage analytics: ' + (e as Error).message);
-    }
-  };
-
-  useEffect(() => {
-    load();
-  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, keyFailedOnly, offset, appliedSearch, fromUtc, toUtc]);
+  const params = { limit, offset, ...filterParams() };
+  const summaryQuery = useQuery({
+    queryKey: ['usage', 'summary', hours],
+    queryFn: ({signal}) => api.getUsageSummary(hours, signal),
+  });
+  const logsQuery = useQuery({
+    queryKey: ['usage', 'logs', params],
+    queryFn: ({signal}) => api.getUsageLogs(params, signal),
+    gcTime: 0,
+  });
+  const summary = summaryQuery.data;
+  const logs = logsQuery.data;
 
   // Keep default selections aligned with available entities
   useEffect(() => {
@@ -201,55 +191,26 @@ export function UsageLogsPage({
     }
   }, [summary, scopeMode]);
 
-  // Fetch scoped time-series when scope != 'all'
+  const scope = scopeMode === 'account' && selectedAccount ? { account_id: selectedAccount }
+    : scopeMode === 'provider' && selectedProvider ? { provider: selectedProvider }
+    : scopeMode === 'key' ? parseUpstreamKeyId(selectedKeyId) : null;
+  const series = useQuery({
+    queryKey: ['usage', 'series', hours, scope],
+    queryFn: ({ signal }) => api.getUsageTimeSeries({ hours, ...scope }, signal),
+    enabled: !!scope,
+  });
+  const scopedLoading = series.isFetching;
+  const scopedBuckets = series.data?.buckets;
+  const error = summaryQuery.error ?? logsQuery.error ?? series.error;
   useEffect(() => {
-    if (scopeMode === 'all') {
-      setScopedBuckets(null);
-      setScopedLoading(false);
-      return;
-    }
-    const params: { hours?: number; account_id?: string; provider?: string; key_label?: string } = {
-      hours,
-    };
-    if (scopeMode === 'account') {
-      if (!selectedAccount) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.account_id = selectedAccount;
-    } else if (scopeMode === 'key') {
-      const parsed = parseUpstreamKeyId(selectedKeyId);
-      if (!parsed) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.provider = parsed.provider;
-      params.key_label = parsed.key_label;
-    } else if (scopeMode === 'provider') {
-      if (!selectedProvider) {
-        setScopedBuckets([]);
-        return;
-      }
-      params.provider = selectedProvider;
-    }
+    if (error) onToast('Failed to load usage analytics: ' + error.message);
+  }, [error, onToast]);
 
-    const controller = new AbortController();
-    setScopedLoading(true);
-    api
-      .getUsageTimeSeries(params, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setScopedBuckets(res.buckets);
-          setScopedLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setScopedLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [hours, scopeMode, selectedAccount, selectedKeyId, selectedProvider]);
+  const load = () => {
+    void summaryQuery.refetch();
+    void logsQuery.refetch();
+    if (scope) void series.refetch();
+  };
 
   const exportCsv = async () => {
     setExporting(true);

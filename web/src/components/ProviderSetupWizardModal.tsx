@@ -1,3 +1,5 @@
+import { useQueryClient } from '@tanstack/react-query';
+import { catalogQuery } from '../features/providers/catalog';
 import {
   CheckCircle2,
   ExternalLink,
@@ -51,6 +53,7 @@ export function ProviderSetupWizardModal({
   onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
+  const client = useQueryClient();
   const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
   const [detectedEnvVars, setDetectedEnvVars] = useState<Set<string>>(new Set());
   const [detectedProviders, setDetectedProviders] = useState<Set<string>>(new Set());
@@ -74,7 +77,7 @@ export function ProviderSetupWizardModal({
     setErr(null);
     setTestResults({});
     Promise.all([
-      api.getCatalog(),
+      client.fetchQuery(catalogQuery),
       api.getCatalogEnv().catch(() => ({ present_env_vars: [], providers: [] })),
     ])
       .then(([cat, envInfo]) => {
@@ -114,7 +117,7 @@ export function ProviderSetupWizardModal({
     return () => {
       cancelled = true;
     };
-  }, [open, gatewayKind]);
+  }, [open, gatewayKind, client]);
 
   const filteredPresets = useMemo(() => {
     const q = search.trim().toLowerCase();

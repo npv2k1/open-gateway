@@ -1,8 +1,9 @@
-import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Fragment, useState } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
 import { Badge } from '../Badges';
 import { api } from '../../lib/api';
-import type { McpToolCallLog, McpToolStat } from '../../types';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ErrorState } from '../../shared/ui';
 
 function pretty(raw: string | null): string {
   if (!raw) return '';
@@ -23,9 +24,6 @@ export function McpLogsPanel({
   combos: string[];
   onToast: (msg: string) => void;
 }) {
-  const [rows, setRows] = useState<McpToolCallLog[]>([]);
-  const [stats, setStats] = useState<McpToolStat[]>([]);
-  const [loading, setLoading] = useState(false);
   const [tool, setTool] = useState('');
   const [status, setStatus] = useState('');
   const [combo, setCombo] = useState('');
@@ -33,37 +31,30 @@ export function McpLogsPanel({
   const [auto, setAuto] = useState(false);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [r, s] = await Promise.all([
-        api.getMcpLogs({ tool: tool.trim(), status, combo, parent_id: parentId, limit: 300 }),
-        api.getMcpLogStats(),
-      ]);
-      setRows(r);
-      setStats(s);
-    } catch (e) {
-      onToast('Failed to load MCP logs: ' + (e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [tool, status, combo, parentId, onToast]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  useEffect(() => {
-    if (!auto) return;
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
-  }, [auto, load]);
+  const client = useQueryClient();
+  const filters = { tool: tool.trim(), status, combo, parent_id: parentId, limit: 300 };
+  const logs = useQuery({
+    queryKey: ['mcp-logs', 'rows', filters],
+    queryFn: ({signal}) => api.getMcpLogs(filters, signal),
+    refetchInterval: auto ? 5000 : false,
+    gcTime: 0,
+  });
+  const summary = useQuery({
+    queryKey: ['mcp-logs', 'stats'],
+    queryFn: ({signal}) => api.getMcpLogStats(signal),
+    refetchInterval: auto ? 5000 : false,
+  });
+  const rows = logs.data ?? [];
+  const stats = summary.data ?? [];
+  const loading = logs.isFetching || summary.isFetching;
+  const load = () => void client.invalidateQueries({ queryKey: ['mcp-logs'] });
 
   const total = stats.reduce((a, s) => a + s.calls, 0);
   const errors = stats.reduce((a, s) => a + s.errors, 0);
 
   return (
     <div className="space-y-4">
+      {(logs.error || summary.error) && <ErrorState message="Failed to load MCP logs." onRetry={load} />}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {[
           ['Calls kept', total.toLocaleString()],

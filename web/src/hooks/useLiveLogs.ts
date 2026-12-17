@@ -1,3 +1,4 @@
+import { createRateMeter } from '../lib/rates';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, getAuthHeaders } from '../lib/api';
 import {
@@ -20,25 +21,26 @@ export interface LiveLogFilters {
   event?: string;
 }
 
-export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
+export function useLiveLogs(
+  filters: LiveLogFilters,
+  enabled = true,
+  mode: 'rows' | 'metrics' = 'rows',
+) {
   const [rows, setRows] = useState<LiveRequestRow[]>([]);
+  const buffer = useRef<LiveRequestRow[]>([]);
   const [paused, setPaused] = useState(false);
   const [connected, setConnected] = useState(false);
   const [laggedDropped, setLaggedDropped] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
-  const finishedTimestampsRef = useRef<number[]>([]);
+  const [meter] = useState(createRateMeter);
 
   const clear = useCallback(() => {
-    setRows([]);
+    buffer.current = [];
+    setRows(buffer.current);
     setLaggedDropped(0);
   }, []);
 
-  const getCurrentRps = useCallback(() => {
-    const cutoff = Date.now() - 5000;
-    const arr = finishedTimestampsRef.current.filter((t) => t >= cutoff);
-    finishedTimestampsRef.current = arr;
-    return arr.length / 5;
-  }, []);
+  const getCurrentRps = useCallback(() => meter.read(Date.now()), [meter]);
 
   useEffect(() => {
     if (!shouldConnectLiveLogs(enabled, paused)) {
@@ -47,6 +49,12 @@ export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
     }
 
     let cancelled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    function flush() {
+      flushTimer = undefined;
+      setRows(buffer.current);
+    }
+
     let ctrl: AbortController | null = null;
 
     const connect = async () => {
@@ -75,19 +83,20 @@ export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
               return;
             }
             const parsed = msg.event;
-            if (parsed.event === 'request_finished') {
-              finishedTimestampsRef.current.push(Date.now());
-              if (finishedTimestampsRef.current.length > 1000) {
-                finishedTimestampsRef.current.splice(0, 500);
-              }
+            if (mode === 'metrics') {
+              if (parsed.event === 'request_finished') meter.record(Date.now());
+              return;
             }
-            setRows((prev) => mergeLiveLogEvent(prev, parsed));
+            buffer.current = mergeLiveLogEvent(buffer.current, parsed);
+            flushTimer ??= setTimeout(flush, 100);
           });
 
           while (!cancelled) {
             const { value, done } = await reader.read();
+            if (cancelled) break;
             if (done) {
               parser.finish();
+              setConnected(false);
               break;
             }
             parser.push(decoder.decode(value, { stream: true }));
@@ -107,10 +116,17 @@ export function useLiveLogs(filters: LiveLogFilters, enabled = true) {
 
     return () => {
       cancelled = true;
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flush();
+      }
       ctrl?.abort();
+      meter.reset();
       setConnected(false);
     };
   }, [
+    meter,
+    mode,
     enabled,
     paused,
     filters.gateway,

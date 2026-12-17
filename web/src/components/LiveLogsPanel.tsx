@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { formatDurationMs } from '../shared/lib/format';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -52,6 +54,17 @@ export function LiveLogsPanel({
     errors_only: errorsOnly,
     event: eventFilter || undefined,
   });
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 42,
+    overscan: 6,
+  });
+  const visible = virtualizer.getVirtualItems();
+  const before = visible[0]?.start ?? 0;
+  const after = virtualizer.getTotalSize() - (visible.at(-1)?.end ?? 0);
 
   useEffect(() => {
     if (!selected) {
@@ -172,7 +185,7 @@ export function LiveLogsPanel({
             Waiting for incoming requests on stream…
           </div>
         ) : (
-          <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
+          <div ref={scrollRef} className="overflow-x-auto max-h-[540px] overflow-y-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-900/50 text-slate-500 border-b border-slate-200 dark:border-slate-800 sticky top-0">
                 <tr>
@@ -186,8 +199,12 @@ export function LiveLogsPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rows.map((r) => (
-                  <tr
+                {before > 0 && <tr aria-hidden><td colSpan={7} style={{ height: before }} /></tr>}
+                {visible.map(item => {
+                  const r = rows[item.index];
+                  return <tr
+                    data-index={item.index}
+                    ref={virtualizer.measureElement}
                     key={r.request_id}
                     onClick={() => setSelected(r)}
                     className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/40"
@@ -255,10 +272,11 @@ export function LiveLogsPanel({
                       )}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">
-                      {r.latency_ms != null ? `${r.latency_ms.toFixed(0)} ms` : '…'}
+                      {r.latency_ms != null ? formatDurationMs(r.latency_ms) : '…'}
                     </td>
-                  </tr>
-                ))}
+                  </tr>;
+                })}
+                {after > 0 && <tr aria-hidden><td colSpan={7} style={{ height: after }} /></tr>}
               </tbody>
             </table>
           </div>

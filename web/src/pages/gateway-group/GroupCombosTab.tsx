@@ -1,3 +1,4 @@
+import { useCatalog } from '../../features/providers/catalog';
 import { McpComboFields } from '../../components/McpComboFields';
 import { NativeToolsPicker } from '../../components/NativeToolsPicker';
 import { SplitConfigFields } from '../../components/SplitStages';
@@ -8,7 +9,7 @@ import { Drawer } from '../../components/Drawer';
 import { api } from '../../lib/api';
 import { aliasPlaceholderForKind, normalizeTargetForKind, quickComboModelForKind, reorderTargetsWithPriority, unitCostLabelForKind } from '../../lib/gatewayMeta';
 import { buildHref, isModifiedEvent } from '../../lib/router';
-import { type CatalogProvider, type ComboAutoMode, type GatewayComboConfig, type ResponseCacheConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayTargetConfig, type LlmRoutingStrategy, type NativeToolCapabilities, type TargetHealthSnapshot } from '../../types';
+import { type ComboAutoMode, type GatewayComboConfig, type ResponseCacheConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayTargetConfig, type LlmRoutingStrategy, type NativeToolCapabilities, type TargetHealthSnapshot } from '../../types';
 import { TargetModelInput } from './TargetModelInput';
 import { DEFAULT_RESPONSE_CACHE, defaultAutoConfig, defaultSplitConfig, emptyCombo, emptyTarget, isAntigravityTarget } from './helpers';
 
@@ -91,13 +92,10 @@ export function GroupCombosTab({
     setForm((current) => ({ ...current, cache: { ...DEFAULT_RESPONSE_CACHE, ...current.cache, ...patch } }));
   const [aliasesInput, setAliasesInput] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
-  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
+  const catalog = useCatalog();
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const appliedRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    api.getCatalog().then(setCatalog).catch(() => {});
-  }, []);
 
   const providerNames = useMemo(() => Object.keys(group.providers).sort(), [group.providers]);
   const isUnitCostKind = ['stt', 'tts', 'image', 'rerank'].includes(group.kind);

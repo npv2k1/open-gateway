@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query';
+import { useCatalog } from '../../features/providers/catalog';
 import { NativeToolsPicker } from '../../components/NativeToolsPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Edit2, Eye, EyeOff, Plus, Sparkles, Trash2, Wifi } from 'lucide-react';
@@ -14,7 +16,7 @@ import {
 } from '../../lib/providerWizard';
 import { GATEWAY_KIND_META, getPresetsForKind } from '../../lib/gatewayMeta';
 import { parseBulkKeys } from '../../lib/parseBulkKeys';
-import { type ApiKeyStrategy, type CatalogProvider, type DecisionRerankConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayProviderFormat, type NativeToolCapabilities, type ProviderKeyHealthSnapshot, type ProviderTestResult } from '../../types';
+import { type ApiKeyStrategy, type CatalogProvider, type DecisionRerankConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayProviderFormat, type NativeToolCapabilities, type ProviderTestResult } from '../../types';
 import { ProviderModelCountBadge } from './TargetModelInput';
 import { type CredMode, DEFAULT_DECISION_RERANK, GEMINI_CLI_BASE_URL, emptyProvider } from './helpers';
 
@@ -39,8 +41,8 @@ export function GroupProvidersTab({
   onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
-  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
-  const [keyHealth, setKeyHealth] = useState<ProviderKeyHealthSnapshot[]>([]);
+  const catalog = useCatalog();
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -74,10 +76,10 @@ export function GroupProvidersTab({
     [draft.gateways],
   );
 
-  useEffect(() => {
-    api.getCatalog().then(setCatalog).catch(() => {});
-    api.getGatewayProviderKeysHealth(gatewayId).then(setKeyHealth).catch(() => {});
-  }, [gatewayId]);
+  const { data: keyHealth = [] } = useQuery({
+    queryKey: ['gateway', 'provider-keys', gatewayId],
+    queryFn: ({signal}) => api.getGatewayProviderKeysHealth(gatewayId, signal),
+  });
 
   useEffect(() => {
     if (editId && appliedRef.current !== editId && group.providers[editId]) {
