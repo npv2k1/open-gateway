@@ -217,7 +217,7 @@ export function OAuthPoolsPage({
       d.oauth_pools[id] = nextPool;
     });
     setDrawerOpen(false);
-    onToast('Added to draft. Review changes to apply.');
+    onToast('Added to draft. Save to apply.');
   };
 
   if (!draft) {

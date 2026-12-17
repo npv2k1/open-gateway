@@ -13,6 +13,15 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 pub(crate) use ssh::discover;
+
+/// Log in once with `secret`, checking the pinned fingerprint, then disconnect.
+pub(crate) async fn verify(host: &ComputeHost, secret: HostSecret) -> Result<(), Status> {
+    match timeout(CONNECT_TIMEOUT, ssh::connect(host, secret)).await {
+        Ok(Ok(_session)) => Ok(()),
+        Ok(Err(status)) => Err(status),
+        Err(_) => Err(Status::Disconnected),
+    }
+}
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -23,7 +32,7 @@ use tokio::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostSecret {
     private_key: Option<String>,

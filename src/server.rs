@@ -66,6 +66,13 @@ pub struct LiveGateway {
 }
 
 impl LiveGateway {
+    /// Reconnect a compute host tunnel, e.g. after its credential was stored.
+    pub(crate) fn refresh_host(&self, name: &str) {
+        if let Some(tunnel) = self.hosts.lock().unwrap().get(name) {
+            tunnel.refresh();
+        }
+    }
+
     /// Construct a new `LiveGateway` and build its initial inner router
     pub fn new(
         config_path: String,

@@ -5,6 +5,7 @@
 
 mod agents;
 mod arena;
+mod auth_api;
 mod captures;
 mod hosts_api;
 mod llm_api;
@@ -90,6 +91,7 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
 
     let redirect_target = format!("{}/", base);
     let app = hosts_api::routes(app, config, &base);
+    let app = auth_api::routes(app, &base);
     app.route(
         &base,
         get(move || async move { Redirect::permanent(&redirect_target) }),
@@ -415,8 +417,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(&format!("{}/*path", base), get(asset_or_spa_handler))
 }
 
+pub use auth_api::is_public_auth_path;
+
 /// Whether a request path is a UI page or static asset (served without the master token).
-/// All `{ui.path}/api/*` routes remain protected by the master access token guard.
+/// All `{ui.path}/api/*` routes except sign-in remain protected by the master access token guard.
 pub fn is_ui_asset(config: &GatewayConfig, path: &str) -> bool {
     if !config.ui.enabled {
         return false;

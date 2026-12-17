@@ -755,6 +755,7 @@ model = "strong"
             enabled: true,
             header_name: "Authorization".into(),
             tokens: vec!["Bearer gateway-token".into()],
+            password_hash: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(

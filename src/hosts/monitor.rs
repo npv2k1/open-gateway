@@ -1,5 +1,5 @@
 use super::{
-    parse::{self, Sample},
+    parse::{self, Counters, Disk, Gpu, Process, Sample},
     ssh::Session,
     ComputeHost, Ollama, Storage,
 };
@@ -22,6 +22,8 @@ struct Profile {
     gpu_kind: Option<&'static str>,
     chip: Option<String>,
     gpu_cores: Option<u64>,
+    cpu_model: Option<String>,
+    cpu_cores: Option<u64>,
     ram_mib: Option<u64>,
     vram_mib: Option<u64>,
     ollama_version: Option<String>,
@@ -36,6 +38,17 @@ pub(crate) struct Snapshot {
     pub sample: Sample,
     pub ollama_up: bool,
     models: Option<Vec<String>>,
+    gpus: Vec<Gpu>,
+    disks: Vec<Disk>,
+    processes: Vec<Process>,
+}
+
+/// Readings that are shown live but not kept in the metrics history.
+#[derive(Default)]
+struct Live {
+    gpus: Vec<Gpu>,
+    processes: Vec<Process>,
+    counters: Counters,
 }
 
 pub(crate) struct Monitor {
@@ -74,56 +87,101 @@ async fn read(session: &Session, command: &'static str) -> String {
 }
 
 impl Profile {
-    async fn linux(&mut self, session: &Session, detect: bool, sample: &mut Sample) {
+    async fn linux(
+        &mut self,
+        session: &Session,
+        detect: bool,
+        sample: &mut Sample,
+        live: &mut Live,
+    ) {
         const NVIDIA: &str = concat!(
             "nvidia-smi --query-gpu=name,memory.total,memory.used,",
             "utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits"
         );
-        let (mem, load, gpu) = tokio::join!(
+        const COUNTERS: &str = concat!(
+            "echo @@stat; cat /proc/stat; echo @@net; cat /proc/net/dev; ",
+            "echo @@disk; cat /proc/diskstats; echo @@uptime; cat /proc/uptime; ",
+            "echo @@thermal; cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null; true"
+        );
+        let (mem, load, gpu, counters, ps) = tokio::join!(
             read(session, "cat /proc/meminfo"),
             read(session, "cat /proc/loadavg"),
-            read(session, NVIDIA)
+            read(session, NVIDIA),
+            read(session, COUNTERS),
+            read(
+                session,
+                "ps -eo pid=,pmem=,rss=,comm= --sort=-rss | head -n 10"
+            )
         );
         sample.linux(&mem, &load);
-        self.chip = sample.nvidia(&gpu);
-        self.gpu_kind = Some(if self.chip.is_some() {
+        sample.linux_counters(&counters, &mut live.counters);
+        live.processes = parse::processes(&ps);
+        live.gpus = sample.nvidia(&gpu);
+        let kind = if !live.gpus.is_empty() {
             "nvidia"
-        } else if sample.amd(
-            &read(
-                session,
-                "rocm-smi --showmeminfo vram --showuse --showtemp --showpower --json",
-            )
-            .await,
-        ) {
-            "amd"
         } else {
-            "cpu"
-        });
+            live.gpus = sample.amd(
+                &read(
+                    session,
+                    "rocm-smi --showmeminfo vram --showuse --showtemp --showpower --json",
+                )
+                .await,
+            );
+            if live.gpus.is_empty() {
+                "cpu"
+            } else {
+                "amd"
+            }
+        };
+        self.gpu_kind = Some(kind);
+        self.chip = (kind == "nvidia").then(|| live.gpus[0].name.clone());
         if detect {
-            let (dist, unit) = tokio::join!(
+            let (dist, unit, cpu) = tokio::join!(
                 read(session, "cat /etc/os-release"),
                 read(
                     session,
                     "systemctl show ollama.service -p LoadState --value"
+                ),
+                read(
+                    session,
+                    "nproc; grep -m1 'model name' /proc/cpuinfo || true"
                 )
             );
             self.distro = parse::distro(&dist);
             self.service_manager = (unit.trim() == "loaded").then_some("systemd");
+            (self.cpu_model, self.cpu_cores) = parse::cpu(&cpu);
         }
     }
-    async fn mac(&mut self, session: &Session, detect: bool, sample: &mut Sample) {
+    async fn mac(&mut self, session: &Session, detect: bool, sample: &mut Sample, live: &mut Live) {
         let (mem, vm, load) = tokio::join!(
             read(session, "sysctl -n hw.memsize"),
             read(session, "vm_stat"),
             read(session, "sysctl -n vm.loadavg")
         );
         sample.mac(&mem, &vm, &load);
+        // top samples CPU over one second; its second report is the accurate one.
+        let (top, net, sys, ps, gpu) = tokio::join!(
+            read(session, "top -l 2 -n 0 -s 1"),
+            read(session, "netstat -ibn"),
+            read(session, "sysctl -n vm.swapusage kern.boottime"),
+            read(session, "ps -Amco pid=,pmem=,rss=,comm= | head -n 10"),
+            read(
+                session,
+                "ioreg -r -d 1 -c IOAccelerator | grep -o '\"Device Utilization %\"=[0-9]*'"
+            )
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        sample.mac_extra(&top, &net, &sys, now, &mut live.counters);
+        sample.apple_gpu(&gpu);
+        live.processes = parse::processes(&ps);
         self.gpu_kind = Some(if self.arch.as_deref() == Some("arm64") {
             "apple_silicon"
         } else {
             "cpu"
         });
         if detect || self.ram_mib != sample.ram_mib {
+            let cpu = read(session, "sysctl -n machdep.cpu.brand_string hw.ncpu").await;
+            (self.cpu_model, self.cpu_cores) = parse::cpu(&cpu);
             let (display, brew, app) = tokio::join!(
                 read(session, "system_profiler SPDisplaysDataType"),
                 read(session, "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH brew services list"),
@@ -194,6 +252,7 @@ impl Monitor {
         let mut tick = interval(Duration::from_secs(15));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut profile = Profile::default();
+        let mut previous = Counters::default();
         let mut rounds = 0u32;
         loop {
             let force = tokio::select! {
@@ -203,7 +262,7 @@ impl Monitor {
             rounds = (rounds + 1) % 20;
             let (uname, df, ps, version) = tokio::join!(
                 read(session, "uname -sm"),
-                read(session, "df -Pk /"),
+                read(session, "df -Pk"),
                 self.ollama.get("ps"),
                 self.ollama.version()
             );
@@ -230,14 +289,20 @@ impl Monitor {
                 disk_pct: parse::disk(&df),
                 ..Default::default()
             };
+            sample.at = chrono::Utc::now().timestamp_millis();
+            let mut live = Live {
+                counters: Counters::new(sample.at),
+                ..Default::default()
+            };
             match os {
-                Some("Linux") => profile.linux(session, detect, &mut sample).await,
-                Some("macOS") => profile.mac(session, detect, &mut sample).await,
+                Some("Linux") => profile.linux(session, detect, &mut sample, &mut live).await,
+                Some("macOS") => profile.mac(session, detect, &mut sample, &mut live).await,
                 _ => {}
             }
+            live.counters.rates(&previous, &mut sample);
+            previous = live.counters;
             profile.ram_mib = sample.ram_mib;
             profile.vram_mib = sample.vram_mib;
-            sample.at = chrono::Utc::now().timestamp_millis();
             *self.latest.write().unwrap() = Some(Snapshot {
                 profile: profile.clone(),
                 sample: sample.clone(),
@@ -253,6 +318,9 @@ impl Monitor {
                             .map(|name| name.chars().take(160).collect())
                             .collect()
                     }),
+                gpus: live.gpus,
+                disks: parse::disks(&df),
+                processes: live.processes,
             });
             let db = storage.clone();
             let host = host.clone();

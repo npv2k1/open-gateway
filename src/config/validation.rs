@@ -175,8 +175,18 @@ impl GatewayConfig {
 
         // Validate master access token configuration
         self.budget.validate()?;
-        if self.master_access_token.enabled && self.master_access_token.tokens.is_empty() {
-            anyhow::bail!("Master access token guard is enabled but no tokens are configured");
+        let master = &self.master_access_token;
+        if master.enabled && master.tokens.is_empty() && master.password_hash.is_none() {
+            anyhow::bail!(
+                "Master access token guard is enabled but no tokens or password_hash are configured"
+            );
+        }
+        if let Some(hash) = &master.password_hash {
+            if !crate::auth::valid_hash(hash) {
+                anyhow::bail!(
+                    "master_access_token.password_hash must be an Argon2 PHC string (use `open-gateway hash-password`)"
+                );
+            }
         }
 
         // Validate web UI configuration

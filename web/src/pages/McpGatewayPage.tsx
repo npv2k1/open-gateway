@@ -742,7 +742,7 @@ export function McpGatewayPage({
               Toggle individual tools on or off (updates{' '}
               <code className="font-mono">allowed_tools</code> /{' '}
               <code className="font-mono">denied_tools</code>), inspect schemas, or test tools live.
-              Click <b>Review changes</b> after toggling to push changes to clients.
+              Click <b>Save</b> after toggling to push changes to clients.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

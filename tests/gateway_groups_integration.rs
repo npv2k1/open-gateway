@@ -797,6 +797,7 @@ async fn empty_seven_default_gateway_groups_mount_and_return_helpful_error() {
             enabled: true,
             header_name: "Authorization".into(),
             tokens: vec!["Bearer empty-test".into()],
+            password_hash: None,
         })
         .unwrap(),
     );

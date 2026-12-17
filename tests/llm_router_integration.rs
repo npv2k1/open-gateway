@@ -460,6 +460,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
         enabled: true,
         header_name: "Authorization".to_string(),
         tokens: vec!["Bearer master-secret".to_string()],
+        password_hash: None,
     };
 
     let (app, storage) = build_test_router(llm_cfg, master);
@@ -1446,6 +1447,7 @@ model = "gemini-denied"
         enabled: true,
         header_name: "Authorization".into(),
         tokens: vec![format!("Bearer {GATEWAY_KEY}")],
+        password_hash: None,
     };
     let (app, storage) = build_test_router(config.llm, master);
     let post_request = |path: &'static str, header: &'static str, token: &str, body: &Value| {
@@ -1651,6 +1653,7 @@ input_cost_per_million = 1.0
         enabled: true,
         header_name: "Authorization".into(),
         tokens: vec!["Bearer test-master".into()],
+        password_hash: None,
     };
     let (app, storage) = build_test_router_with_config(cfg, master);
     let chat = || {
@@ -1800,6 +1803,7 @@ input_cost_per_million = 0.1
         enabled: true,
         header_name: "Authorization".into(),
         tokens: vec!["Bearer test-master".into()],
+        password_hash: None,
     };
     let (app, storage) = build_test_router_with_config(config, master);
     let send = |path, key: Option<&str>, payload: Value| {
@@ -1932,6 +1936,7 @@ api_key_pool = "studio"
         enabled: true,
         header_name: "Authorization".into(),
         tokens: vec!["Bearer test-master".into()],
+        password_hash: None,
     };
     let (app, storage) = build_test_router_with_config(config, master);
     let roster_uri = "/_gateway/api/llm/providers/keys?provider=studio";

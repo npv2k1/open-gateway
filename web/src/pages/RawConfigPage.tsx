@@ -32,7 +32,7 @@ export function RawConfigPage({
         throw new Error('Top-level value must be a JSON object');
       }
       onReplaceDraft(parsed as GatewayConfig);
-      onToast('Applied JSON to draft. Click Review changes to validate and apply.');
+      onToast('Applied JSON to draft. Click Save to apply.');
     } catch (e) {
       onToast('Invalid JSON: ' + (e as Error).message);
     }

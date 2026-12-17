@@ -416,6 +416,7 @@ pub async fn master_access_token_guard(
     let path = req.uri().path();
     if !state.master_access_token.enabled
         || (req.method() == axum::http::Method::GET && crate::ui::is_ui_asset(&state.config, path))
+        || crate::ui::is_public_auth_path(&state.config, path)
         || crate::llm::is_llm_path(&state.config, path)
         || crate::gateways::is_gateway_path(&state.config, path)
         || crate::mcp::is_mcp_path(&state.config, path)

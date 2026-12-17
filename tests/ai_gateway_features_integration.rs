@@ -2947,6 +2947,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
             enabled: true,
             header_name: "Authorization".into(),
             tokens: vec!["Bearer ws-secret".into()],
+            password_hash: None,
         },
         llm: LlmConfig {
             enabled: true,

@@ -139,7 +139,43 @@ function modelRequest(host: string, action: 'delete' | 'pull' | 'unload' | 'show
   });
 }
 
+export interface HostConnectRequest {
+  config: ComputeHost;
+  secret?: { password?: string; private_key?: string; passphrase?: string } | null;
+  trust_new_key?: boolean;
+}
+
+/** Tell the configuration draft that the server changed the active config. */
+export const CONFIG_CHANGED_EVENT = 'open-gateway:config-changed';
+export function notifyConfigChanged() {
+  window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
+}
+
+export interface AuthInfo {
+  guard_enabled: boolean;
+  password_enabled: boolean;
+  header_name: string;
+}
+
+async function authPost<T>(action: string, password: string, headers: Record<string, string> = {}) {
+  const res = await fetch(getBasePath() + '/api/auth/' + action, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ password }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body as T;
+}
+
 export const api = {
+  authInfo: () => requestJson<AuthInfo>(getBasePath() + '/api/auth'),
+  // Wrong PIN answers 401; keep it a plain error so it is not mistaken for a missing token.
+  login: (password: string) =>
+    authPost<{ token: string; header_name: string; expires_at: number }>('login', password),
+  hashPassword: (password: string) =>
+    authPost<{ password_hash: string }>('hash', password, getAuthHeaders()),
   ollamaList: (host: string, action: 'tags' | 'ps', signal?: AbortSignal) =>
     requestJson<{ models: LocalModel[] }>(ollamaPath(host, action), { signal }),
   ollamaPulls: (host: string, signal?: AbortSignal) =>
@@ -161,12 +197,24 @@ export const api = {
     requestJson<{ status: string; fingerprint?: string; ollama_reachable?: boolean }>(
       `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/test`, { method: 'POST' },
     ),
-  saveHostSecret: (name: string, secret: FormData | null, revision: string) =>
-    request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/secret`, {
-      method: secret ? 'PUT' : 'DELETE',
-      headers: { 'Content-Type': 'application/json', 'If-Match': revision },
-      body: secret ? JSON.stringify(Object.fromEntries(secret)) : undefined,
-    }),
+  // Log in over SSH, then save the host and its credential. Errors carry the server's message.
+  connectHost: async (name: string, body: HostConnectRequest) => {
+    const res = await fetch(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/connect`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) throw new ApiAuthError();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { data });
+    notifyConfigChanged();
+    return data as { fingerprint: string; first_use: boolean };
+  },
+  removeHost: async (name: string) => {
+    await request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    notifyConfigChanged();
+  },
   getStatus: (signal?: AbortSignal) => requestJson<UiStatus>(`${getBasePath()}/api/status`, { signal }),
   getNativeToolCapabilities: () =>
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),

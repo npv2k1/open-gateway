@@ -5,6 +5,68 @@ import { Modal } from '../components/Drawer';
 import { api, getBasePath } from '../lib/api';
 import type { CaptureConfig, CaptureRuleConfig, GatewayConfig, UiStatus } from '../types';
 
+function PasswordSignIn({
+  hash,
+  onChange,
+}: {
+  hash?: string;
+  onChange: (hash: string | undefined) => void;
+}) {
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const apply = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      onChange((await api.hashPassword(value)).password_hash);
+      setValue('');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-1.5">
+      <span className="text-xs text-slate-500">
+        PIN / password sign-in:{' '}
+        <b className="text-slate-700 dark:text-slate-200">{hash ? 'set' : 'not set'}</b>. Users
+        enter it in Access Token to get a 30-day session. Stored as an Argon2 hash; changing it
+        or the tokens signs every session out. Applies after you save the configuration.
+      </span>
+      <div className="flex flex-wrap gap-2">
+        <input
+          type="password"
+          autoComplete="new-password"
+          placeholder={hash ? 'New PIN or password' : 'PIN or password (min 6 characters)'}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          className="flex-1 min-w-[12rem] px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+        />
+        <button
+          type="button"
+          disabled={value.length < 6 || busy}
+          onClick={() => void apply()}
+          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white disabled:opacity-50"
+        >
+          {hash ? 'Change' : 'Set'}
+        </button>
+        {hash && (
+          <button
+            type="button"
+            onClick={() => onChange(undefined)}
+            className="px-3 py-1.5 rounded-lg text-xs text-red-600 border border-slate-200 dark:border-slate-700"
+          >
+            Remove
+          </button>
+        )}
+      </div>
+      {error && <p className="text-xs text-red-600">{error}</p>}
+    </div>
+  );
+}
+
 function formatStorageBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -293,6 +355,15 @@ export function SettingsPage({
             />
           </label>
         </div>
+        <PasswordSignIn
+          hash={draft.master_access_token.password_hash}
+          onChange={(hash) =>
+            onChangeDraft((d) => {
+              if (hash) d.master_access_token.password_hash = hash;
+              else delete d.master_access_token.password_hash;
+            })
+          }
+        />
       </div>
 
       {/* Built-in Endpoints */}

@@ -26,6 +26,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Start { config, watch } => start_server(&config, watch).await?,
         Commands::Monitor { config } => start_monitor(&config).await?,
         Commands::Validate { config } => validate_config(&config)?,
+        Commands::HashPassword => {
+            eprintln!("Enter PIN or password, then press Enter:");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let hash = open_gateway::auth::hash_password(line.trim_end_matches(['\r', '\n']))?;
+            println!("{hash}");
+        }
         Commands::Init { output, providers } => {
             generate_sample_config_with_providers(&output, &providers)?
         }

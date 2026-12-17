@@ -366,7 +366,7 @@ export function OAuthPoolDetailPage({
 
       {notSavedYet && (
         <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200">
-          This pool only exists in the draft. Click <b>Review changes</b> in the bottom bar to save it before adding or connecting accounts.
+          This pool only exists in the draft. Click <b>Save</b> in the bottom bar to save it before adding or connecting accounts.
         </div>
       )}
 

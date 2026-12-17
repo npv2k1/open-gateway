@@ -41,6 +41,9 @@ pub enum Commands {
         #[arg(short, long, default_value = "config.toml")]
         config: String,
     },
+    /// Read a PIN or password from stdin and print its Argon2 hash for
+    /// `master_access_token.password_hash`
+    HashPassword,
     /// Generate a sample configuration file
     Init {
         /// Output file path

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, ConfigConflictError } from '../../lib/api';
-import type { GatewayConfig, CaptureConfig, ConfigPreview } from '../../types';
+import { api, CONFIG_CHANGED_EVENT, ConfigConflictError } from '../../lib/api';
+import type { GatewayConfig, CaptureConfig } from '../../types';
 import { editDraft, mergeCapture, sameConfig } from './draft';
 
 export function useConfigDraft(path: string | undefined, showToast: (message: string) => void) {
@@ -15,9 +15,6 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
   const [config, setConfig] = useState<GatewayConfig | null>(null);
   const [revision, setRevision] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [review, setReview] = useState<{ draft: GatewayConfig; preview: ConfigPreview } | null>(
-    null,
-  );
   const [reviewError, setReviewError] = useState('');
   const [conflict, setConflict] = useState(false);
   const [draft, setDraft] = useState<GatewayConfig | null>(null);
@@ -28,6 +25,30 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
     setRevision(initial.data.revision);
     setDraft(initial.data.config);
   }, [initial.data, config]);
+
+  // Host connections are saved by the server directly; adopt the new active config
+  // and carry its hosts into an unsaved draft so the next save does not conflict.
+  const configRef = useRef(config);
+  configRef.current = config;
+  useEffect(() => {
+    if (!path) return;
+    const sync = async () => {
+      const latest = await api.getConfig(path).catch(() => null);
+      if (!latest?.revision) return;
+      const base = configRef.current;
+      setConfig(latest.config);
+      setRevision(latest.revision);
+      setDraft((current) =>
+        !current || sameConfig(current, base)
+          ? latest.config
+          : editDraft(current, (d) => {
+              d.hosts = latest.config.hosts;
+            }),
+      );
+    };
+    window.addEventListener(CONFIG_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(CONFIG_CHANGED_EVENT, sync);
+  }, [path]);
 
   const dirty = useMemo(() => !!draft && !sameConfig(draft, config), [draft, config]);
   useEffect(() => {
@@ -44,22 +65,23 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
     setDraft((current) => current && editDraft(current, update));
   }, []);
 
-  const reportReviewError = (err: unknown) => {
-    setReview(null);
+  const reportSaveError = (err: unknown) => {
     setConflict(err instanceof ConfigConflictError);
     setReviewError(
       err instanceof ConfigConflictError
-        ? 'The active configuration changed. Your draft is preserved. Review its changes against the latest configuration before applying.'
+        ? 'The active configuration changed elsewhere. Your draft is preserved. Saving again overwrites those changes with your draft.'
         : err instanceof Error
           ? err.message
-          : 'Configuration review failed.',
+          : 'Configuration save failed.',
     );
   };
 
-  const previewDraft = async (useLatest = false) => {
+  // Save applies immediately: the server validates the draft (preview) and the
+  // dialog opens only when that fails or the configuration changed elsewhere.
+  const saveDraft = async (useLatest = false) => {
     if (!draft || !path || saving) return;
-    setReviewOpen(true);
-    setReview(null);
+    const saved = draft;
+    setReviewOpen(false);
     setReviewError('');
     setConflict(false);
     setSaving(true);
@@ -76,29 +98,15 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
         setConfig(latest.config);
         setRevision(base);
       }
-      const preview = await api.previewConfig(path, draft, base);
-      setReview({ draft, preview });
-    } catch (err) {
-      reportReviewError(err);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSave = async () => {
-    if (!review || draft !== review.draft || !path || saving) return;
-    setSaving(true);
-    try {
-      const res = await api.saveConfig(path, review.draft, review.preview.revision);
-      setReviewOpen(false);
-      setReview(null);
+      const preview = await api.previewConfig(path, saved, base);
+      const res = await api.saveConfig(path, saved, preview.revision);
       setRevision(null);
-      setConfig(draft);
+      setConfig(saved);
       const restarting = res.mode === 'listener_restart';
       showToast(
         restarting
           ? 'Configuration saved — restarting listener on new host/port…'
-          : res.message || 'Configuration applied with zero downtime.',
+          : res.message || 'Configuration saved and applied.',
       );
       if (restarting) await new Promise((resolve) => setTimeout(resolve, 800));
       void client.invalidateQueries({ queryKey: ['gateway'] });
@@ -110,9 +118,10 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
       const snapshot = latest.data;
       setConfig(snapshot.config);
       setRevision(snapshot.revision);
-      setDraft((current) => (current === draft ? snapshot.config : current));
-    } catch (e) {
-      reportReviewError(e);
+      setDraft((current) => (current === saved ? snapshot.config : current));
+    } catch (err) {
+      reportSaveError(err);
+      setReviewOpen(true);
     } finally {
       setSaving(false);
     }
@@ -123,7 +132,7 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
       throw new Error('Admin config endpoint is disabled');
     }
     if (!config || !draft || saving || reviewOpen)
-      throw new Error('Wait for configuration review to finish.');
+      throw new Error('Wait for the configuration save to finish.');
     if (!sameConfig(config.capture, draft.capture)) {
       throw new Error('Save or discard the pending capture edits first.');
     }
@@ -154,9 +163,7 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
     updateDraft,
     dirty,
     saving,
-    previewDraft,
-    handleSave,
-    review,
+    saveDraft,
     reviewOpen,
     setReviewOpen,
     reviewError,

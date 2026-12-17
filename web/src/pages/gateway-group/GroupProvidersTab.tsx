@@ -376,7 +376,7 @@ export function GroupProvidersTab({
     });
     setDrawerOpen(false);
     onEditIdChange(null);
-    onToast('Added to draft. Review changes to apply.');
+    onToast('Added to draft. Save to apply.');
   };
 
   const [search, setSearch] = useState('');

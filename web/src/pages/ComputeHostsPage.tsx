@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { EChart, chartTheme, useDarkMode } from '../components/EChart';
 import { OllamaPanel } from '../features/hosts/OllamaPanel';
-import { HostReadings, historySeries } from '../features/hosts/HostReadings';
+import { HostReadings, historySeries, rate, throughputSeries } from '../features/hosts/HostReadings';
 import { sameConfig } from '../features/configuration/draft';
 import { HostConnection, HostSettings } from '../features/hosts/HostSettings';
 import { api } from '../lib/api';
@@ -11,32 +11,51 @@ import type { GatewayConfig, HostMetrics } from '../types';
 
 function History({ data }: { data: HostMetrics }) {
   const theme = chartTheme(useDarkMode());
-  const series = historySeries(data.history, data.latest?.profile.gpu_kind === 'apple_silicon');
-  if (!series.length) return null;
+  const usage = historySeries(data.history, data.latest?.profile.gpu_kind === 'apple_silicon');
+  const io = throughputSeries(data.history);
+  const base = {
+    animation: false,
+    legend: { textStyle: { color: theme.text } },
+    grid: { left: 64, right: 22, top: 44, bottom: 36 },
+    xAxis: { type: 'time', axisLabel: { color: theme.text, hideOverlap: true } },
+  };
   return (
-    <section aria-label="Memory and GPU history">
-      <h3 className="mb-3 font-medium">Utilization · last hour</h3>
-      <EChart option={{
-        animation: false, series,
-        color: ['#3b82f6', '#0d9488', '#f59e0b'],
-        legend: { textStyle: { color: theme.text } },
-        tooltip: { trigger: 'axis', valueFormatter: (v: number) => v == null ? '—' : v + '%' },
-        grid: { left: 52, right: 22, top: 44, bottom: 36 },
-        xAxis: { type: 'time', axisLabel: { color: theme.text, hideOverlap: true } },
-        yAxis: { type: 'value', min: 0, max: 100, axisLabel: { formatter: '{value}%', color: theme.text },
-          splitLine: { lineStyle: { color: theme.grid } } },
-      }} />
-    </section>
+    <>
+      {!!usage.length && (
+        <section aria-label="CPU, memory and GPU history">
+          <h3 className="mb-3 font-medium">Utilization · last hour</h3>
+          <EChart option={{
+            ...base, series: usage,
+            color: ['#8b5cf6', '#3b82f6', '#0d9488', '#f59e0b'],
+            tooltip: { trigger: 'axis', valueFormatter: (v: number) => v == null ? '—' : v + '%' },
+            yAxis: { type: 'value', min: 0, max: 100, axisLabel: { formatter: '{value}%', color: theme.text },
+              splitLine: { lineStyle: { color: theme.grid } } },
+          }} />
+        </section>
+      )}
+      {!!io.length && (
+        <section aria-label="Network and disk throughput history">
+          <h3 className="mb-3 font-medium">Network & disk I/O · last hour</h3>
+          <EChart option={{
+            ...base, series: io,
+            color: ['#0ea5e9', '#22c55e', '#f97316', '#ef4444'],
+            tooltip: { trigger: 'axis', valueFormatter: (v: number) => rate(v) ?? '—' },
+            yAxis: { type: 'value', min: 0, axisLabel: { formatter: (v: number) => rate(v), color: theme.text },
+              splitLine: { lineStyle: { color: theme.grid } } },
+          }} />
+        </section>
+      )}
+    </>
   );
 }
 
 const guidance: Record<string, string> = {
-  unpinned: 'Get the SSH fingerprint and compare it with the server before confirming.',
-  auth_failed: 'Check the SSH user, password or key, and authorized_keys on the server.',
-  fingerprint_mismatch: 'The SSH host key changed. Verify the change independently before clearing the pin. Apply the draft, then get the new fingerprint.',
+  unpinned: 'Edit the host and enter its SSH login to connect.',
+  auth_failed: 'The SSH login was rejected. Edit the host and re-enter the password or key.',
+  fingerprint_mismatch: 'The SSH host key changed. Edit the host and reconnect; you will be asked to trust the new key.',
   forward_failed: 'Check that Ollama is listening at the configured address and port, and sshd allows TCP forwarding (AllowTcpForwarding).',
-  missing_secret: 'Enter the SSH credential below to connect.',
-  invalid_secret: 'Check the gateway encryption key or replace the stored SSH credential.',
+  missing_secret: 'Edit the host and enter its SSH password or key to connect.',
+  invalid_secret: 'The saved credential cannot be read. Edit the host and re-enter the password or key.',
   disconnected: 'Check the network and SSH port. The gateway will retry automatically.',
   connecting: 'Opening the SSH tunnel…',
 };
@@ -158,12 +177,11 @@ export default function ComputeHostsPage({ draft, update }: DraftProps) {
             config={query.data && sameConfig(draft.hosts?.[active.name], active.config) ? { draft, update } : undefined}>
             {query.data && sameConfig(draft.hosts?.[active.name], active.config) ? (
               <HostConnection key={JSON.stringify(active.config)} name={active.name} host={active.config}
-                status={active.status} revision={query.data.revision} update={update}
-                canStore={query.data.secret_key_configured} />
+                status={active.status} />
             ) : <p>Apply your host changes before testing the connection.</p>}
           </HostDetail>
         </div>
-      ) : enabled && query.isSuccess && <p>No active hosts. Add a host below and apply your changes.</p>}
+      ) : enabled && query.isSuccess && <p>No hosts yet. Add one below with its SSH login.</p>}
       <details open={!active}>
         <summary className="mb-3 cursor-pointer font-medium">Manage hosts and credentials</summary>
         <HostSettings draft={draft} update={update} inlineHost={active?.name} />

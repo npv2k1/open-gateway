@@ -257,7 +257,7 @@ export function GroupCombosTab({
     });
     setDrawerOpen(false);
     onEditIdChange(null);
-    onToast('Added to draft. Review changes to apply.');
+    onToast('Added to draft. Save to apply.');
   };
 
   const filtered = group.combos.filter((c) => {
@@ -377,7 +377,7 @@ export function GroupCombosTab({
                   onUpdateGroup((g) => {
                     g.combos.push(newCombo);
                   });
-                  onToast('Added to draft. Review changes to apply.');
+                  onToast('Added to draft. Save to apply.');
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:border-[#1155CB] text-slate-700 dark:text-slate-200"
               >

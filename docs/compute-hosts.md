@@ -6,9 +6,9 @@ The gateway opens one SSH session per pinned host. Local HTTP clients use an eph
 
 Enable the dashboard, admin API and master token guard. Use an authenticated HTTPS connection or a trusted local connection to the dashboard. Provide a persistent, base64-encoded 32-byte `OPEN_GATEWAY_SECRET_KEY` to the gateway process. Protect this key separately from SQLite and keep the existing key if OAuth is already configured.
 
-1. In **Settings → Compute hosts**, add the SSH hostname, user, port and authentication method. Use a dedicated account without sudo and restrict SSH TCP forwarding to the Ollama destination. Save the draft and apply it.
-2. Choose **Get fingerprint**. Check the SHA256 fingerprint through an independent trusted channel. Choose **Confirm fingerprint in draft** and apply the change. Discovery stops before authentication.
-3. Under **Manage SSH credential**, supply the private key and optional passphrase or the password. **Save credential and test** replaces the encrypted SQLite entry immediately. The gateway tests the SSH forward and requests Ollama's `/api/version`.
+1. In **Settings → Compute hosts** (or **Observe → Compute Hosts → Manage hosts**), choose **Add host** and enter the name, SSH host, port, user and the password or private key. Use a dedicated account without sudo and restrict SSH TCP forwarding to the Ollama destination.
+2. Choose **Connect**. The gateway logs in once over SSH. Only when the login succeeds does it save the host to the configuration, pin the server's SHA256 host key (trust on first use, like `ssh` accepting a new host) and store the credential encrypted in SQLite. A wrong password or unreachable address saves nothing. The pinned key is shown after connecting; compare it with the server if the network is untrusted.
+3. To change a host, choose **Edit**. Leave the password or key empty to keep the saved one (the SSH user and authentication method must stay the same). If the server's host key changed, for example after a reinstall, the gateway refuses to connect and shows the new key; choose **Trust the new key and connect** only after checking it.
 4. In an LLM or embedding group, choose the OpenAI-compatible adapter and **Ollama via SSH**. Use the exact local Ollama model name in the combo. Check any existing API credentials and headers before switching a provider to a new destination.
 
 The same host and provider definitions can be written to TOML. Adapt the group and model names to your installation. The optional backup below refers to an existing provider named `cloud`.
@@ -51,6 +51,7 @@ Use the configured master token header. The default prefix is `/_gateway/api/hos
 | GET | / | List hosts, tunnel states and the configuration revision |
 | POST | / | Create a host with a JSON object containing `name` and `config` |
 | GET, PUT | /{name} | Read a host or replace its config with a host object |
+| POST | /{name}/connect | Log in with `{config, secret?, trust_new_key?}`, then save the host, pin its key and store the credential. 422 on a rejected login, 409 when the host key changed |
 | POST | /{name}/test | Discover an unpinned fingerprint or test a saved connection |
 | GET | /{name}/metrics | Read tunnel status, the latest snapshot and numeric history |
 | POST | /{name}/detect | Queue a profile refresh on a connected tunnel (202) |
@@ -58,11 +59,11 @@ Use the configured master token header. The default prefix is `/_gateway/api/hos
 | DELETE | /{name}/secret | Disconnect and clear the stored credential |
 | DELETE | /{name} | Remove an unreferenced host and its credential |
 
-Send the revision from the list response as `If-Match` when updating credentials. Secret values are write-only. When removing a host through Settings or TOML, clear the credential separately. Do not put SSH secrets in TOML, provider headers or draft JSON.
+Send the revision from the list response as `If-Match` when updating credentials through `/secret`; `/connect` and `DELETE /{name}` need no revision. Secret values are write-only. Removing a host in the dashboard also deletes its credential; when removing it through TOML, clear the credential separately. Do not put SSH secrets in TOML, provider headers or draft JSON.
 
 ## Monitoring
 
-Open **Observe → Compute Hosts** to select an applied host, inspect its profile or use **Detect again** after a hardware or Ollama change. Expand **Manage hosts and credentials** to edit the draft. Changing the SSH address, port, user, authentication method or fingerprint clears the saved credential on apply. Enter the credential again after checking the fingerprint.
+Open **Observe → Compute Hosts** to select an applied host, inspect its profile or use **Detect again** after a hardware or Ollama change. Expand **Manage hosts and credentials** to add, edit or remove hosts; changes apply immediately. Changing the SSH address, port, user or authentication method requires entering the credential again.
 
 The monitor shares the pinned SSH session. It uses fixed read-only commands without a terminal or sudo. The SSH account needs permission to execute these commands to see metrics. Forwarding can still work if command execution is disabled. Each command has a timeout and a 64 KiB stdout limit. Missing measurements are null.
 

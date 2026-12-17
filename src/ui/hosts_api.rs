@@ -24,6 +24,7 @@ pub(super) fn routes(
         .route(&format!("{base}/api/hosts/:name/metrics"), get(metrics))
         .route(&format!("{base}/api/hosts/:name/detect"), post(detect))
         .route(&format!("{base}/api/hosts/:name/test"), post(test))
+        .route(&format!("{base}/api/hosts/:name/connect"), post(connect))
         .route(
             &format!("{base}/api/hosts/:name/secret"),
             put(save_secret).delete(clear_secret),
@@ -255,4 +256,152 @@ async fn test(State(state): State<AppState>, Path(name): Path<String>) -> Respon
     }
     let ok = current == Status::Connected && tunnel.monitor.test_ollama().await;
     Json(json!({"status":current,"ollama_reachable":ok})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connect {
+    config: ComputeHost,
+    /// Omit to keep the stored credential when only non-SSH settings change.
+    secret: Option<HostSecret>,
+    /// Accept a changed SSH host key (after a reinstall) instead of failing.
+    #[serde(default)]
+    trust_new_key: bool,
+}
+
+fn fail(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// Add or update a host in one step: log in over SSH with the given credential,
+/// pin the host key on first use, then save the host and its encrypted credential.
+/// Nothing is saved unless the login succeeds.
+async fn connect(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Connect>,
+) -> Response {
+    let mut config = match load_current_config(&state) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let mut host = body.config;
+    host.fingerprint = None;
+    if let Err(e) = host.validate(&name) {
+        return fail(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if !state.oauth.is_secret_key_configured() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Set OPEN_GATEWAY_SECRET_KEY on the gateway before saving SSH credentials.",
+        );
+    }
+    let previous = config.hosts.get(&name).cloned();
+    let same_identity = previous.as_ref().is_some_and(|p| {
+        p.host == host.host && p.port == host.port && p.user == host.user && p.auth == host.auth
+    });
+    let secret = match body.secret {
+        Some(secret) => secret,
+        None => match previous
+            .as_ref()
+            .filter(|_| same_identity)
+            .and_then(|p| state.storage.host_secret(&name, p).ok().flatten())
+        {
+            Some(secret) => secret,
+            None => {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "Enter the SSH password or private key.",
+                )
+            }
+        },
+    };
+    if !secret.matches(host.auth) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Enter the SSH password or private key.",
+        );
+    }
+    let address = format!("{}@{}:{}", host.user, host.host, host.port);
+    // Keep the pinned key while the address is unchanged; pin on first use otherwise.
+    host.fingerprint = previous
+        .as_ref()
+        .filter(|p| p.host == host.host && p.port == host.port && !body.trust_new_key)
+        .and_then(|p| p.fingerprint.clone());
+    let first_use = host.fingerprint.is_none();
+    if first_use {
+        match hosts::discover(&host).await {
+            Some(pin) => host.fingerprint = Some(pin),
+            None => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Could not reach SSH at {}:{}. Check the address, port and firewall.",
+                        host.host, host.port
+                    ),
+                )
+            }
+        }
+    }
+    match hosts::verify(&host, secret.clone()).await {
+        Ok(()) => {}
+        Err(Status::AuthFailed) => {
+            return fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("SSH login failed for {address}. Check the user and password or key."),
+            )
+        }
+        Err(Status::InvalidSecret) => {
+            return fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The private key could not be read. Check the key and passphrase.",
+            )
+        }
+        Err(Status::FingerprintMismatch) => {
+            let seen = hosts::discover(&host).await.unwrap_or_default();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "The SSH host key changed since this host was added. If the server was reinstalled, confirm to trust the new key.",
+                    "fingerprint": seen,
+                    "key_changed": true,
+                })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                format!("Could not connect to SSH at {}:{}.", host.host, host.port),
+            )
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::IF_MATCH,
+        HeaderValue::from_str(&crate::config::preview::revision(&config)).unwrap(),
+    );
+    config.hosts.insert(name.clone(), host.clone());
+    let applied = persist_and_apply_config(&state, &headers, config).await;
+    if !applied.status().is_success() {
+        return applied;
+    }
+    if state
+        .storage
+        .put_host_secret(&name, &host, &secret)
+        .is_err()
+    {
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Host saved, but the credential could not be encrypted. Check OPEN_GATEWAY_SECRET_KEY.",
+        );
+    }
+    if let Some(live) = &state.live {
+        live.refresh_host(&name);
+    }
+    Json(json!({
+        "fingerprint": host.fingerprint,
+        "first_use": first_use,
+    }))
+    .into_response()
 }

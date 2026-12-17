@@ -1797,7 +1797,7 @@ ${parsed.error.message ?? 'Request failed'}` : '');
           <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span>
-              You have unsaved config edits. Click <b>Review changes</b> so live requests use your
+              You have unsaved config edits. Click <b>Save</b> so live requests use your
               latest provider/combo changes.
             </span>
           </div>

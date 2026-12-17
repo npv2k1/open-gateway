@@ -287,6 +287,10 @@ pub struct MasterAccessTokenConfig {
     /// List of valid tokens (any one of these tokens will be accepted)
     #[serde(default)]
     pub tokens: Vec<String>,
+    /// Argon2id hash of a PIN or password for signing in to the web UI
+    /// (generate with `open-gateway hash-password`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
 }
 
 fn default_master_token_header_name() -> String {
@@ -299,6 +303,7 @@ impl Default for MasterAccessTokenConfig {
             enabled: false,
             header_name: default_master_token_header_name(),
             tokens: vec![],
+            password_hash: None,
         }
     }
 }
@@ -313,11 +318,13 @@ impl MasterAccessTokenConfig {
         }
         // Defense in depth: if enabled but no tokens configured, deny access
         // (This case should be caught by config validation, but handle it safely)
-        if self.tokens.is_empty() {
+        if self.tokens.is_empty() && self.password_hash.is_none() {
             return false;
         }
-        // Check if the provided token matches any configured token
-        self.tokens.iter().any(|t| t == token)
+        // Check if the provided token matches any configured token, or is a
+        // session issued by a PIN/password sign-in
+        self.tokens.iter().any(|t| crate::auth::eq(t, token))
+            || crate::auth::verify_session(self, token)
     }
 }
 

@@ -140,9 +140,7 @@ function Dashboard({
     updateDraft,
     dirty,
     saving,
-    previewDraft,
-    handleSave,
-    review,
+    saveDraft,
     reviewOpen,
     setReviewOpen,
     reviewError,
@@ -169,6 +167,19 @@ function Dashboard({
     () => localStorage.getItem(LS_HEADER) || 'Authorization',
   );
   const [tokValue, setTokValue] = useState(() => localStorage.getItem(LS_TOKEN) || '');
+  const [passwordSignIn, setPasswordSignIn] = useState(false);
+  const [pin, setPin] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
+  useEffect(() => {
+    if (!tokenOpen) return;
+    setPin('');
+    setPinError('');
+    api
+      .authInfo()
+      .then((info) => setPasswordSignIn(info.password_enabled))
+      .catch(() => setPasswordSignIn(false));
+  }, [tokenOpen]);
 
   const handleEditIdChange = (id: string | null) => {
     if (id) {
@@ -203,6 +214,24 @@ function Dashboard({
     setTokenOpen(false);
     resetSession();
   };
+  const signIn = async () => {
+    if (!pin || signingIn || !allowTokenChange()) return;
+    setSigningIn(true);
+    setPinError('');
+    try {
+      const session = await api.login(pin);
+      localStorage.setItem(LS_HEADER, session.header_name);
+      localStorage.setItem(LS_TOKEN, session.token);
+      setTokHeader(session.header_name);
+      setTokValue(session.token);
+      setTokenOpen(false);
+      resetSession();
+    } catch (e) {
+      setPinError((e as Error).message);
+    } finally {
+      setSigningIn(false);
+    }
+  };
 
   return (
     <Layout
@@ -220,7 +249,7 @@ function Dashboard({
       onToggleDark={toggleDark}
       onOpenToken={() => setTokenOpen(true)}
       onDiscard={discard}
-      onSave={() => previewDraft()}
+      onSave={() => void saveDraft()}
     >
       <PageErrorBoundary resetKey={`${tab}:${route.gatewayId || ''}:${route.captureId || ''}`}>
         {statusQuery.error && !authError && (
@@ -396,7 +425,7 @@ function Dashboard({
 
       <Modal
         open={reviewOpen}
-        title="Review configuration changes"
+        title="Configuration not saved"
         onClose={() => {
           if (!saving) setReviewOpen(false);
         }}
@@ -409,64 +438,21 @@ function Dashboard({
             >
               Back to draft
             </button>
-            {conflict ? (
+            {conflict && (
               <button
-                onClick={() => previewDraft(true)}
-                className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
-              >
-                Review against latest
-              </button>
-            ) : (
-              <button
-                disabled={saving || !review || review.draft !== draft}
-                onClick={handleSave}
+                disabled={saving}
+                onClick={() => void saveDraft(true)}
                 className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white disabled:opacity-50"
               >
-                {saving && review ? 'Applying…' : 'Save & Reload'}
+                {saving ? 'Saving…' : 'Save anyway'}
               </button>
             )}
           </>
         }
       >
-        <div className="max-h-[60vh] overflow-y-auto space-y-4 text-sm">
-          {saving && !review && <p role="status">Validating the draft…</p>}
-          {reviewError && (
-            <p
-              role="alert"
-              className="whitespace-pre-wrap break-words text-red-600 dark:text-red-400"
-            >
-              {reviewError}
-            </p>
-          )}
-          {review && (
-            <>
-              <p className="font-medium">Validation passed</p>
-              <div>
-                <h4 className="font-semibold">Configuration changes</h4>
-                {review.preview.changes.length ? (
-                  <ul className="mt-1 list-disc pl-5">
-                    {review.preview.changes.map(({ action, section, name }, i) => (
-                      <li key={i} className="break-words">
-                        {section}
-                        {name && ` / ${name}`} · {action}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p>No changes.</p>
-                )}
-              </div>
-              <div>
-                <h4 className="font-semibold">Impacted routes</h4>
-                <p className="break-words">{review.preview.impacted_routes.join(', ') || 'None'}</p>
-              </div>
-              <div>
-                <h4 className="font-semibold">Impacted models</h4>
-                <p className="break-words">{review.preview.impacted_models.join(', ') || 'None'}</p>
-              </div>
-            </>
-          )}
-        </div>
+        <p role="alert" className="whitespace-pre-wrap break-words text-sm text-red-600 dark:text-red-400">
+          {reviewError}
+        </p>
       </Modal>
 
       {addGatewayOpen && (
@@ -526,6 +512,38 @@ function Dashboard({
         }
       >
         <div className="space-y-3 text-xs">
+          {passwordSignIn && (
+            <form
+              className="space-y-2 pb-3 border-b border-slate-200 dark:border-slate-800"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void signIn();
+              }}
+            >
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Sign in with PIN or password
+              </span>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  autoFocus
+                  autoComplete="current-password"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  className="flex-1 px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+                <button
+                  type="submit"
+                  disabled={!pin || signingIn}
+                  className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white disabled:opacity-50"
+                >
+                  {signingIn ? 'Signing in…' : 'Sign in'}
+                </button>
+              </div>
+              {pinError && <p className="text-red-600">{pinError}</p>}
+              <p className="text-slate-500">Session lasts 30 days in this browser. Or paste a master token below.</p>
+            </form>
+          )}
           <p className="text-slate-500">
             Stored only in this browser&apos;s <code className="font-mono">localStorage</code> and
             sent on Dashboard API calls.

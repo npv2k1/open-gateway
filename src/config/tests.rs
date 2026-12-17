@@ -148,6 +148,7 @@ fn test_master_access_token_validation() {
         enabled: true,
         header_name: "Authorization".to_string(),
         tokens: vec!["valid-token".to_string(), "another-valid-token".to_string()],
+        password_hash: None,
     };
 
     assert!(config.validate_token("valid-token"));
@@ -161,6 +162,7 @@ fn test_master_access_token_disabled_allows_all() {
         enabled: false,
         header_name: "Authorization".to_string(),
         tokens: vec!["valid-token".to_string()],
+        password_hash: None,
     };
 
     // When disabled, any token should be valid
@@ -183,9 +185,9 @@ target = "http://localhost:8081"
     let result = GatewayConfig::parse(toml);
     assert!(result.is_err());
     let err = result.unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("Master access token guard is enabled but no tokens are configured"));
+    assert!(err.to_string().contains(
+        "Master access token guard is enabled but no tokens or password_hash are configured"
+    ));
 }
 
 #[test]
@@ -197,6 +199,7 @@ fn test_master_access_token_defense_in_depth() {
         enabled: true,
         header_name: "Authorization".to_string(),
         tokens: vec![], // Empty tokens - should deny access
+        password_hash: None,
     };
 
     // Should deny access even with any token

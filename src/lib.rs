@@ -21,6 +21,7 @@
 pub mod alerts;
 pub mod api_key;
 mod arena;
+pub mod auth;
 pub mod capture;
 pub mod cli;
 pub mod config;

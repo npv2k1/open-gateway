@@ -692,7 +692,7 @@ export function Layout({
         </main>
       </div>
 
-      {/* Bottom Sticky Save & Reload Bar */}
+      {/* Bottom sticky save bar */}
       {dirty && (
         <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3 flex items-center justify-between gap-4 shadow-lg">
           <div className="text-sm min-w-0">
@@ -716,7 +716,7 @@ export function Layout({
               className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] hover:bg-[#0D44A5] text-white shadow-sm disabled:opacity-50"
             >
               <Save className="w-3.5 h-3.5" />
-              Review changes
+              {saving ? 'Saving…' : 'Save'}
             </button>
           </div>
         </div>

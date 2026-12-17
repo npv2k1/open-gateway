@@ -406,7 +406,7 @@ export function CostForecastPage({
             </h2>
             <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
               <AlertTriangle className="w-3 h-3 text-amber-500" />
-              Informational thresholds only — does not block traffic. Save &amp; Reload top bar to apply.
+              Informational thresholds only — does not block traffic. Save the configuration to apply.
             </p>
           </div>
           <button

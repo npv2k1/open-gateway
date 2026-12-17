@@ -652,6 +652,26 @@ export interface HostSample {
   gpu_pct: number | null;
   temp_c: number | null;
   power_w: number | null;
+  cpu_pct?: number | null;
+  cpu_temp_c?: number | null;
+  load5?: number | null;
+  load15?: number | null;
+  swap_mib?: number | null;
+  swap_used_mib?: number | null;
+  net_rx_bps?: number | null;
+  net_tx_bps?: number | null;
+  disk_read_bps?: number | null;
+  disk_write_bps?: number | null;
+  uptime_s?: number | null;
+}
+
+export interface HostGpu {
+  name: string;
+  vram_mib: number | null;
+  vram_used_mib: number | null;
+  gpu_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
 }
 
 export interface HostMetrics {
@@ -665,6 +685,8 @@ export interface HostMetrics {
       gpu_kind: 'apple_silicon' | 'nvidia' | 'amd' | 'cpu' | null;
       chip: string | null;
       gpu_cores: number | null;
+      cpu_model?: string | null;
+      cpu_cores?: number | null;
       service_manager: string | null;
       ollama_version: string | null;
       ollama_port: number;
@@ -672,6 +694,9 @@ export interface HostMetrics {
     };
     sample: HostSample;
     models: string[] | null;
+    gpus?: HostGpu[];
+    disks?: { mount: string; total_mib: number; used_mib: number }[];
+    processes?: { pid: number; name: string; mem_pct: number | null; rss_mib: number }[];
   } | null;
   history: HostSample[];
 }
@@ -702,6 +727,7 @@ export interface GatewayConfig {
     enabled: boolean;
     header_name: string;
     tokens: string[];
+    password_hash?: string;
   };
   static_files: StaticFilesConfig[];
   routes: RouteConfig[];

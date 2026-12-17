@@ -87,7 +87,16 @@ impl server::Handler for Ssh {
             "uname -sm" if platform == 2 => "Darwin x86_64",
             "uname -sm" if platform == 1 => "Darwin arm64",
             "uname -sm" => "Linux x86_64",
-            "df -Pk /" => "/dev/sda 100 88 12 88% /",
+            "df -Pk" => "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda 102400 90112 12288 88% /",
+            "echo @@stat; cat /proc/stat; echo @@net; cat /proc/net/dev; echo @@disk; cat /proc/diskstats; echo @@uptime; cat /proc/uptime; echo @@thermal; cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null; true" => "@@stat\ncpu  10 0 10 80 0 0 0 0\n@@uptime\n3600.5 1.0\n@@thermal\n55000\n",
+            "ps -eo pid=,pmem=,rss=,comm= --sort=-rss | head -n 10" => "812 40.0 3355443 ollama",
+            "nproc; grep -m1 'model name' /proc/cpuinfo || true" => "8\nmodel name : Test CPU",
+            "top -l 2 -n 0 -s 1" => "CPU usage: 10.0% user, 15.0% sys, 75.0% idle",
+            "netstat -ibn" => "",
+            "sysctl -n vm.swapusage kern.boottime" => "total = 1024.00M  used = 256.00M  free = 768.00M\n{ sec = 1, usec = 0 }",
+            "ps -Amco pid=,pmem=,rss=,comm= | head -n 10" => "99 5.0 1048576 Ollama",
+            "ioreg -r -d 1 -c IOAccelerator | grep -o '\"Device Utilization %\"=[0-9]*'" => if platform == 1 { "\"Device Utilization %\"=37" } else { "" },
+            "sysctl -n machdep.cpu.brand_string hw.ncpu" => "Apple M2\n8",
             "PATH=/opt/homebrew/bin:/usr/local/bin:/snap/bin:/Applications/Ollama.app/Contents/Resources:$PATH command -v ollama" => "/usr/bin/ollama",
             "cat /etc/os-release" => "PRETTY_NAME=\"Debian\"",
             "cat /proc/meminfo" => "MemTotal: 8388608 kB\nMemAvailable: 1048576 kB",
@@ -235,6 +244,31 @@ async fn mock_http(text: &'static str, gate: Gate) -> u16 {
 }
 
 const HOST: &str = "/_gateway/api/hosts/gpu";
+
+async fn start_ssh(handler: Ssh) -> (u16, watch::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_port = listener.local_addr().unwrap().port();
+    let (drop_conn, rx) = watch::channel(());
+    tokio::spawn(async move {
+        let config = Arc::new(server::Config {
+            keys: vec![key(1)],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut shutdown = rx.clone();
+            shutdown.borrow_and_update();
+            let handler = handler.clone();
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok((_, session)) = server::start_stream(config, socket, handler).await {
+                    tokio::select! {_ = session=>{},_ = shutdown.changed()=>{}}
+                }
+            });
+        }
+    });
+    (ssh_port, drop_conn)
+}
 async fn call(app: &Router, method: &str, path: &str, body: Value, expected: u16) -> Value {
     let response = app
         .clone()
@@ -335,8 +369,6 @@ async fn pinned_tunnel_routes_reconnects_and_fails_over() {
     let reject = Arc::new(AtomicBool::new(false));
     let port = mock_http("ollama", gate.clone()).await;
     let fallback = mock_http("cloud", Gate::default()).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ssh_port = listener.local_addr().unwrap().port();
     let logins = Arc::new(AtomicUsize::new(0));
     let platform = Arc::new(AtomicUsize::new(0));
     let handler = Ssh {
@@ -345,25 +377,7 @@ async fn pinned_tunnel_routes_reconnects_and_fails_over() {
         logins: logins.clone(),
         reject: reject.clone(),
     };
-    let (drop_conn, rx) = watch::channel(());
-    tokio::spawn(async move {
-        let config = Arc::new(server::Config {
-            keys: vec![key(1)],
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
-        while let Ok((socket, _)) = listener.accept().await {
-            let mut shutdown = rx.clone();
-            shutdown.borrow_and_update();
-            let handler = handler.clone();
-            let config = config.clone();
-            tokio::spawn(async move {
-                if let Ok((_, session)) = server::start_stream(config, socket, handler).await {
-                    tokio::select! {_ = session=>{},_ = shutdown.changed()=>{}}
-                }
-            });
-        }
-    });
+    let (ssh_port, drop_conn) = start_ssh(handler).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let db = dir.path().join("hosts.db");
@@ -467,13 +481,24 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     assert_eq!(linux["profile"]["ollama_port"], port);
     assert_eq!(linux["sample"]["vram_used_mib"], 6000);
     assert_eq!(linux["models"][0], "llama:8b");
+    assert_eq!(linux["profile"]["cpu_model"], "Test CPU");
+    assert_eq!(linux["profile"]["cpu_cores"], 8);
+    assert_eq!(linux["sample"]["uptime_s"], 3600);
+    assert_eq!(linux["sample"]["cpu_temp_c"], 55.0);
+    assert_eq!(linux["gpus"][0]["name"], "RTX");
+    assert_eq!(linux["disks"][0]["used_mib"], 88);
+    assert_eq!(linux["processes"][0]["rss_mib"], 3276);
     platform.store(1, Ordering::SeqCst);
     call(&app, "POST", &detect, Value::Null, 202).await;
     let apple = wait_metrics(&app, "macOS", 2).await;
     assert_eq!(apple["profile"]["gpu_kind"], "apple_silicon");
     assert_eq!(apple["profile"]["gpu_cores"], 10);
     assert_eq!(apple["profile"]["service_manager"], "brew");
-    assert!(apple["sample"]["gpu_pct"].is_null());
+    assert_eq!(apple["sample"]["gpu_pct"], 37.0);
+    assert_eq!(apple["sample"]["cpu_pct"], 25.0);
+    assert_eq!(apple["sample"]["swap_used_mib"], 256);
+    assert_eq!(apple["profile"]["cpu_model"], "Apple M2");
+    assert_eq!(apple["processes"][0]["name"], "Ollama");
     for (index, os, kind, manager) in [
         (2, "macOS", "cpu", "app"),
         (3, "Linux", "amd", "systemd"),
@@ -726,4 +751,87 @@ async fn start_pull(app: &Router, name: &str) -> Body {
         .unwrap();
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     response.into_body()
+}
+
+#[tokio::test]
+async fn connect_logs_in_before_saving_host_and_credential() {
+    std::env::set_var(
+        "OPEN_GATEWAY_SECRET_KEY",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    );
+    let port = mock_http("ollama", Gate::default()).await;
+    let (ssh_port, _keep) = start_ssh(Ssh {
+        platform: Default::default(),
+        port,
+        logins: Default::default(),
+        reject: Default::default(),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = format!(
+        "[ui]\nenabled=true\n[admin]\nenabled=true\n[master_access_token]\nenabled=true\ntokens=[\"admin-token\"]\n[llm]\ndb_path=\"{}\"\n",
+        dir.path().join("hosts.db").display()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let app = LiveGateway::new(
+        path.to_string_lossy().into(),
+        GatewayConfig::parse(&text).unwrap(),
+        Some(text),
+        watch::channel(false).0,
+    )
+    .unwrap()
+    .outer_router();
+    let connect = format!("{HOST}/connect");
+    let host = json!({"host":"127.0.0.1","port":ssh_port,"user":"runner","auth":"password","ollama":{"port":port}});
+
+    // Wrong password: nothing is saved.
+    let wrong = call(
+        &app,
+        "POST",
+        &connect,
+        json!({"config":host,"secret":{"password":"nope"}}),
+        422,
+    )
+    .await;
+    assert!(wrong["error"].as_str().unwrap().contains("login failed"));
+    let list = call(&app, "GET", "/_gateway/api/hosts", Value::Null, 200).await;
+    assert_eq!(list["hosts"].as_array().unwrap().len(), 0);
+    call(
+        &app,
+        "POST",
+        &connect,
+        json!({"config":host,"secret":null}),
+        400,
+    )
+    .await;
+
+    // Right password: host pinned on first use, saved and connected.
+    let ok = call(
+        &app,
+        "POST",
+        &connect,
+        json!({"config":host,"secret":{"password":"test-only-password"}}),
+        200,
+    )
+    .await;
+    let pin = key(1).public_key().fingerprint(HashAlg::Sha256).to_string();
+    assert_eq!(
+        (ok["fingerprint"].as_str(), ok["first_use"].as_bool()),
+        (Some(pin.as_str()), Some(true))
+    );
+    wait_state(&app, "connected").await;
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(&pin) && !saved.contains("test-only-password"));
+
+    // Editing without re-entering the password keeps the stored credential.
+    let again = call(&app, "POST", &connect, json!({"config":host}), 200).await;
+    assert_eq!(again["first_use"], false);
+    wait_state(&app, "connected").await;
+
+    // Removing the host clears its credential.
+    call(&app, "DELETE", HOST, Value::Null, 200).await;
+    let list = call(&app, "GET", "/_gateway/api/hosts", Value::Null, 200).await;
+    assert_eq!(list["hosts"].as_array().unwrap().len(), 0);
+    call(&app, "POST", &connect, json!({"config":host}), 400).await;
 }

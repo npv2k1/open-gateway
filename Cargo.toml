@@ -34,6 +34,9 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 # Persistence & Crypto
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.10"
+argon2 = "0.6"
+hmac = "0.12"
+subtle = "2"
 ring = "0.17"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

@@ -46,7 +46,7 @@ impl Default for OllamaEndpoint {
 }
 
 impl ComputeHost {
-    pub(super) fn validate(&self, name: &str) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self, name: &str) -> anyhow::Result<()> {
         ensure!(
             !matches!(name, "" | "." | "..")
                 && name

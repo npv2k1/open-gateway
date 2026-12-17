@@ -407,6 +407,11 @@ path = "/admin/config"
 [master_access_token]   # strongly recommended when admin is enabled
 enabled = true
 tokens = ["Bearer change-me"]
+# Optional: sign in to the web UI with a PIN or password (min 6 characters) instead
+# of pasting a token. Generate the hash with `echo 246810 | open-gateway hash-password`
+# or Settings → Master Access Token Guard. A correct PIN gives a 30-day session;
+# 10 failed attempts in 10 minutes lock sign-in for everyone (master tokens still work).
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 ```
 
 | Option | Description | Default |
