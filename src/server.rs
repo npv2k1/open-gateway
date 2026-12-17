@@ -53,6 +53,7 @@ pub struct LiveGateway {
     metrics: Arc<GatewayMetrics>,
     health: Arc<HealthChecker>,
     listener_addr: (String, u16),
+    hosts: std::sync::Mutex<crate::hosts::Hosts>,
     storage_slot: RwLock<(String, Arc<Storage>)>,
     responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
@@ -103,6 +104,7 @@ impl LiveGateway {
             metrics,
             health,
             listener_addr,
+            hosts: Default::default(),
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
             responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
@@ -200,9 +202,15 @@ impl LiveGateway {
         let db_path = new_config.llm.db_path.clone();
         let storage = self.get_or_open_storage(&db_path)?;
         let retention = new_config.responses.retention_days;
+        // A rejected write must leave the live registry and its credentials intact.
+        let changed = self.hosts.lock().unwrap().changed_identities(&new_config);
+        self.storage_slot
+            .read()
+            .unwrap()
+            .1
+            .save_host_changes(&changed, before_publish)?;
         let new_router = self.build_router_for_config(new_config, storage.clone());
 
-        before_publish()?;
         self.responses_retention_days
             .store(retention, Ordering::Relaxed);
         *self
@@ -275,6 +283,11 @@ impl LiveGateway {
             .map(|(name, pool)| (name.clone(), create_selector(pool)))
             .collect();
 
+        let hosts = {
+            let mut hosts = self.hosts.lock().unwrap();
+            hosts.reconcile(&config, &storage);
+            hosts.clone()
+        };
         self.capture.update_config(config.capture.clone());
         self.oauth.update_config(&config);
         let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
@@ -291,6 +304,7 @@ impl LiveGateway {
                 storage.clone(),
                 self.metrics.clone(),
             )
+            .with_hosts(hosts.clone())
             .with_live_logs(live_logs.clone())
             .with_capture(self.capture.clone())
             .with_oauth(self.oauth.clone())
@@ -315,6 +329,7 @@ impl LiveGateway {
             self.metrics.clone(),
             live_logs.clone(),
             crate::gateways::GatewayServices {
+                hosts,
                 capture: self.capture.clone(),
                 oauth: Some(self.oauth.clone()),
                 mcp: mcp.clone(),

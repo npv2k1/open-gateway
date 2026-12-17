@@ -12,6 +12,7 @@ export type NavTab =
   | 'key-pools'
   | 'oauth-pools'
   | 'playground'
+  | 'compute-hosts'
   | 'doctor'
   | 'usage'
   | 'agents'
@@ -37,6 +38,7 @@ export const TAB_PATHS: Record<NavTab, string> = {
   'key-pools': '/access/key-pools',
   'oauth-pools': '/access/oauth-pools',
   playground: '/playground',
+  'compute-hosts': '/observe/compute-hosts',
   doctor: '/observe/doctor',
   usage: '/observe/usage',
   agents: '/observe/agents',

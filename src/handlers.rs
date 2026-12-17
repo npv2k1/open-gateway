@@ -57,7 +57,7 @@ fn revision_matches(expected: &[u8], current: &str) -> bool {
     expected == current.as_bytes()
 }
 
-fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
+pub(crate) fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
     if let Some(expected) = headers.get(header::IF_MATCH) {
         if !revision_matches(expected.as_bytes(), &preview::revision(current)) {
             return Err((

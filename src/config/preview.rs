@@ -50,6 +50,7 @@ fn resources(config: &GatewayConfig) -> Resources {
     }
     for (section, values) in [
         ("api_key_pools", &root["api_key_pools"]),
+        ("hosts", &root["hosts"]),
         ("oauth_pools", &root["oauth_pools"]),
         ("providers", &root["llm"]["providers"]),
     ] {
@@ -115,6 +116,7 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
     let mut models = BTreeSet::new();
     let mut providers = BTreeSet::new();
     let mut pools = BTreeSet::new();
+    let mut hosts = BTreeSet::new();
     let mut oauth_pools = BTreeSet::new();
     let mut all_models = false;
     let mut all_routes = false;
@@ -151,6 +153,9 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
             "gateway" => all_models = true,
             "api_key_pools" => {
                 pools.insert(name.clone());
+            }
+            "hosts" => {
+                hosts.insert(name.clone());
             }
             "oauth_pools" => {
                 oauth_pools.insert(name.clone());
@@ -198,10 +203,11 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
     }
     for config in [old, new] {
         for (name, provider) in &config.llm.providers {
-            if provider
-                .api_key_pool
-                .as_ref()
-                .is_some_and(|p| pools.contains(p))
+            if provider.host.as_ref().is_some_and(|h| hosts.contains(h))
+                || provider
+                    .api_key_pool
+                    .as_ref()
+                    .is_some_and(|p| pools.contains(p))
                 || provider
                     .oauth_pool
                     .as_ref()
@@ -212,10 +218,11 @@ pub fn compare(old: &GatewayConfig, new: &GatewayConfig) -> Preview {
         }
         for (gw_id, gw) in &config.gateways {
             for (prov_name, provider) in &gw.providers {
-                if provider
-                    .api_key_pool
-                    .as_ref()
-                    .is_some_and(|p| pools.contains(p))
+                if provider.host.as_ref().is_some_and(|h| hosts.contains(h))
+                    || provider
+                        .api_key_pool
+                        .as_ref()
+                        .is_some_and(|p| pools.contains(p))
                     || provider
                         .oauth_pool
                         .as_ref()

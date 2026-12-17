@@ -70,6 +70,8 @@ pub struct LlmProviderConfig {
     /// Base URL (e.g., "https://api.openai.com/v1" or "https://api.anthropic.com")
     #[serde(default)]
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Optional default account ID (used when a key does not specify its own `account_id`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,

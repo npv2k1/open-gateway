@@ -30,6 +30,7 @@ const ResponseCachePage = lazy(() =>
 const ComboSloPage = lazy(() =>
   import('./pages/ComboSloPage').then((m) => ({ default: m.ComboSloPage })),
 );
+const ComputeHostsPage = lazy(() => import('./pages/ComputeHostsPage'));
 const DoctorPage = lazy(() =>
   import('./pages/DoctorPage').then((m) => ({ default: m.DoctorPage })),
 );
@@ -324,6 +325,9 @@ function Dashboard({
               />
             ))}
           {tab === 'response-cache' && <ResponseCachePage onToast={showToast} />}
+          {tab === 'compute-hosts' && draft && (
+            <ComputeHostsPage draft={draft} update={updateDraft} />
+          )}
           {tab === 'doctor' && (
             <DoctorPage draft={draft} onNavigate={navigate} onToast={showToast} />
           )}

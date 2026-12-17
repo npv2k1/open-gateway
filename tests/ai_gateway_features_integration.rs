@@ -124,6 +124,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
 
 fn base_provider(format: ProviderFormat, base_url: String) -> LlmProviderConfig {
     LlmProviderConfig {
+        host: None,
         code_assist: false,
         native_tools: Vec::new(),
         format,
@@ -1633,6 +1634,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
     providers.insert(
         "inline_prov".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -1675,6 +1677,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
     providers.insert(
         "pool_prov".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2040,6 +2043,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
     providers.insert(
         "groq".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2071,6 +2075,7 @@ async fn test_groq_stt_task_separation_and_audio_quota_failover() {
     providers.insert(
         "groq-stt".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2277,6 +2282,7 @@ async fn test_groq_llm_tpd_quota_failover() {
     providers.insert(
         "groq".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2526,6 +2532,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
     providers.insert(
         "groq-stt".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2551,6 +2558,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
     providers.insert(
         "gemini".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
@@ -2576,6 +2584,7 @@ async fn test_gcloud_stt_v1_v2_and_asr_groq_to_gemini_fallback() {
     providers.insert(
         "gcloud-stt".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
@@ -2857,6 +2866,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
     providers.insert(
         "groq-stt".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -2882,6 +2892,7 @@ async fn test_realtime_ws_utterance_pipeline_and_groq_to_gemini_fallback() {
     providers.insert(
         "gemini".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
@@ -3101,6 +3112,7 @@ async fn test_realtime_ws_gemini_live_native_bridge() {
     providers.insert(
         "gemini".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Gemini,
@@ -3279,6 +3291,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
     providers.insert(
         "groq-stt".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Openai,
@@ -3321,6 +3334,7 @@ async fn test_task_fallback_on_groq_400_org_restricted_and_404_model_retired() {
     providers.insert(
         "gemini".into(),
         LlmProviderConfig {
+            host: None,
             code_assist: false,
             native_tools: Vec::new(),
             format: ProviderFormat::Gemini,

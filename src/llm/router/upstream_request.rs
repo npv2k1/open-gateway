@@ -10,7 +10,16 @@ impl LlmRouter {
         upstream_model: &str,
         stream: bool,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        let raw_trimmed = provider.base_url.trim();
+        let (raw_trimmed, client) = if let Some(name) = &provider.host {
+            let tunnel = self
+                .selector
+                .hosts
+                .ready(name)
+                .ok_or_else(|| anyhow::anyhow!("Compute host unavailable"))?;
+            (tunnel.url.as_str(), &tunnel.client)
+        } else {
+            (provider.base_url.trim(), &self.client)
+        };
         let (raw_base, base_query) = match raw_trimmed.split_once('?') {
             Some((b, q)) => (b, Some(q.trim())),
             None => (raw_trimmed, None),
@@ -177,7 +186,7 @@ impl LlmRouter {
             UpstreamEndpoint::Models => reqwest::Method::GET,
             _ => reqwest::Method::POST,
         };
-        let mut req = self.client.request(method, &url);
+        let mut req = client.request(method, &url);
 
         if pool_query_param.is_none() {
             if let Some(ref key_val) = api_key {

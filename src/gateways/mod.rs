@@ -54,6 +54,7 @@ pub struct GatewayRegistry {
 }
 
 pub(crate) struct GatewayServices {
+    pub hosts: crate::hosts::Hosts,
     pub capture: Arc<crate::capture::CaptureService>,
     pub oauth: Option<Arc<crate::oauth::OAuthManager>>,
     pub mcp: Arc<crate::mcp::McpGateway>,
@@ -139,6 +140,8 @@ impl GatewayRegistry {
         } else {
             mcp
         });
+        let mut hosts = crate::hosts::Hosts::default();
+        hosts.reconcile(config, &storage);
         Self::from_config_with_services(
             config,
             api_key_selectors,
@@ -146,6 +149,7 @@ impl GatewayRegistry {
             metrics,
             live_logs,
             GatewayServices {
+                hosts,
                 capture,
                 oauth,
                 mcp,
@@ -162,6 +166,7 @@ impl GatewayRegistry {
         services: GatewayServices,
     ) -> Self {
         let GatewayServices {
+            hosts,
             capture,
             oauth,
             mcp,
@@ -176,6 +181,7 @@ impl GatewayRegistry {
                 storage.clone(),
                 metrics.clone(),
             )
+            .with_hosts(hosts.clone())
             .with_live_logs(live_logs.clone())
             .with_capture(capture.clone())
             .with_combo_policies(group)

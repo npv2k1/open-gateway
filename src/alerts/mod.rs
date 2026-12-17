@@ -179,6 +179,7 @@ fn ui_subpath_for_kind(kind: AlertRuleKind) -> &'static str {
         AlertRuleKind::ComboSloBreach => "/observe/slo",
         AlertRuleKind::ProviderKeysExhausted | AlertRuleKind::QuotaThreshold => "/gateways",
         AlertRuleKind::OauthRefreshFailed => "/access/oauth-pools",
+        AlertRuleKind::ComputeHost => "/observe/compute-hosts",
         AlertRuleKind::GatewayErrorRate => "/observe/usage",
     }
 }

@@ -307,6 +307,13 @@ impl LlmRouter {
             .1
     }
 
+    fn provider_probe_client(&self, config: &LlmProviderConfig) -> Option<&reqwest::Client> {
+        match &config.host {
+            Some(name) => self.selector.hosts.get(name).map(|t| &t.client),
+            None => self.probe_client.as_ref(),
+        }
+    }
+
     /// Probe connectivity with optional tiny-chat fallback when OpenAI-compatible providers return 404/405 on `GET /models`.
     pub async fn test_provider_config_with_model(
         &self,
@@ -330,7 +337,7 @@ impl LlmRouter {
         let Some(key) = keys.first() else {
             return res;
         };
-        let Some(client) = self.probe_client.as_ref() else {
+        let Some(client) = self.provider_probe_client(config) else {
             return res;
         };
         let started = Instant::now();
@@ -411,7 +418,7 @@ impl LlmRouter {
         let result = self
             .build_upstream_request(config, key, UpstreamEndpoint::Models, "test", false)
             .and_then(|request| Ok(request.timeout(Duration::from_secs(10)).build()?));
-        let (outcome, status, message) = match (self.probe_client.as_ref(), result) {
+        let (outcome, status, message) = match (self.provider_probe_client(config), result) {
             (Some(client), Ok(request)) => match client.execute(request).await {
                 Ok(mut response) => {
                     let status = response.status();

@@ -67,6 +67,7 @@ pub struct TargetHealthSnapshot {
 
 /// Selector managing virtual model resolution, strategies, and per-target cooldowns
 pub struct LlmSelector {
+    pub(crate) hosts: crate::hosts::Hosts,
     config: LlmConfig,
     rr_counters: HashMap<String, AtomicUsize>,
     states: RwLock<HashMap<(String, String), TargetRuntimeState>>,
@@ -80,10 +81,23 @@ impl LlmSelector {
             rr_counters.insert(m.id.clone(), AtomicUsize::new(0));
         }
         Self {
+            hosts: Default::default(),
             config,
             rr_counters,
             states: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn tunnel_available(&self, provider: &str) -> bool {
+        self.config
+            .providers
+            .get(provider)
+            .and_then(|p| p.host.as_deref())
+            .is_none_or(|name| {
+                self.hosts
+                    .ready(name)
+                    .is_some_and(|t| t.monitor.ollama_up())
+            })
     }
 
     /// Resolve a requested model string (ID, alias, or `provider/model`) into ordered candidate targets
@@ -100,6 +114,10 @@ impl LlmSelector {
         // Direct `provider/model` passthrough syntax (LiteLLM / 9Router style)
         if let Some((provider_name, upstream_model)) = req.split_once('/') {
             if let Some(provider) = self.config.providers.get(provider_name) {
+                anyhow::ensure!(
+                    self.tunnel_available(provider_name),
+                    "Compute host unavailable"
+                );
                 if !provider.enabled {
                     anyhow::bail!("Provider '{}' is disabled", provider_name);
                 }
@@ -170,6 +188,7 @@ impl LlmSelector {
         let candidates: Vec<LlmModelTarget> = model_cfg
             .targets
             .iter()
+            .filter(|t| self.tunnel_available(&t.provider))
             .filter(|t| super::route_preview::config_exclusion(&self.config, t).is_none())
             .cloned()
             .collect();
@@ -425,7 +444,7 @@ impl LlmSelector {
                     provider: t.provider.clone(),
                     target_model: t.model.clone(),
                     priority: t.priority,
-                    healthy: remaining == 0,
+                    healthy: remaining == 0 && self.tunnel_available(&t.provider),
                     cooldown_remaining_secs: remaining,
                     consecutive_failures: st.map(|s| s.consecutive_failures).unwrap_or(0),
                     total_requests: st.map(|s| s.total_requests).unwrap_or(0),
@@ -475,6 +494,7 @@ mod tests {
         providers.insert(
             "p1".to_string(),
             LlmProviderConfig {
+                host: None,
                 code_assist: false,
                 native_tools: Vec::new(),
                 format: ProviderFormat::Openai,
@@ -500,6 +520,7 @@ mod tests {
         providers.insert(
             "p2".to_string(),
             LlmProviderConfig {
+                host: None,
                 code_assist: false,
                 native_tools: Vec::new(),
                 format: ProviderFormat::Anthropic,

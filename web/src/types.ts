@@ -66,6 +66,7 @@ export interface NativeToolCapabilities {
 }
 
 export interface GatewayProviderConfig {
+  host?: string;
   native_tools?: string[];
   format: GatewayProviderFormat;
   base_url: string;
@@ -640,7 +641,52 @@ export interface StaticFilesConfig {
   rewrite: boolean;
 }
 
+export interface HostSample {
+  at: number;
+  ram_mib: number | null;
+  ram_used_mib: number | null;
+  load: number | null;
+  disk_pct: number | null;
+  vram_mib: number | null;
+  vram_used_mib: number | null;
+  gpu_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+}
+
+export interface HostMetrics {
+  status: string;
+  latest: {
+    ollama_up: boolean;
+    profile: {
+      os: string | null;
+      arch: string | null;
+      distro: string | null;
+      gpu_kind: 'apple_silicon' | 'nvidia' | 'amd' | 'cpu' | null;
+      chip: string | null;
+      gpu_cores: number | null;
+      service_manager: string | null;
+      ollama_version: string | null;
+      ollama_port: number;
+      ollama_in_path: boolean | null;
+    };
+    sample: HostSample;
+    models: string[] | null;
+  } | null;
+  history: HostSample[];
+}
+
+export interface ComputeHost {
+  host: string;
+  port: number;
+  user: string;
+  auth: 'key' | 'password';
+  fingerprint?: string;
+  ollama: { host: string; port: number };
+}
+
 export interface GatewayConfig {
+  hosts?: Record<string, ComputeHost>;
   server: {
     name: string | null;
     host: string;
@@ -1798,6 +1844,7 @@ export type AlertRuleKind =
   | 'provider_keys_exhausted'
   | 'oauth_refresh_failed'
   | 'quota_threshold'
+  | 'compute_host'
   | 'gateway_error_rate';
 
 export interface AlertRuleConfig {

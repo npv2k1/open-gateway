@@ -54,6 +54,7 @@ pub enum AlertRuleKind {
     ProviderKeysExhausted,
     OauthRefreshFailed,
     QuotaThreshold,
+    ComputeHost,
     GatewayErrorRate,
 }
 
@@ -64,6 +65,7 @@ impl AlertRuleKind {
             Self::ProviderKeysExhausted => "provider_keys_exhausted",
             Self::OauthRefreshFailed => "oauth_refresh_failed",
             Self::QuotaThreshold => "quota_threshold",
+            Self::ComputeHost => "compute_host",
             Self::GatewayErrorRate => "gateway_error_rate",
         }
     }
@@ -74,6 +76,7 @@ impl AlertRuleKind {
             Self::ProviderKeysExhausted => "Provider Keys Exhausted",
             Self::OauthRefreshFailed => "OAuth Refresh Failed",
             Self::QuotaThreshold => "Upstream Quota Threshold",
+            Self::ComputeHost => "Compute Host",
             Self::GatewayErrorRate => "Gateway Error Rate",
         }
     }

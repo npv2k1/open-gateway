@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { HostSettings } from '../features/hosts/HostSettings';
 import { Plus, Trash2 } from 'lucide-react';
 import { Modal } from '../components/Drawer';
 import { api, getBasePath } from '../lib/api';
@@ -89,6 +90,7 @@ export function SettingsPage({
 
   return (
     <div className="space-y-4">
+      <HostSettings draft={draft} update={onChangeDraft} />
       {/* LLM Router Settings */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex items-center justify-between">

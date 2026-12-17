@@ -1,4 +1,7 @@
+import type { LocalModel, ModelInfo, PullProgress } from '../features/hosts/ollama';
 import type {
+  ComputeHost,
+  HostMetrics,
   KeyPoolStats,
   ActiveAlertState,
   AgentInteractionRecord,
@@ -122,7 +125,48 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await (await request(url, init)).json()) as T;
 }
 
+function ollamaPath(host: string, action: string) {
+  return getBasePath() + '/api/hosts/' + encodeURIComponent(host) + '/ollama/' + action;
+}
+
+function modelRequest(host: string, action: 'delete' | 'pull' | 'unload' | 'show',
+  model: string, options: { signal?: AbortSignal; embedding?: boolean }) {
+  return request(ollamaPath(host, action), {
+    method: action === 'delete' ? 'DELETE' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, embedding: options.embedding }),
+    signal: options.signal,
+  });
+}
+
 export const api = {
+  ollamaList: (host: string, action: 'tags' | 'ps', signal?: AbortSignal) =>
+    requestJson<{ models: LocalModel[] }>(ollamaPath(host, action), { signal }),
+  ollamaPulls: (host: string, signal?: AbortSignal) =>
+    requestJson<{ pulls: { model: string; progress: PullProgress }[] }>(ollamaPath(host, 'pulls'), { signal }),
+  ollamaInfo: async (host: string, model: string, signal?: AbortSignal): Promise<ModelInfo> =>
+    (await modelRequest(host, 'show', model, { signal })).json(),
+  modelRequest,
+  getHosts: (signal?: AbortSignal) =>
+    requestJson<{ revision: string; hosts: { name: string; config: ComputeHost; status: string }[]; secret_key_configured: boolean }>(
+      `${getBasePath()}/api/hosts`, { signal },
+    ),
+  hostMetrics: (name: string, signal?: AbortSignal) =>
+    requestJson<HostMetrics>(
+      `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/metrics`, { signal },
+    ),
+  detectHost: (name: string) =>
+    request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/detect`, { method: 'POST' }),
+  testHost: (name: string) =>
+    requestJson<{ status: string; fingerprint?: string; ollama_reachable?: boolean }>(
+      `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/test`, { method: 'POST' },
+    ),
+  saveHostSecret: (name: string, secret: FormData | null, revision: string) =>
+    request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/secret`, {
+      method: secret ? 'PUT' : 'DELETE',
+      headers: { 'Content-Type': 'application/json', 'If-Match': revision },
+      body: secret ? JSON.stringify(Object.fromEntries(secret)) : undefined,
+    }),
   getStatus: (signal?: AbortSignal) => requestJson<UiStatus>(`${getBasePath()}/api/status`, { signal }),
   getNativeToolCapabilities: () =>
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),

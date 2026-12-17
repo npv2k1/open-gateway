@@ -390,6 +390,8 @@ pub struct GatewayProviderConfig {
     #[serde(default)]
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -440,6 +442,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             } else {
                 GatewayProviderFormat::from_provider_format(p.format)
             },
+            host: p.host.clone(),
             base_url: p.base_url.clone(),
             account_id: p.account_id.clone(),
             api_key: p.api_key.clone(),
@@ -468,6 +471,7 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
 impl GatewayProviderConfig {
     pub fn to_llm_provider(&self) -> LlmProviderConfig {
         LlmProviderConfig {
+            host: self.host.clone(),
             format: self.format.to_provider_format(),
             base_url: if self.format == GatewayProviderFormat::GeminiCli
                 && self.base_url.trim().is_empty()
