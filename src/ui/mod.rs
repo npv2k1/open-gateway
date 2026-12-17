@@ -142,6 +142,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/llm/usage/timeseries", base),
         get(llm_usage_timeseries_handler),
     )
+    .route(
+        &format!("{}/api/key-pools/stats", base),
+        get(key_pool_stats_handler),
+    )
     .route(&format!("{}/api/llm/slo", base), get(llm_slo_handler))
     .route(&format!("{}/api/forecast", base), get(forecast_handler))
     .route(

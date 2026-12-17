@@ -770,6 +770,7 @@ output_cost_per_million = 2.0
             provider: None,
             virtual_key_id: Some(vk.record.id.clone()),
             upstream_key: None,
+            upstream_key_failed: false,
             status_class: None,
             search: None,
             from: None,

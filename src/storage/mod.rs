@@ -6,6 +6,7 @@ pub mod captures;
 mod combo_slo;
 pub mod forecast;
 pub mod interactions;
+mod key_pool_stats;
 pub mod mcp_tool_logs;
 pub mod oauth;
 mod provider_models;
@@ -24,6 +25,7 @@ pub use combo_slo::{
     SloStatus, DEFAULT_THRESHOLD_KEY, SLO_METHOD,
 };
 pub use forecast::{DailyCostRow, DimensionDailyCostRow, ForecastDimension};
+pub use key_pool_stats::{KeyPoolKeyStat, KeyPoolSeriesPoint, KeyPoolStats};
 pub use mcp_tool_logs::{McpToolCallLog, McpToolLogQuery, McpToolStat};
 pub use oauth::{
     OAuthAuditEntry, OAuthConnectionRow, OAuthConnectionSecret, OAuthConnectionSummary,
@@ -282,6 +284,10 @@ pub struct UsageLogFilter {
     pub provider: Option<String>,
     pub virtual_key_id: Option<String>,
     pub upstream_key: Option<String>,
+    /// With `upstream_key`: only requests where an attempt on that key failed
+    /// (the request itself may have succeeded on another key)
+    #[serde(default)]
+    pub upstream_key_failed: bool,
     pub status_class: Option<String>,
     pub search: Option<String>,
     /// Inclusive lower time bound (UTC). RFC 3339, or `YYYY-MM-DD[THH:MM[:SS]]` read as UTC.

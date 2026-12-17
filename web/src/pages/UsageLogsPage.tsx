@@ -1,7 +1,7 @@
 import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
 import { groupSplitRows } from '../lib/splitLogs';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, FormatBadge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
@@ -130,13 +130,27 @@ export function UsageLogsPage({
   const [keyProviderFilter, setKeyProviderFilter] = useState<string>('all');
 
   // Log table filters
-  const [statusClass, setStatusClass] = useState('all');
+  const [statusClass, setStatusClass] = useState(query?.status_class || 'all');
   const [ingress, setIngress] = useState('');
   const [accountFilter, setAccountFilter] = useState('');
-  const [upstreamKeyFilter, setUpstreamKeyFilter] = useState('');
+  const [upstreamKeyFilter, setUpstreamKeyFilter] = useState(query?.upstream_key ?? '');
+  // Only requests where an attempt on the selected key failed (set from the key pools page)
+  const [keyFailedOnly, setKeyFailedOnly] = useState(query?.upstream_key_failed === 'true');
+  const logTableRef = useRef<HTMLDivElement>(null);
+
+  // Deep links (e.g. key pools "Logs") filter the table and scroll to it
+  useEffect(() => {
+    if (!query?.upstream_key) return;
+    setOffset(0);
+    setUpstreamKeyFilter(query.upstream_key);
+    setKeyFailedOnly(query.upstream_key_failed === 'true');
+    if (query.status_class) setStatusClass(query.status_class);
+    if (query.from) setFromUtc(query.from);
+    logTableRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [query?.upstream_key, query?.upstream_key_failed, query?.status_class, query?.from]);
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
-  const [fromUtc, setFromUtc] = useState('');
+  const [fromUtc, setFromUtc] = useState(query?.from ?? '');
   const [toUtc, setToUtc] = useState('');
   const [exporting, setExporting] = useState(false);
   const [offset, setOffset] = useState(0);
@@ -149,6 +163,7 @@ export function UsageLogsPage({
     status_class: statusClass === 'all' ? undefined : statusClass,
     virtual_key_id: accountFilter || undefined,
     upstream_key: upstreamKeyFilter || undefined,
+    upstream_key_failed: upstreamKeyFilter && keyFailedOnly ? 'true' : undefined,
     search: appliedSearch.trim() || undefined,
     from: fromUtc || undefined,
     to: toUtc || undefined,
@@ -169,7 +184,7 @@ export function UsageLogsPage({
 
   useEffect(() => {
     load();
-  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, offset, appliedSearch, fromUtc, toUtc]);
+  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, keyFailedOnly, offset, appliedSearch, fromUtc, toUtc]);
 
   // Keep default selections aligned with available entities
   useEffect(() => {
@@ -986,7 +1001,7 @@ export function UsageLogsPage({
       )}
 
       {/* Request Log Table */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+      <div ref={logTableRef} className="scroll-mt-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
@@ -1057,12 +1072,28 @@ export function UsageLogsPage({
               className="px-2.5 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             >
               <option value="">All Upstream Keys</option>
+              {upstreamKeyFilter && !distinctUpstreamKeyLabels.includes(upstreamKeyFilter) && (
+                <option value={upstreamKeyFilter}>{upstreamKeyFilter}</option>
+              )}
               {distinctUpstreamKeyLabels.map((lbl) => (
                 <option key={lbl} value={lbl}>
                   {lbl}
                 </option>
               ))}
             </select>
+            {upstreamKeyFilter && keyFailedOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOffset(0);
+                  setKeyFailedOnly(false);
+                }}
+                title="Requests where an attempt on this key failed, including ones that succeeded on another key. Click to show all requests on this key."
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900"
+              >
+                failed attempts on key ✕
+              </button>
+            )}
             <label className="flex items-center gap-1 text-xs text-slate-500">
               From
               <input
