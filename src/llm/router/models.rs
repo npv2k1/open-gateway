@@ -307,6 +307,67 @@ impl LlmRouter {
             .1
     }
 
+    /// Probe connectivity with optional tiny-chat fallback when OpenAI-compatible providers return 404/405 on `GET /models`.
+    pub async fn test_provider_config_with_model(
+        &self,
+        provider_name: &str,
+        config: &LlmProviderConfig,
+        test_model: Option<&str>,
+    ) -> ProviderTestResult {
+        let res = self.test_provider_config(provider_name, config).await;
+        if res.ok
+            || !matches!(res.status_code, Some(404 | 405))
+            || config.format != ProviderFormat::Openai
+        {
+            return res;
+        }
+        let Some(model) = test_model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return res;
+        };
+        let Ok(keys) = self.resolve_candidate_keys(provider_name, config).await else {
+            return res;
+        };
+        let Some(key) = keys.first() else {
+            return res;
+        };
+        let Some(client) = self.probe_client.as_ref() else {
+            return res;
+        };
+        let started = Instant::now();
+        let req_res = self
+            .build_upstream_request(config, key, UpstreamEndpoint::Chat, model, false)
+            .and_then(|rb| {
+                let body = serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1
+                });
+                Ok(rb.json(&body).timeout(Duration::from_secs(10)).build()?)
+            });
+        let Ok(request) = req_res else {
+            return res;
+        };
+        match client.execute(request).await {
+            Ok(resp) => {
+                let status = resp.status();
+                let ok = status.is_success();
+                let message = if ok {
+                    "Upstream chat endpoint responded".to_string()
+                } else {
+                    format!("Upstream chat endpoint returned HTTP {}", status.as_u16())
+                };
+                ProviderTestResult {
+                    provider: provider_name.to_string(),
+                    ok,
+                    status_code: Some(status.as_u16()),
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    message,
+                }
+            }
+            Err(_) => res,
+        }
+    }
+
     pub(in crate::llm) async fn probe_provider_key(
         &self,
         provider: &str,

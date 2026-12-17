@@ -82,7 +82,7 @@ pub(crate) enum ArenaSource {
     },
     Captures {
         #[serde(default)]
-        filter: CaptureFilter,
+        filter: Box<CaptureFilter>,
     },
 }
 
@@ -359,7 +359,7 @@ impl ArenaJob {
                     "combo":filter.combo, "from":filter.from, "to":filter.to,
                     "q":filter.q.as_deref().map(|q| redact_text_preview(q, 120)),
                 });
-                let samples = samples_from_captures(storage, filter, n as usize)
+                let samples = samples_from_captures(storage, filter.as_ref().clone(), n as usize)
                     .map_err(|_| PrepareError::Storage)?;
                 (source, samples)
             }

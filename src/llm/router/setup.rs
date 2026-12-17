@@ -50,6 +50,9 @@ impl LlmRouter {
             oauth: None,
             gateway_lookup: Arc::new(std::sync::OnceLock::new()),
             response_caches: HashMap::new(),
+            mcp: None,
+            mcp_combos: HashMap::new(),
+            json_guards: HashMap::new(),
             client,
             probe_client,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
@@ -289,11 +292,30 @@ impl LlmRouter {
         Ok((status, text, started.elapsed().as_secs_f64() * 1000.0))
     }
 
-    pub(crate) fn with_response_caches(
+    pub(crate) fn with_mcp(
         mut self,
-        group: &crate::config::GatewayGroupConfig,
+        mcp: Arc<crate::mcp::McpGateway>,
+        group: Option<&crate::config::GatewayGroupConfig>,
     ) -> Self {
+        self.mcp = Some(mcp);
+        if let Some(group) = group.filter(|group| group.kind == crate::config::GatewayKind::Llm) {
+            self.mcp_combos = group
+                .combos
+                .iter()
+                .filter_map(|combo| Some((combo.id.clone(), combo.mcp_tools.clone()?)))
+                .collect();
+        }
+        self
+    }
+
+    pub(crate) fn with_combo_policies(mut self, group: &crate::config::GatewayGroupConfig) -> Self {
         if group.kind == crate::config::GatewayKind::Llm {
+            self.json_guards = group
+                .combos
+                .iter()
+                .filter(|combo| combo.enabled)
+                .filter_map(|combo| Some((combo.id.trim().to_owned(), combo.json_guard?)))
+                .collect();
             self.response_caches = group
                 .combos
                 .iter()

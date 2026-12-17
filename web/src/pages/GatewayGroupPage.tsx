@@ -200,6 +200,7 @@ export function GatewayGroupPage({
           editId={query.edit || null}
           onEditIdChange={onEditIdChange}
           onUpdateGroup={updateGroup}
+          onChangeDraft={onChangeDraft}
           onToast={onToast}
         />
       )}

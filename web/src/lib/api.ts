@@ -13,6 +13,8 @@ import type {
   CapturePolicy,
   CaptureReplayResponse,
   CaptureSession,
+  CaptureStats,
+  CatalogEnvDetection,
   CatalogProvider,
   ComboSloResponse,
   ComboSloThreshold,
@@ -125,7 +127,7 @@ export const api = {
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),
   getConfig: async (adminPath: string) => {
     const res = await request(adminPath);
-    return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag') };
+    return { config: (await res.json()) as GatewayConfig, revision: res.headers.get('ETag')?.replace(/^W\//, '') ?? null };
   },
   previewConfig: (adminPath: string, cfg: GatewayConfig, revision: string) =>
     requestJson<ConfigPreview>(`${adminPath.replace(/\/+$/, '')}/preview`, {
@@ -163,6 +165,8 @@ export const api = {
     }),
   getCatalog: () =>
     requestJson<CatalogProvider[]>(`${getBasePath()}/api/llm/catalog`),
+  getCatalogEnv: () =>
+    requestJson<CatalogEnvDetection>(`${getBasePath()}/api/llm/catalog/env`),
   discoverModels: (provider: string) =>
     requestJson<DiscoverModelsResult>(`${getBasePath()}/api/llm/providers/discover`, {
       method: 'POST',
@@ -229,6 +233,7 @@ export const api = {
     name: string;
     allowed_models: string[];
     allowed_gateways?: string[];
+    allowed_mcp_servers?: string[];
     capture?: CapturePolicy;
     max_budget_usd: number | null;
     rpm_limit: number | null;
@@ -246,6 +251,7 @@ export const api = {
       name?: string;
       allowed_models?: string[];
       allowed_gateways?: string[];
+    allowed_mcp_servers?: string[];
       capture?: CapturePolicy;
       max_budget_usd?: number | null;
       rpm_limit?: number | null;
@@ -448,6 +454,7 @@ export const api = {
     gw: string,
     provider: string,
     providerConfig?: GatewayProviderConfig,
+    testModel?: string,
   ) =>
     requestJson<ProviderTestResult>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/test`,
@@ -455,7 +462,9 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
-          providerConfig ? { provider, provider_config: providerConfig } : { provider },
+          providerConfig
+            ? { provider, provider_config: providerConfig, test_model: testModel || undefined }
+            : { provider },
         ),
       },
     ),
@@ -517,12 +526,16 @@ export const api = {
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   deleteArenaRun: (id: string) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/arena/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getCaptureStats: (signal?: AbortSignal) =>
+    requestJson<CaptureStats>(`${getBasePath()}/api/captures/stats`, { signal }),
   listCaptures: (
     params: {
       gateway?: string;
       combo?: string;
       vk?: string;
       status?: string;
+      type?: string;
+      split_parent_id?: string;
       from?: string;
       to?: string;
       q?: string;
@@ -554,6 +567,7 @@ export const api = {
     combo?: string;
     vk?: string;
     status?: string;
+    type?: string;
     from?: string;
     to?: string;
     q?: string;
@@ -581,6 +595,7 @@ export const api = {
     combo?: string;
     vk?: string;
     status?: string;
+    type?: string;
     from?: string;
     to?: string;
     q?: string;

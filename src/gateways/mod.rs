@@ -4,7 +4,7 @@ use crate::api_key::SharedApiKeySelector;
 use crate::config::{
     GatewayConfig, GatewayGroupConfig, GatewayKind, LiveGatewayConfig, LlmConfig, TaskGatewayConfig,
 };
-use crate::live::routes::{dispatch_live_ws, LiveWsQuery};
+use crate::live::routes::{dispatch_live_ws, dispatch_realtime_ws, LiveWsQuery};
 use crate::live::LiveSessionTracker;
 use crate::live_logs::LiveLogHub;
 use crate::llm::types::openai_error_response;
@@ -51,6 +51,12 @@ pub struct GatewayRegistry {
     groups: Arc<IndexMap<String, Arc<GatewayRuntime>>>,
     defaults: Arc<HashMap<GatewayKind, String>>,
     live_tracker: Arc<LiveSessionTracker>,
+}
+
+pub(crate) struct GatewayServices {
+    pub capture: Arc<crate::capture::CaptureService>,
+    pub oauth: Option<Arc<crate::oauth::OAuthManager>>,
+    pub mcp: Arc<crate::mcp::McpGateway>,
 }
 
 impl GatewayRegistry {
@@ -127,6 +133,39 @@ impl GatewayRegistry {
         capture: Arc<crate::capture::CaptureService>,
         oauth: Option<Arc<crate::oauth::OAuthManager>>,
     ) -> Self {
+        let mcp = crate::mcp::McpGateway::new(config.mcp.clone(), api_key_selectors.clone());
+        let mcp = Arc::new(if let Some(manager) = &oauth {
+            mcp.with_oauth(manager.clone())
+        } else {
+            mcp
+        });
+        Self::from_config_with_services(
+            config,
+            api_key_selectors,
+            storage,
+            metrics,
+            live_logs,
+            GatewayServices {
+                capture,
+                oauth,
+                mcp,
+            },
+        )
+    }
+
+    pub(crate) fn from_config_with_services(
+        config: &GatewayConfig,
+        api_key_selectors: &HashMap<String, SharedApiKeySelector>,
+        storage: Arc<Storage>,
+        metrics: Arc<GatewayMetrics>,
+        live_logs: Arc<LiveLogHub>,
+        services: GatewayServices,
+    ) -> Self {
+        let GatewayServices {
+            capture,
+            oauth,
+            mcp,
+        } = services;
         let mut groups = IndexMap::new();
         for (id, group) in &config.gateways {
             let llm_cfg = LlmConfig::from_gateway_group(id, group, &config.llm);
@@ -139,7 +178,8 @@ impl GatewayRegistry {
             )
             .with_live_logs(live_logs.clone())
             .with_capture(capture.clone())
-            .with_response_caches(group);
+            .with_combo_policies(group)
+            .with_mcp(mcp.clone(), Some(group));
             if let Some(ref oauth_mgr) = oauth {
                 llm_router = llm_router.with_oauth(oauth_mgr.clone());
             }
@@ -856,6 +896,12 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
 
         match group.kind {
             GatewayKind::Llm => {
+                app = crate::llm::responses::mount(
+                    app,
+                    &mut registered,
+                    &join_prefix(&prefix, "/responses"),
+                    Some(id.clone()),
+                );
                 let chat_path = join_prefix(&prefix, "/chat/completions");
                 if registered.insert(chat_path.clone()) {
                     let gid = id.clone();
@@ -1111,7 +1157,8 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
                                   Query(query): Query<LiveWsQuery>,
                                   headers: HeaderMap,
                                   ws: WebSocketUpgrade| async move {
-                                dispatch_live_ws(state, Some(gid.clone()), query, headers, ws).await
+                                dispatch_realtime_ws(state, Some(gid.clone()), query, headers, ws)
+                                    .await
                             },
                         ),
                     );
@@ -1122,6 +1169,9 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
 
     // Legacy `/v1/...` aliases dispatched by path to each kind's default gateway group.
     let v1 = config.llm.base_path();
+    for path in [join_prefix(&v1, "/responses"), "/v1/responses".to_owned()] {
+        app = crate::llm::responses::mount(app, &mut registered, &path, None);
+    }
     let v1_models = join_prefix(&v1, "/models");
     if registered.insert(v1_models.clone()) {
         app = app.route(
@@ -1337,6 +1387,22 @@ pub fn add_gateway_routes(mut app: Router<AppState>, config: &GatewayConfig) -> 
         );
     }
 
+    for path in [join_prefix(&v1, "/realtime"), "/v1/realtime".to_owned()] {
+        if registered.insert(path.clone()) {
+            app = app.route(
+                &path,
+                get(
+                    |State(state): State<AppState>,
+                     Query(query): Query<LiveWsQuery>,
+                     headers: HeaderMap,
+                     ws: WebSocketUpgrade| {
+                        dispatch_realtime_ws(state, None, query, headers, ws)
+                    },
+                ),
+            );
+        }
+    }
+
     let v1_live = join_prefix(&v1, "/live");
     if registered.insert(v1_live.clone()) {
         app = app.route(
@@ -1432,6 +1498,10 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
             match group.kind {
                 GatewayKind::Llm => {
                     path == join_prefix(&prefix, "/chat/completions")
+                        || crate::llm::responses::matches_path(
+                            path,
+                            &join_prefix(&prefix, "/responses"),
+                        )
                         || (group.effective_ingress().iter().any(|i| i == "anthropic")
                             && path == join_prefix(&prefix, "/messages"))
                         || path == join_prefix(&prefix, "/v1beta/interactions")
@@ -1464,6 +1534,8 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
 
     let v1 = config.llm.base_path();
     path == join_prefix(&v1, "/models")
+        || crate::llm::responses::matches_path(path, "/v1/responses")
+        || crate::llm::responses::matches_path(path, &join_prefix(&v1, "/responses"))
         || path == join_prefix(&v1, "/chat/completions")
         || path == join_prefix(&v1, "/messages")
         || path == join_prefix(&v1, "/embeddings")
@@ -1476,6 +1548,8 @@ pub fn is_gateway_path(config: &GatewayConfig, path: &str) -> bool {
         || path == join_prefix(&v1, "/images/generations")
         || path == join_prefix(&v1, "/rerank")
         || path == join_prefix(&v1, "/live")
+        || path == join_prefix(&v1, "/realtime")
+        || path == "/v1/realtime"
         || path == join_prefix(&v1, "/v1beta/interactions")
         || path.starts_with(&join_prefix(&v1, "/v1beta/interactions/"))
         || path == "/v1beta/interactions"

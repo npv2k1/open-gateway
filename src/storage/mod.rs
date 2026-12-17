@@ -10,6 +10,7 @@ pub mod mcp_tool_logs;
 pub mod oauth;
 mod provider_models;
 pub mod response_cache;
+pub(crate) mod responses;
 mod schema;
 mod thought_signatures;
 mod upstream_quota;
@@ -58,6 +59,8 @@ pub struct VirtualKeyRecord {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
     #[serde(default = "default_capture_policy")]
     pub capture: String,
     pub max_budget_usd: Option<f64>,
@@ -87,6 +90,8 @@ pub struct CreateVirtualKeyRequest {
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
     #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
@@ -103,7 +108,7 @@ pub struct CreateVirtualKeyRequest {
 }
 
 /// Request payload to update a virtual key
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateVirtualKeyRequest {
     #[serde(default)]
     pub name: Option<String>,
@@ -111,6 +116,8 @@ pub struct UpdateVirtualKeyRequest {
     pub allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_gateways: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]
@@ -205,6 +212,12 @@ pub struct UsageLogRow {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_loop_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_loop: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_of: Option<String>,
     pub gateway: String,
     pub timestamp: String,
     pub virtual_key_id: Option<String>,
@@ -226,6 +239,10 @@ pub struct UsageLogRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_cost_usd: Option<f64>,
     pub grounded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_output_seconds: Option<f64>,
     pub prompt_cache: Option<PromptCacheAccounting>,
     pub latency_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -255,6 +272,8 @@ fn normalize_capture_policy(raw: Option<&str>) -> anyhow::Result<String> {
 /// Filter options when querying usage logs
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageLogFilter {
+    pub ingress: Option<String>,
+    pub tool_loop_parent_id: Option<String>,
     pub split_parent_id: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -275,7 +294,7 @@ pub struct UsageLogFilter {
 pub const USAGE_EXPORT_MAX_ROWS: u64 = 200_000;
 
 /// Header line of the usage CSV export.
-pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd,uncached_input_tokens,cache_read_input_tokens,cache_write_input_tokens,cache_write_long_input_tokens,upstream_cost_estimate_usd,cache_savings_estimate_usd,ttft_ms";
+pub const USAGE_CSV_HEADER: &str = "timestamp_utc,request_id,requested_model,resolved_provider,resolved_model,status_code,prompt_tokens,completion_tokens,total_tokens,cost_usd,uncached_input_tokens,cache_read_input_tokens,cache_write_input_tokens,cache_write_long_input_tokens,upstream_cost_estimate_usd,cache_savings_estimate_usd,ttft_ms,audio_input_seconds,audio_output_seconds";
 
 /// Why a usage log query or export was rejected.
 #[derive(Debug)]
@@ -422,6 +441,10 @@ pub fn usage_logs_to_csv(rows: &[UsageLogRow]) -> String {
             out.push_str(",,,,,,");
         }
         out.push_str(&csv_number(r.ttft_ms));
+        out.push(',');
+        out.push_str(&csv_number(r.audio_input_seconds));
+        out.push(',');
+        out.push_str(&csv_number(r.audio_output_seconds));
         out.push_str("\r\n");
     }
     out

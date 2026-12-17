@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as WsConfig;
 use tokio_tungstenite::tungstenite::Message as UpstreamWsMsg;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 pub const GEMINI_LIVE_DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com";
 pub const GEMINI_LIVE_WS_PATH: &str =
@@ -142,6 +143,18 @@ pub async fn connect_and_setup(
     setup_text: &str,
     timeout: Duration,
 ) -> Result<(UpstreamWsStream, UpstreamWsMsg), UpstreamSetupError> {
+    let mut ws = connect_ws(ws_url, extra_headers, timeout, None).await?;
+    await_gemini_setup(&mut ws, setup_text, timeout)
+        .await
+        .map(|msg| (ws, msg))
+}
+
+pub(super) async fn connect_ws(
+    ws_url: &str,
+    extra_headers: &HashMap<String, String>,
+    timeout: Duration,
+    config: Option<WsConfig>,
+) -> Result<UpstreamWsStream, UpstreamSetupError> {
     let mut req = ws_url
         .into_client_request()
         .map_err(|e| UpstreamSetupError {
@@ -159,7 +172,7 @@ pub async fn connect_and_setup(
         }
     }
 
-    let (mut ws, _) = tokio::time::timeout(timeout, connect_async(req))
+    let (ws, _) = tokio::time::timeout(timeout, connect_async_with_config(req, config, false))
         .await
         .map_err(|_| UpstreamSetupError {
             close_code: 1011,
@@ -178,6 +191,14 @@ pub async fn connect_and_setup(
             }
         })?;
 
+    Ok(ws)
+}
+
+pub(super) async fn await_gemini_setup(
+    ws: &mut UpstreamWsStream,
+    setup_text: &str,
+    timeout: Duration,
+) -> Result<UpstreamWsMsg, UpstreamSetupError> {
     ws.send(UpstreamWsMsg::Text(setup_text.to_string()))
         .await
         .map_err(|e| UpstreamSetupError {
@@ -219,7 +240,7 @@ pub async fn connect_and_setup(
                 if let Some(txt) = text_opt {
                     if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
                         if parsed.get("setupComplete").is_some() {
-                            return Ok((ws, msg));
+                            return Ok(msg);
                         }
                         if let Some(err) = parsed.get("error") {
                             let msg_txt = err

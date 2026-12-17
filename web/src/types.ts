@@ -232,7 +232,32 @@ export interface SplitReport {
   }[];
 }
 
+export interface McpToolLoopConfig {
+  servers: string[];
+  tools: string[];
+  max_steps: number;
+  step_timeout_seconds: number;
+  parallel_tool_calls: boolean;
+  expose_trace: boolean;
+}
+
+export interface McpStepTrace {
+  step: number;
+  request_id: string;
+  status: number;
+  duration_ms: number;
+  tools: { tool: string; args_bytes: number; duration_ms: number; ok: boolean; error?: string }[];
+}
+
+export interface McpToolLoopTrace {
+  model_calls: number;
+  cost_usd: number;
+  total_tokens: number;
+  steps: McpStepTrace[];
+}
+
 export interface GatewayComboConfig {
+  mcp_tools?: McpToolLoopConfig | null;
   split?: ComboSplitConfig | null;
   id: string;
   aliases?: string[];
@@ -240,6 +265,7 @@ export interface GatewayComboConfig {
   targets: GatewayTargetConfig[];
   auto?: ComboAutoConfig | null;
   cache?: ResponseCacheConfig | null;
+  json_guard?: { enabled: boolean; max_repairs: number; repair_strategy: "same_then_next" } | null;
   vision_fallback_model?: string | null;
   audio_fallback_model?: string | null;
   vision_bridge_prompt?: string | null;
@@ -974,6 +1000,7 @@ export interface VirtualKeyRecord {
   key_prefix: string;
   allowed_models: string[];
   allowed_gateways: string[];
+  allowed_mcp_servers?: string[];
   capture?: CapturePolicy;
   max_budget_usd: number | null;
   spend_usd: number;
@@ -1003,6 +1030,9 @@ export interface PromptCacheUsage {
 export interface UsageLogRow {
   grounded?: boolean;
   split_parent_id?: string;
+  tool_loop_parent_id?: string;
+  tool_loop?: McpToolLoopTrace;
+  repair_of?: string;
   id: number;
   request_id: string;
   gateway?: string;
@@ -1014,6 +1044,8 @@ export interface UsageLogRow {
   resolved_provider: string;
   resolved_model: string;
   upstream_key_label: string | null;
+  audio_input_seconds?: number;
+  audio_output_seconds?: number;
   fallback_count: number;
   stream: boolean;
   status_code: number;
@@ -1066,6 +1098,14 @@ export interface CatalogHeader {
   value: string;
 }
 
+export interface CatalogUrlField {
+  name: string;
+  label: string;
+  placeholder: string;
+  default_value?: string | null;
+  env_var?: string | null;
+}
+
 export interface CatalogProvider {
   id: string;
   name: string;
@@ -1077,9 +1117,17 @@ export interface CatalogProvider {
   api_key_hint: string;
   env_var: string | null;
   docs_url: string;
+  auth_header?: string | null;
+  auth_prefix?: string | null;
+  url_fields?: CatalogUrlField[];
   default_key_limits?: UpstreamKeyLimits;
   default_headers: CatalogHeader[];
   models: CatalogModel[];
+}
+
+export interface CatalogEnvDetection {
+  present_env_vars: string[];
+  providers: string[];
 }
 
 export interface ProviderModelMeta {
@@ -1213,6 +1261,9 @@ export interface CaptureRuleConfig {
 
 export interface CaptureConfig {
   enabled: boolean;
+  include_stream_chunks?: boolean;
+  include_binary?: boolean;
+  only_errors?: boolean;
   retention_days: number;
   max_storage_mb: number;
   max_body_kb: number;
@@ -1237,11 +1288,21 @@ export interface CaptureSummary {
   truncated: boolean;
   session_id: string | null;
   attempt_count: number;
+  traffic_type?: string;
+  split_parent_id?: string | null;
 }
 
 export interface CapturePartDetail {
   seq: number;
-  kind: 'ingress_request' | 'attempt_request' | 'attempt_response' | 'stream_chunks' | 'ingress_response' | string;
+  kind:
+    | 'ingress_request'
+    | 'attempt_request'
+    | 'attempt_response'
+    | 'stream_chunks'
+    | 'ingress_response'
+    | 'ws_client_frame'
+    | 'ws_server_frame'
+    | string;
   attempt_no: number;
   provider: string | null;
   model: string | null;
@@ -1260,6 +1321,22 @@ export interface CaptureDetail extends CaptureSummary {
 export interface CaptureListPage {
   items: CaptureSummary[];
   next_cursor: string | null;
+  storage_bytes?: number;
+  total_count?: number;
+}
+
+export interface CaptureStats {
+  enabled: boolean;
+  include_stream_chunks: boolean;
+  include_binary: boolean;
+  only_errors: boolean;
+  retention_days: number;
+  max_storage_mb: number;
+  max_body_kb: number;
+  queue_size: number;
+  storage_bytes: number;
+  total_count: number;
+  active_sessions: number;
 }
 
 export interface CaptureSession {

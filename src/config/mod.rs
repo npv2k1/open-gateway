@@ -449,6 +449,8 @@ pub struct GatewayConfig {
     /// Global live realtime WebSocket gateway settings (`[live]`)
     #[serde(default)]
     pub live: LiveGatewayConfig,
+    #[serde(default)]
+    pub responses: ResponsesConfig,
     /// Alerts & notifications configuration (`[alerts]`)
     #[serde(default)]
     pub alerts: AlertsConfig,
@@ -479,6 +481,7 @@ impl Default for GatewayConfig {
             oauth: OAuthGlobalConfig::default(),
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
+            responses: ResponsesConfig::default(),
             alerts: AlertsConfig::default(),
             budget: BudgetConfig::default(),
         }

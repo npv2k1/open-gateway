@@ -74,6 +74,20 @@ fn openai_content_to_gemini_parts(val: Option<&Value>) -> Vec<Value> {
                             }));
                         }
                     }
+                    Some("file") => {
+                        let file = &item["file"];
+                        if let Some((mime, data)) = document_data(file) {
+                            parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
+                        } else if let Some(uri) = file["file_url"].as_str().or_else(|| {
+                            file["file_id"]
+                                .as_str()
+                                .filter(|id| id.starts_with("https://"))
+                        }) {
+                            parts.push(
+                                json!({"fileData":{"mimeType":"application/pdf","fileUri":uri}}),
+                            );
+                        }
+                    }
                     Some("input_audio") => {
                         if let Some(ia) = item.get("input_audio") {
                             let data = ia.get("data").and_then(Value::as_str).unwrap_or("");
@@ -141,6 +155,19 @@ fn extract_text_from_content(val: &Value) -> String {
 }
 
 /// Convert an OpenAI Chat Completions request JSON into an Anthropic `/v1/messages` request JSON
+/// Anthropic requires `max_tokens`. When the client sends none ("no limit"), use the
+/// model's maximum output instead of a small cap. Older Claude 3 models have lower limits.
+pub fn anthropic_default_max_tokens(upstream_model: &str) -> u64 {
+    let m = upstream_model.to_ascii_lowercase();
+    if m.contains("claude-3-5") {
+        8192
+    } else if m.contains("claude-3-") && !m.contains("claude-3-7") {
+        4096
+    } else {
+        32_000
+    }
+}
+
 pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Result<Value> {
     let messages = req
         .get("messages")
@@ -222,7 +249,7 @@ pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Res
         .get("max_tokens")
         .or_else(|| req.get("max_completion_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(4096);
+        .unwrap_or_else(|| anthropic_default_max_tokens(upstream_model));
 
     let mut body = Map::new();
     body.insert("model".to_string(), json!(upstream_model));
@@ -275,6 +302,9 @@ pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Res
         let mapped = match tc {
             Value::String(s) if s == "auto" => Some(json!({"type": "auto"})),
             Value::String(s) if s == "required" => Some(json!({"type": "any"})),
+            Value::String(s) if s == "none" && body.contains_key("tools") => {
+                Some(json!({"type": "none"}))
+            }
             Value::Object(obj) => obj
                 .get("function")
                 .and_then(|f| f.get("name"))
@@ -287,7 +317,53 @@ pub fn openai_req_to_anthropic(req: &Value, upstream_model: &str) -> anyhow::Res
         }
     }
 
+    let mut output_config = Map::new();
+    if let Some(schema) = req
+        .pointer("/response_format/json_schema/schema")
+        .filter(|schema| schema.is_object())
+    {
+        output_config.insert(
+            "format".into(),
+            json!({"type":"json_schema","schema":schema}),
+        );
+    }
+    if let Some(effort) = req["reasoning_effort"]
+        .as_str()
+        .filter(|effort| *effort != "none")
+    {
+        output_config.insert(
+            "effort".into(),
+            json!(if effort == "minimal" { "low" } else { effort }),
+        );
+    }
+    if !output_config.is_empty() {
+        body.insert("output_config".into(), Value::Object(output_config));
+    }
+
     Ok(Value::Object(body))
+}
+
+fn document_data(file: &Value) -> Option<(&str, &str)> {
+    let encoded = file["file_data"].as_str()?;
+    if let Some(rest) = encoded.strip_prefix("data:") {
+        return rest.split_once(";base64,");
+    }
+    Some(("application/pdf", encoded))
+}
+
+fn anthropic_document(file: &Value) -> Option<Value> {
+    let source = if let Some((mime, data)) = document_data(file) {
+        json!({"type":"base64","media_type":mime,"data":data})
+    } else if let Some(url) = file["file_url"].as_str() {
+        json!({"type":"url","url":url})
+    } else {
+        json!({"type":"file","file_id":file["file_id"].as_str()?})
+    };
+    let mut document = json!({"type":"document","source":source});
+    if let Some(name) = file["filename"].as_str() {
+        document["title"] = json!(name);
+    }
+    Some(document)
 }
 
 fn openai_content_to_anthropic_blocks(content: Option<&Value>) -> Vec<Value> {
@@ -324,6 +400,7 @@ fn openai_content_to_anthropic_blocks(content: Option<&Value>) -> Vec<Value> {
                         }))
                     }
                 }
+                Some("file") => anthropic_document(&p["file"]),
                 _ => None,
             })
             .collect(),
@@ -1129,13 +1206,40 @@ pub fn openai_req_to_gemini_with_context(
             gen_cfg.insert("stopSequences".to_string(), Value::Array(seqs));
         }
     }
-    if req
-        .get("response_format")
-        .and_then(|rf| rf.get("type"))
-        .and_then(Value::as_str)
-        == Some("json_object")
-    {
-        gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+    let format = &req["response_format"];
+    match format["type"].as_str() {
+        Some("json_schema") => {
+            if let Some(schema) = format["json_schema"].get("schema") {
+                gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+                gen_cfg.insert("responseJsonSchema".to_string(), schema.clone());
+            }
+        }
+        Some("json_object") => {
+            gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+        }
+        _ => {}
+    }
+    if let Some(effort) = req["reasoning_effort"].as_str() {
+        let model = upstream_model
+            .unwrap_or_default()
+            .trim_start_matches("models/");
+        if model.starts_with("gemini-3") {
+            let level = match effort {
+                "none" | "minimal" => "MINIMAL",
+                "low" => "LOW",
+                "medium" => "MEDIUM",
+                _ => "HIGH",
+            };
+            gen_cfg.insert("thinkingConfig".into(), json!({"thinkingLevel":level}));
+        } else if model.starts_with("gemini-2.5") {
+            let budget = match effort {
+                "none" => 0,
+                "minimal" | "low" => 1024,
+                "medium" => 4096,
+                _ => 8192,
+            };
+            gen_cfg.insert("thinkingConfig".into(), json!({"thinkingBudget":budget}));
+        }
     }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
@@ -1190,6 +1294,15 @@ pub fn gemini_resp_to_openai_with_store(
     requested_model: &str,
     storage: Option<&Storage>,
 ) -> (Value, UsageInfo) {
+    gemini_chat_response(resp, requested_model, storage, false)
+}
+
+fn gemini_chat_response(
+    resp: &Value,
+    requested_model: &str,
+    storage: Option<&Storage>,
+    separate_summary: bool,
+) -> (Value, UsageInfo) {
     let cand = resp
         .get("candidates")
         .and_then(Value::as_array)
@@ -1198,6 +1311,7 @@ pub fn gemini_resp_to_openai_with_store(
 
     let mut text = String::new();
     let mut text_thought_sig: Option<String> = None;
+    let mut summary = String::new();
     let mut tool_calls: Vec<Value> = Vec::new();
 
     if let Some(parts) = cand
@@ -1207,6 +1321,10 @@ pub fn gemini_resp_to_openai_with_store(
     {
         for part in parts {
             if let Some(t) = part.get("text").and_then(Value::as_str) {
+                if separate_summary && part["thought"] == true {
+                    summary.push_str(t);
+                    continue;
+                }
                 text.push_str(t);
                 if let Some(sig) = part
                     .get("thoughtSignature")
@@ -1265,6 +1383,9 @@ pub fn gemini_resp_to_openai_with_store(
         message.insert("content".to_string(), Value::Null);
     } else {
         message.insert("content".to_string(), json!(text));
+    }
+    if !summary.is_empty() {
+        message.insert("reasoning_summary".into(), json!(summary));
     }
     if let Some(sig) = text_thought_sig {
         message.insert(
@@ -1448,7 +1569,7 @@ pub fn translate_chat_request_with_storage(
     upstream_model: &str,
     storage: Option<&Storage>,
 ) -> anyhow::Result<Value> {
-    if ingress == IngressFormat::OpenAi {
+    if ingress.wire() == IngressFormat::OpenAi {
         return translate_openai_with_native_tools(
             req,
             provider_fmt,
@@ -1490,7 +1611,7 @@ fn translate_chat_request_wire(
     upstream_model: &str,
     storage: Option<&Storage>,
 ) -> anyhow::Result<Value> {
-    match (ingress, provider_fmt) {
+    match (ingress.wire(), provider_fmt) {
         (
             IngressFormat::GeminiDecision,
             ProviderFormat::Gemini | ProviderFormat::GeminiDecision,
@@ -1501,6 +1622,7 @@ fn translate_chat_request_wire(
                 .unwrap_or(upstream_model));
             Ok(payload)
         }
+        (IngressFormat::Responses, _) => unreachable!("Responses uses the OpenAI chat wire"),
         (IngressFormat::GeminiDecision, _) => {
             anyhow::bail!("Gemini Decisions requires a Gemini provider")
         }
@@ -1548,6 +1670,8 @@ fn translate_chat_request_wire(
             let mut body = req.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("model".to_string(), json!(upstream_model));
+                obj.entry("max_tokens")
+                    .or_insert_with(|| json!(anthropic_default_max_tokens(upstream_model)));
             }
             Ok(body)
         }
@@ -1613,7 +1737,8 @@ pub fn translate_chat_response_with_storage(
     requested_model: &str,
     storage: Option<&Storage>,
 ) -> (Value, UsageInfo) {
-    match (ingress, provider_fmt) {
+    match (ingress.wire(), provider_fmt) {
+        (IngressFormat::Responses, _) => unreachable!("Responses uses the OpenAI chat wire"),
         (IngressFormat::GeminiDecision, _) => (resp.clone(), gemini_decision_usage(resp)),
         (IngressFormat::Gemini, _) => (resp.clone(), gemini_usage(resp, UsageInfo::default())),
         (
@@ -1631,7 +1756,12 @@ pub fn translate_chat_response_with_storage(
             anthropic_resp_to_openai(resp, requested_model)
         }
         (IngressFormat::OpenAi, ProviderFormat::Gemini | ProviderFormat::GeminiDecision) => {
-            gemini_resp_to_openai_with_store(resp, requested_model, storage)
+            gemini_chat_response(
+                resp,
+                requested_model,
+                storage,
+                ingress == IngressFormat::Responses,
+            )
         }
         (IngressFormat::OpenAi, ProviderFormat::GeminiInteractions) => {
             crate::llm::interactions::interaction_to_openai_chat(resp, requested_model)

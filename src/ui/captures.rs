@@ -29,6 +29,25 @@ pub(super) fn infer_base_url(headers: &HeaderMap, fallback_port: u16) -> String 
     }
 }
 
+pub(super) async fn capture_stats_handler(State(state): State<AppState>) -> Response {
+    let cfg = state.capture.config();
+    let (total_count, storage_bytes) = state.storage.capture_storage_stats().unwrap_or((0, 0));
+    Json(serde_json::json!({
+        "enabled": cfg.enabled,
+        "include_stream_chunks": cfg.include_stream_chunks,
+        "include_binary": cfg.include_binary,
+        "only_errors": cfg.only_errors,
+        "retention_days": cfg.retention_days,
+        "max_storage_mb": cfg.max_storage_mb,
+        "max_body_kb": cfg.max_body_kb,
+        "queue_size": cfg.queue_size,
+        "storage_bytes": storage_bytes,
+        "total_count": total_count,
+        "active_sessions": state.capture.active_session_count(),
+    }))
+    .into_response()
+}
+
 pub(super) async fn list_captures_handler(
     State(state): State<AppState>,
     Query(filter): Query<CaptureFilter>,
@@ -426,7 +445,20 @@ pub(super) async fn replay_capture_handler(
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("stream".to_string(), serde_json::json!(false));
         }
-        let resp = if ingress_path.contains("/embeddings") {
+        let resp = if ingress_path
+            .split('?')
+            .next()
+            .is_some_and(|path| path.ends_with("/responses"))
+        {
+            crate::llm::responses::replay(
+                state.clone(),
+                &detail.summary.gateway,
+                ingress_path,
+                replay_headers,
+                payload,
+            )
+            .await
+        } else if ingress_path.contains("/embeddings") {
             llm.execute_embeddings_with_path(
                 Some(ingress_path),
                 &replay_headers,

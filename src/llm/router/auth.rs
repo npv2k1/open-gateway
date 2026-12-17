@@ -7,6 +7,16 @@ impl LlmRouter {
         headers: &HeaderMap,
         master: &MasterAccessTokenConfig,
     ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
+        let client = self.authenticate_identity(headers, master)?;
+        self.enforce_client_limits(&client)?;
+        Ok(client)
+    }
+
+    pub(in crate::llm) fn authenticate_identity(
+        &self,
+        headers: &HeaderMap,
+        master: &MasterAccessTokenConfig,
+    ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
         let auth_header = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -50,19 +60,6 @@ impl LlmRouter {
                         }
                     }
                 }
-                if let Some(budget) = vk.max_budget_usd {
-                    if vk.spend_usd >= budget {
-                        return Err((
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "rate_limit_error",
-                            format!(
-                                "Virtual API key budget exceeded (${:.4} / ${:.4})",
-                                vk.spend_usd, budget
-                            ),
-                        ));
-                    }
-                }
-                self.check_and_record_rpm_tpm(&vk)?;
                 return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
             }
         }
@@ -97,6 +94,28 @@ impl LlmRouter {
         }
 
         Ok(AuthenticatedClient::Anonymous)
+    }
+
+    pub(crate) fn enforce_client_limits(
+        &self,
+        client: &AuthenticatedClient,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        if let Some(vk) = client.virtual_key() {
+            if let Some(budget) = vk.max_budget_usd {
+                if vk.spend_usd >= budget {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        format!(
+                            "Virtual API key budget exceeded (${:.4} / ${:.4})",
+                            vk.spend_usd, budget
+                        ),
+                    ));
+                }
+            }
+            self.check_and_record_rpm_tpm(vk)?;
+        }
+        Ok(())
     }
 
     pub(in crate::llm) fn check_and_record_rpm_tpm(

@@ -1,3 +1,4 @@
+import { McpComboFields } from '../../components/McpComboFields';
 import { NativeToolsPicker } from '../../components/NativeToolsPicker';
 import { SplitConfigFields } from '../../components/SplitStages';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -239,6 +240,7 @@ export function GroupCombosTab({
         form.strategy === 'auto' || form.strategy === 'split' ? [] : form.targets.map((t) => normalizeTargetForKind(t, group.kind)),
       auto: form.strategy === 'auto' ? form.auto : null,
       split: form.strategy === 'split' ? form.split : null,
+      mcp_tools: form.strategy === 'split' ? null : form.mcp_tools,
     };
     onUpdateGroup((g) => {
       if (editIdx !== null) {
@@ -682,6 +684,53 @@ export function GroupCombosTab({
                 </label>
               </div>
             </div>
+          )}
+
+          {group.kind === 'llm' && form.strategy !== 'split' && (
+            <McpComboFields value={form.mcp_tools}
+              servers={Object.entries(draft.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name)}
+              onChange={(value) => setForm((current) => ({ ...current, mcp_tools: value }))} />
+          )}
+
+          {group.kind === 'llm' && (
+            <section className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+              <h3 className="font-semibold">JSON Guard</h3>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.json_guard?.enabled ?? true}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setForm((f) => ({
+                      ...f,
+                      json_guard: { enabled, max_repairs: f.json_guard?.max_repairs ?? 2, repair_strategy: 'same_then_next' },
+                    }));
+                  }}
+                />
+                Validate structured output
+              </label>
+              {(form.json_guard?.enabled ?? true) && (
+                <label className="block">
+                  Max repairs
+                  <input
+                    type="number"
+                    min={0}
+                    max={8}
+                    value={form.json_guard?.max_repairs ?? 2}
+                    onChange={(e) => {
+                      const max = e.target.valueAsNumber;
+                      const max_repairs = Number.isFinite(max) ? Math.max(0, Math.min(8, Math.trunc(max))) : 0;
+                      setForm((f) => ({
+                        ...f,
+                        json_guard: { enabled: true, max_repairs, repair_strategy: 'same_then_next' },
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <span className="mt-1 block text-slate-500">Retry the same target first, then follow combo order.</span>
+                </label>
+              )}
+            </section>
           )}
 
           {group.kind === 'llm' && (

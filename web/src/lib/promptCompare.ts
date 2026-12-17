@@ -1,3 +1,4 @@
+import { readResponsesResult, type ResponsesResult } from './responses';
 // Pure helpers for the Playground "Compare models" tab: saved prompt sets,
 // run planning and response parsing. Kept free of React so it can be tested.
 
@@ -127,10 +128,14 @@ function num(v: unknown): number | null {
 
 /** Extract reply text and usage from a non-streaming OpenAI or Anthropic body. */
 export function parseCompletion(
-  format: 'openai' | 'anthropic',
+  format: 'openai' | 'anthropic' | 'responses',
   body: unknown,
 ): { output: string; usage: CompareUsage | null } {
   if (!body || typeof body !== 'object') return { output: '', usage: null };
+  if (format === 'responses') {
+    const result = readResponsesResult(body as ResponsesResult);
+    return { output: result.text, usage: result.usage ?? null };
+  }
   const json = body as Record<string, unknown>;
   let output = '';
   let usage: CompareUsage | null = null;

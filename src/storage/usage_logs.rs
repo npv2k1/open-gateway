@@ -64,13 +64,15 @@ impl Storage {
     }
 
     pub fn insert_usage_log(&self, entry: &NewUsageLog) -> anyhow::Result<i64> {
-        self.insert_usage_log_with_savings(entry, None)
+        self.insert_usage_log_with_metadata(entry, None, None, None)
     }
 
-    pub(crate) fn insert_usage_log_with_savings(
+    pub(crate) fn insert_usage_log_with_metadata(
         &self,
         entry: &NewUsageLog,
         saved_cost_usd: Option<f64>,
+        audio_seconds: Option<(f64, f64)>,
+        tool_loop: Option<&serde_json::Value>,
     ) -> anyhow::Result<i64> {
         let conn = self
             .conn
@@ -84,8 +86,8 @@ impl Storage {
                 ingress_format, requested_model, resolved_provider, resolved_model,
                 upstream_key_label, fallback_count, stream, status_code,
                 prompt_tokens, completion_tokens, total_tokens,
-                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json, saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 entry.request_id,
                 entry.gateway,
@@ -110,6 +112,9 @@ impl Storage {
                 entry.prompt_cache.as_ref().map(serde_json::to_string).transpose()?,
                 saved_cost_usd,
                 entry.grounded,
+                audio_seconds.map(|(input, _)| input),
+                audio_seconds.map(|(_, output)| output),
+                tool_loop.map(serde_json::to_string).transpose()?,
             ],
         )?;
 
@@ -134,20 +139,53 @@ impl Storage {
         id: &str,
         include_children: bool,
     ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let pattern = if include_children {
             format!("{}{id}_*", crate::llm::split::CHILD_PREFIX)
         } else {
             id.to_string()
         };
+        self.usage_totals(&pattern)
+    }
+
+    pub(crate) fn usage_totals(
+        &self,
+        pattern: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        self.linked_usage(pattern, pattern)
+    }
+
+    pub(crate) fn json_guard_usage(
+        &self,
+        parent: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let pattern = format!("{}{parent}_*", crate::llm::json_guard::CHILD_PREFIX);
+        let split_pattern = format!("{}{pattern}", crate::llm::split::CHILD_PREFIX);
+        self.linked_usage(&pattern, &split_pattern)
+    }
+
+    pub(crate) fn mcp_loop_usage(
+        &self,
+        parent: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let pattern = format!("{}{parent}_*", crate::llm::mcp_tool_loop::CHILD_PREFIX);
+        let guard_pattern = format!("{}{pattern}", crate::llm::json_guard::CHILD_PREFIX);
+        self.linked_usage(&pattern, &guard_pattern)
+    }
+
+    fn linked_usage(
+        &self,
+        pattern: &str,
+        nested_pattern: &str,
+    ) -> anyhow::Result<(crate::llm::types::UsageInfo, f64, bool)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock error: {e}"))?;
         let row = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
                     COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(MAX(grounded), 0)
-             FROM llm_usage_logs WHERE request_id GLOB ?1",
-            [pattern],
+             FROM llm_usage_logs WHERE request_id GLOB ?1 OR request_id GLOB ?2",
+            [pattern, nested_pattern],
             |row| {
                 Ok((
                     crate::llm::types::UsageInfo {
@@ -170,18 +208,42 @@ impl Storage {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some(parent) = filter.split_parent_id.as_deref().map(str::trim) {
-            if !parent.starts_with("req_")
+        if let Some(ingress) = filter
+            .ingress
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            values.push(ingress.to_owned().into());
+            clauses.push(format!("ingress_format = ?{}", values.len()));
+        }
+
+        for (parent, prefix, label) in [
+            (
+                filter.split_parent_id.as_deref(),
+                crate::llm::split::CHILD_PREFIX,
+                "Split",
+            ),
+            (
+                filter.tool_loop_parent_id.as_deref(),
+                crate::llm::mcp_tool_loop::CHILD_PREFIX,
+                "MCP tool loop",
+            ),
+        ] {
+            let Some(parent) = parent.map(str::trim) else {
+                continue;
+            };
+            if (!parent.starts_with("req_") && !parent.starts_with("resp_"))
                 || parent.len() > 200
                 || !parent
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             {
-                return Err(UsageQueryError::InvalidFilter(
-                    "Invalid Split parent request ID".into(),
-                ));
+                return Err(UsageQueryError::InvalidFilter(format!(
+                    "Invalid {label} parent request ID"
+                )));
             }
-            values.push(format!("{}{parent}_*", crate::llm::split::CHILD_PREFIX).into());
+            values.push(format!("{prefix}{parent}_*").into());
             clauses.push(format!("request_id GLOB ?{}", values.len()));
         }
 
@@ -337,7 +399,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
              FROM llm_usage_logs {}
              ORDER BY id DESC
              LIMIT ?{} OFFSET ?{}",
@@ -391,7 +453,7 @@ impl Storage {
                     prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, latency_ms, ttft_ms, error_message, prompt_cache_json,
                     {REPORTED_INPUT_SQL}, {reported_total}, upstream_key_label, gateway,
-                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded
+                    (SELECT c.id FROM captures c WHERE c.request_id = llm_usage_logs.request_id ORDER BY c.created_at DESC LIMIT 1), saved_cost_usd, grounded, audio_input_seconds, audio_output_seconds, tool_loop_json
              FROM llm_usage_logs {}
              ORDER BY timestamp ASC, id ASC",
             where_sql, reported_total = reported_total_sql()
@@ -413,10 +475,17 @@ impl Storage {
     ) -> rusqlite::Result<UsageLogRow> {
         let request_id: String = row.get(1)?;
         let split_parent_id = crate::llm::split::parent_id(&request_id).map(str::to_owned);
+        let tool_loop_parent_id =
+            crate::llm::mcp_tool_loop::parent_id(&request_id).map(str::to_owned);
         Ok(UsageLogRow {
             id: row.get(0)?,
+            repair_of: crate::llm::json_guard::parent_id(&request_id).map(str::to_owned),
             request_id,
             split_parent_id,
+            tool_loop_parent_id,
+            tool_loop: row
+                .get::<_, Option<String>>(29)?
+                .and_then(|value| serde_json::from_str(&value).ok()),
             gateway: row.get(23)?,
             timestamp: row.get(2)?,
             virtual_key_id: row.get(3)?,
@@ -441,6 +510,8 @@ impl Storage {
             capture_id: row.get(24)?,
             saved_cost_usd: row.get(25)?,
             grounded: row.get(26)?,
+            audio_input_seconds: row.get(27)?,
+            audio_output_seconds: row.get(28)?,
             prompt_cache: row
                 .get::<_, Option<String>>(19)?
                 .map(|value| serde_json::from_str(&value))

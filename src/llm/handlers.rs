@@ -226,6 +226,20 @@ pub(super) async fn handle_openai_chat(
                 );
             }
         }
+        if let Some(route) = parsed["model"]
+            .as_str()
+            .and_then(|model| llm.resolve_targets_or_empty_gateway_msg(model).ok())
+        {
+            if let Err((status, kind, message)) = llm.mcp_loop_config(
+                &route,
+                IngressFormat::OpenAi,
+                &AuthenticatedClient::Retail,
+                parsed.get("mcp").cloned(),
+                true,
+            ) {
+                return openai_error_response(status, kind, message);
+            }
+        }
         let id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let mut request = parsed;
         let hold = match shop.reserve(raw, &id, &mut request).await {

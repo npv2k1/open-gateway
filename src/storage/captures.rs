@@ -2,6 +2,7 @@
 
 use super::Storage;
 use anyhow::Context;
+use base64::Engine;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,14 @@ impl CapturePartRecord {
         if self.body_bytes.is_empty() {
             return String::new();
         }
+        let mime = self.body_mime.to_ascii_lowercase();
+        if mime.starts_with("audio/")
+            || mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime == "application/octet-stream"
+        {
+            return base64::engine::general_purpose::STANDARD.encode(&self.body_bytes);
+        }
         String::from_utf8_lossy(&self.body_bytes).into_owned()
     }
 }
@@ -46,6 +55,10 @@ pub struct CaptureSummary {
     pub session_id: Option<String>,
     #[serde(default)]
     pub attempt_count: u32,
+    #[serde(default)]
+    pub traffic_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +96,10 @@ pub struct CaptureFilter {
     pub combo: Option<String>,
     pub vk: Option<String>,
     pub status: Option<String>,
+    #[serde(default, alias = "type")]
+    pub traffic_type: Option<String>,
+    #[serde(default)]
+    pub split_parent_id: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub q: Option<String>,
@@ -94,6 +111,10 @@ pub struct CaptureFilter {
 pub struct CaptureListPage {
     pub items: Vec<CaptureSummary>,
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub storage_bytes: u64,
+    #[serde(default)]
+    pub total_count: u64,
 }
 
 pub fn compress_body(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -160,8 +181,9 @@ impl Storage {
             tx.execute(
                 "INSERT OR REPLACE INTO captures (
                     id, request_id, created_at, gateway, combo, virtual_key_id,
-                    status, latency_ms, fallback_count, size_bytes, truncated, session_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    status, latency_ms, fallback_count, size_bytes, truncated, session_id,
+                    traffic_type, split_parent_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     s.id,
                     s.request_id,
@@ -175,6 +197,8 @@ impl Storage {
                     *comp_bytes as i64,
                     if s.truncated { 1 } else { 0 },
                     s.session_id,
+                    s.traffic_type,
+                    s.split_parent_id,
                 ],
             )?;
             for (p, compressed) in parts {
@@ -270,6 +294,24 @@ impl Storage {
                 }
             }
         }
+        if let Some(t) = filter
+            .traffic_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = push_param(rusqlite::types::Value::Text(t.to_ascii_lowercase()));
+            clauses.push(format!("LOWER(c.traffic_type) = {p}"));
+        }
+        if let Some(parent_id) = filter
+            .split_parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = push_param(rusqlite::types::Value::Text(parent_id.to_string()));
+            clauses.push(format!("(c.split_parent_id = {p} OR c.request_id = {p})"));
+        }
         if let Some(from) = filter
             .from
             .as_deref()
@@ -335,7 +377,8 @@ impl Storage {
         let sql = format!(
             "SELECT c.id, c.request_id, c.created_at, c.gateway, c.combo, c.virtual_key_id,
                     c.status, c.latency_ms, c.fallback_count, c.size_bytes, c.truncated, c.session_id,
-                    (SELECT COUNT(*) FROM capture_parts p WHERE p.capture_id = c.id AND p.kind = 'attempt_request')
+                    (SELECT COUNT(*) FROM capture_parts p WHERE p.capture_id = c.id AND p.kind = 'attempt_request'),
+                    c.traffic_type, c.split_parent_id
              FROM captures c
              {where_sql}
              ORDER BY c.created_at DESC, c.id DESC
@@ -357,6 +400,8 @@ impl Storage {
                 truncated: r.get::<_, i64>(10)? != 0,
                 session_id: r.get(11)?,
                 attempt_count: r.get::<_, i64>(12)?.max(0) as u32,
+                traffic_type: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                split_parent_id: r.get(14)?,
             })
         })?;
 
@@ -367,6 +412,13 @@ impl Storage {
                 let meta_match = summary.request_id.to_lowercase().contains(needle)
                     || summary.combo.to_lowercase().contains(needle)
                     || summary.gateway.to_lowercase().contains(needle)
+                    || summary.traffic_type.to_lowercase().contains(needle)
+                    || summary
+                        .split_parent_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(needle)
                     || summary
                         .virtual_key_id
                         .as_deref()
@@ -427,7 +479,18 @@ impl Storage {
             None
         };
 
-        Ok(CaptureListPage { items, next_cursor })
+        let (total_count, storage_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM captures",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        Ok(CaptureListPage {
+            items,
+            next_cursor,
+            storage_bytes: storage_bytes.max(0) as u64,
+            total_count: total_count.max(0) as u64,
+        })
     }
 
     pub fn get_capture(&self, id: &str) -> anyhow::Result<Option<CaptureDetail>> {
@@ -440,7 +503,8 @@ impl Storage {
             .query_row(
                 "SELECT c.id, c.request_id, c.created_at, c.gateway, c.combo, c.virtual_key_id,
                         c.status, c.latency_ms, c.fallback_count, c.size_bytes, c.truncated, c.session_id,
-                        (SELECT COUNT(*) FROM capture_parts p WHERE p.capture_id = c.id AND p.kind = 'attempt_request')
+                        (SELECT COUNT(*) FROM capture_parts p WHERE p.capture_id = c.id AND p.kind = 'attempt_request'),
+                        c.traffic_type, c.split_parent_id
                  FROM captures c WHERE c.id = ?1",
                 params![id],
                 |r| {
@@ -458,6 +522,8 @@ impl Storage {
                         truncated: r.get::<_, i64>(10)? != 0,
                         session_id: r.get(11)?,
                         attempt_count: r.get::<_, i64>(12)?.max(0) as u32,
+                        traffic_type: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                        split_parent_id: r.get(14)?,
                     })
                 },
             )
@@ -607,15 +673,19 @@ impl Storage {
     }
 
     pub fn capture_storage_bytes(&self) -> anyhow::Result<u64> {
+        Ok(self.capture_storage_stats()?.1)
+    }
+
+    pub fn capture_storage_stats(&self) -> anyhow::Result<(u64, u64)> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock error: {}", e))?;
-        let total: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM captures",
+        let (count, total): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM captures",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(total.max(0) as u64)
+        Ok((count.max(0) as u64, total.max(0) as u64))
     }
 }

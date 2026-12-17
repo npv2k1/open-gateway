@@ -53,3 +53,16 @@ impl Default for LiveGatewayConfig {
         }
     }
 }
+
+/// Retention of gateway-managed Responses conversations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponsesConfig {
+    pub retention_days: u32,
+}
+
+impl Default for ResponsesConfig {
+    fn default() -> Self {
+        Self { retention_days: 30 }
+    }
+}

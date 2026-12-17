@@ -43,6 +43,7 @@ impl Storage {
                 key_hash TEXT NOT NULL UNIQUE,
                 allowed_models TEXT NOT NULL DEFAULT '[]',
                 allowed_gateways TEXT NOT NULL DEFAULT '[]',
+                allowed_mcp_servers TEXT NOT NULL DEFAULT '[]',
                 capture_policy TEXT NOT NULL DEFAULT 'allow',
                 max_budget_usd REAL,
                 spend_usd REAL NOT NULL DEFAULT 0.0,
@@ -142,7 +143,9 @@ impl Storage {
                 fallback_count INTEGER NOT NULL DEFAULT 0,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 truncated INTEGER NOT NULL DEFAULT 0,
-                session_id TEXT
+                session_id TEXT,
+                traffic_type TEXT NOT NULL DEFAULT '',
+                split_parent_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS capture_parts (
@@ -243,13 +246,23 @@ impl Storage {
                 "capture_policy",
                 "TEXT NOT NULL DEFAULT 'allow'",
             ),
+            (
+                "virtual_keys",
+                "allowed_mcp_servers",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("llm_usage_logs", "gateway", "TEXT NOT NULL DEFAULT ''"),
             ("llm_usage_logs", "prompt_cache_json", "TEXT"),
             ("llm_usage_logs", "upstream_key_label", "TEXT"),
             ("llm_usage_logs", "saved_cost_usd", "REAL"),
             ("llm_usage_logs", "grounded", "INTEGER NOT NULL DEFAULT 0"),
+            ("llm_usage_logs", "audio_input_seconds", "REAL"),
+            ("llm_usage_logs", "audio_output_seconds", "REAL"),
+            ("llm_usage_logs", "tool_loop_json", "TEXT"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
+            ("captures", "traffic_type", "TEXT NOT NULL DEFAULT ''"),
+            ("captures", "split_parent_id", "TEXT"),
         ] {
             let exists: bool = migration.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"),
@@ -271,6 +284,10 @@ impl Storage {
                 ON llm_usage_logs(gateway);
             CREATE INDEX IF NOT EXISTS idx_llm_logs_upstream_key
                 ON llm_usage_logs(resolved_provider, upstream_key_label);
+            CREATE INDEX IF NOT EXISTS idx_captures_traffic_type
+                ON captures(traffic_type);
+            CREATE INDEX IF NOT EXISTS idx_captures_split_parent
+                ON captures(split_parent_id);
             CREATE INDEX IF NOT EXISTS idx_llm_attempts_ts
                 ON llm_provider_attempts(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_llm_attempts_provider_key
@@ -280,6 +297,7 @@ impl Storage {
 
         arena::init(&conn)?;
         interactions::init(&conn)?;
+        responses::init(&conn)?;
         mcp_tool_logs::init(&conn)?;
 
         let reservation_lock = if let Some(path) = db_path {

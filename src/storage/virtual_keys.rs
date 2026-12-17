@@ -34,6 +34,8 @@ impl Storage {
             key_prefix: row.get(2)?,
             allowed_models,
             allowed_gateways,
+            allowed_mcp_servers: serde_json::from_str(&row.get::<_, String>(15)?)
+                .unwrap_or_default(),
             capture: row
                 .get::<_, String>(14)
                 .unwrap_or_else(|_| "allow".to_string()),
@@ -64,6 +66,7 @@ impl Storage {
         let key_hash = Self::hash_virtual_key(&raw_key);
         let allowed_models_json = serde_json::to_string(&req.allowed_models)?;
         let allowed_gateways_json = serde_json::to_string(&req.allowed_gateways)?;
+        let allowed_mcp_servers_json = serde_json::to_string(&req.allowed_mcp_servers)?;
         let metadata_val = req.metadata.unwrap_or_else(|| serde_json::json!({}));
         let metadata_json = serde_json::to_string(&metadata_val)?;
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -78,8 +81,8 @@ impl Storage {
             "INSERT INTO virtual_keys (
                 id, name, key_prefix, key_hash, allowed_models, allowed_gateways,
                 capture_policy, max_budget_usd, spend_usd, rpm_limit, tpm_limit,
-                enabled, expires_at, metadata, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, ?10, ?11, ?12, ?13, ?14)",
+                enabled, expires_at, metadata, created_at, allowed_mcp_servers
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id,
                 name,
@@ -95,6 +98,7 @@ impl Storage {
                 req.expires_at,
                 metadata_json,
                 created_at,
+                allowed_mcp_servers_json,
             ],
         )?;
 
@@ -104,6 +108,7 @@ impl Storage {
             key_prefix,
             allowed_models: req.allowed_models,
             allowed_gateways: req.allowed_gateways,
+            allowed_mcp_servers: req.allowed_mcp_servers,
             capture,
             max_budget_usd: req.max_budget_usd,
             spend_usd: 0.0,
@@ -129,7 +134,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                     rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                    allowed_gateways, capture_policy
+                    allowed_gateways, capture_policy, allowed_mcp_servers
              FROM virtual_keys
              ORDER BY created_at DESC",
         )?;
@@ -157,7 +162,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways, capture_policy
+                        allowed_gateways, capture_policy, allowed_mcp_servers
                  FROM virtual_keys
                  WHERE key_hash = ?1",
                 params![hash],
@@ -178,7 +183,7 @@ impl Storage {
             .query_row(
                 "SELECT id, name, key_prefix, allowed_models, max_budget_usd, spend_usd,
                         rpm_limit, tpm_limit, enabled, expires_at, metadata, created_at, last_used_at,
-                        allowed_gateways, capture_policy
+                        allowed_gateways, capture_policy, allowed_mcp_servers
                  FROM virtual_keys
                  WHERE id = ?1",
                 params![id],
@@ -206,6 +211,9 @@ impl Storage {
             .unwrap_or(existing.name);
         let allowed_models = req.allowed_models.unwrap_or(existing.allowed_models);
         let allowed_gateways = req.allowed_gateways.unwrap_or(existing.allowed_gateways);
+        let allowed_mcp_servers = req
+            .allowed_mcp_servers
+            .unwrap_or(existing.allowed_mcp_servers);
         let capture = match req.capture.as_deref() {
             Some(c) => normalize_capture_policy(Some(c))?,
             None => existing.capture,
@@ -226,8 +234,8 @@ impl Storage {
             "UPDATE virtual_keys
              SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, capture_policy = ?4,
                  max_budget_usd = ?5, rpm_limit = ?6, tpm_limit = ?7, enabled = ?8,
-                 expires_at = ?9, metadata = ?10
-             WHERE id = ?11",
+                 expires_at = ?9, metadata = ?10, allowed_mcp_servers = ?11
+             WHERE id = ?12",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,
@@ -239,6 +247,7 @@ impl Storage {
                 if enabled { 1 } else { 0 },
                 expires_at,
                 serde_json::to_string(&metadata)?,
+                serde_json::to_string(&allowed_mcp_servers)?,
                 id,
             ],
         )?;

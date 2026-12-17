@@ -173,7 +173,10 @@ fn test_openai_gemini_translation() {
             {"role": "system", "content": "System prompt"},
             {"role": "user", "content": "Hi"}
         ],
-        "max_tokens": 256
+            "max_tokens": 256,
+            "response_format": {"type":"json_schema","json_schema":{"schema":{
+                "type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]
+            }}}
     });
     let gem_req = openai_req_to_gemini(&req).unwrap();
     assert_eq!(
@@ -182,6 +185,15 @@ fn test_openai_gemini_translation() {
     );
     assert_eq!(gem_req["contents"][0]["role"], "user");
     assert_eq!(gem_req["generationConfig"]["maxOutputTokens"], 256);
+
+    assert_eq!(
+        gem_req["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert_eq!(
+        gem_req["generationConfig"]["responseJsonSchema"],
+        req["response_format"]["json_schema"]["schema"]
+    );
 
     let gem_resp = json!({
         "candidates": [{
@@ -501,5 +513,21 @@ fn test_gemini_schema_normalization_and_tool_choice() {
     assert_eq!(
         gem_from_ant["toolConfig"]["functionCallingConfig"]["mode"],
         "NONE"
+    );
+}
+
+#[test]
+fn anthropic_max_tokens_defaults_to_model_max_when_absent() {
+    let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let ant = openai_req_to_anthropic(&req, "claude-sonnet-4-5").unwrap();
+    assert_eq!(ant["max_tokens"], 32_000);
+    let ant = openai_req_to_anthropic(&req, "claude-3-5-haiku-latest").unwrap();
+    assert_eq!(ant["max_tokens"], 8192);
+    let ant = openai_req_to_anthropic(&req, "claude-3-haiku-20240307").unwrap();
+    assert_eq!(ant["max_tokens"], 4096);
+    let explicit = json!({"model": "m", "max_tokens": 100, "messages": []});
+    assert_eq!(
+        openai_req_to_anthropic(&explicit, "claude-sonnet-4-5").unwrap()["max_tokens"],
+        100
     );
 }

@@ -364,7 +364,7 @@ impl McpGateway {
     }
 
     async fn run_step_call(&self, tool: &str, args: Value, ctx: &McpCallContext) -> Value {
-        match self.call_upstream_tool_logged(tool, args, ctx).await {
+        match self.call_upstream_tool_logged(tool, args, ctx, None).await {
             Ok(res) if res.ok => {
                 let result = res.result.unwrap_or_else(|| json!({}));
                 if result_is_error(&result) {

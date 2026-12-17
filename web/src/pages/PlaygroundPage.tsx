@@ -1,3 +1,5 @@
+import { McpToolTrace } from '../components/McpToolTrace';
+import { mcpRequestOverride, parseMcpTraceComment } from '../lib/mcpTrace';
 import { NativeToolsPicker } from '../components/NativeToolsPicker';
 import { SplitStages } from '../components/SplitStages';
 import type { SplitReport } from '../types';
@@ -28,6 +30,7 @@ import { Badge, FormatBadge, StrategyBadge } from '../components/Badges';
 import { LivePlayground } from '../components/LivePlayground';
 import { ModelComparePanel } from '../components/ModelComparePanel';
 import { api, getAuthHeaders } from '../lib/api';
+import { buildResponsesTurn, readResponsesResult, type ResponsesResult } from '../lib/responses';
 import {
   DEFAULT_DECISION_QUESTIONS,
   buildDecisionQuestionsPayload,
@@ -52,9 +55,13 @@ import type {
   CatalogProvider,
   GatewayConfig,
   GatewayGroupConfig,
+  McpStepTrace,
+  McpToolLoopTrace,
   TtsVoiceItem,
   UiStatus,
 } from '../types';
+
+type ChatIngress = 'openai' | 'anthropic' | 'responses';
 
 const GEMINI_DECISION_MODEL = 'gemini-decision-1';
 
@@ -95,7 +102,7 @@ interface SourceCitation {
 function readCitations(annotations: unknown): SourceCitation[] {
   if (!Array.isArray(annotations)) return [];
   return annotations.flatMap((annotation) => {
-    const citation = annotation?.url_citation;
+    const citation = annotation?.url_citation ?? annotation;
     if (annotation?.type !== 'url_citation' || typeof citation?.url !== 'string' || !/^https?:\/\//i.test(citation.url)) {
       return [];
     }
@@ -123,6 +130,8 @@ interface Telemetry {
   autoRouting?: string | null;
   skippedNativeTools?: string | null;
   requestId?: string | null;
+  jsonGuard?: string | null;
+  jsonGuardErrors?: string[];
   latencyMs: number;
   ttftMs?: number;
   status: number;
@@ -136,7 +145,7 @@ interface Telemetry {
 interface VerifyResult {
   ok: boolean;
   targetLabel: string;
-  ingress: 'openai' | 'anthropic' | 'gemini_decision';
+  ingress: ChatIngress | 'gemini_decision';
   status: number;
   provider: string | null;
   model: string | null;
@@ -238,13 +247,22 @@ export function PlaygroundPage({
   const [customModel, setCustomModel] = useState('');
   const autoVerifyDoneRef = useRef(false);
 
-  const [format, setFormat] = useState<'openai' | 'anthropic'>('openai');
+  const [format, setFormat] = useState<ChatIngress>('openai');
+  const [responsesChain, setResponsesChain] = useState<{ scope: string; ids: string[] }>({ scope: '', ids: [] });
   const [stream, setStream] = useState(true);
   const [virtualKey, setVirtualKey] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('You are a helpful AI assistant.');
   const [temperature, setTemperature] = useState(0.7);
+  const [structuredFormat, setStructuredFormat] = useState('text');
+  const [schemaText, setSchemaText] = useState(() =>
+    JSON.stringify({ type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }, null, 2)
+  );
   const [nativeTools, setNativeTools] = useState<string[]>([]);
-  const [maxTokens, setMaxTokens] = useState(1024);
+  const [maxTokens, setMaxTokens] = useState<number | null>(null);
+  const [mcpEnabledOverride, setMcpEnabledOverride] = useState<boolean>();
+  const [mcpServerOverride, setMcpServerOverride] = useState<string[]>();
+  const [mcpSteps, setMcpSteps] = useState<McpStepTrace[]>([]);
+  const [mcpTrace, setMcpTrace] = useState<McpToolLoopTrace>();
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [sending, setSending] = useState(false);
@@ -471,6 +489,16 @@ export function PlaygroundPage({
     return p && m ? `${p}/${m}` : '';
   })();
 
+  const mcpCombo = activeGroup.combos.find((combo) => combo.id === effectiveModel || combo.aliases?.includes(effectiveModel));
+  const mcpServers = Object.entries(draft?.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name);
+  const enabledMcp = mcpEnabledOverride ?? Boolean(mcpCombo?.mcp_tools?.servers.length);
+  const selectedMcpServers = mcpServerOverride ?? mcpCombo?.mcp_tools?.servers ?? [];
+  useEffect(() => {
+    setMcpEnabledOverride(undefined);
+    setMcpServerOverride(undefined);
+    setMcpSteps([]);
+    setMcpTrace(undefined);
+  }, [activeGatewayId, effectiveModel]);
   const isGeminiDecision =
     groupKind === 'llm' && isGeminiDecisionTarget(effectiveModel, activeGroup);
   const activeTab = isGeminiDecision && playTab !== 'compare' ? 'jev' : playTab;
@@ -526,15 +554,35 @@ export function PlaygroundPage({
       ? { Authorization: `Bearer ${virtualKey.trim()}` }
       : getAuthHeaders();
 
+  const responseScope = JSON.stringify([basePath, Object.values(buildAuthOnlyHeaders())]);
+  const chainIds = responsesChain.scope === responseScope ? responsesChain.ids : [];
+  const addResponseId = (response: ResponsesResult) => {
+    if (!response.id || !readResponsesResult(response).continuable) return;
+    const id = response.id;
+    setResponsesChain((current) => ({
+      scope: responseScope,
+      ids: current.scope === responseScope ? [...current.ids, id] : [id],
+    }));
+  };
+
   const buildChatPayload = (
     modelId: string,
     useStream: boolean,
     chatMessages: ChatMsg[],
     overrideMaxTokens?: number,
     overrideSystem?: string,
+    storedTurn = false,
   ) => {
     const sys = overrideSystem !== undefined ? overrideSystem : systemPrompt.trim();
     const maxT = overrideMaxTokens ?? maxTokens;
+    if (format === 'responses') {
+      return buildResponsesTurn(modelId, chatMessages.at(-1) ?? { content: '' }, {
+        stream: useStream, store: storedTurn, previous: storedTurn ? chainIds.at(-1) : undefined,
+        instructions: sys, maxTokens: maxT, temperature,
+        webSearch: nativeTools.includes('web_search') || nativeTools.includes('google_search'),
+      });
+    }
+    const limit = maxT ? { max_tokens: maxT } : {};
     const serializeMsg = (m: ChatMsg) => {
       if (format === 'openai') {
         if (!m.imageDataUrl && !m.audioDataB64) {
@@ -587,7 +635,7 @@ export function PlaygroundPage({
           model: modelId,
           stream: useStream,
           temperature,
-          max_tokens: maxT,
+          ...limit,
           messages: [...(sys ? [{ role: 'system', content: sys }] : []), ...encodedMsgs],
           ...(nativeTools.length > 0 ? { tools: nativeTools.map((type) => ({ type })) } : {}),
         }
@@ -595,7 +643,7 @@ export function PlaygroundPage({
           model: modelId,
           stream: useStream,
           temperature,
-          max_tokens: maxT,
+          ...limit,
           ...(sys ? { system: sys } : {}),
           messages: encodedMsgs,
         };
@@ -640,7 +688,7 @@ export function PlaygroundPage({
       const res = await fetch(url, {
         method: 'POST',
         headers: buildRequestHeaders(),
-        body: JSON.stringify(payload),
+        body: JSON.stringify(verifyDecision ? payload : { ...payload, mcp: { servers: [] } }),
       });
 
       const latencyMs = performance.now() - t0;
@@ -671,6 +719,10 @@ export function PlaygroundPage({
               total_tokens: u.total_tokens ?? inputTok + outputTok,
             };
           }
+        } else if (format === 'responses') {
+          const result = readResponsesResult(parsed as ResponsesResult);
+          replyText = result.text;
+          usage = result.usage;
         } else if (format === 'openai') {
           const choices = parsed.choices as { message?: { content?: string } }[] | undefined;
           replyText = choices?.[0]?.message?.content || '';
@@ -820,6 +872,10 @@ export function PlaygroundPage({
   const sendMessage = async () => {
     const prompt = input.trim();
     if ((!prompt && !pendingImageUrl && !pendingAudio) || sending) return;
+    if (format === 'responses' && pendingAudio) {
+      onToast('Remove the audio attachment or choose Chat Completions.');
+      return;
+    }
     if (!effectiveModel) {
       onToast(
         targetMode === 'provider'
@@ -827,6 +883,30 @@ export function PlaygroundPage({
           : 'Select or create a combo first.',
       );
       return;
+    }
+
+    if (enabledMcp && !selectedMcpServers.length) {
+      onToast('Select an MCP server first.');
+      return;
+    }
+    setMcpSteps([]);
+    setMcpTrace(undefined);
+    let responseFormat: Record<string, unknown> | undefined;
+    if (format !== 'anthropic' && structuredFormat === 'json_object') {
+      responseFormat = { type: 'json_object' };
+    } else if (format !== 'anthropic' && structuredFormat === 'json_schema') {
+      try {
+        const schema: unknown = JSON.parse(schemaText);
+        if (typeof schema !== 'boolean' && (!schema || typeof schema !== 'object' || Array.isArray(schema))) {
+          throw new Error('A JSON Schema must be an object or boolean.');
+        }
+        responseFormat = format === 'responses'
+          ? { type: 'json_schema', name: 'playground', schema }
+          : { type: 'json_schema', json_schema: { name: 'playground', schema } };
+      } catch (error) {
+        onToast(`Invalid JSON Schema: ${(error as Error).message}`);
+        return;
+      }
     }
 
     const userMsg: ChatMsg = {
@@ -860,7 +940,14 @@ export function PlaygroundPage({
 
     try {
       const url = resolvePlaygroundEndpoint('llm', basePath, format);
-      const body = buildChatPayload(effectiveModel, stream, nextHistory);
+      const body = buildChatPayload(effectiveModel, stream, nextHistory, undefined, undefined, true);
+      const override = mcpRequestOverride(enabledMcp, mcpServerOverride);
+      if (override) Object.assign(body, { mcp: override });
+      if (responseFormat) {
+        Object.assign(body, format === 'responses'
+          ? { text: { format: responseFormat } }
+          : { response_format: responseFormat });
+      }
 
       const res = await fetch(url, {
         method: 'POST',
@@ -876,6 +963,7 @@ export function PlaygroundPage({
         bridge: res.headers.get('x-open-gateway-modality-bridge'),
         autoRouting: res.headers.get('x-open-gateway-auto-routing'),
         skippedNativeTools: res.headers.get('x-og-native-tools-skipped'),
+        jsonGuard: res.headers.get('x-og-json-guard'),
         requestId: res.headers.get('x-open-gateway-request-id'),
         latencyMs: 0,
         status: res.status,
@@ -883,6 +971,10 @@ export function PlaygroundPage({
 
       if (!res.ok) {
         const errText = await res.text();
+        try {
+          const trace = JSON.parse(errText)?.og_trace;
+          if (Array.isArray(trace?.steps)) setMcpTrace(trace);
+        } catch { /* A gateway can return plain-text errors. */ }
         let failure: { split?: SplitReport; error?: { message?: string } } | undefined;
         try { failure = JSON.parse(errText); } catch { /* Plain-text gateway errors. */ }
         setMessages((prev) => {
@@ -915,15 +1007,39 @@ export function PlaygroundPage({
           buffer = lines.pop() || '';
           for (const rawLine of lines) {
             const line = rawLine.trim();
+            const mcpEvent = parseMcpTraceComment(line);
+            if (mcpEvent) {
+              if ('step' in mcpEvent) setMcpSteps((current) => [...current, mcpEvent.step]);
+              else setMcpTrace(mcpEvent.trace);
+              continue;
+            }
             if (!line.startsWith('data:')) continue;
             const payload = line.slice(5).trim();
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload);
               if (parsed.split) split = parsed.split;
+              const guard = parsed.response?.og_json_guard ?? parsed.og_json_guard;
+              if (typeof guard?.status === 'string') meta.jsonGuard = guard.status;
+              if (Array.isArray(guard?.errors)) meta.jsonGuardErrors = guard.errors;
               let piece = '';
               let citations: SourceCitation[] = [];
-              if (format === 'openai') {
+              if (format === 'responses') {
+                if (['response.output_text.delta', 'response.refusal.delta'].includes(parsed.type)) piece = parsed.delta;
+                if (parsed.type === 'response.output_text.annotation.added') citations = readCitations([parsed.annotation]);
+                if (parsed.response && ['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'].includes(parsed.type)) {
+                  const result = readResponsesResult(parsed.response);
+                  meta.usage = result.usage;
+                  if (!acc) piece = result.text;
+                  citations = [...citations, ...readCitations(result.annotations)];
+                  addResponseId(parsed.response);
+                  if (parsed.response.error) {
+                    parsed.error = parsed.response.error;
+                    meta.status = 502;
+                  }
+                }
+                for (const citation of citations) sources.set(citation.url, citation);
+              } else if (format === 'openai') {
                 const delta = parsed?.choices?.[0]?.delta;
                 piece = delta?.content || '';
                 citations = readCitations(delta?.annotations);
@@ -956,7 +1072,7 @@ export function PlaygroundPage({
               if (piece || citations.length || parsed.split || parsed.error) {
                 if (piece && ttftMs === undefined) ttftMs = performance.now() - t0;
                 acc += piece || (parsed.error ? `
-${parsed.error.message ?? 'Split request failed'}` : '');
+${parsed.error.message ?? 'Request failed'}` : '');
                 if (typeof parsed.error?.code === 'number') meta.status = parsed.error.code;
                 const current: ChatMsg = { role: 'assistant', content: acc, citations: [...sources.values()], split };
                 setMessages((prev) => {
@@ -975,8 +1091,18 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
         setTelemetry(meta);
       } else {
         const json = await res.json();
+        const responses = format === 'responses' ? readResponsesResult(json) : undefined;
+        if (responses) {
+          meta.usage = responses.usage;
+          addResponseId(json);
+        }
+        if (Array.isArray(json?.og_trace?.steps)) setMcpTrace(json.og_trace);
+        if (typeof json.og_json_guard?.status === 'string') meta.jsonGuard = json.og_json_guard.status;
+        if (Array.isArray(json.og_json_guard?.errors)) meta.jsonGuardErrors = json.og_json_guard.errors;
         const reply =
-          format === 'openai'
+          responses
+            ? responses.text || JSON.stringify(json, null, 2)
+            : format === 'openai'
             ? json?.choices?.[0]?.message?.content || JSON.stringify(json, null, 2)
             : (json?.content || [])
                 .filter((b: { type: string }) => b.type === 'text')
@@ -1001,7 +1127,7 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
             role: 'assistant',
             content: reply,
             split: json.split,
-            citations: format === 'openai' ? readCitations(json?.choices?.[0]?.message?.annotations) : [],
+            citations: responses ? readCitations(responses.annotations) : readCitations(json?.choices?.[0]?.message?.annotations),
           };
           return copy;
         });
@@ -2070,10 +2196,12 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               </span>
               <select
                 value={format}
-                onChange={(e) => setFormat(e.target.value as 'openai' | 'anthropic')}
+                onChange={(e) => { setFormat(e.target.value as ChatIngress); setResponsesChain({ scope: '', ids: [] }); }}
+                disabled={sending}
                 className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 <option value="openai">OpenAI (/chat/completions)</option>
+                <option value="responses">OpenAI Responses (stateful)</option>
                 <option value="anthropic">Anthropic (/messages)</option>
               </select>
             </label>
@@ -2085,6 +2213,23 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               />
               <span>SSE Streaming</span>
             </label>
+          </div>
+        )}
+
+        {groupKind === 'llm' && !isGeminiDecision && mcpCombo?.strategy !== 'split' && (mcpServers.length > 0 || enabledMcp) && (
+          <div className="space-y-1.5 text-xs">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={enabledMcp} disabled={sending}
+                onChange={(event) => setMcpEnabledOverride(event.target.checked)} />
+              Use MCP tools
+            </label>
+            {enabledMcp && (
+              <select aria-label="MCP servers" multiple value={selectedMcpServers} disabled={sending}
+                onChange={(event) => setMcpServerOverride(Array.from(event.target.selectedOptions, (option) => option.value))}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                {[...new Set([...mcpServers, ...selectedMcpServers])].sort().map((server) => <option key={server}>{server}</option>)}
+              </select>
+            )}
           </div>
         )}
 
@@ -2117,12 +2262,39 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
 
         {groupKind === 'llm' && !isGeminiDecision && (
           <>
-            {format === 'openai' && (
+            {format !== 'anthropic' && (
               <NativeToolsPicker
-                options={PLAYGROUND_NATIVE_TOOLS}
+                options={format === 'responses' ? PLAYGROUND_NATIVE_TOOLS.filter((tool) => tool === 'web_search') : PLAYGROUND_NATIVE_TOOLS}
                 selected={nativeTools}
                 onChange={setNativeTools}
               />
+            )}
+            {format !== 'anthropic' && (
+              <>
+                <label className="block text-xs font-medium">
+                  Response format
+                  <select
+                    value={structuredFormat}
+                    onChange={(e) => setStructuredFormat(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <option value="text">Text</option>
+                    <option value="json_object">JSON object</option>
+                    <option value="json_schema">JSON Schema</option>
+                  </select>
+                </label>
+                {structuredFormat === 'json_schema' && (
+                  <label className="block text-xs font-medium">
+                    JSON Schema
+                    <textarea
+                      value={schemaText}
+                      onChange={(e) => setSchemaText(e.target.value)}
+                      rows={6}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                )}
+              </>
             )}
             <div className="grid grid-cols-2 gap-2.5">
               <label className="block">
@@ -2146,8 +2318,9 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
                 <input
                   type="number"
                   min={1}
-                  value={maxTokens}
-                  onChange={(e) => setMaxTokens(Number(e.target.value) || 256)}
+                  placeholder="No limit"
+                  value={maxTokens ?? ''}
+                  onChange={(e) => setMaxTokens(Number(e.target.value) > 0 ? Number(e.target.value) : null)}
                   className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </label>
@@ -2368,8 +2541,12 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
                 {effectiveModel && <Badge tone="blue">model: {effectiveModel}</Badge>}
               </div>
               <button
+                disabled={sending}
                 onClick={() => {
                   setMessages([]);
+                  setResponsesChain({ scope: '', ids: [] });
+                  setMcpSteps([]);
+                  setMcpTrace(undefined);
                   setTelemetry(null);
                   setVerifyResult(null);
                 }}
@@ -2379,7 +2556,16 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
               </button>
             </div>
 
+            {format === 'responses' && chainIds.length > 0 && (
+              <details className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 text-xs">
+                <summary className="cursor-pointer">Response IDs ({chainIds.length})</summary>
+                <ol className="mt-2 ml-4 list-decimal break-all font-mono">
+                  {chainIds.map((id) => <li key={id}>{id}</li>)}
+                </ol>
+              </details>
+            )}
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              <McpToolTrace trace={mcpTrace} steps={mcpTrace?.steps ?? mcpSteps} />
               {messages.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs text-slate-400 text-center px-6">
                   Click <b>Verify Connection</b> to run a quick health prompt against the selected{' '}
@@ -2450,6 +2636,16 @@ ${parsed.error.message ?? 'Split request failed'}` : '');
                 <Badge tone={telemetry.status < 400 ? 'emerald' : 'red'}>
                   HTTP {telemetry.status}
                 </Badge>
+                {telemetry.jsonGuard && (
+                  <Badge tone={telemetry.jsonGuard === 'failed' ? 'red' : telemetry.jsonGuard === 'repaired' ? 'amber' : 'emerald'}>
+                    JSON Guard: {telemetry.jsonGuard}
+                  </Badge>
+                )}
+                {!!telemetry.jsonGuardErrors?.length && (
+                  <ul className="w-full list-disc pl-4 text-red-700 dark:text-red-300">
+                    {telemetry.jsonGuardErrors.map((error, index) => <li key={index}>{error}</li>)}
+                  </ul>
+                )}
                 {telemetry.provider && (
                   <Badge tone="blue">
                     {telemetry.provider}/{telemetry.model}

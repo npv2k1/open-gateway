@@ -121,6 +121,7 @@ impl LlmRouter {
     pub(super) async fn lookup_response_cache(
         &self,
         combo: &str,
+        ingress: super::IngressFormat,
         client: &AuthenticatedClient,
         headers: &HeaderMap,
         request: &Value,
@@ -147,7 +148,12 @@ impl LlmRouter {
         let Some(mut fields) = request_fields(request) else {
             return (None, None);
         };
-        let scope = json!(["response-cache-v1", self.gateway_id, combo, caller]);
+        let scope_version = if ingress == super::IngressFormat::Responses {
+            "responses-cache-v1"
+        } else {
+            "response-cache-v1"
+        };
+        let scope = json!([scope_version, self.gateway_id, combo, caller]);
         let key = digest(&json!([scope, fields]));
         let refresh = directive.eq_ignore_ascii_case("refresh");
         if !refresh {
@@ -361,7 +367,7 @@ impl CacheHit {
     }
 }
 
-fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
+pub(super) fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
     let mut output = String::new();
     let mut emit = |choices: Value, usage: Option<&Value>| {
         let mut chunk = json!({
@@ -424,6 +430,14 @@ fn synthesize_sse(completion: &Value, include_usage: bool) -> String {
             "id": completion["id"], "object": "chat.completion.chunk",
             "created": completion["created"], "model": completion["model"], "choices": [],
             "split": split, "usage": completion["usage"],
+        });
+        output.push_str(&format!("data: {info}\n\n"));
+    }
+    if let Some(guard) = completion.get("og_json_guard") {
+        let info = json!({
+            "id": completion["id"], "object": "chat.completion.chunk",
+            "created": completion["created"], "model": completion["model"], "choices": [],
+            "og_json_guard": guard,
         });
         output.push_str(&format!("data: {info}\n\n"));
     }
@@ -524,9 +538,24 @@ impl CompletionAssembler {
                     }
                 }
             }
-            for field in ["content", "refusal", "reasoning_content", "reasoning"] {
+            for field in [
+                "content",
+                "refusal",
+                "reasoning_content",
+                "reasoning",
+                "reasoning_summary",
+            ] {
                 if let Some(text) = delta[field].as_str() {
                     append_field(&mut choice.message, field, text);
+                }
+            }
+            if let Some(annotations) = delta["annotations"].as_array() {
+                let entry = choice
+                    .message
+                    .entry("annotations")
+                    .or_insert_with(|| json!([]));
+                if let Some(accumulated) = entry.as_array_mut() {
+                    accumulated.extend(annotations.iter().cloned());
                 }
             }
             if let Some(calls) = delta["tool_calls"].as_array() {

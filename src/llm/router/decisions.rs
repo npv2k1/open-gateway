@@ -116,6 +116,7 @@ impl LlmRouter {
             client.virtual_key().map(|k| k.capture.as_str()),
             hdr_ref,
         );
+        collector.set_traffic_type("decision");
         if collector.is_active() {
             let body_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
             collector.record_ingress_request(

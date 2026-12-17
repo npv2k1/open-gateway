@@ -36,6 +36,10 @@ pub(super) async fn llm_catalog_handler() -> Response {
     Json(crate::llm::catalog::builtin_provider_catalog()).into_response()
 }
 
+pub(super) async fn llm_catalog_env_handler() -> Response {
+    Json(crate::llm::catalog::detect_configured_env_vars()).into_response()
+}
+
 #[derive(Deserialize)]
 pub(super) struct CooldownResetPayload {
     provider: Option<String>,
@@ -61,6 +65,8 @@ pub(super) struct ProviderTestPayload {
     provider: String,
     #[serde(default)]
     provider_config: Option<crate::config::gateways::GatewayProviderConfig>,
+    #[serde(default)]
+    test_model: Option<String>,
 }
 
 pub(super) async fn llm_provider_test_handler(
@@ -205,7 +211,11 @@ pub(super) async fn gw_provider_test_handler(
     if let Some(draft_cfg) = payload.provider_config {
         let llm = state.gateways.llm_for(&gw).unwrap_or(&state.llm);
         let res = llm
-            .test_provider_config(&payload.provider, &draft_cfg.to_llm_provider())
+            .test_provider_config_with_model(
+                &payload.provider,
+                &draft_cfg.to_llm_provider(),
+                payload.test_model.as_deref(),
+            )
             .await;
         return Json(res).into_response();
     }

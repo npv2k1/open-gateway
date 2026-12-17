@@ -1,3 +1,5 @@
+import { buildResponsesTurn } from '../lib/responses';
+import { resolvePlaygroundEndpoint } from '../lib/gatewayMeta';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Columns2, Play, Plus, Save, Trash2, X } from 'lucide-react';
 import { Badge } from './Badges';
@@ -42,9 +44,9 @@ export function ModelComparePanel({
   onToast,
 }: {
   llmPrefix: string;
-  format: 'openai' | 'anthropic';
+  format: 'openai' | 'anthropic' | 'responses';
   temperature: number;
-  maxTokens: number;
+  maxTokens: number | null;
   systemPrompt: string;
   targetOptions: string[];
   currentTarget: string;
@@ -137,14 +139,18 @@ export function ModelComparePanel({
   const runOne = async (cell: CompareCell, index: number, prompt: string, token: number) => {
     updateCell(index, { state: 'running' }, token);
     const sys = systemPrompt.trim();
-    const url = `${llmPrefix}${format === 'openai' ? '/chat/completions' : '/messages'}`;
+    const url = resolvePlaygroundEndpoint('llm', llmPrefix, format);
     const body =
-      format === 'openai'
+      format === 'responses'
+        ? buildResponsesTurn(cell.target, { content: prompt }, {
+          stream: false, store: false, instructions: sys, maxTokens, temperature, webSearch: false,
+        })
+        : format === 'openai'
         ? {
             model: cell.target,
             stream: false,
             temperature,
-            max_tokens: maxTokens,
+            ...(maxTokens ? { max_tokens: maxTokens } : {}),
             messages: [
               ...(sys ? [{ role: 'system', content: sys }] : []),
               { role: 'user', content: prompt },
@@ -154,7 +160,7 @@ export function ModelComparePanel({
             model: cell.target,
             stream: false,
             temperature,
-            max_tokens: maxTokens,
+            ...(maxTokens ? { max_tokens: maxTokens } : {}),
             ...(sys ? { system: sys } : {}),
             messages: [{ role: 'user', content: prompt }],
           };
@@ -259,7 +265,7 @@ export function ModelComparePanel({
             Compare two models on a saved prompt set
           </span>
           <Badge tone="neutral">
-            {format === 'openai' ? 'POST /chat/completions' : 'POST /messages'} · non-stream
+            POST {resolvePlaygroundEndpoint('llm', llmPrefix, format)} · non-stream
           </Badge>
         </div>
 

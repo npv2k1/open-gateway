@@ -1,3 +1,4 @@
+import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
 import { groupSplitRows } from '../lib/splitLogs';
 import { useEffect, useState } from 'react';
@@ -130,6 +131,7 @@ export function UsageLogsPage({
 
   // Log table filters
   const [statusClass, setStatusClass] = useState('all');
+  const [ingress, setIngress] = useState('');
   const [accountFilter, setAccountFilter] = useState('');
   const [upstreamKeyFilter, setUpstreamKeyFilter] = useState('');
   const [search, setSearch] = useState('');
@@ -143,6 +145,7 @@ export function UsageLogsPage({
 
   // datetime-local values carry no zone; the gateway reads them as UTC.
   const filterParams = () => ({
+    ingress: ingress || undefined,
     status_class: statusClass === 'all' ? undefined : statusClass,
     virtual_key_id: accountFilter || undefined,
     upstream_key: upstreamKeyFilter || undefined,
@@ -166,7 +169,7 @@ export function UsageLogsPage({
 
   useEffect(() => {
     load();
-  }, [hours, statusClass, accountFilter, upstreamKeyFilter, offset, appliedSearch, fromUtc, toUtc]);
+  }, [hours, statusClass, ingress, accountFilter, upstreamKeyFilter, offset, appliedSearch, fromUtc, toUtc]);
 
   // Keep default selections aligned with available entities
   useEffect(() => {
@@ -1016,6 +1019,21 @@ export function UsageLogsPage({
               <option value="5xx">5xx Upstream</option>
             </select>
             <select
+              aria-label="Ingress format"
+              value={ingress}
+              onChange={(e) => { setOffset(0); setIngress(e.target.value); }}
+              className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              <option value="">All Ingress Formats</option>
+              <option value="responses">OpenAI Responses</option>
+              <option value="openai">OpenAI Chat</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="gemini">Gemini</option>
+              <option value="gemini_decision">Gemini Decision</option>
+              <option value="live">Live</option>
+              <option value="task">Tasks</option>
+            </select>
+            <select
               value={accountFilter}
               onChange={(e) => {
                 setOffset(0);
@@ -1118,7 +1136,7 @@ export function UsageLogsPage({
                     <FormatBadge format={r.ingress_format} />
                   </td>
                   <td className="px-4 py-2.5 font-mono">
-                    {r.split_parent_id && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id}>↳</span>}
+                    {(r.split_parent_id || r.repair_of) && <span className="ml-3 mr-1 text-slate-400" title={r.split_parent_id || r.repair_of}>↳</span>}
                     <span className="font-medium">{r.requested_model}</span>
                     <span className="text-slate-400"> → </span>
                     <span className="text-slate-600 dark:text-slate-300">
@@ -1247,6 +1265,12 @@ export function UsageLogsPage({
                 <dd className="break-all font-mono">{selected.split_parent_id}</dd>
               </div>
             )}
+            {selected.repair_of && (
+              <div>
+                <dt className="text-slate-400">JSON Guard parent</dt>
+                <dd className="break-all font-mono">{selected.repair_of}</dd>
+              </div>
+            )}
             <div>
               <dt className="text-slate-400">Resolved Target</dt>
               <dd className="font-mono mt-0.5">
@@ -1291,6 +1315,8 @@ export function UsageLogsPage({
             )}
           </dl>
         )}
+        {selected && <McpUsageTrace key={selected.request_id} row={selected} />}
+
         {selected && (selected.split_parent_id || selected.resolved_provider === 'split') && (
           <SplitUsageGroup
             key={selected.split_parent_id ?? selected.request_id}

@@ -16,10 +16,13 @@ mod handlers;
 mod helpers;
 pub mod interactions;
 pub mod jev;
+pub(crate) mod json_guard;
 pub mod key_balancer;
+pub(crate) mod mcp_tool_loop;
 pub mod multimodal;
 pub(crate) mod native_tools;
 mod response_cache;
+pub(crate) mod responses;
 pub mod route_preview;
 mod router;
 pub mod selector;
@@ -233,6 +236,9 @@ pub struct LlmRouter {
     shop: Option<shop::Shop>,
     config: LlmConfig,
     response_caches: HashMap<String, crate::config::ResponseCacheConfig>,
+    mcp: Option<Arc<crate::mcp::McpGateway>>,
+    mcp_combos: HashMap<String, crate::config::gateways::McpToolLoopConfig>,
+    json_guards: HashMap<String, crate::config::gateways::JsonGuardConfig>,
     api_key_selectors: HashMap<String, SharedApiKeySelector>,
     selector: Arc<LlmSelector>,
     key_balancer: Arc<ProviderKeyBalancer>,

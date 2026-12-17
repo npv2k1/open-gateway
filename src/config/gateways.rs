@@ -90,7 +90,7 @@ impl GatewayKind {
             ],
             Self::Image => &[Openai, Gemini, OpenaiImage, GeminiImage, Template],
             Self::Rerank => &[CohereRerank, JinaRerank, Decision, Template],
-            Self::Live => &[Gemini],
+            Self::Live => &[Gemini, Openai],
         }
     }
 }
@@ -448,8 +448,8 @@ impl From<&LlmProviderConfig> for GatewayProviderConfig {
             key_strategy: p.key_strategy.clone(),
             api_key_pool: p.api_key_pool.clone(),
             oauth_pool: p.oauth_pool.clone(),
-            auth_header: None,
-            auth_prefix: None,
+            auth_header: p.auth_header.clone(),
+            auth_prefix: p.auth_prefix.clone(),
             headers: p.headers.clone(),
             api_revision: p.api_revision.clone(),
             poll_interval_ms: p.poll_interval_ms,
@@ -495,6 +495,8 @@ impl GatewayProviderConfig {
             key_strategy: self.key_strategy.clone(),
             api_key_pool: self.api_key_pool.clone(),
             oauth_pool: self.oauth_pool.clone(),
+            auth_header: self.auth_header.clone(),
+            auth_prefix: self.auth_prefix.clone(),
             headers: self.headers.clone(),
             code_assist: self.format == GatewayProviderFormat::GeminiCli,
             native_tools: self.native_tools.clone(),
@@ -756,6 +758,61 @@ impl Default for ResponseCacheConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonGuardRepairStrategy {
+    #[default]
+    SameThenNext,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JsonGuardConfig {
+    pub enabled: bool,
+    pub max_repairs: u8,
+    pub repair_strategy: JsonGuardRepairStrategy,
+}
+
+impl Default for JsonGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_repairs: 2,
+            repair_strategy: JsonGuardRepairStrategy::SameThenNext,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpToolLoopConfig {
+    pub servers: Vec<String>,
+    pub tools: Vec<String>,
+    pub max_steps: u32,
+    pub step_timeout_seconds: u64,
+    pub parallel_tool_calls: bool,
+    pub expose_trace: bool,
+}
+
+impl McpToolLoopConfig {
+    pub(crate) const MAX_STEPS: u32 = 32;
+    pub(crate) const MAX_SERVERS: usize = 16;
+    pub(crate) const MAX_STEP_TIMEOUT_SECONDS: u64 = 120;
+}
+
+impl Default for McpToolLoopConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            tools: Vec::new(),
+            max_steps: 8,
+            step_timeout_seconds: 60,
+            parallel_tool_calls: true,
+            expose_trace: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayComboConfig {
     pub id: String,
@@ -771,6 +828,10 @@ pub struct GatewayComboConfig {
     pub split: Option<ComboSplitConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ResponseCacheConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools: Option<McpToolLoopConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_guard: Option<JsonGuardConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,6 +860,8 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             auto: m.auto.clone(),
             split: m.split.clone(),
             cache: None,
+            mcp_tools: None,
+            json_guard: None,
             vision_fallback_model: m.vision_fallback_model.clone(),
             audio_fallback_model: m.audio_fallback_model.clone(),
             vision_bridge_prompt: m.vision_bridge_prompt.clone(),

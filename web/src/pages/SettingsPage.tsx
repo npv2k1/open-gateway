@@ -1,11 +1,22 @@
+import { useEffect, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { getBasePath } from '../lib/api';
+import { Modal } from '../components/Drawer';
+import { api, getBasePath } from '../lib/api';
 import type { CaptureConfig, CaptureRuleConfig, GatewayConfig, UiStatus } from '../types';
+
+function formatStorageBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 function ensureCaptureConfig(d: GatewayConfig): CaptureConfig {
   if (!d.capture) {
     d.capture = {
       enabled: false,
+      include_stream_chunks: false,
+      include_binary: false,
+      only_errors: false,
       retention_days: 7,
       max_storage_mb: 1024,
       max_body_kb: 256,
@@ -25,6 +36,9 @@ function ensureCaptureConfig(d: GatewayConfig): CaptureConfig {
 
 const DEFAULT_CAPTURE: CaptureConfig = {
   enabled: false,
+  include_stream_chunks: false,
+  include_binary: false,
+  only_errors: false,
   retention_days: 7,
   max_storage_mb: 1024,
   max_body_kb: 256,
@@ -39,11 +53,32 @@ export function SettingsPage({
   draft,
   status,
   onChangeDraft,
+  onToast,
 }: {
   draft: GatewayConfig | null;
   status?: UiStatus | null;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
+  onToast?: (msg: string) => void;
 }) {
+  const [captureBytes, setCaptureBytes] = useState<number>(0);
+  const [captureCount, setCaptureCount] = useState<number>(0);
+  const [purgeModalOpen, setPurgeModalOpen] = useState(false);
+  const [purging, setPurging] = useState(false);
+
+  const loadCaptureStats = () => {
+    api
+      .getCaptureStats()
+      .then((s) => {
+        setCaptureBytes(s.storage_bytes || 0);
+        setCaptureCount(s.total_count || 0);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadCaptureStats();
+  }, []);
+
   if (!draft) {
     return (
       <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
@@ -301,25 +336,78 @@ export function SettingsPage({
         const rules: CaptureRuleConfig[] = cap.rules || [];
         return (
           <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold">Request &amp; Attempt Capture ([capture])</h2>
                 <p className="text-xs text-slate-500">
-                  Opt-in payload trace rules, retention limits, and mandatory header/JSONPath/PII
-                  redaction.
+                  System-wide logging switch, payload trace rules, retention limits, and mandatory
+                  header/JSONPath/PII redaction.
                 </p>
               </div>
-              <label className="inline-flex items-center gap-2 text-xs font-medium">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-[11px] font-mono text-slate-500">
+                  Used: {formatStorageBytes(captureBytes)} ({captureCount} trace(s))
+                </span>
+                <button
+                  type="button"
+                  disabled={captureCount === 0}
+                  onClick={() => setPurgeModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Purge all
+                </button>
+                <label className="inline-flex items-center gap-2 text-xs font-medium">
+                  <input
+                    type="checkbox"
+                    checked={cap.enabled}
+                    onChange={(e) =>
+                      onChangeDraft((d) => {
+                        ensureCaptureConfig(d).enabled = e.target.checked;
+                      })
+                    }
+                  />
+                  Log all requests &amp; responses
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs">
+              <label className="inline-flex items-center gap-2">
                 <input
                   type="checkbox"
-                  checked={cap.enabled}
+                  checked={Boolean(cap.include_stream_chunks)}
                   onChange={(e) =>
                     onChangeDraft((d) => {
-                      ensureCaptureConfig(d).enabled = e.target.checked;
+                      ensureCaptureConfig(d).include_stream_chunks = e.target.checked;
                     })
                   }
                 />
-                Enable Rule-Based Capture
+                <span>Include stream chunks</span>
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cap.include_binary)}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).include_binary = e.target.checked;
+                    })
+                  }
+                />
+                <span>Include binary (audio/images, capped by max body KB)</span>
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cap.only_errors)}
+                  onChange={(e) =>
+                    onChangeDraft((d) => {
+                      ensureCaptureConfig(d).only_errors = e.target.checked;
+                    })
+                  }
+                />
+                <span>Only errors</span>
               </label>
             </div>
 
@@ -634,6 +722,47 @@ export function SettingsPage({
           </div>
         )}
       </div>
+      <Modal
+        open={purgeModalOpen}
+        title="Purge All Stored Captures?"
+        onClose={() => !purging && setPurgeModalOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={purging}
+              onClick={() => setPurgeModalOpen(false)}
+              className="px-3 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={purging}
+              onClick={async () => {
+                setPurging(true);
+                try {
+                  const res = await api.deleteCaptures({});
+                  setPurgeModalOpen(false);
+                  loadCaptureStats();
+                  onToast?.(`Purged ${res.deleted} stored capture(s).`);
+                } catch (e) {
+                  onToast?.('Purge failed: ' + (e as Error).message);
+                } finally {
+                  setPurging(false);
+                }
+              }}
+              className="px-4 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white disabled:opacity-50"
+            >
+              {purging ? 'Purging…' : 'Confirm Purge All'}
+            </button>
+          </>
+        }
+      >
+        <p className="text-xs text-slate-600 dark:text-slate-300">
+          This will permanently delete all {captureCount} stored captures ({formatStorageBytes(captureBytes)}).
+        </p>
+      </Modal>
     </div>
   );
 }

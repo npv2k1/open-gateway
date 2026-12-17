@@ -48,9 +48,18 @@ fn current_config(state: &AppState) -> Result<GatewayConfig, Response> {
     }
 }
 
+/// Compares an `If-Match` value with the current revision. Reverse proxies such as
+/// Cloudflare turn strong ETags into weak ones (`W/"..."`) when they compress a
+/// response, so the browser sends the weak form back. The opaque tag is what matters.
+fn revision_matches(expected: &[u8], current: &str) -> bool {
+    let expected = expected.trim_ascii();
+    let expected = expected.strip_prefix(b"W/").unwrap_or(expected);
+    expected == current.as_bytes()
+}
+
 fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
     if let Some(expected) = headers.get(header::IF_MATCH) {
-        if expected.as_bytes() != preview::revision(current).as_bytes() {
+        if !revision_matches(expected.as_bytes(), &preview::revision(current)) {
             return Err((
                 StatusCode::CONFLICT,
                 "Configuration changed. Reload and review your edits.",
@@ -427,5 +436,20 @@ pub async fn master_access_token_guard(
         next.run(req).await
     } else {
         (StatusCode::UNAUTHORIZED, "Invalid or missing access token").into_response()
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::revision_matches;
+
+    #[test]
+    fn if_match_accepts_strong_and_proxy_weakened_etags() {
+        let current = "\"abc123\"";
+        assert!(revision_matches(b"\"abc123\"", current));
+        assert!(revision_matches(b"W/\"abc123\"", current));
+        assert!(revision_matches(b" W/\"abc123\" ", current));
+        assert!(!revision_matches(b"W/\"other\"", current));
+        assert!(!revision_matches(b"\"other\"", current));
     }
 }

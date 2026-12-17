@@ -111,6 +111,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         get(llm_catalog_handler),
     )
     .route(
+        &format!("{}/api/llm/catalog/env", base),
+        get(llm_catalog_env_handler),
+    )
+    .route(
         &format!("{}/api/llm/cooldown/reset", base),
         post(llm_cooldown_reset_handler),
     )
@@ -302,6 +306,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(
         &format!("{}/api/captures", base),
         get(list_captures_handler).delete(delete_captures_handler),
+    )
+    .route(
+        &format!("{}/api/captures/stats", base),
+        get(capture_stats_handler),
     )
     .route(
         &format!("{}/api/captures/export", base),
