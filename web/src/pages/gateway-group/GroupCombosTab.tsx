@@ -1,3 +1,5 @@
+import { EditorSections } from '../../shared/ui/EditorSections';
+import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { ComboCard } from '../../features/combos/ComboCard';
 import { DraftActions } from '../../shared/ui/DraftActions';
 import { useCatalog } from '../../features/providers/catalog';
@@ -95,6 +97,12 @@ export function GroupCombosTab({
   const [formErr, setFormErr] = useState<string | null>(null);
   const catalog = useCatalog();
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const canDiscard = useEditorGuard(drawerOpen, { form, aliasesInput });
+  const closeEditor = () => {
+    if (!canDiscard()) return;
+    setDrawerOpen(false);
+    onEditIdChange(null);
+  };
   const appliedRef = useRef<string | null>(null);
 
 
@@ -410,17 +418,12 @@ export function GroupCombosTab({
         open={drawerOpen}
         title={editIdx !== null ? `Edit Combo: ${form.id}` : `New Combo in ${gatewayId}`}
         subtitle={`Targets must reference providers in "${gatewayId}"`}
-        onClose={() => {
-          setDrawerOpen(false);
-          onEditIdChange(null);
-        }}
-        footer={<DraftActions error={formErr} onSave={saveCombo} onCancel={() => {
-          setDrawerOpen(false);
-          onEditIdChange(null);
-        }} />}
+        onClose={closeEditor}
+        footer={<DraftActions error={formErr} onSave={saveCombo} onCancel={closeEditor} />}
       >
-        <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 gap-3">
+        <EditorSections sections={[
+          { title: 'General', content: <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Combo ID</span>
               <input
@@ -469,220 +472,16 @@ export function GroupCombosTab({
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
-
-          <div className="grid grid-cols-3 gap-2.5">
-            <label className="block col-span-1">
-              <span className="font-medium text-slate-600 dark:text-slate-300">Cooldown (sec)</span>
-              <input
-                type="number"
-                min={0}
-                value={form.cooldown_seconds ?? ''}
-                onChange={(e) =>
-                  setForm((f) => ({
-                    ...f,
-                    cooldown_seconds: e.target.value ? Number(e.target.value) : null,
-                  }))
-                }
-                placeholder="60"
-                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-            </label>
-            <label className="block col-span-1">
-              <span className="font-medium text-slate-600 dark:text-slate-300">Max Retries</span>
-              <input
-                type="number"
-                min={0}
-                value={form.max_retries ?? ''}
-                onChange={(e) =>
-                  setForm((f) => ({
-                    ...f,
-                    max_retries: e.target.value ? Number(e.target.value) : null,
-                  }))
-                }
-                placeholder="3"
-                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-            </label>
-            <label className="block col-span-1">
-              <span className="font-medium text-slate-600 dark:text-slate-300">Description</span>
-              <input
-                value={form.description || ''}
-                onChange={(e) => setForm((f) => ({ ...f, description: e.target.value || null }))}
-                placeholder="Optional note"
-                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-            </label>
-          </div>
-
-          {(group.kind === 'llm' ||
-            form.vision_fallback_model ||
-            form.audio_fallback_model ||
-            form.vision_bridge_prompt ||
-            form.audio_bridge_prompt) && (
-            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 space-y-2">
-              <div className="font-semibold text-slate-700 dark:text-slate-200">
-                Multimodal Fallback Bridges
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Vision Fallback Model</span>
-                  <input
-                    value={form.vision_fallback_model || ''}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, vision_fallback_model: e.target.value || null }))
-                    }
-                    placeholder="e.g. vision-helper or provider/model"
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Audio Fallback Model</span>
-                  <input
-                    value={form.audio_fallback_model || ''}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, audio_fallback_model: e.target.value || null }))
-                    }
-                    placeholder="e.g. audio-helper or provider/model"
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Vision Bridge Prompt</span>
-                  <textarea
-                    rows={2}
-                    value={form.vision_bridge_prompt || ''}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, vision_bridge_prompt: e.target.value || null }))
-                    }
-                    placeholder="Optional prompt for vision extraction"
-                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Audio Bridge Prompt</span>
-                  <textarea
-                    rows={2}
-                    value={form.audio_bridge_prompt || ''}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, audio_bridge_prompt: e.target.value || null }))
-                    }
-                    placeholder="Optional prompt for audio extraction"
-                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-              </div>
-            </div>
-          )}
-
-          {group.kind === 'llm' && form.strategy !== 'split' && (
-            <McpComboFields value={form.mcp_tools}
-              servers={Object.entries(draft.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name)}
-              onChange={(value) => setForm((current) => ({ ...current, mcp_tools: value }))} />
-          )}
-
-          {group.kind === 'llm' && (
-            <section className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-              <h3 className="font-semibold">JSON Guard</h3>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={form.json_guard?.enabled ?? true}
-                  onChange={(e) => {
-                    const enabled = e.target.checked;
-                    setForm((f) => ({
-                      ...f,
-                      json_guard: { enabled, max_repairs: f.json_guard?.max_repairs ?? 2, repair_strategy: 'same_then_next' },
-                    }));
-                  }}
-                />
-                Validate structured output
-              </label>
-              {(form.json_guard?.enabled ?? true) && (
-                <label className="block">
-                  Max repairs
-                  <input
-                    type="number"
-                    min={0}
-                    max={8}
-                    value={form.json_guard?.max_repairs ?? 2}
-                    onChange={(e) => {
-                      const max = e.target.valueAsNumber;
-                      const max_repairs = Number.isFinite(max) ? Math.max(0, Math.min(8, Math.trunc(max))) : 0;
-                      setForm((f) => ({
-                        ...f,
-                        json_guard: { enabled: true, max_repairs, repair_strategy: 'same_then_next' },
-                      }));
-                    }}
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
-                  />
-                  <span className="mt-1 block text-slate-500">Retry the same target first, then follow combo order.</span>
-                </label>
-              )}
-            </section>
-          )}
-
-          {group.kind === 'llm' && (
-            <section className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-              <h3 className="font-semibold">Cache</h3>
-              <label className="flex items-center gap-2">
-                <input type="checkbox" checked={cache.enabled} onChange={(e) => updateCache({ enabled: e.target.checked })} />
-                Enable response cache
-              </label>
-              {(cache.enabled || form.cache?.semantic) && (
-                <>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <label className="block">
-                      TTL (seconds)
-                      <input type="number" min="1" value={cache.ttl_secs} onChange={(e) => updateCache({ ttl_secs: Number(e.target.value) })}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
-                    </label>
-                    <label className="block">
-                      Max entries
-                      <input type="number" min="1" value={cache.max_entries} onChange={(e) => updateCache({ max_entries: Number(e.target.value) })}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
-                    </label>
-                  </div>
-                  <label className="flex items-center gap-2">
-                    <input type="checkbox" checked={cache.allow_nonzero_temperature} onChange={(e) => updateCache({ allow_nonzero_temperature: e.target.checked })} />
-                    Allow caching requests with positive temperature
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <input type="checkbox" checked={cache.semantic} onChange={(e) => updateCache({ semantic: e.target.checked })} />
-                    Match similar text prompts
-                  </label>
-                  {cache.semantic && (
-                    <div className="grid gap-2 sm:grid-cols-3">
-                      <label className="block">
-                        Embedding gateway
-                        <select value={cache.embedding_gateway ?? ''} onChange={(e) => updateCache({ embedding_gateway: e.target.value || null, embedding_combo: null })}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-                          <option value="">Select gateway</option>
-                          {embeddingGateways.map(([id]) => <option key={id}>{id}</option>)}
-                        </select>
-                      </label>
-                      <label className="block">
-                        Embedding combo
-                        <select value={cache.embedding_combo ?? ''} onChange={(e) => updateCache({ embedding_combo: e.target.value || null })}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-                          <option value="">Select combo</option>
-                          {embeddingCombos.map(({ id }) => <option key={id}>{id}</option>)}
-                        </select>
-                      </label>
-                      <label className="block">
-                        Similarity threshold
-                        <input type="number" min="0" max="1" step="0.01" value={cache.similarity_threshold}
-                          onChange={(e) => updateCache({ similarity_threshold: Number(e.target.value) })}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
-                      </label>
-                    </div>
-                  )}
-                </>
-              )}
-            </section>
-          )}
-
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={form.enabled}
+              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
+            />
+            <span>Combo enabled</span>
+          </label>
+          </> },
+          { title: 'Routing', content: <>
           {form.strategy === 'split' && form.split ? (
             <SplitConfigFields
               value={form.split}
@@ -691,7 +490,7 @@ export function GroupCombosTab({
             />
           ) : form.strategy === 'auto' ? (
             <AutoRoutingFields form={form} setForm={setForm} draft={draft} decisionGateways={decisionGateways}
-              nonAutoCombos={nonAutoCombos} onOpenAutoLogs={onOpenAutoLogs && (() => { setDrawerOpen(false); onOpenAutoLogs(); })} />
+              nonAutoCombos={nonAutoCombos} onOpenAutoLogs={onOpenAutoLogs} />
           ) : (
             <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1181,17 +980,214 @@ export function GroupCombosTab({
             ))}
           </div>
           )}
+          </> },
+          { title: 'Advanced', content: <>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Cooldown (sec)</span>
+              <input
+                type="number"
+                min={0}
+                value={form.cooldown_seconds ?? ''}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    cooldown_seconds: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                placeholder="60"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Max Retries</span>
+              <input
+                type="number"
+                min={0}
+                value={form.max_retries ?? ''}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    max_retries: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                placeholder="3"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+            <label className="block col-span-1">
+              <span className="font-medium text-slate-600 dark:text-slate-300">Description</span>
+              <input
+                value={form.description || ''}
+                onChange={(e) => setForm((f) => ({ ...f, description: e.target.value || null }))}
+                placeholder="Optional note"
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </label>
+          </div>
 
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.enabled}
-              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
-            />
-            <span>Combo enabled</span>
-          </label>
+          {(group.kind === 'llm' ||
+            form.vision_fallback_model ||
+            form.audio_fallback_model ||
+            form.vision_bridge_prompt ||
+            form.audio_bridge_prompt) && (
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 space-y-2">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">
+                Multimodal Fallback Bridges
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Vision Fallback Model</span>
+                  <input
+                    value={form.vision_fallback_model || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, vision_fallback_model: e.target.value || null }))
+                    }
+                    placeholder="e.g. vision-helper or provider/model"
+                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Audio Fallback Model</span>
+                  <input
+                    value={form.audio_fallback_model || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, audio_fallback_model: e.target.value || null }))
+                    }
+                    placeholder="e.g. audio-helper or provider/model"
+                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Vision Bridge Prompt</span>
+                  <textarea
+                    rows={2}
+                    value={form.vision_bridge_prompt || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, vision_bridge_prompt: e.target.value || null }))
+                    }
+                    placeholder="Optional prompt for vision extraction"
+                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-600 dark:text-slate-300">Audio Bridge Prompt</span>
+                  <textarea
+                    rows={2}
+                    value={form.audio_bridge_prompt || ''}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, audio_bridge_prompt: e.target.value || null }))
+                    }
+                    placeholder="Optional prompt for audio extraction"
+                    className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
 
-        </div>
+          {group.kind === 'llm' && form.strategy !== 'split' && (
+            <McpComboFields value={form.mcp_tools}
+              servers={Object.entries(draft.mcp?.servers ?? {}).filter(([, server]) => server.enabled !== false).map(([name]) => name)}
+              onChange={(value) => setForm((current) => ({ ...current, mcp_tools: value }))} />
+          )}
+          </> },
+          group.kind === 'llm' && { title: 'JSON Guard', content: <>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.json_guard?.enabled ?? true}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setForm((f) => ({
+                      ...f,
+                      json_guard: { enabled, max_repairs: f.json_guard?.max_repairs ?? 2, repair_strategy: 'same_then_next' },
+                    }));
+                  }}
+                />
+                Validate structured output
+              </label>
+              {(form.json_guard?.enabled ?? true) && (
+                <label className="block">
+                  Max repairs
+                  <input
+                    type="number"
+                    min={0}
+                    max={8}
+                    value={form.json_guard?.max_repairs ?? 2}
+                    onChange={(e) => {
+                      const max = e.target.valueAsNumber;
+                      const max_repairs = Number.isFinite(max) ? Math.max(0, Math.min(8, Math.trunc(max))) : 0;
+                      setForm((f) => ({
+                        ...f,
+                        json_guard: { enabled: true, max_repairs, repair_strategy: 'same_then_next' },
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <span className="mt-1 block text-slate-500">Retry the same target first, then follow combo order.</span>
+                </label>
+              )}
+          </> },
+          group.kind === 'llm' && { title: 'Cache', content: <>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={cache.enabled} onChange={(e) => updateCache({ enabled: e.target.checked })} />
+                Enable response cache
+              </label>
+              {(cache.enabled || form.cache?.semantic) && (
+                <>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="block">
+                      TTL (seconds)
+                      <input type="number" min="1" value={cache.ttl_secs} onChange={(e) => updateCache({ ttl_secs: Number(e.target.value) })}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                    </label>
+                    <label className="block">
+                      Max entries
+                      <input type="number" min="1" value={cache.max_entries} onChange={(e) => updateCache({ max_entries: Number(e.target.value) })}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={cache.allow_nonzero_temperature} onChange={(e) => updateCache({ allow_nonzero_temperature: e.target.checked })} />
+                    Allow caching requests with positive temperature
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={cache.semantic} onChange={(e) => updateCache({ semantic: e.target.checked })} />
+                    Match similar text prompts
+                  </label>
+                  {cache.semantic && (
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <label className="block">
+                        Embedding gateway
+                        <select value={cache.embedding_gateway ?? ''} onChange={(e) => updateCache({ embedding_gateway: e.target.value || null, embedding_combo: null })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                          <option value="">Select gateway</option>
+                          {embeddingGateways.map(([id]) => <option key={id}>{id}</option>)}
+                        </select>
+                      </label>
+                      <label className="block">
+                        Embedding combo
+                        <select value={cache.embedding_combo ?? ''} onChange={(e) => updateCache({ embedding_combo: e.target.value || null })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+                          <option value="">Select combo</option>
+                          {embeddingCombos.map(({ id }) => <option key={id}>{id}</option>)}
+                        </select>
+                      </label>
+                      <label className="block">
+                        Similarity threshold
+                        <input type="number" min="0" max="1" step="0.01" value={cache.similarity_threshold}
+                          onChange={(e) => updateCache({ similarity_threshold: Number(e.target.value) })}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" />
+                      </label>
+                    </div>
+                  )}
+                </>
+              )}
+          </> },
+        ]} />
       </Drawer>
     </div>
   );

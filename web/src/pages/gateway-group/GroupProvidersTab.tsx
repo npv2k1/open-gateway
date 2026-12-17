@@ -1,3 +1,5 @@
+import { EditorSections } from '../../shared/ui/EditorSections';
+import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { providerNameTaken } from '../../features/providers/credentials';
 import { Button, EmptyState, ErrorState, Input } from '../../shared/ui';
 import { ProviderCard } from '../../features/providers/ProviderCard';
@@ -44,6 +46,7 @@ export function GroupProvidersTab({
   onChangeDraft: (fn: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
 }) {
+  const [bulkText, setBulkText] = useState('');
   const catalog = useCatalog();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -64,6 +67,12 @@ export function GroupProvidersTab({
     models: string[];
     error?: string | null;
   } | null>(null);
+  const canDiscard = useEditorGuard(drawerOpen, { form, nameInput, credMode, urlValues, bulkText });
+  const closeEditor = () => {
+    if (!canDiscard()) return;
+    setDrawerOpen(false);
+    onEditIdChange(null);
+  };
   const appliedRef = useRef<string | null>(null);
 
   const validFormats = GATEWAY_KIND_META[group.kind].validFormats;
@@ -157,6 +166,7 @@ export function GroupProvidersTab({
     setFormErr(null);
     setTestConnResult(null);
     setDiscoverResult(null);
+    setBulkText('');
     setDrawerOpen(true);
   };
 
@@ -179,6 +189,7 @@ export function GroupProvidersTab({
     setFormErr(null);
     setTestConnResult(null);
     setDiscoverResult(null);
+    setBulkText('');
     setDrawerOpen(true);
   };
 
@@ -326,6 +337,7 @@ export function GroupProvidersTab({
   };
 
   const saveProvider = () => {
+    if (bulkText.trim() && credMode === 'multi') return setFormErr('Import or clear the pasted keys before saving.');
     const cleanName = nameInput.trim();
     if (!cleanName) return setFormErr('Provider name is required.');
     if (!hasValidEndpoint()) return setFormErr('Base URL is required.');
@@ -460,16 +472,11 @@ export function GroupProvidersTab({
         open={drawerOpen}
         title={editingKey ? `Edit Provider: ${editingKey}` : `Add Provider to ${gatewayId}`}
         subtitle={`Valid formats for ${group.kind}: ${validFormats.join(', ')}`}
-        onClose={() => {
-          setDrawerOpen(false);
-          onEditIdChange(null);
-        }}
-        footer={<DraftActions error={formErr} onSave={saveProvider} onCancel={() => {
-          setDrawerOpen(false);
-          onEditIdChange(null);
-        }} />}
+        onClose={closeEditor}
+        footer={<DraftActions error={formErr} onSave={saveProvider} onCancel={closeEditor} />}
       >
-        <div className="space-y-3 text-xs">
+        <EditorSections sections={[
+          { title: 'General', content: <>
           {kindPresets.length > 0 && (
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">
@@ -492,7 +499,7 @@ export function GroupProvidersTab({
               </select>
             </label>
           )}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Provider ID</span>
               <input
@@ -547,15 +554,16 @@ export function GroupProvidersTab({
               </select>
             </label>
           </div>
-
-          {group.kind === 'llm' && (
-            <NativeToolsPicker
-              options={nativeTools?.formats[form.format] ?? []}
-              selected={form.native_tools ?? []}
-              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={form.enabled}
+              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
             />
-          )}
-
+            <span>Provider enabled</span>
+          </label>
+          </> },
+          { title: 'Connection', content: <>
           {form.format === 'decision' ? (
             <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
               <div className="font-semibold text-slate-700 dark:text-slate-200">
@@ -593,7 +601,7 @@ export function GroupProvidersTab({
                   }));
                 return (
                   <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <label
                         className="block"
                         title="binary uses noul (fast, 1 probability); graded uses score expected value over levels (finer ties)"
@@ -631,7 +639,7 @@ export function GroupProvidersTab({
                         </select>
                       </label>
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <label className="block">
                         <span className="text-[11px] text-slate-500">Concurrency</span>
                         <input
@@ -670,7 +678,7 @@ export function GroupProvidersTab({
                       </label>
                     </div>
                     {dr.isolation === 'batch' && (
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <label className="block">
                           <span className="text-[11px] text-slate-500">
                             Batch Max Questions
@@ -794,40 +802,6 @@ export function GroupProvidersTab({
             );
           })()}
 
-          {(form.format === 'openai' || !!form.auth_header) && (
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="block">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  Auth Header Override
-                </span>
-                <input
-                  value={form.auth_header || ''}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, auth_header: e.target.value || null }))
-                  }
-                  placeholder="Authorization (or api-key for Azure)"
-                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-              <label className="block">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  Auth Prefix Override
-                </span>
-                <input
-                  value={form.auth_prefix ?? ''}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      auth_prefix: e.target.value === '' && !f.auth_header ? null : e.target.value,
-                    }))
-                  }
-                  placeholder="Bearer  (empty string for raw key)"
-                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </label>
-            </div>
-          )}
-
           {form.format === 'edge_tts' && (
             <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/20 space-y-2">
               <div className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -903,6 +877,43 @@ export function GroupProvidersTab({
             </div>
           )}
 
+            </>
+          )}
+          </> },
+          form.format !== 'decision' && { title: 'Authentication', content: <>
+          {(form.format === 'openai' || !!form.auth_header) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Header Override
+                </span>
+                <input
+                  value={form.auth_header || ''}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, auth_header: e.target.value || null }))
+                  }
+                  placeholder="Authorization (or api-key for Azure)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  Auth Prefix Override
+                </span>
+                <input
+                  value={form.auth_prefix ?? ''}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      auth_prefix: e.target.value === '' && !f.auth_header ? null : e.target.value,
+                    }))
+                  }
+                  placeholder="Bearer  (empty string for raw key)"
+                  className="mt-0.5 w-full px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </label>
+            </div>
+          )}
           {form.format === 'cloudflare_clef' && (
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">
@@ -919,12 +930,19 @@ export function GroupProvidersTab({
             </label>
           )}
 
-          <ProviderCredentials form={form} setForm={setForm} credMode={credMode} setCredMode={setCredMode}
+          <ProviderCredentials bulkText={bulkText} setBulkText={setBulkText} form={form} setForm={setForm} credMode={credMode} setCredMode={setCredMode}
             pools={pools} oauthPools={oauthPools} />
-            </>
+          </> },
+          { title: 'Advanced', content: <>
+          {group.kind === 'llm' && (
+            <NativeToolsPicker
+              options={nativeTools?.formats[form.format] ?? []}
+              selected={form.native_tools ?? []}
+              onChange={(tools) => setForm((current) => ({ ...current, native_tools: tools }))}
+            />
           )}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Timeout (sec)</span>
               <input
@@ -949,17 +967,8 @@ export function GroupProvidersTab({
               />
             </label>
           </div>
-
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.enabled}
-              onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
-            />
-            <span>Provider enabled</span>
-          </label>
-
-          {form.format !== 'decision' && (
+          </> },
+          form.format !== 'decision' && { title: 'Diagnostics', content: <>
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1017,10 +1026,8 @@ export function GroupProvidersTab({
               </div>
             )}
           </div>
-          )}
-
-
-        </div>
+          </> },
+        ]} />
       </Drawer>
 
       <ProviderSetupWizardModal

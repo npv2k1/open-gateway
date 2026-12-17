@@ -5,6 +5,8 @@ import type { CredMode } from '../../pages/gateway-group/helpers';
 import type { GatewayProviderConfig, ApiKeyStrategy } from '../../types';
 
 export function ProviderCredentials({
+  bulkText,
+  setBulkText,
   form,
   setForm,
   credMode,
@@ -12,6 +14,8 @@ export function ProviderCredentials({
   pools,
   oauthPools,
 }: {
+  bulkText: string;
+  setBulkText: (text: string) => void;
   form: GatewayProviderConfig;
   setForm: Dispatch<SetStateAction<GatewayProviderConfig>>;
   credMode: CredMode;
@@ -19,15 +23,11 @@ export function ProviderCredentials({
   pools: string[];
   oauthPools: string[];
 }) {
-  const [bulkText, setBulkText] = useState('');
   const [showSingleKey, setShowSingleKey] = useState(false);
   const [showMultiKeys, setShowMultiKeys] = useState<Record<number, boolean>>({});
   const pending = keysToImport(bulkText, form.api_keys || []);
   return (
     <div>
-      <span className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
-        Authentication
-      </span>
       <div className="flex flex-wrap gap-1.5 mb-2">
         {(['single', 'multi', 'pool', 'oauth'] as CredMode[]).map((m) => (
           <button

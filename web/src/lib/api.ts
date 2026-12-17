@@ -230,8 +230,8 @@ export const api = {
       `${getBasePath()}/api/llm/logs/${encodeURIComponent(requestId)}/attempts`,
       { signal },
     ),
-  listVirtualKeys: () =>
-    requestJson<VirtualKeyRecord[]>(`${getBasePath()}/api/llm/keys`),
+  listVirtualKeys: (signal?: AbortSignal) =>
+    requestJson<VirtualKeyRecord[]>(`${getBasePath()}/api/llm/keys`, { signal }),
   createVirtualKey: (payload: {
     name: string;
     allowed_models: string[];

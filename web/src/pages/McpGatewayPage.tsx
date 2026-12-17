@@ -1,3 +1,5 @@
+import { EditorSections } from '../shared/ui/EditorSections';
+import { useEditorGuard } from '../hooks/useEditorGuard';
 import { ServerInspector } from '../features/mcp/ServerInspector';
 import { isToolAllowedInDraft } from '../features/mcp/policy';
 import { useQuery } from '@tanstack/react-query';
@@ -118,6 +120,9 @@ export function McpGatewayPage({
   const [formErr, setFormErr] = useState<string | null>(null);
   const [drawerTesting, setDrawerTesting] = useState(false);
   const [drawerInspect, setDrawerInspect] = useState<McpServerInspectResult | null>(null);
+
+  const canDiscard = useEditorGuard(drawerOpen, {form, nameInput, credMode, headersText, allowedInput, deniedInput, bulkText});
+  const closeEditor = () => { if (canDiscard()) setDrawerOpen(false); };
 
   // Server Inspector Drawer state
   const [inspectServerName, setInspectServerName] = useState<string | null>(null);
@@ -422,6 +427,7 @@ export function McpGatewayPage({
   };
 
   const saveServer = () => {
+    if (credMode === 'multi' && bulkText.trim()) return setFormErr('Import or clear the pasted keys before saving.');
     const cleanName = nameInput.trim();
     if (!cleanName || !/^[a-zA-Z0-9_-]+$/.test(cleanName)) {
       return setFormErr('Server ID is required (letters, numbers, hyphens, underscores).');
@@ -923,9 +929,9 @@ export function McpGatewayPage({
         width="max-w-2xl"
         title={editingKey ? `Edit MCP Server: ${editingKey}` : 'Add Upstream MCP Server'}
         subtitle="Configure upstream MCP URL, multi-key load balancing, prefix, and test live connectivity before saving."
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeEditor}
         footer={
-          <DraftActions error={formErr} onCancel={() => setDrawerOpen(false)} onSave={saveServer}>
+          <DraftActions error={formErr} onCancel={closeEditor} onSave={saveServer}>
             <button
               type="button"
               onClick={testDrawerServer}
@@ -938,80 +944,9 @@ export function McpGatewayPage({
           </DraftActions>
         }
       >
-        {drawerInspect && (
-          <div
-            className={`p-3 rounded-lg border text-xs space-y-2 ${
-              drawerInspect.ok
-                ? 'bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/30 dark:border-emerald-800'
-                : 'bg-red-50/70 border-red-200 dark:bg-red-950/30 dark:border-red-800'
-            }`}
-          >
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2">
-                {drawerInspect.ok ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-red-600" />
-                )}
-                <span className="font-semibold">
-                  {drawerInspect.ok ? 'MCP Connection Verified' : 'Connection Failed'}
-                </span>
-                {drawerInspect.server_info?.name && (
-                  <span className="font-mono text-slate-600 dark:text-slate-300">
-                    ({drawerInspect.server_info.name}{' '}
-                    {drawerInspect.server_info.version || ''})
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Badge tone="neutral">{drawerInspect.latency_ms.toFixed(0)} ms</Badge>
-                {drawerInspect.key_label && (
-                  <Badge tone="purple">key: {drawerInspect.key_label}</Badge>
-                )}
-                {drawerInspect.ok && (
-                  <Badge tone="blue">{drawerInspect.tools.length} tools found</Badge>
-                )}
-              </div>
-            </div>
-            {drawerInspect.error && (
-              <div className="font-mono text-[11px] text-red-700 dark:text-red-300">
-                {drawerInspect.error}
-              </div>
-            )}
-            {drawerInspect.oauth_discovery?.requires_oauth && (
-              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
-                <div className="font-semibold">
-                  MCP server returned 401 with OAuth Discovery metadata (RFC 9728 / 8414{drawerInspect.oauth_discovery.supports_dcr ? ' + DCR' : ''})
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      createDiscoveryOAuthPool(
-                        drawerInspect.oauth_discovery!,
-                        form.url.trim(),
-                      )
-                    }
-                    className="px-3 py-1 rounded bg-[#1155CB] text-white font-medium"
-                  >
-                    Create OAuth pool (discovery)
-                  </button>
-                  {form.oauth_pool && onOpenOAuthPool && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenOAuthPool(form.oauth_pool!)}
-                      className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 font-medium"
-                    >
-                      Open OAuth pool ({form.oauth_pool}) →
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className="grid grid-cols-2 gap-3">
+        <EditorSections sections={[
+          { title: 'General', content: <>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block">
             <span className="text-xs font-medium">Server ID</span>
             <input
@@ -1041,8 +976,9 @@ export function McpGatewayPage({
             className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
           />
         </label>
-
-        <div className="grid grid-cols-3 gap-3">
+          </> },
+          { title: 'Authentication', content: <>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <label className="block">
             <span className="text-xs font-medium">Auth Header</span>
             <input
@@ -1071,7 +1007,7 @@ export function McpGatewayPage({
 
         {/* 3-mode Key LB */}
         <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold">MCP Server Key Load Balancing</span>
             <div className="flex flex-wrap rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
               {(['single', 'multi', 'pool', 'oauth'] as const).map((m) => (
@@ -1292,8 +1228,9 @@ export function McpGatewayPage({
             </select>
           )}
         </div>
-
-        <div className="grid grid-cols-2 gap-3">
+          </> },
+          { title: 'Tool access', content: <>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block">
             <span className="text-xs font-medium">Allowed Tools (comma-sep, wildcard *)</span>
             <input
@@ -1313,7 +1250,82 @@ export function McpGatewayPage({
             />
           </label>
         </div>
-
+          </> },
+          !!drawerInspect && { title: 'Diagnostics', reveal: true, content: <>
+        {drawerInspect && (
+          <div
+            className={`p-3 rounded-lg border text-xs space-y-2 ${
+              drawerInspect.ok
+                ? 'bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/30 dark:border-emerald-800'
+                : 'bg-red-50/70 border-red-200 dark:bg-red-950/30 dark:border-red-800'
+            }`}
+          >
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                {drawerInspect.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-red-600" />
+                )}
+                <span className="font-semibold">
+                  {drawerInspect.ok ? 'MCP Connection Verified' : 'Connection Failed'}
+                </span>
+                {drawerInspect.server_info?.name && (
+                  <span className="font-mono text-slate-600 dark:text-slate-300">
+                    ({drawerInspect.server_info.name}{' '}
+                    {drawerInspect.server_info.version || ''})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Badge tone="neutral">{drawerInspect.latency_ms.toFixed(0)} ms</Badge>
+                {drawerInspect.key_label && (
+                  <Badge tone="purple">key: {drawerInspect.key_label}</Badge>
+                )}
+                {drawerInspect.ok && (
+                  <Badge tone="blue">{drawerInspect.tools.length} tools found</Badge>
+                )}
+              </div>
+            </div>
+            {drawerInspect.error && (
+              <div className="font-mono text-[11px] text-red-700 dark:text-red-300">
+                {drawerInspect.error}
+              </div>
+            )}
+            {drawerInspect.oauth_discovery?.requires_oauth && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
+                <div className="font-semibold">
+                  MCP server returned 401 with OAuth Discovery metadata (RFC 9728 / 8414{drawerInspect.oauth_discovery.supports_dcr ? ' + DCR' : ''})
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      createDiscoveryOAuthPool(
+                        drawerInspect.oauth_discovery!,
+                        form.url.trim(),
+                      )
+                    }
+                    className="px-3 py-1 rounded bg-[#1155CB] text-white font-medium"
+                  >
+                    Create OAuth pool (discovery)
+                  </button>
+                  {form.oauth_pool && onOpenOAuthPool && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenOAuthPool(form.oauth_pool!)}
+                      className="px-3 py-1 rounded border border-slate-300 dark:border-slate-700 font-medium"
+                    >
+                      Open OAuth pool ({form.oauth_pool}) →
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+          </> },
+        ]} />
       </Drawer>
 
       {inspectServerName && <ServerInspector key={inspectServerName} name={inspectServerName}

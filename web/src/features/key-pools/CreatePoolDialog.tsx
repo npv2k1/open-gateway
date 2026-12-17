@@ -1,3 +1,4 @@
+import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -33,6 +34,10 @@ export function CreatePoolDialog({
     defaultValues: { name: '', keys: '' },
   });
   const count = parseBulkKeys(watch('keys')).length;
+  const canDiscard = useEditorGuard(open, watch());
+  const cancel = () => {
+    if (canDiscard()) close();
+  };
   function close() {
     reset();
     onOpenChange(false);
@@ -40,11 +45,11 @@ export function CreatePoolDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => (next ? onOpenChange(true) : close())}
+      onOpenChange={(next) => (next ? onOpenChange(true) : cancel())}
       title="Add API Key Pool"
       footer={
         <>
-          <Button variant="secondary" onClick={close}>
+          <Button variant="secondary" onClick={cancel}>
             Cancel
           </Button>
           <Button form="create-key-pool" type="submit">

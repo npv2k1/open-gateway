@@ -1,3 +1,4 @@
+import { allowNavigation } from '../hooks/useEditorGuard';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBasePath } from './api';
 
@@ -396,6 +397,14 @@ export function useRouter() {
 
   useEffect(() => {
     const onPopState = () => {
+      if (!allowNavigation()) {
+        const prev = routeRef.current;
+        const url = buildHref(prev.tab, prev.query, getBasePath(), {
+          id: prev.gatewayId, tab: prev.gatewayTab, captureId: prev.captureId, oauthPoolId: prev.oauthPoolId,
+        });
+        window.history.pushState(prev.query.edit ? { editPushed: true } : null, '', url);
+        return;
+      }
       const next = parseRoute(window.location.pathname, window.location.search);
       routeRef.current = next;
       setRoute(next);
@@ -424,6 +433,7 @@ export function useRouter() {
       });
       const currentUrl = window.location.pathname + window.location.search;
       if (targetUrl !== currentUrl) {
+        if (!allowNavigation()) return;
         if (opts?.replace) {
           window.history.replaceState(null, '', targetUrl);
         } else {
