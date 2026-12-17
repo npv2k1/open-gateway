@@ -316,16 +316,17 @@ export const api = {
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  getMcpTools: () =>
-    requestJson<McpToolsSnapshot>(`${getBasePath()}/api/mcp/tools`),
-  inspectMcpServer: (server: string, config?: McpServerConfig) =>
+  getMcpTools: (signal?: AbortSignal) =>
+    requestJson<McpToolsSnapshot>(`${getBasePath()}/api/mcp/tools`, { signal }),
+  inspectMcpServer: (server: string, config?: McpServerConfig, signal?: AbortSignal) =>
     requestJson<McpServerInspectResult>(`${getBasePath()}/api/mcp/servers/inspect`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({ server, config: config || null }),
     }),
-  getMcpKeyHealth: () =>
-    requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`),
+  getMcpKeyHealth: (signal?: AbortSignal) =>
+    requestJson<McpKeyHealthSnapshot[]>(`${getBasePath()}/api/mcp/keys/health`, { signal }),
   getMcpLogs: (q: Partial<Record<'tool' | 'server' | 'combo' | 'status' | 'parent_id', string>> & { limit?: number; before_id?: number } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) {
@@ -486,9 +487,10 @@ export const api = {
         ),
       },
     ),
-  getGatewayProviderModels: (gw: string, provider: string, refresh = false) =>
+  getGatewayProviderModels: (gw: string, provider: string, refresh = false, signal?: AbortSignal) =>
     requestJson<CachedProviderModelsResponse>(
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=1' : ''}`,
+      { signal },
     ),
   buildLogsStreamUrl: (params: {
     gateway?: string;

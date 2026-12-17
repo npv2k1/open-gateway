@@ -1,15 +1,16 @@
+import { ComboCard } from '../../features/combos/ComboCard';
+import { DraftActions } from '../../shared/ui/DraftActions';
 import { useCatalog } from '../../features/providers/catalog';
 import { McpComboFields } from '../../components/McpComboFields';
 import { NativeToolsPicker } from '../../components/NativeToolsPicker';
 import { SplitConfigFields } from '../../components/SplitStages';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Edit2, GripVertical, Play, Plus, RotateCcw, Search, Trash2 } from 'lucide-react';
-import { Badge, StrategyBadge } from '../../components/Badges';
+import { ArrowDown, ArrowUp, GripVertical, Plus, RotateCcw, Search, Trash2 } from 'lucide-react';
 import { Drawer } from '../../components/Drawer';
 import { api } from '../../lib/api';
 import { aliasPlaceholderForKind, normalizeTargetForKind, quickComboModelForKind, reorderTargetsWithPriority, unitCostLabelForKind } from '../../lib/gatewayMeta';
-import { buildHref, isModifiedEvent } from '../../lib/router';
-import { type ComboAutoMode, type GatewayComboConfig, type ResponseCacheConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayTargetConfig, type LlmRoutingStrategy, type NativeToolCapabilities, type TargetHealthSnapshot } from '../../types';
+import { AutoRoutingFields } from '../../features/combos/AutoRoutingFields';
+import { type GatewayComboConfig, type ResponseCacheConfig, type GatewayConfig, type GatewayGroupConfig, type GatewayProviderConfig, type GatewayTargetConfig, type LlmRoutingStrategy, type NativeToolCapabilities, type TargetHealthSnapshot } from '../../types';
 import { TargetModelInput } from './TargetModelInput';
 import { DEFAULT_RESPONSE_CACHE, defaultAutoConfig, defaultSplitConfig, emptyCombo, emptyTarget, isAntigravityTarget } from './helpers';
 
@@ -279,7 +280,7 @@ export function GroupCombosTab({
           <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
             {(['all', 'combo', 'single'] as const).map((k) => (
               <button
-                key={k}
+                key={k} aria-pressed={kindFilter === k}
                 onClick={() => setKindFilter(k)}
                 className={`px-2.5 py-1.5 font-medium ${
                   kindFilter === k
@@ -292,7 +293,7 @@ export function GroupCombosTab({
             ))}
           </div>
           <select
-            value={strategyFilter}
+            aria-label="Filter by strategy" value={strategyFilter}
             onChange={(e) => setStrategyFilter(e.target.value)}
             className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
           >
@@ -307,7 +308,7 @@ export function GroupCombosTab({
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
             <input
-              value={search}
+              type="search" aria-label="Search combos" value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search combos..."
               className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
@@ -394,108 +395,14 @@ export function GroupCombosTab({
         </div>
       ) : (
         <div className="space-y-3">
-          {filtered.map((c) => {
-            const realIdx = group.combos.indexOf(c);
-            return (
-              <div
-                key={c.id}
-                className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono font-semibold text-sm">{c.id}</span>
-                    <StrategyBadge strategy={c.strategy} />
-                    <Badge tone={c.enabled ? 'emerald' : 'neutral'}>
-                      {c.enabled ? 'enabled' : 'disabled'}
-                    </Badge>
-                    {(c.aliases || []).map((al) => (
-                      <Badge key={al} tone="neutral">
-                        alias: {al}
-                      </Badge>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => onTestCombo(c.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
-                    >
-                      <Play className="w-3 h-3" /> Test
-                    </button>
-                    <button
-                      onClick={() => onEditIdChange(c.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:border-[#1155CB] text-xs"
-                    >
-                      <Edit2 className="w-3 h-3" /> Edit
-                    </button>
-                    <button
-                      onClick={() => {
-                        onUpdateGroup((g) => {
-                          g.combos.splice(realIdx, 1);
-                        });
-                        onToast(`Deleted combo "${c.id}" from draft.`);
-                      }}
-                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {c.strategy === 'split' && c.split && (
-                  <p className="text-[11px] text-slate-500">
-                    {c.split.planner} → {c.split.worker} ({c.split.max_parallel} parallel) → {c.split.merge === 'join' ? 'join' : c.split.aggregator}
-                  </p>
-                )}
-                {c.strategy === 'auto' && c.auto && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <Badge tone="neutral">
-                      decision: {c.auto.decision_gateway}/{c.auto.decision_combo}
-                    </Badge>
-                    <Badge tone="neutral">mode: {c.auto.mode}</Badge>
-                    {c.auto.fast_combo && <Badge tone="emerald">fast: {c.auto.fast_combo}</Badge>}
-                    {c.auto.strong_combo && (
-                      <Badge tone="blue">strong: {c.auto.strong_combo}</Badge>
-                    )}
-                    {c.auto.rules && c.auto.rules.length > 0 && (
-                      <Badge tone="neutral">{c.auto.rules.length} rule(s)</Badge>
-                    )}
-                    {c.auto.shadow && <Badge tone="amber">shadow</Badge>}
-                  </div>
-                )}
-
-                {c.targets.length > 0 && (
-                  <div className="flex flex-wrap gap-2 text-xs">
-                    {[...c.targets]
-                      .sort((a, b) => a.priority - b.priority)
-                      .map((t, i) => {
-                        const h = healthMap.get(`${c.id}|${t.provider}|${t.model}`);
-                        return (
-                          <div
-                            key={`${t.provider}:${t.model}:${i}`}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono ${
-                              !t.enabled
-                                ? 'opacity-50 border-slate-200 dark:border-slate-800'
-                                : h && !h.healthy
-                                  ? 'border-amber-300 bg-amber-50/60 dark:border-amber-800 dark:bg-amber-950/30'
-                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900'
-                            }`}
-                          >
-                            <span className="text-slate-400">#{t.priority}</span>
-                            <span>
-                              {t.provider}/{t.model}
-                            </span>
-                            {!t.enabled && <span className="text-[10px] text-amber-600">off</span>}
-                            {t.unit_cost != null && (
-                              <span className="text-[10px] text-slate-400">${t.unit_cost}/u</span>
-                            )}
-                          </div>
-                        );
-                      })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {filtered.map(combo => (
+            <ComboCard key={combo.id} combo={combo} healthMap={healthMap}
+              onTestCombo={onTestCombo} onEditIdChange={onEditIdChange}
+              onRemove={() => {
+                onUpdateGroup(g => { g.combos = g.combos.filter(c => c.id !== combo.id); });
+                onToast('Removed combo ' + combo.id + ' from draft.');
+              }} />
+          ))}
         </div>
       )}
 
@@ -507,25 +414,10 @@ export function GroupCombosTab({
           setDrawerOpen(false);
           onEditIdChange(null);
         }}
-        footer={
-          <>
-            <button
-              onClick={() => {
-                setDrawerOpen(false);
-                onEditIdChange(null);
-              }}
-              className="px-3.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={saveCombo}
-              className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
-            >
-              Save Combo
-            </button>
-          </>
-        }
+        footer={<DraftActions error={formErr} onSave={saveCombo} onCancel={() => {
+          setDrawerOpen(false);
+          onEditIdChange(null);
+        }} />}
       >
         <div className="space-y-3 text-xs">
           <div className="grid grid-cols-2 gap-3">
@@ -798,329 +690,8 @@ export function GroupCombosTab({
               onChange={(split) => setForm((current) => ({ ...current, split }))}
             />
           ) : form.strategy === 'auto' ? (
-            <div className="p-3 rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/40 dark:bg-purple-950/20 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-purple-900 dark:text-purple-200">
-                  Classifier Auto Routing
-                </span>
-                <a
-                  href={buildHref('usage', { tab: 'live', event: 'auto_decision' })}
-                  onClick={(e) => {
-                    if (!isModifiedEvent(e) && onOpenAutoLogs) {
-                      e.preventDefault();
-                      setDrawerOpen(false);
-                      onOpenAutoLogs();
-                    }
-                  }}
-                  className="text-[11px] font-medium text-[#1155CB] dark:text-blue-400 hover:underline"
-                >
-                  Recent auto requests →
-                </a>
-              </div>
-
-              {decisionGateways.length === 0 && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                  No gateway group with kind &quot;decision&quot; exists yet. Add a Decision gateway
-                  group from the sidebar first.
-                </p>
-              )}
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Decision Gateway</span>
-                  <select
-                    value={form.auto?.decision_gateway || ''}
-                    onChange={(e) => {
-                      const nextGw = e.target.value;
-                      const gwObj = draft.gateways?.[nextGw];
-                      const nextCombo = gwObj?.combos[0]?.id || '';
-                      setForm((f) => ({
-                        ...f,
-                        auto: {
-                          ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                          decision_gateway: nextGw,
-                          decision_combo: nextCombo,
-                        },
-                      }));
-                    }}
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="">— select —</option>
-                    {decisionGateways.map(([id]) => (
-                      <option key={id} value={id}>
-                        {id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Decision Combo</span>
-                  <select
-                    value={form.auto?.decision_combo || ''}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        auto: {
-                          ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                          decision_combo: e.target.value,
-                        },
-                      }))
-                    }
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="">— select —</option>
-                    {(draft.gateways?.[form.auto?.decision_gateway || '']?.combos || []).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Mode</span>
-                  <select
-                    value={form.auto?.mode || 'difficulty'}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        auto: {
-                          ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                          mode: e.target.value as ComboAutoMode,
-                        },
-                      }))
-                    }
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="difficulty">difficulty</option>
-                    <option value="rules">rules</option>
-                  </select>
-                </label>
-
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Threshold</span>
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={1}
-                    step={0.05}
-                    value={form.auto?.fast_threshold ?? 0.85}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        auto: {
-                          ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                          fast_threshold: Number(e.target.value) || 0.85,
-                        },
-                      }))
-                    }
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-300">Timeout (ms)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    step={50}
-                    value={form.auto?.timeout_ms ?? 750}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        auto: {
-                          ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                          timeout_ms: Number(e.target.value) || 750,
-                        },
-                      }))
-                    }
-                    className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </label>
-              </div>
-
-              {(form.auto?.mode || 'difficulty') === 'difficulty' ? (
-                <div className="grid grid-cols-2 gap-2.5">
-                  <label className="block">
-                    <span className="text-slate-600 dark:text-slate-300">Fast Combo</span>
-                    <select
-                      value={form.auto?.fast_combo || ''}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          auto: {
-                            ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                            fast_combo: e.target.value || null,
-                          },
-                        }))
-                      }
-                      className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="">— none —</option>
-                      {nonAutoCombos.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block">
-                    <span className="text-slate-600 dark:text-slate-300">Strong Combo</span>
-                    <select
-                      value={form.auto?.strong_combo || ''}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          auto: {
-                            ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                            strong_combo: e.target.value || null,
-                          },
-                        }))
-                      }
-                      className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="">— none —</option>
-                      {nonAutoCombos.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <label className="block">
-                    <span className="text-slate-600 dark:text-slate-300">Default Fallback Combo</span>
-                    <select
-                      value={form.auto?.strong_combo || ''}
-                      onChange={(e) =>
-                        setForm((f) => ({
-                          ...f,
-                          auto: {
-                            ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                            strong_combo: e.target.value || null,
-                          },
-                        }))
-                      }
-                      className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="">— none —</option>
-                      {nonAutoCombos.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-slate-600 dark:text-slate-300">
-                      Classification Rules ({form.auto?.rules?.length || 0})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setForm((f) => {
-                          const base = f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos);
-                          return {
-                            ...f,
-                            auto: {
-                              ...base,
-                              rules: [
-                                ...(base.rules || []),
-                                { condition: '', combo: nonAutoCombos[0]?.id || '' },
-                              ],
-                            },
-                          };
-                        })
-                      }
-                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700"
-                    >
-                      + Add Rule
-                    </button>
-                  </div>
-
-                  {(form.auto?.rules || []).map((rule, rIdx) => (
-                    <div key={rIdx} className="grid grid-cols-[1fr_140px_28px] gap-1.5 items-center">
-                      <input
-                        value={rule.condition}
-                        placeholder="Condition (e.g. Write code or debug)"
-                        onChange={(e) =>
-                          setForm((f) => {
-                            const base =
-                              f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos);
-                            const rules = [...(base.rules || [])];
-                            rules[rIdx] = { ...rule, condition: e.target.value };
-                            return { ...f, auto: { ...base, rules } };
-                          })
-                        }
-                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                      />
-                      <select
-                        value={rule.combo}
-                        onChange={(e) =>
-                          setForm((f) => {
-                            const base =
-                              f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos);
-                            const rules = [...(base.rules || [])];
-                            rules[rIdx] = { ...rule, combo: e.target.value };
-                            return { ...f, auto: { ...base, rules } };
-                          })
-                        }
-                        className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                      >
-                        {nonAutoCombos.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.id}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setForm((f) => {
-                            const base =
-                              f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos);
-                            return {
-                              ...f,
-                              auto: {
-                                ...base,
-                                rules: (base.rules || []).filter((_, j) => j !== rIdx),
-                              },
-                            };
-                          })
-                        }
-                        className="p-1 text-red-500"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={!!form.auto?.shadow}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      auto: {
-                        ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                        shadow: e.target.checked,
-                      },
-                    }))
-                  }
-                />
-                <span>Shadow mode (classify &amp; log only, serve default combo)</span>
-              </label>
-            </div>
+            <AutoRoutingFields form={form} setForm={setForm} draft={draft} decisionGateways={decisionGateways}
+              nonAutoCombos={nonAutoCombos} onOpenAutoLogs={onOpenAutoLogs && (() => { setDrawerOpen(false); onOpenAutoLogs(); })} />
           ) : (
             <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1198,6 +769,7 @@ export function GroupCombosTab({
                     </select>
 
                     <TargetModelInput
+                      key={JSON.stringify([gatewayId, t.provider])}
                       gatewayId={gatewayId}
                       kind={group.kind}
                       provider={t.provider}
@@ -1618,7 +1190,7 @@ export function GroupCombosTab({
             />
             <span>Combo enabled</span>
           </label>
-          {formErr && <p className="text-red-600 dark:text-red-400">{formErr}</p>}
+
         </div>
       </Drawer>
     </div>

@@ -13,11 +13,12 @@ export function ProviderModelCountBadge({
   gatewayId: string;
   provider: string;
 }) {
-  const { models, fetchedAt, stale, loading, refresh } = useProviderModels(gatewayId, provider);
+  const { models, fetchedAt, stale, loading, refresh, error } = useProviderModels(gatewayId, provider);
+  if (loading && models.length === 0) return <span role="status" className="text-xs">Loading models…</span>;
   if (!loading && fetchedAt === 0 && models.length === 0) {
     return (
       <span className="inline-flex items-center gap-1.5">
-        <Badge tone="neutral">Not fetched</Badge>
+        <Badge tone={error ? 'amber' : 'neutral'}>{error ? 'Models unavailable' : 'Not fetched'}</Badge>
         <button
           type="button"
           onClick={() => refresh()}
@@ -25,7 +26,7 @@ export function ProviderModelCountBadge({
           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-[#1155CB] hover:text-[#1155CB]"
         >
           <RefreshCw className="w-2.5 h-2.5" />
-          Fetch
+          {error ? 'Retry' : 'Fetch'}
         </button>
       </span>
     );
@@ -38,6 +39,8 @@ export function ProviderModelCountBadge({
       <button
         type="button"
         onClick={() => refresh()}
+        disabled={loading}
+        aria-label={'Refresh models for ' + provider}
         title="Refresh cached model list"
         className="p-0.5 text-slate-400 hover:text-[#1155CB]"
       >
@@ -100,6 +103,7 @@ export function TargetModelInput({
     ],
   );
 
+  const catalogButton = useRef<HTMLButtonElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!catalogOpen) return;
@@ -107,15 +111,19 @@ export function TargetModelInput({
       if (!rootRef.current?.contains(e.target as Node)) setCatalogOpen(false);
     };
     const closeOnEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCatalogOpen(false);
+      if (e.key !== 'Escape' || !rootRef.current?.contains(e.target as Node)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setCatalogOpen(false);
+      catalogButton.current?.focus();
     };
     document.addEventListener('mousedown', closeOutside);
     document.addEventListener('focusin', closeOutside);
-    document.addEventListener('keydown', closeOnEscape);
+    window.addEventListener('keydown', closeOnEscape, true);
     return () => {
       document.removeEventListener('mousedown', closeOutside);
       document.removeEventListener('focusin', closeOutside);
-      document.removeEventListener('keydown', closeOnEscape);
+      window.removeEventListener('keydown', closeOnEscape, true);
     };
   }, [catalogOpen]);
 
@@ -182,7 +190,7 @@ export function TargetModelInput({
     <div ref={rootRef} className="space-y-1 min-w-0">
       <div className="flex gap-1 relative">
         <input
-          list={datalistId}
+          aria-label="Upstream model ID" list={datalistId}
           value={value}
           onChange={(e) => pickModel(e.target.value)}
           placeholder="upstream model ID"
@@ -195,6 +203,7 @@ export function TargetModelInput({
         </datalist>
         <button
           type="button"
+          ref={catalogButton} aria-expanded={catalogOpen}
           onClick={() => setCatalogOpen((o) => !o)}
           title="Pick model from catalog & cached list"
           className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-600 dark:text-slate-300 hover:border-[#1155CB] shrink-0"
@@ -229,6 +238,7 @@ export function TargetModelInput({
                     type="button"
                     onClick={() => {
                       pickModel(mId);
+                      catalogButton.current?.focus();
                       setCatalogOpen(false);
                     }}
                     className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center justify-between gap-2 text-[11px]"
@@ -252,7 +262,7 @@ export function TargetModelInput({
 
       <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
         {stale && <span className="text-amber-600">stale</span>}
-        {fetchErr && <span className="text-red-500 truncate max-w-[240px]">{fetchErr}</span>}
+        {fetchErr && <span role="alert" className="text-red-500 break-words">{fetchErr}</span>}
         {(meta?.context_window || catMeta?.ctx) && (
           <span>ctx {(((meta?.context_window || catMeta?.ctx) || 0) / 1000).toFixed(0)}k</span>
         )}
