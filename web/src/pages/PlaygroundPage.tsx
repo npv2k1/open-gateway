@@ -1,3 +1,4 @@
+import { Select, SelectItem, MultiSelect } from '../shared/ui/Select';
 import { EmbeddingsPanel, type EmbeddingResult } from '../features/playground/EmbeddingsPanel';
 import { ConnectionResult, type VerifyResult } from '../features/playground/ConnectionResult';
 import { ChatComposer } from '../features/playground/ChatComposer';
@@ -1182,25 +1183,25 @@ ${parsed.error.message ?? 'Request failed'}` : '');
         <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
           Gateway Group
         </span>
-        <select
+        <Select
           value={activeGatewayId}
-          onChange={(e) => {
-            const nextId = e.target.value;
+          onValueChange={(nextValue) => {
+            const nextId = nextValue;
             setSelectedGatewayId(nextId);
             onUpdateQuery?.(
               { gateway: nextId, combo: null, provider: null, model: null },
               { replace: true },
             );
           }}
-          className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          className="mt-1 w-full text-xs font-mono"
         >
           {sidebarItems.map((item) => (
-            <option key={item.id} value={item.id}>
+            <SelectItem key={item.id} value={item.id}>
               {item.id} — {GATEWAY_KIND_META[item.kind].shortLabel} ({item.combosCount} combo
               {item.combosCount === 1 ? '' : 's'})
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
       </label>
     );
   };
@@ -1255,17 +1256,17 @@ ${parsed.error.message ?? 'Request failed'}` : '');
             {combos.length === 0 ? (
               renderMissingComboBanner()
             ) : (
-              <select
+              <Select
                 value={selectedCombo}
-                onChange={(e) => setSelectedCombo(e.target.value)}
-                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                onValueChange={setSelectedCombo}
+                className="mt-1 w-full font-mono"
               >
                 {combos.map((c) => (
-                  <option key={c.id} value={c.id}>
+                  <SelectItem key={c.id} value={c.id}>
                     {c.id}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             )}
           </label>
 
@@ -1334,15 +1335,15 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               <div className="grid grid-cols-2 gap-2">
                 <label className="block">
                   <span className="font-medium text-slate-600 dark:text-slate-300">Format</span>
-                  <select
+                  <Select
                     value={ttsFormat}
-                    onChange={(e) => setTtsFormat(e.target.value)}
-                    className="mt-1 w-full px-2 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    onValueChange={setTtsFormat}
+                    className="mt-1 w-full font-mono"
                   >
-                    <option value="mp3">mp3</option>
-                    <option value="opus">opus</option>
-                    <option value="wav">wav</option>
-                  </select>
+                    <SelectItem value="mp3">mp3</SelectItem>
+                    <SelectItem value="opus">opus</SelectItem>
+                    <SelectItem value="wav">wav</SelectItem>
+                  </Select>
                 </label>
                 <label className="block">
                   <span className="font-medium text-slate-600 dark:text-slate-300">Speed</span>
@@ -1423,24 +1424,24 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                       }}
                       className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     />
-                    <select
+                    <Select aria-label="Question type"
                       value={q.type}
-                      onChange={(e) => {
+                      onValueChange={(nextValue) => {
                         setDecisionError(null);
                         setDecisionQuestions((qs) =>
                           qs.map((item, idx) =>
                             idx === qi
-                              ? { ...item, type: e.target.value as DecisionQuestionType }
+                              ? { ...item, type: nextValue as DecisionQuestionType }
                               : item,
                           ),
                         );
                       }}
-                      className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      className="font-mono"
                     >
-                      <option value="choice">choice</option>
-                      <option value="score">score</option>
-                      <option value="noul">noul</option>
-                    </select>
+                      <SelectItem value="choice">choice</SelectItem>
+                      <SelectItem value="score">score</SelectItem>
+                      <SelectItem value="noul">noul</SelectItem>
+                    </Select>
                     <button
                       type="button"
                       onClick={() => {
@@ -1866,24 +1867,24 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               {combos.length === 0 ? (
                 renderMissingComboBanner()
               ) : (
-                <select
+                <Select
                   value={selectedCombo}
-                  onChange={(e) => {
-                    setSelectedCombo(e.target.value);
+                  onValueChange={(nextValue) => {
+                    setSelectedCombo(nextValue);
                     setVerifyResult(null);
                     onUpdateQuery?.(
-                      { combo: e.target.value || null, provider: null, model: null },
+                      { combo: nextValue || null, provider: null, model: null },
                       { replace: true },
                     );
                   }}
-                  className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="mt-1 w-full text-xs font-mono"
                 >
                   {combos.map((m) => (
-                    <option key={m.id} value={m.id}>
+                    <SelectItem key={m.id} value={m.id}>
                       {m.id} ({m.targets.length} tier{m.targets.length === 1 ? '' : 's'})
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               )}
             </label>
 
@@ -1920,10 +1921,10 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 Provider
               </span>
-              <select
+              <Select
                 value={selectedProvider}
-                onChange={(e) => {
-                  const nextP = e.target.value;
+                onValueChange={(nextValue) => {
+                  const nextP = nextValue;
                   setSelectedProvider(nextP);
                   setVerifyResult(null);
                   const cat = findCatalogForProvider(nextP);
@@ -1937,17 +1938,17 @@ ${parsed.error.message ?? 'Request failed'}` : '');
                     { replace: true },
                   );
                 }}
-                className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full text-xs font-mono"
               >
                 {providerEntries.length === 0 && (
-                  <option value="">(no configured providers in {activeGatewayId})</option>
+                  <SelectItem value="">(no configured providers in {activeGatewayId})</SelectItem>
                 )}
                 {providerEntries.map(([id, p]) => (
-                  <option key={id} value={id}>
+                  <SelectItem key={id} value={id}>
                     {id} ({p.format}){!p.enabled ? ' [disabled]' : ''}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </label>
 
             {activeProviderCfg && (
@@ -1990,26 +1991,26 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               </div>
 
               {combinedProviderModels.length > 0 && (
-                <select
+                <Select aria-label="Provider model"
                   value={combinedProviderModels.includes(providerModel) ? providerModel : ''}
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      setProviderModel(e.target.value);
+                  onValueChange={(nextValue) => {
+                    if (nextValue) {
+                      setProviderModel(nextValue);
                       onUpdateQuery?.(
-                        { combo: null, provider: selectedProvider || null, model: e.target.value },
+                        { combo: null, provider: selectedProvider || null, model: nextValue },
                         { replace: true },
                       );
                     }
                   }}
-                  className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="w-full text-xs font-mono"
                 >
-                  <option value="">-- Pick preset / live model --</option>
+                  <SelectItem value="">Pick preset / live model</SelectItem>
                   {combinedProviderModels.map((m) => (
-                    <option key={m} value={m}>
+                    <SelectItem key={m} value={m}>
                       {m}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               )}
 
               <input
@@ -2050,16 +2051,16 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 Ingress API
               </span>
-              <select
+              <Select
                 value={format}
-                onChange={(e) => { setFormat(e.target.value as ChatIngress); setResponsesChain({ scope: '', ids: [] }); }}
+                onValueChange={(nextValue) => { setFormat(nextValue as ChatIngress); setResponsesChain({ scope: '', ids: [] }); }}
                 disabled={sending}
-                className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full text-xs"
               >
-                <option value="openai">OpenAI (/chat/completions)</option>
-                <option value="responses">OpenAI Responses (stateful)</option>
-                <option value="anthropic">Anthropic (/messages)</option>
-              </select>
+                <SelectItem value="openai">OpenAI (/chat/completions)</SelectItem>
+                <SelectItem value="responses">OpenAI Responses (stateful)</SelectItem>
+                <SelectItem value="anthropic">Anthropic (/messages)</SelectItem>
+              </Select>
             </label>
             <label className="flex items-end pb-2 gap-2 text-xs">
               <input
@@ -2080,11 +2081,15 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               Use MCP tools
             </label>
             {enabledMcp && (
-              <select aria-label="MCP servers" multiple value={selectedMcpServers} disabled={sending}
-                onChange={(event) => setMcpServerOverride(Array.from(event.target.selectedOptions, (option) => option.value))}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-                {[...new Set([...mcpServers, ...selectedMcpServers])].sort().map((server) => <option key={server}>{server}</option>)}
-              </select>
+              <MultiSelect
+                aria-label="MCP servers"
+                placeholder="Select servers"
+                className="mt-1 w-full text-xs"
+                value={selectedMcpServers}
+                options={[...new Set([...mcpServers, ...selectedMcpServers])].sort()}
+                onValueChange={setMcpServerOverride}
+                disabled={sending}
+              />
             )}
           </div>
         )}
@@ -2129,15 +2134,15 @@ ${parsed.error.message ?? 'Request failed'}` : '');
               <>
                 <label className="block text-xs font-medium">
                   Response format
-                  <select
+                  <Select
                     value={structuredFormat}
-                    onChange={(e) => setStructuredFormat(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+                    onValueChange={setStructuredFormat}
+                    className="mt-1 w-full"
                   >
-                    <option value="text">Text</option>
-                    <option value="json_object">JSON object</option>
-                    <option value="json_schema">JSON Schema</option>
-                  </select>
+                    <SelectItem value="text">Text</SelectItem>
+                    <SelectItem value="json_object">JSON object</SelectItem>
+                    <SelectItem value="json_schema">JSON Schema</SelectItem>
+                  </Select>
                 </label>
                 {structuredFormat === 'json_schema' && (
                   <label className="block text-xs font-medium">

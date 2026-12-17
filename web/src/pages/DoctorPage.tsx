@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -167,19 +168,19 @@ export function DoctorPage({
             <span className="font-medium text-slate-700 dark:text-slate-200">Live probes</span>
           </label>
 
-          <select
+          <Select
             value={gatewayFilter}
-            onChange={(e) => setGatewayFilter(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs text-slate-700 dark:text-slate-200"
+            onValueChange={setGatewayFilter}
+            className="text-xs text-slate-700 dark:text-slate-200"
             aria-label="Filter gateway scope"
           >
-            <option value="">All gateways</option>
+            <SelectItem value="">All gateways</SelectItem>
             {gatewayIds.map((gid) => (
-              <option key={gid} value={gid}>
+              <SelectItem key={gid} value={gid}>
                 Gateway: {gid}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
 
           <button
             type="button"

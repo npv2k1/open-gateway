@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { useState } from 'react';
 import { Play } from 'lucide-react';
 import { Drawer } from '../../components/Drawer';
@@ -117,17 +118,17 @@ export function ToolRunner({
                       <div className="text-[11px] text-slate-500">{spec.description}</div>
                     )}
                     {spec.enum && spec.enum.length > 0 ? (
-                      <select
+                      <Select
                         value={JSON.stringify(curVal)}
-                        onChange={(e) => updateArgField(propName, JSON.parse(e.target.value))}
-                        className="w-full px-2.5 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        onValueChange={(nextValue) => updateArgField(propName, JSON.parse(nextValue))}
+                        className="w-full text-xs"
                       >
                         {spec.enum.map((opt) => (
-                          <option key={String(opt)} value={JSON.stringify(opt)}>
+                          <SelectItem key={String(opt)} value={JSON.stringify(opt)}>
                             {String(opt)}
-                          </option>
+                          </SelectItem>
                         ))}
-                      </select>
+                      </Select>
                     ) : spec.type === 'boolean' ? (
                       <input
                         type="checkbox"

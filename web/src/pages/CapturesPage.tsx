@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { CapturesTable } from '../features/captures/CapturesTable';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
@@ -486,31 +487,31 @@ export function CapturesPage({
       {/* Filter Bar */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5 text-xs">
         {!gatewayFilter && (
-          <select
+          <Select aria-label="Gateway"
             value={gateway}
-            onChange={(e) => setGateway(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+            onValueChange={setGateway}
+            className="font-mono"
           >
-            <option value="">All gateways</option>
+            <SelectItem value="">All gateways</SelectItem>
             {gatewayOptions.map((gw) => (
-              <option key={gw} value={gw}>
+              <SelectItem key={gw} value={gw}>
                 {gw}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
         )}
-        <select
+        <Select aria-label="Traffic type"
           value={trafficType}
-          onChange={(e) => setTrafficType(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+          onValueChange={setTrafficType}
+          className="font-mono"
         >
-          <option value="">All types</option>
+          <SelectItem value="">All types</SelectItem>
           {TRAFFIC_TYPES.map((t) => (
-            <option key={t} value={t}>
+            <SelectItem key={t} value={t}>
               {t}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
         <input
           value={combo}
           onChange={(e) => setCombo(e.target.value)}
@@ -523,17 +524,16 @@ export function CapturesPage({
           placeholder="Virtual key ID"
           className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
         />
-        <select
+        <Select aria-label="Status"
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+          onValueChange={setStatus}
         >
-          <option value="">All statuses</option>
-          <option value="2xx">2xx Success</option>
-          <option value="4xx">4xx Client error</option>
-          <option value="5xx">5xx Upstream error</option>
-          <option value="errors">All errors (&gt;=400)</option>
-        </select>
+          <SelectItem value="">All statuses</SelectItem>
+          <SelectItem value="2xx">2xx Success</SelectItem>
+          <SelectItem value="4xx">4xx Client error</SelectItem>
+          <SelectItem value="5xx">5xx Upstream error</SelectItem>
+          <SelectItem value="errors">All errors (&gt;=400)</SelectItem>
+        </Select>
         <div className={`relative ${gatewayFilter ? 'lg:col-span-3' : 'lg:col-span-2'}`}>
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
           <input

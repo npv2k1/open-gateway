@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -464,15 +465,14 @@ export function CostForecastPage({
                 key={idx}
                 className="flex flex-wrap items-center gap-2 p-2.5 rounded-lg border border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 text-xs"
               >
-                <select
+                <Select aria-label="Budget scope"
                   value={sc.kind}
-                  onChange={(e) => updateScope(idx, { kind: e.target.value as BudgetScopeKind })}
-                  className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1220]"
+                  onValueChange={(nextValue) => updateScope(idx, { kind: nextValue as BudgetScopeKind })}
                 >
-                  <option value="virtual_key">virtual_key</option>
-                  <option value="combo">combo</option>
-                  <option value="gateway">gateway</option>
-                </select>
+                  <SelectItem value="virtual_key">virtual_key</SelectItem>
+                  <SelectItem value="combo">combo</SelectItem>
+                  <SelectItem value="gateway">gateway</SelectItem>
+                </Select>
                 <input
                   type="text"
                   placeholder="Scope ID (e.g. team-a, smart)"

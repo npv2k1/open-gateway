@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import { Eye, EyeOff, Trash2 } from 'lucide-react';
 import { keysToImport } from './credentials';
@@ -80,35 +81,35 @@ export function ProviderCredentials({
       )}
 
       {credMode === 'pool' && (
-        <select
+        <Select
           aria-label="API key pool"
           value={form.api_key_pool || ''}
-          onChange={(e) => setForm((f) => ({ ...f, api_key_pool: e.target.value || null }))}
-          className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          onValueChange={(nextValue) => setForm((f) => ({ ...f, api_key_pool: nextValue || null }))}
+          className="w-full font-mono"
         >
-          <option value="">-- select API key pool --</option>
+          <SelectItem value="">Select API key pool</SelectItem>
           {pools.map((p) => (
-            <option key={p} value={p}>
+            <SelectItem key={p} value={p}>
               {p}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
       )}
 
       {credMode === 'oauth' && (
-        <select
+        <Select
           aria-label="OAuth pool"
           value={form.oauth_pool || ''}
-          onChange={(e) => setForm((f) => ({ ...f, oauth_pool: e.target.value || null }))}
-          className="w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+          onValueChange={(nextValue) => setForm((f) => ({ ...f, oauth_pool: nextValue || null }))}
+          className="w-full font-mono"
         >
-          <option value="">-- select OAuth pool --</option>
+          <SelectItem value="">Select OAuth pool</SelectItem>
           {oauthPools.map((p) => (
-            <option key={p} value={p}>
+            <SelectItem key={p} value={p}>
               {p}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
       )}
 
       {credMode === 'multi' && (
@@ -217,18 +218,17 @@ export function ProviderCredentials({
             >
               {form.format === 'cloudflare_clef' ? '+ Add account' : '+ Add Key'}
             </button>
-            <select
+            <Select
               aria-label="Key rotation strategy"
               value={form.key_strategy || 'round_robin'}
-              onChange={(e) =>
-                setForm((f) => ({ ...f, key_strategy: e.target.value as ApiKeyStrategy }))
+              onValueChange={(nextValue) =>
+                setForm((f) => ({ ...f, key_strategy: nextValue as ApiKeyStrategy }))
               }
-              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
             >
-              <option value="round_robin">round_robin</option>
-              <option value="random">random</option>
-              <option value="weight">weight</option>
-            </select>
+              <SelectItem value="round_robin">round_robin</SelectItem>
+              <SelectItem value="random">random</SelectItem>
+              <SelectItem value="weight">weight</SelectItem>
+            </Select>
           </div>
           <textarea
             rows={2}

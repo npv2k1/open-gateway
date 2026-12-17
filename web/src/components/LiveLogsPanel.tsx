@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { formatDurationMs } from '../shared/lib/format';
 import { useEffect, useRef, useState } from 'react';
@@ -125,30 +126,28 @@ export function LiveLogsPanel({
           placeholder="provider..."
           className="w-28 px-2.5 py-1.5 font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
         />
-        <select
+        <Select aria-label="Status"
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
+          onValueChange={setStatus}
         >
-          <option value="">All status</option>
-          <option value="2xx">2xx</option>
-          <option value="4xx">4xx</option>
-          <option value="5xx">5xx</option>
-        </select>
-        <select
+          <SelectItem value="">All status</SelectItem>
+          <SelectItem value="2xx">2xx</SelectItem>
+          <SelectItem value="4xx">4xx</SelectItem>
+          <SelectItem value="5xx">5xx</SelectItem>
+        </Select>
+        <Select aria-label="Event"
           value={eventFilter}
-          onChange={(e) => setEventFilter(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
+          onValueChange={setEventFilter}
         >
-          <option value="">All events</option>
-          <option value="request_started">request_started</option>
-          <option value="attempt">attempt</option>
-          <option value="auto_decision">auto_decision</option>
-          <option value="request_finished">request_finished</option>
-          <option value="oauth_refreshed">oauth_refreshed</option>
-          <option value="oauth_refresh_failed">oauth_refresh_failed</option>
-          <option value="oauth_needs_reauth">oauth_needs_reauth</option>
-        </select>
+          <SelectItem value="">All events</SelectItem>
+          <SelectItem value="request_started">request_started</SelectItem>
+          <SelectItem value="attempt">attempt</SelectItem>
+          <SelectItem value="auto_decision">auto_decision</SelectItem>
+          <SelectItem value="request_finished">request_finished</SelectItem>
+          <SelectItem value="oauth_refreshed">oauth_refreshed</SelectItem>
+          <SelectItem value="oauth_refresh_failed">oauth_refresh_failed</SelectItem>
+          <SelectItem value="oauth_needs_reauth">oauth_needs_reauth</SelectItem>
+        </Select>
         <label className="inline-flex items-center gap-1.5 px-2">
           <input
             type="checkbox"

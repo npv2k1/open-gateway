@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { useEffect, useState } from 'react';
 import { Lightbulb, Play, Plus, RefreshCw, Trash2, Workflow } from 'lucide-react';
 import { Badge } from '../Badges';
@@ -184,14 +185,14 @@ function WorkflowEditor({
             className={`${inputCls} font-mono mt-1 w-64`}
           />
         </label>
-        <select value={combo} onChange={(e) => setCombo(e.target.value)} className={`${inputCls} w-36`}>
-          <option value="">No combo</option>
+        <Select aria-label="Combo" value={combo} onValueChange={setCombo} className="w-36 text-xs">
+          <SelectItem value="">No combo</SelectItem>
           {combos.map((c) => (
-            <option key={c} value={c}>
+            <SelectItem key={c} value={c}>
               {c}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
         <button
           onClick={test}
           disabled={running}

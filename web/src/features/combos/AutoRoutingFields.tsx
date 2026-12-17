@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import type { Dispatch, SetStateAction } from 'react';
 import { Trash2 } from 'lucide-react';
 import { buildHref, isModifiedEvent } from '../../lib/router';
@@ -55,10 +56,10 @@ export function AutoRoutingFields({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <label className="block">
           <span className="text-slate-600 dark:text-slate-300">Decision Gateway</span>
-          <select
+          <Select
             value={form.auto?.decision_gateway || ''}
-            onChange={(e) => {
-              const nextGw = e.target.value;
+            onValueChange={(nextValue) => {
+              const nextGw = nextValue;
               const gwObj = draft.gateways?.[nextGw];
               const nextCombo = gwObj?.combos[0]?.id || '';
               setForm((f) => ({
@@ -70,61 +71,61 @@ export function AutoRoutingFields({
                 },
               }));
             }}
-            className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            className="mt-1 w-full font-mono"
           >
-            <option value="">— select —</option>
+            <SelectItem value="">Select gateway</SelectItem>
             {decisionGateways.map(([id]) => (
-              <option key={id} value={id}>
+              <SelectItem key={id} value={id}>
                 {id}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
         </label>
 
         <label className="block">
           <span className="text-slate-600 dark:text-slate-300">Decision Combo</span>
-          <select
+          <Select
             value={form.auto?.decision_combo || ''}
-            onChange={(e) =>
+            onValueChange={(nextValue) =>
               setForm((f) => ({
                 ...f,
                 auto: {
                   ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                  decision_combo: e.target.value,
+                  decision_combo: nextValue,
                 },
               }))
             }
-            className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            className="mt-1 w-full font-mono"
           >
-            <option value="">— select —</option>
+            <SelectItem value="">Select combo</SelectItem>
             {(draft.gateways?.[form.auto?.decision_gateway || '']?.combos || []).map((c) => (
-              <option key={c.id} value={c.id}>
+              <SelectItem key={c.id} value={c.id}>
                 {c.id}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
         </label>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         <label className="block">
           <span className="text-slate-600 dark:text-slate-300">Mode</span>
-          <select
+          <Select
             value={form.auto?.mode || 'difficulty'}
-            onChange={(e) =>
+            onValueChange={(nextValue) =>
               setForm((f) => ({
                 ...f,
                 auto: {
                   ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                  mode: e.target.value as ComboAutoMode,
+                  mode: nextValue as ComboAutoMode,
                 },
               }))
             }
-            className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            className="mt-1 w-full font-mono"
           >
-            <option value="difficulty">difficulty</option>
-            <option value="rules">rules</option>
-          </select>
+            <SelectItem value="difficulty">difficulty</SelectItem>
+            <SelectItem value="rules">rules</SelectItem>
+          </Select>
         </label>
 
         <label className="block">
@@ -174,75 +175,75 @@ export function AutoRoutingFields({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <label className="block">
             <span className="text-slate-600 dark:text-slate-300">Fast Combo</span>
-            <select
+            <Select
               value={form.auto?.fast_combo || ''}
-              onChange={(e) =>
+              onValueChange={(nextValue) =>
                 setForm((f) => ({
                   ...f,
                   auto: {
                     ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                    fast_combo: e.target.value || null,
+                    fast_combo: nextValue || null,
                   },
                 }))
               }
-              className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="mt-1 w-full font-mono"
             >
-              <option value="">— none —</option>
+              <SelectItem value="">None</SelectItem>
               {nonAutoCombos.map((c) => (
-                <option key={c.id} value={c.id}>
+                <SelectItem key={c.id} value={c.id}>
                   {c.id}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           <label className="block">
             <span className="text-slate-600 dark:text-slate-300">Strong Combo</span>
-            <select
+            <Select
               value={form.auto?.strong_combo || ''}
-              onChange={(e) =>
+              onValueChange={(nextValue) =>
                 setForm((f) => ({
                   ...f,
                   auto: {
                     ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                    strong_combo: e.target.value || null,
+                    strong_combo: nextValue || null,
                   },
                 }))
               }
-              className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="mt-1 w-full font-mono"
             >
-              <option value="">— none —</option>
+              <SelectItem value="">None</SelectItem>
               {nonAutoCombos.map((c) => (
-                <option key={c.id} value={c.id}>
+                <SelectItem key={c.id} value={c.id}>
                   {c.id}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
         </div>
       ) : (
         <div className="space-y-2">
           <label className="block">
             <span className="text-slate-600 dark:text-slate-300">Default Fallback Combo</span>
-            <select
+            <Select
               value={form.auto?.strong_combo || ''}
-              onChange={(e) =>
+              onValueChange={(nextValue) =>
                 setForm((f) => ({
                   ...f,
                   auto: {
                     ...(f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos)),
-                    strong_combo: e.target.value || null,
+                    strong_combo: nextValue || null,
                   },
                 }))
               }
-              className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="mt-1 w-full font-mono"
             >
-              <option value="">— none —</option>
+              <SelectItem value="">None</SelectItem>
               {nonAutoCombos.map((c) => (
-                <option key={c.id} value={c.id}>
+                <SelectItem key={c.id} value={c.id}>
                   {c.id}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
 
           <div className="flex items-center justify-between">
@@ -290,24 +291,24 @@ export function AutoRoutingFields({
                 }
                 className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
               />
-              <select
+              <Select aria-label="Rule combo"
                 value={rule.combo}
-                onChange={(e) =>
+                onValueChange={(nextValue) =>
                   setForm((f) => {
                     const base = f.auto ?? defaultAutoConfig(decisionGateways, nonAutoCombos);
                     const rules = [...(base.rules || [])];
-                    rules[rIdx] = { ...rule, combo: e.target.value };
+                    rules[rIdx] = { ...rule, combo: nextValue };
                     return { ...f, auto: { ...base, rules } };
                   })
                 }
-                className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="font-mono"
               >
                 {nonAutoCombos.map((c) => (
-                  <option key={c.id} value={c.id}>
+                  <SelectItem key={c.id} value={c.id}>
                     {c.id}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
               <button
                 type="button"
                 onClick={() =>

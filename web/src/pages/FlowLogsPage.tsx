@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft } from 'lucide-react';
 import { api } from '../lib/api';
+import { Select, SelectItem } from '../shared/ui/Select';
 import { formatDurationMs } from '../shared/lib/format';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
@@ -85,12 +86,14 @@ export function FlowLogsPage({
           <datalist id="trace-error-types">{errorTypes.map((kind) => <option key={kind} value={kind} />)}</datalist>
           <label className="space-y-1">
             <span>Time window</span>
-            <select className={inputStyle} value={window} onChange={(event) => setWindow(event.target.value)}>
-              <option value="fixed">Keep current range</option>
-              <option value="1">Last hour</option><option value="24">Last 24 hours</option>
-              <option value="168">Last 7 days</option><option value="720">Last 30 days</option>
-              <option value="all">All time</option>
-            </select>
+            <Select aria-label="Time window" className={inputStyle} value={window} onValueChange={setWindow}>
+              <SelectItem value="fixed">Keep current range</SelectItem>
+              <SelectItem value="1">Last hour</SelectItem>
+              <SelectItem value="24">Last 24 hours</SelectItem>
+              <SelectItem value="168">Last 7 days</SelectItem>
+              <SelectItem value="720">Last 30 days</SelectItem>
+              <SelectItem value="all">All time</SelectItem>
+            </Select>
           </label>
         </div>
         <div className="flex flex-wrap items-center gap-3">

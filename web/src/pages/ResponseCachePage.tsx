@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useEffect, useState } from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -88,10 +89,10 @@ export function ResponseCachePage({ onToast }: { onToast: (message: string) => v
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-semibold">Response Cache</h1>
         <div className="flex flex-wrap gap-2">
-          <select aria-label="Statistics period" className={control} value={period} onChange={(e) => setPeriod(e.target.value === 'last24h' ? 'last24h' : 'all')}>
-            <option value="all">All time</option>
-            <option value="last24h">Last 24 hours</option>
-          </select>
+          <Select aria-label="Statistics period" className={control} value={period} onValueChange={(nextValue) => setPeriod(nextValue === 'last24h' ? 'last24h' : 'all')}>
+            <SelectItem value="all">All time</SelectItem>
+            <SelectItem value="last24h">Last 24 hours</SelectItem>
+          </Select>
           <button type="button" className={button} onClick={() => setRevision((current) => current + 1)}>
             <RefreshCw size={14} /> Refresh
           </button>
@@ -146,10 +147,10 @@ export function ResponseCachePage({ onToast }: { onToast: (message: string) => v
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 p-4 dark:border-slate-800">
           <h2 className="text-sm font-semibold">Entries</h2>
           <div className="flex flex-wrap gap-2">
-            <select aria-label="Filter by combo" className={control} value={scope} onChange={(e) => setScope(e.target.value)}>
-              <option value="">All combos</option>
-              {stats?.map((row) => <option key={scopeKey(row)} value={scopeKey(row)}>{row.gateway} / {row.combo}</option>)}
-            </select>
+            <Select aria-label="Filter by combo" className={control} value={scope} onValueChange={setScope}>
+              <SelectItem value="">All combos</SelectItem>
+              {stats?.map((row) => <SelectItem key={scopeKey(row)} value={scopeKey(row)}>{row.gateway} / {row.combo}</SelectItem>)}
+            </Select>
             <input aria-label="Search prompt previews" className={control} placeholder="Search prompt previews" value={query} onChange={(e) => setQuery(e.target.value)} />
             <button className={`${button} text-red-700 dark:text-red-300`} type="button" disabled={busy || !totals.entries} onClick={() => void remove()}>
               <Trash2 size={14} /> Purge all

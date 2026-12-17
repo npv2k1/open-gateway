@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { Fragment, useState } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
 import { Badge } from '../Badges';
@@ -100,19 +101,19 @@ export function McpLogsPanel({
             placeholder="Exact tool name"
             className={`${inputCls} font-mono w-48`}
           />
-          <select value={status} onChange={(e) => setStatus(e.target.value)} className={inputCls}>
-            <option value="">All status</option>
-            <option value="ok">OK</option>
-            <option value="error">Error</option>
-          </select>
-          <select value={combo} onChange={(e) => setCombo(e.target.value)} className={inputCls}>
-            <option value="">All combos</option>
+          <Select aria-label="Status" value={status} onValueChange={setStatus} className="text-xs">
+            <SelectItem value="">All status</SelectItem>
+            <SelectItem value="ok">OK</SelectItem>
+            <SelectItem value="error">Error</SelectItem>
+          </Select>
+          <Select aria-label="Combo" value={combo} onValueChange={setCombo} className="text-xs">
+            <SelectItem value="">All combos</SelectItem>
             {combos.map((c) => (
-              <option key={c} value={c}>
+              <SelectItem key={c} value={c}>
                 {c}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
           {parentId && (
             <button onClick={() => setParentId('')} className="text-xs text-[#1155CB] hover:underline">
               Showing steps of one workflow call · show all

@@ -1,3 +1,4 @@
+import { Select, SelectItem, MultiSelect } from '../shared/ui/Select';
 import { VirtualKeysTable } from '../features/virtual-keys/VirtualKeysTable';
 import { EditorSections } from '../shared/ui/EditorSections';
 import { useEditorGuard } from '../hooks/useEditorGuard';
@@ -253,38 +254,38 @@ export function VirtualKeysPage({
             Quick Connect (OpenAI SDK &amp; Claude Code / Coding Agents)
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
+            <Select
               value={resolvedQuickGwId}
-              onChange={(e) => {
-                setQuickGwId(e.target.value);
+              onValueChange={(nextValue) => {
+                setQuickGwId(nextValue);
                 setQuickModelOverride('');
               }}
               aria-label="Gateway Group for Quick Connect"
-              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+              className="font-mono"
             >
               {gatewayEntries.length === 0 ? (
-                <option value="llm">llm (/llm/v1)</option>
+                <SelectItem value="llm">llm (/llm/v1)</SelectItem>
               ) : (
                 gatewayEntries.map(([id, g]) => (
-                  <option key={id} value={id}>
+                  <SelectItem key={id} value={id}>
                     {id} ({g.kind} · {g.path || `/${id}/v1`})
-                  </option>
+                  </SelectItem>
                 ))
               )}
-            </select>
+            </Select>
             {quickCombos.length > 0 && (
-              <select
+              <Select
                 value={sampleModel}
-                onChange={(e) => setQuickModelOverride(e.target.value)}
+                onValueChange={setQuickModelOverride}
                 aria-label="Combo for Quick Connect"
-                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                className="font-mono"
               >
                 {quickCombos.map((c) => (
-                  <option key={c.id} value={c.id}>
+                  <SelectItem key={c.id} value={c.id}>
                     {c.id}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             )}
           </div>
         </div>
@@ -461,27 +462,14 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
                       <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                         Allowed MCP servers (empty selection denies MCP tools)
                       </span>
-                      <select
-                        multiple
+                      <MultiSelect
+                        aria-label="Allowed MCP servers"
+                        placeholder="None allowed"
+                        className="mt-1 w-full text-xs"
                         value={allowedMcpServers}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                        onChange={(event) =>
-                          setAllowedMcpServers(
-                            Array.from(event.target.selectedOptions, (option) => option.value),
-                          )
-                        }
-                      >
-                        {[
-                          ...new Set([
-                            ...Object.keys(draft?.mcp?.servers ?? {}),
-                            ...allowedMcpServers,
-                          ]),
-                        ]
-                          .sort()
-                          .map((server) => (
-                            <option key={server}>{server}</option>
-                          ))}
-                      </select>
+                        options={[...new Set([...Object.keys(draft?.mcp?.servers ?? {}), ...allowedMcpServers])].sort()}
+                        onValueChange={setAllowedMcpServers}
+                      />
                     </label>
 
                     <label className="block">
@@ -555,19 +543,19 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
                       <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
                         Capture Policy
                       </span>
-                      <select
+                      <Select
                         value={capturePolicy}
-                        onChange={(e) => setCapturePolicy(e.target.value as CapturePolicy)}
-                        className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        onValueChange={(nextValue) => setCapturePolicy(nextValue as CapturePolicy)}
+                        className="mt-1 w-full text-xs"
                       >
-                        <option value="allow">
+                        <SelectItem value="allow">
                           allow (follow rules, sessions &amp; debug header)
-                        </option>
-                        <option value="never">
+                        </SelectItem>
+                        <SelectItem value="never">
                           never (privacy opt-out: never capture this key)
-                        </option>
-                        <option value="always">always (capture every request with this key)</option>
-                      </select>
+                        </SelectItem>
+                        <SelectItem value="always">always (capture every request with this key)</SelectItem>
+                      </Select>
                     </label>
                   </>
                 ),

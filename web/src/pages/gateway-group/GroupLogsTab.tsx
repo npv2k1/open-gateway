@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { McpUsageTrace } from '../../components/McpToolTrace';
 import { SplitUsageGroup } from '../../components/SplitStages';
 import { groupSplitRows } from '../../lib/splitLogs';
@@ -74,16 +75,15 @@ export function GroupLogsTab({
         </div>
         {mode === 'history' && (
           <div className="flex items-center gap-2">
-            <select
+            <Select aria-label="Response status"
               value={statusClass}
-              onChange={(e) => setStatusClass(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
+              onValueChange={setStatusClass}
             >
-              <option value="all">All statuses</option>
-              <option value="2xx">2xx success</option>
-              <option value="4xx">4xx client error</option>
-              <option value="5xx">5xx upstream error</option>
-            </select>
+              <SelectItem value="all">All statuses</SelectItem>
+              <SelectItem value="2xx">2xx success</SelectItem>
+              <SelectItem value="4xx">4xx client error</SelectItem>
+              <SelectItem value="5xx">5xx upstream error</SelectItem>
+            </Select>
             <button
               onClick={load}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700"

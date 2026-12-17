@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useMemo, useState, type ComponentType } from 'react';
 import {
   Background,
@@ -258,18 +259,18 @@ export function FlowGraphPage({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {mode === 'topology' && draft?.gateways && Object.keys(draft.gateways).length > 0 && (
-            <select
+            <Select aria-label="Gateway"
               value={gatewayFilter}
-              onChange={(e) => setGatewayFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+              onValueChange={setGatewayFilter}
+              className="text-xs"
             >
-              <option value="all">All gateways</option>
+              <SelectItem value="all">All gateways</SelectItem>
               {Object.keys(draft.gateways).map((id) => (
-                <option key={id} value={id}>
+                <SelectItem key={id} value={id}>
                   {id} ({draft.gateways![id].kind})
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           )}
           <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
           <button className={btn(mode === 'topology')} onClick={() => switchMode('topology')}>
@@ -290,10 +291,10 @@ export function FlowGraphPage({
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <label className="flex items-center gap-1.5">
             Last
-            <select value={limit} onChange={(e) => setLimit(Number(e.target.value))}
-              className="rounded-md border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700">
-              {[50, 100, 200, 500].map((n) => <option key={n} value={n}>{n}</option>)}
-            </select>
+            <Select value={limit} onValueChange={(nextValue) => setLimit(Number(nextValue))}
+              >
+              {[50, 100, 200, 500].map((n) => <SelectItem key={n} value={n}>{n}</SelectItem>)}
+            </Select>
             requests
           </label>
           <label className="flex items-center gap-1.5">

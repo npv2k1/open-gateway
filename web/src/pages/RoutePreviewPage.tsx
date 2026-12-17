@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useState } from 'react';
 import { CheckCircle2, CircleAlert, Route, Shuffle, XCircle } from 'lucide-react';
 import { api } from '../lib/api';
@@ -117,17 +118,17 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
           {gwIds.length > 0 && (
             <label className="mb-4 block text-sm font-medium">
               Gateway Group
-              <select
-                className={field}
+              <Select
+                className="mt-1.5 w-full"
                 value={gateway}
-                onChange={(e) => setGateway(e.target.value)}
+                onValueChange={setGateway}
               >
                 {gwIds.map((id) => (
-                  <option key={id} value={id}>
+                  <SelectItem key={id} value={id}>
                     {id} ({draft?.gateways?.[id]?.kind})
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
           <label className="block text-sm font-medium">
@@ -147,19 +148,19 @@ export function RoutePreviewPage({ adminPath, draft, dirty }: Props) {
           </label>
           <label className="mt-4 block text-sm font-medium">
             Endpoint
-            <select
-              className={field}
+            <Select
+              className="mt-1.5 w-full"
               value={sample.ingress}
-              onChange={(e) =>
-                setSample({ ...sample, ingress: e.target.value as RouteSampleRequest['ingress'] })
+              onValueChange={(nextValue) =>
+                setSample({ ...sample, ingress: nextValue as RouteSampleRequest['ingress'] })
               }
             >
               {INGRESS.map((i) => (
-                <option key={i.id} value={i.id}>
+                <SelectItem key={i.id} value={i.id}>
                   {i.label}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           <div className="mt-4 flex flex-wrap gap-4">
             {flag('tools', 'Has tools')}

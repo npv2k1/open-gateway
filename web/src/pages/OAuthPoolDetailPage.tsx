@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -633,21 +634,21 @@ export function OAuthPoolDetailPage({
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
               <span className="text-slate-500">Strategy</span>
-              <select
+              <Select
                 value={draftConfig.strategy || 'failover'}
-                onChange={(e) =>
+                onValueChange={(nextValue) =>
                   onChangeDraft((d) => {
                     if (d.oauth_pools?.[poolId]) {
-                      d.oauth_pools[poolId].strategy = e.target.value as OAuthPoolStrategy;
+                      d.oauth_pools[poolId].strategy = nextValue as OAuthPoolStrategy;
                     }
                   })
                 }
-                className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full font-mono"
               >
-                <option value="failover">failover</option>
-                <option value="round_robin">round_robin</option>
-                <option value="least_used">least_used</option>
-              </select>
+                <SelectItem value="failover">failover</SelectItem>
+                <SelectItem value="round_robin">round_robin</SelectItem>
+                <SelectItem value="least_used">least_used</SelectItem>
+              </Select>
             </label>
             <label className="block">
               <span className="text-slate-500">Client ID ($ENV supported)</span>

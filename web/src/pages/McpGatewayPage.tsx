@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { EditorSections } from '../shared/ui/EditorSections';
 import { useEditorGuard } from '../hooks/useEditorGuard';
 import { ServerInspector } from '../features/mcp/ServerInspector';
@@ -746,18 +747,18 @@ export function McpGatewayPage({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select
+            <Select
               aria-label="Filter by MCP server" value={serverFilter}
-              onChange={(e) => setServerFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+              onValueChange={setServerFilter}
+              className="text-xs font-mono"
             >
-              <option value="all">All servers ({servers.length})</option>
+              <SelectItem value="all">All servers ({servers.length})</SelectItem>
               {servers.map(([n]) => (
-                <option key={n} value={n}>
+                <SelectItem key={n} value={n}>
                   {n}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
             <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
               {(['all', 'enabled', 'disabled'] as const).map((st) => (
                 <button
@@ -1058,17 +1059,17 @@ export function McpGatewayPage({
           {credMode === 'multi' && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <select
+                <Select aria-label="Key strategy"
                   value={form.key_strategy}
-                  onChange={(e) =>
-                    setForm({ ...form, key_strategy: e.target.value as ApiKeyStrategy })
+                  onValueChange={(nextValue) =>
+                    setForm({ ...form, key_strategy: nextValue as ApiKeyStrategy })
                   }
-                  className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="text-xs"
                 >
-                  <option value="round_robin">round_robin</option>
-                  <option value="weight">weight</option>
-                  <option value="random">random</option>
-                </select>
+                  <SelectItem value="round_robin">round_robin</SelectItem>
+                  <SelectItem value="weight">weight</SelectItem>
+                  <SelectItem value="random">random</SelectItem>
+                </Select>
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -1200,33 +1201,33 @@ export function McpGatewayPage({
           )}
 
           {credMode === 'pool' && (
-            <select
+            <Select aria-label="API key pool"
               value={form.api_key_pool || ''}
-              onChange={(e) => setForm({ ...form, api_key_pool: e.target.value || null })}
-              className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              onValueChange={(nextValue) => setForm({ ...form, api_key_pool: nextValue || null })}
+              className="w-full text-xs"
             >
-              <option value="">-- Select API Key Pool --</option>
+              <SelectItem value="">Select API Key Pool</SelectItem>
               {poolNames.map((p) => (
-                <option key={p} value={p}>
+                <SelectItem key={p} value={p}>
                   {p}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           )}
 
           {credMode === 'oauth' && (
-            <select
+            <Select aria-label="OAuth pool"
               value={form.oauth_pool || ''}
-              onChange={(e) => setForm({ ...form, oauth_pool: e.target.value || null })}
-              className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              onValueChange={(nextValue) => setForm({ ...form, oauth_pool: nextValue || null })}
+              className="w-full text-xs"
             >
-              <option value="">-- Select OAuth Pool --</option>
+              <SelectItem value="">Select OAuth Pool</SelectItem>
               {oauthPoolNames.map((p) => (
-                <option key={p} value={p}>
+                <SelectItem key={p} value={p}>
                   {p}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           )}
         </div>
           </> },

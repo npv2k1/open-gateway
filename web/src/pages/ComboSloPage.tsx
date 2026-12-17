@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, HelpCircle, Pencil, RefreshCw } from 'lucide-react';
 import { Badge } from '../components/Badges';
@@ -259,14 +260,14 @@ export function ComboSloPage({ onToast }: { onToast: (msg: string) => void }) {
           </button>
           <label className="flex items-center gap-1 text-xs text-slate-500">
             <span className="sr-only">Combo</span>
-            <select value={combo} onChange={(e) => setCombo(e.target.value)} className={field}>
-              <option value="">All combos</option>
+            <Select value={combo} onValueChange={setCombo} className="text-xs">
+              <SelectItem value="">All combos</SelectItem>
               {comboOptions.map((c) => (
-                <option key={c} value={c}>
+                <SelectItem key={c} value={c}>
                   {c}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           <button
             onClick={() => setReloadTick((t) => t + 1)}

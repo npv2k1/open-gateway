@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { buildResponsesTurn } from '../lib/responses';
 import { resolvePlaygroundEndpoint } from '../lib/gatewayMeta';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -273,19 +274,19 @@ export function ModelComparePanel({
         <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-2 items-end">
           <label className="block">
             <span className="text-slate-600 dark:text-slate-300 font-medium">Saved prompt set</span>
-            <select
+            <Select
               value={activeSetId}
-              onChange={(e) => openSet(e.target.value)}
-              className={`mt-1 w-full ${inputCls}`}
+              onValueChange={openSet}
+              className="mt-1 w-full text-xs"
               aria-label="Saved prompt set"
             >
-              <option value="">(unsaved draft)</option>
+              <SelectItem value="">(unsaved draft)</SelectItem>
               {sets.map((s) => (
-                <option key={s.id} value={s.id}>
+                <SelectItem key={s.id} value={s.id}>
                   {s.name} ({s.prompts.length})
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           <label className="block">
             <span className="text-slate-600 dark:text-slate-300 font-medium">Set name</span>

@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useEffect, useState } from 'react';
 import { Activity, CheckCircle2, CircleAlert, Play, Square } from 'lucide-react';
 
@@ -83,9 +84,9 @@ export function RequestSimulatorPage() {
       <form className={panel} onSubmit={e => { e.preventDefault(); start(); }}>
         <h2 className="mb-5 font-semibold">Request setup</h2>
         <label className="block text-sm font-medium">Scenario
-          <select aria-label="Scenario" className={field} value={scenario} disabled={running} onChange={e => setScenario(e.target.value as Scenario)}>
-            {Object.entries(scenarios).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select>
+          <Select aria-label="Scenario" className="mt-2 w-full" value={scenario} disabled={running} onValueChange={(nextValue) => setScenario(nextValue as Scenario)}>
+            {Object.entries(scenarios).map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
+          </Select>
         </label>
         <label className="mt-5 block text-sm font-medium">Invoice payload
           <textarea spellCheck={false} disabled={running} value={payload} onChange={e => setPayload(e.target.value)}

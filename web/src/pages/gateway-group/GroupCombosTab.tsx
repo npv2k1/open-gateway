@@ -1,4 +1,5 @@
 import { Badge } from '../../components/Badges';
+import { Select, SelectGroup, SelectItem } from '../../shared/ui/Select';
 import { EditorSections } from '../../shared/ui/EditorSections';
 import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { ComboCard } from '../../features/combos/ComboCard';
@@ -308,19 +309,18 @@ export function GroupCombosTab({
               </button>
             ))}
           </div>
-          <select
+          <Select
             aria-label="Filter by strategy" value={strategyFilter}
-            onChange={(e) => setStrategyFilter(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]"
+            onValueChange={setStrategyFilter}
           >
-            <option value="all">All strategies</option>
-            <option value="priority">priority</option>
-            <option value="round_robin">round_robin</option>
-            <option value="weighted">weighted</option>
-            <option value="random">random</option>
-            <option value="auto">auto</option>
-            {group.kind === 'llm' && <option value="split">split</option>}
-          </select>
+            <SelectItem value="all">All strategies</SelectItem>
+            <SelectItem value="priority">priority</SelectItem>
+            <SelectItem value="round_robin">round_robin</SelectItem>
+            <SelectItem value="weighted">weighted</SelectItem>
+            <SelectItem value="random">random</SelectItem>
+            <SelectItem value="auto">auto</SelectItem>
+            {group.kind === 'llm' && <SelectItem value="split">split</SelectItem>}
+          </Select>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
             <input
@@ -444,10 +444,10 @@ export function GroupCombosTab({
             </label>
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Strategy</span>
-              <select
+              <Select
                 value={form.strategy}
-                onChange={(e) => {
-                  const next = e.target.value as LlmRoutingStrategy;
+                onValueChange={(nextValue) => {
+                  const next = nextValue as LlmRoutingStrategy;
                   setForm((f) => ({
                     ...f,
                     strategy: next,
@@ -458,15 +458,15 @@ export function GroupCombosTab({
                         : null,
                   }));
                 }}
-                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full font-mono"
               >
-                <option value="priority">priority</option>
-                <option value="round_robin">round_robin</option>
-                <option value="weighted">weighted</option>
-                <option value="random">random</option>
-                {group.kind === 'llm' && <option value="auto">auto (classifier)</option>}
-                {group.kind === 'llm' && <option value="split">Split (plan → parallel → merge)</option>}
-              </select>
+                <SelectItem value="priority">priority</SelectItem>
+                <SelectItem value="round_robin">round_robin</SelectItem>
+                <SelectItem value="weighted">weighted</SelectItem>
+                <SelectItem value="random">random</SelectItem>
+                {group.kind === 'llm' && <SelectItem value="auto">auto (classifier)</SelectItem>}
+                {group.kind === 'llm' && <SelectItem value="split">Split (plan → parallel → merge)</SelectItem>}
+              </Select>
             </label>
           </div>
 
@@ -556,11 +556,10 @@ export function GroupCombosTab({
                     <GripVertical className="w-3.5 h-3.5" />
                   </span>
                   <div className="flex-1 min-w-0 grid grid-cols-1 gap-2">
-                    <select
+                    <Select
                       aria-label={`Target ${idx + 1} provider or combo`}
                       value={t.combo ? `combo:${t.combo}` : `provider:${t.provider}`}
-                      onChange={(e) => {
-                        const value = e.target.value;
+                      onValueChange={(value) => {
                         const combo = value.startsWith('combo:') ? value.slice('combo:'.length) : undefined;
                         const provider = combo ? '' : value.slice('provider:'.length);
                         const next = combo || t.combo ? emptyTarget(provider, group.kind, t.priority) : t;
@@ -573,23 +572,31 @@ export function GroupCombosTab({
                           ),
                         }));
                       }}
-                      className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      className="font-mono"
                     >
                       {!t.combo && !providerNames.includes(t.provider) && (
-                        <option value={`provider:${t.provider}`}>{t.provider} (missing)</option>
+                        <SelectItem value={`provider:${t.provider}`}>{t.provider} (missing)</SelectItem>
                       )}
                       {t.combo && !nestedOptions.some((combo) => combo.id === t.combo) && (
-                        <option value={`combo:${t.combo}`}>{t.combo} (unavailable combo)</option>
+                        <SelectItem value={`combo:${t.combo}`}>{t.combo} (unavailable combo)</SelectItem>
                       )}
-                      <optgroup label="Providers">
-                        {providerNames.map((p) => <option key={p} value={`provider:${p}`}>{p}</option>)}
-                      </optgroup>
+                      <SelectGroup label="Providers">
+                        {providerNames.map((p) => (
+                          <SelectItem key={p} value={`provider:${p}`}>
+                            {p}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                       {nestedOptions.length > 0 && (
-                        <optgroup label="Combos">
-                          {nestedOptions.map((c) => <option key={c.id} value={`combo:${c.id}`}>{c.id}</option>)}
-                        </optgroup>
+                        <SelectGroup label="Combos">
+                          {nestedOptions.map((c) => (
+                            <SelectItem key={c.id} value={`combo:${c.id}`}>
+                              {c.id}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
                       )}
-                    </select>
+                    </Select>
 
                     {t.combo ? (
                       <div><Badge tone="blue">Combo</Badge></div>
@@ -903,23 +910,23 @@ export function GroupCombosTab({
                     </label>
                     <label className="space-y-0.5">
                       <span className="text-slate-500">Context Compression</span>
-                      <select
+                      <Select
                         value={t.context_compression ?? 'auto'}
-                        onChange={(e) =>
+                        onValueChange={(nextValue) =>
                           setForm((f) => {
                             const arr = [...f.targets];
                             arr[idx] = {
                               ...arr[idx],
-                              context_compression: e.target.value as 'auto' | 'off',
+                              context_compression: nextValue as 'auto' | 'off',
                             };
                             return { ...f, targets: arr };
                           })
                         }
-                        className="w-full px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        className="w-full"
                       >
-                        <option value="auto">auto</option>
-                        <option value="off">off</option>
-                      </select>
+                        <SelectItem value="auto">auto</SelectItem>
+                        <SelectItem value="off">off</SelectItem>
+                      </Select>
                     </label>
                     <label className="space-y-0.5">
                       <span className="text-slate-500">Audio In $/1M</span>
@@ -1188,19 +1195,19 @@ export function GroupCombosTab({
                     <div className="grid gap-2 sm:grid-cols-3">
                       <label className="block">
                         Embedding gateway
-                        <select value={cache.embedding_gateway ?? ''} onChange={(e) => updateCache({ embedding_gateway: e.target.value || null, embedding_combo: null })}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-                          <option value="">Select gateway</option>
-                          {embeddingGateways.map(([id]) => <option key={id}>{id}</option>)}
-                        </select>
+                        <Select value={cache.embedding_gateway ?? ''} onValueChange={(nextValue) => updateCache({ embedding_gateway: nextValue || null, embedding_combo: null })}
+                          className="mt-1 w-full">
+                          <SelectItem value="">Select gateway</SelectItem>
+                          {embeddingGateways.map(([id]) => <SelectItem value={id} key={id}>{id}</SelectItem>)}
+                        </Select>
                       </label>
                       <label className="block">
                         Embedding combo
-                        <select value={cache.embedding_combo ?? ''} onChange={(e) => updateCache({ embedding_combo: e.target.value || null })}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-                          <option value="">Select combo</option>
-                          {embeddingCombos.map(({ id }) => <option key={id}>{id}</option>)}
-                        </select>
+                        <Select value={cache.embedding_combo ?? ''} onValueChange={(nextValue) => updateCache({ embedding_combo: nextValue || null })}
+                          className="mt-1 w-full">
+                          <SelectItem value="">Select combo</SelectItem>
+                          {embeddingCombos.map(({ id }) => <SelectItem value={id} key={id}>{id}</SelectItem>)}
+                        </Select>
                       </label>
                       <label className="block">
                         Similarity threshold

@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useState } from 'react';
 import { Edit2, Plus, Send, Trash2 } from 'lucide-react';
 import { Badge } from '../components/Badges';
@@ -237,15 +238,15 @@ export function RoutesPage({
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
         <h3 className="text-sm font-semibold">Try a Gateway Request</h3>
         <div className="flex gap-2">
-          <select
+          <Select aria-label="HTTP method"
             value={tryMethod}
-            onChange={(e) => setTryMethod(e.target.value)}
-            className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            onValueChange={setTryMethod}
+            className="text-xs"
           >
             {METHODS.slice(0, 5).map((m) => (
-              <option key={m}>{m}</option>
+              <SelectItem value={m} key={m}>{m}</SelectItem>
             ))}
-          </select>
+          </Select>
           <input
             value={tryPath}
             onChange={(e) => setTryPath(e.target.value)}
@@ -341,60 +342,60 @@ export function RoutesPage({
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               API Key Pool
             </span>
-            <select
+            <Select
               value={form.api_key_pool || ''}
-              onChange={(e) =>
+              onValueChange={(nextValue) =>
                 setForm({
                   ...form,
-                  api_key_pool: e.target.value || null,
-                  oauth_pool: e.target.value ? null : form.oauth_pool,
+                  api_key_pool: nextValue || null,
+                  oauth_pool: nextValue ? null : form.oauth_pool,
                 })
               }
-              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="mt-1 w-full text-xs"
             >
-              <option value="">(none)</option>
+              <SelectItem value="">(none)</SelectItem>
               {pools.map((p) => (
-                <option key={p}>{p}</option>
+                <SelectItem value={p} key={p}>{p}</SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               OAuth Pool
             </span>
-            <select
+            <Select
               value={form.oauth_pool || ''}
-              onChange={(e) =>
+              onValueChange={(nextValue) =>
                 setForm({
                   ...form,
-                  oauth_pool: e.target.value || null,
-                  api_key_pool: e.target.value ? null : form.api_key_pool,
+                  oauth_pool: nextValue || null,
+                  api_key_pool: nextValue ? null : form.api_key_pool,
                 })
               }
-              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="mt-1 w-full text-xs"
             >
-              <option value="">(none)</option>
+              <SelectItem value="">(none)</SelectItem>
               {Object.entries(draft?.oauth_pools || {})
                 .filter(([, op]) => op.grant !== 'mcp_discovery')
                 .map(([p]) => (
-                  <option key={p} value={p}>
+                  <SelectItem key={p} value={p}>
                     {p}
-                  </option>
+                  </SelectItem>
                 ))}
-            </select>
+            </Select>
           </label>
         </div>
         <div className="grid grid-cols-2 gap-3">
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Protocol</span>
-            <select
+            <Select
               value={form.protocol}
-              onChange={(e) => setForm({ ...form, protocol: e.target.value as ProtocolType })}
-              className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              onValueChange={(nextValue) => setForm({ ...form, protocol: nextValue as ProtocolType })}
+              className="mt-1 w-full text-xs"
             >
-              <option value="http">http</option>
-              <option value="mcp">mcp (SSE)</option>
-            </select>
+              <SelectItem value="http">http</SelectItem>
+              <SelectItem value="mcp">mcp (SSE)</SelectItem>
+            </Select>
           </label>
           <label className="block">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">

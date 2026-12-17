@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useState } from 'react';
 import { Bell, CheckCircle2, Plus, RefreshCw, Send, Trash2, AlertTriangle } from 'lucide-react';
 import { Badge } from '../components/Badges';
@@ -458,21 +459,21 @@ export function AlertsPage({
                   className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2"
                 >
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <select
+                    <Select aria-label="Alert type"
                       value={rule.kind}
-                      onChange={(e) =>
+                      onValueChange={(nextValue) =>
                         patchAlerts((cfg) => {
-                          cfg.rules[idx].kind = e.target.value as AlertRuleKind;
+                          cfg.rules[idx].kind = nextValue as AlertRuleKind;
                         })
                       }
-                      className="px-2.5 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      className="font-mono"
                     >
                       {ALL_RULE_KINDS.map((rk) => (
-                        <option key={rk.kind} value={rk.kind}>
+                        <SelectItem key={rk.kind} value={rk.kind}>
                           {rk.kind} ({rk.label})
-                        </option>
+                        </SelectItem>
                       ))}
-                    </select>
+                    </Select>
                     <label className="inline-flex items-center gap-1">
                       <input
                         type="checkbox"

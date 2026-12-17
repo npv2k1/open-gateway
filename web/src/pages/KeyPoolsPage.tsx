@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { Suspense, lazy, useState } from 'react';
 import { BarChart3, Eye, EyeOff, FileText, Plus, Trash2 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
@@ -141,16 +142,16 @@ export function KeyPoolsPage({
               <span className="text-xs font-normal text-slate-400">{showCharts ? 'hide charts' : 'show charts'}</span>
             </button>
             <div className="flex items-center gap-2">
-              <select
+              <Select aria-label="Filter by pool"
                 value={statPool}
-                onChange={(e) => setStatPool(e.target.value)}
-                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                onValueChange={setStatPool}
+                className="text-xs"
               >
-                <option value="">All pools</option>
+                <SelectItem value="">All pools</SelectItem>
                 {pools.map(([name]) => (
-                  <option key={name} value={name}>{name}</option>
+                  <SelectItem key={name} value={name}>{name}</SelectItem>
                 ))}
-              </select>
+              </Select>
               <div className="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
                 {STAT_WINDOWS.map((w) => (
                   <button
@@ -236,37 +237,37 @@ export function KeyPoolsPage({
               <div className="p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 border-b border-slate-100 dark:border-slate-800">
                 <label className="block">
                   <span className="text-xs text-slate-500">Strategy</span>
-                  <select
+                  <Select
                     value={pool.strategy}
-                    onChange={(e) =>
+                    onValueChange={(nextValue) =>
                       onChangeDraft((d) => {
-                        d.api_key_pools[name].strategy = e.target.value as ApiKeyStrategy;
+                        d.api_key_pools[name].strategy = nextValue as ApiKeyStrategy;
                       })
                     }
-                    className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    className="mt-1 w-full text-xs"
                   >
-                    <option value="round_robin">round_robin</option>
-                    <option value="random">random</option>
-                    <option value="weight">weight</option>
-                  </select>
+                    <SelectItem value="round_robin">round_robin</SelectItem>
+                    <SelectItem value="random">random</SelectItem>
+                    <SelectItem value="weight">weight</SelectItem>
+                  </Select>
                 </label>
                 <label className="block">
                   <span className="text-xs text-slate-500">Inject As</span>
-                  <select
+                  <Select
                     value={mode}
-                    onChange={(e) =>
+                    onValueChange={(nextValue) =>
                       onChangeDraft((d) => {
                         d.api_key_pools[name].query_param_name =
-                          e.target.value === 'query'
+                          nextValue === 'query'
                             ? d.api_key_pools[name].query_param_name || 'api_key'
                             : null;
                       })
                     }
-                    className="mt-1 w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    className="mt-1 w-full text-xs"
                   >
-                    <option value="header">Header</option>
-                    <option value="query">Query parameter</option>
-                  </select>
+                    <SelectItem value="header">Header</SelectItem>
+                    <SelectItem value="query">Query parameter</SelectItem>
+                  </Select>
                 </label>
                 <label className="block">
                   <span className="text-xs text-slate-500">

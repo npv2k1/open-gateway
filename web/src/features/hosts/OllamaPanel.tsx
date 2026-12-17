@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
-import { Button, Dialog, Input, Select } from '../../shared/ui';
+import { Button, Dialog, Input, Select, SelectItem } from '../../shared/ui';
 import type { GatewayConfig, HostMetrics } from '../../types';
 import { editDraft } from '../configuration/draft';
 import {
@@ -43,8 +43,8 @@ function RouteForm({ name, draft, update, model, info, done }: HostProps & {
     }}>
       <p>Route <strong>{model}</strong> through {name}. Review and apply the draft to activate it.</p>
       <label className="block">Gateway
-        <Select value={gateway} onChange={(e) => setGateway(e.target.value)}>
-          {choices.map(([key, group]) => <option key={key} value={key}>{key} · {group.kind}</option>)}
+        <Select aria-label="Gateway" value={gateway} onValueChange={setGateway}>
+          {choices.map(([key, group]) => <SelectItem key={key} value={key}>{key} · {group.kind}</SelectItem>)}
         </Select>
       </label>
       <label className="block">Provider and combo name

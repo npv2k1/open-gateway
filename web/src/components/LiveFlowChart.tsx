@@ -7,6 +7,7 @@ import * as echarts from 'echarts/core';
 import { CanvasRenderer } from 'echarts/renderers';
 import { chartTheme, useDarkMode, type EChartOption } from './EChart';
 import { api } from '../lib/api';
+import { Select, SelectItem } from '../shared/ui/Select';
 import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
 import { useLiveFlow } from '../hooks/useLiveFlow';
 import {
@@ -328,20 +329,20 @@ export function LiveFlowChart({ compact = false, onNavigate }: {
           </span>}
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <select aria-label="Flow time window" className={field} disabled={paused} value={filters.window}
-            onChange={(e) => setFilters({ ...filters, window: Number(e.target.value) as FlowWindow })}>
-            {windows.map(({ seconds, label }) => <option key={seconds} value={seconds}>{label}</option>)}
-          </select>
-          <select aria-label="Flow gateway" className={field} disabled={paused} value={filters.gateway}
-            onChange={(e) => setFilters({ ...filters, gateway: e.target.value, combo: '' })}>
-            <option value="">All gateways</option>
-            {gateways.map((gateway) => <option key={gateway} value={gateway ?? ''}>{gateway}</option>)}
-          </select>
-          <select aria-label="Flow combo" className={field} disabled={paused} value={filters.combo}
-            onChange={(e) => setFilters({ ...filters, combo: e.target.value })}>
-            <option value="">All combos</option>
-            {combos.map((combo) => <option key={combo} value={combo ?? ''}>{combo}</option>)}
-          </select>
+          <Select aria-label="Flow time window" className={field} disabled={paused} value={filters.window}
+            onValueChange={(value) => setFilters({ ...filters, window: Number(value) as FlowWindow })}>
+            {windows.map(({ seconds, label }) => <SelectItem key={seconds} value={seconds}>{label}</SelectItem>)}
+          </Select>
+          <Select aria-label="Flow gateway" className={field} disabled={paused} value={filters.gateway}
+            onValueChange={(value) => setFilters({ ...filters, gateway: value, combo: '' })}>
+            <SelectItem value="">All gateways</SelectItem>
+            {gateways.map((gateway) => <SelectItem key={gateway} value={gateway ?? ''}>{gateway}</SelectItem>)}
+          </Select>
+          <Select aria-label="Flow combo" className={field} disabled={paused} value={filters.combo}
+            onValueChange={(value) => setFilters({ ...filters, combo: value })}>
+            <SelectItem value="">All combos</SelectItem>
+            {combos.map((combo) => <SelectItem key={combo} value={combo ?? ''}>{combo}</SelectItem>)}
+          </Select>
           <label className="inline-flex items-center gap-1.5 px-1">
             <input type="checkbox" disabled={paused} checked={filters.errors_only}
               onChange={(e) => setFilters({ ...filters, errors_only: e.target.checked })} />

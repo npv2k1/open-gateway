@@ -1,3 +1,4 @@
+import { MultiSelect } from '../shared/ui/Select';
 import { useState } from 'react';
 import { api } from '../lib/api';
 import type { AggregatedToolInfo, McpToolLoopConfig } from '../types';
@@ -43,10 +44,14 @@ export function McpComboFields({ value, servers, onChange }: {
         <>
           <label className="block">
             Servers
-            <select multiple value={settings.servers} className={field}
-              onChange={(event) => patch({ servers: Array.from(event.target.selectedOptions, (option) => option.value) })}>
-              {[...new Set([...servers, ...settings.servers])].sort().map((server) => <option key={server}>{server}</option>)}
-            </select>
+            <MultiSelect
+              aria-label="Servers"
+              placeholder="Select servers"
+              className="mt-1 w-full text-xs"
+              value={settings.servers}
+              options={[...new Set([...servers, ...settings.servers])].sort()}
+              onValueChange={(servers) => patch({ servers })}
+            />
           </label>
           <div className="flex items-center gap-2">
             <button type="button" className="rounded border border-slate-300 px-2 py-1 dark:border-slate-700" onClick={() => void loadTools()}>
@@ -57,10 +62,14 @@ export function McpComboFields({ value, servers, onChange }: {
           {names.length > 0 && (
             <label className="block">
               Allowed tools (empty selection enables the selected servers’ allowed tools)
-              <select multiple className={field} value={settings.tools}
-                onChange={(event) => patch({ tools: Array.from(event.target.selectedOptions, (option) => option.value) })}>
-                {names.map((name) => <option key={name}>{name}</option>)}
-              </select>
+              <MultiSelect
+                aria-label="Allowed tools"
+                placeholder="All allowed tools"
+                className="mt-1 w-full text-xs"
+                value={settings.tools}
+                options={names}
+                onValueChange={(tools) => patch({ tools })}
+              />
             </label>
           )}
           <div className="grid grid-cols-2 gap-2">

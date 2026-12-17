@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../../shared/ui/Select';
 import { EditorSections } from '../../shared/ui/EditorSections';
 import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { providerNameTaken } from '../../features/providers/credentials';
@@ -484,21 +485,21 @@ export function GroupProvidersTab({
               <span className="font-medium text-slate-600 dark:text-slate-300">
                 Preset ({GATEWAY_KIND_META[group.kind].shortLabel})
               </span>
-              <select
+              <Select
                 value=""
-                onChange={(e) => {
-                  const chosen = kindPresets.find((p) => p.id === e.target.value);
+                onValueChange={(nextValue) => {
+                  const chosen = kindPresets.find((p) => p.id === nextValue);
                   if (chosen) applyPresetToForm(chosen);
                 }}
-                className="mt-1 w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full"
               >
-                <option value="">-- Choose a {group.kind} preset to prefill --</option>
+                <SelectItem value="">Choose a {group.kind} preset to prefill</SelectItem>
                 {kindPresets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
+                  <SelectItem key={preset.id} value={preset.id}>
                     {preset.name} ({preset.format})
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -513,10 +514,10 @@ export function GroupProvidersTab({
             </label>
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Format / Adapter</span>
-              <select
+              <Select
                 value={form.format}
-                onChange={(e) => {
-                  const nextFmt = e.target.value as GatewayProviderFormat;
+                onValueChange={(nextValue) => {
+                  const nextFmt = nextValue as GatewayProviderFormat;
                   // Gemini CLI only works with a Google OAuth pool.
                   if (nextFmt === 'gemini_cli') setCredMode('oauth');
                   setForm((f) => ({
@@ -543,18 +544,18 @@ export function GroupProvidersTab({
                         : f.decision_rerank,
                   }));
                 }}
-                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full font-mono"
               >
                 {validFormats.map((fmt) => (
-                  <option key={fmt} value={fmt}>
+                  <SelectItem key={fmt} value={fmt}>
                     {fmt === 'decision'
                       ? 'decision (Decision model)'
                       : fmt === 'gemini_cli'
                         ? 'gemini_cli (Gemini CLI / Code Assist, OAuth)'
                         : fmt}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </label>
           </div>
           <label className="inline-flex items-center gap-2">
@@ -579,20 +580,20 @@ export function GroupProvidersTab({
                 <span className="font-medium text-slate-600 dark:text-slate-300">
                   Decision Gateway
                 </span>
-                <select
+                <Select
                   value={form.decision_gateway || ''}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, decision_gateway: e.target.value || null }))
+                  onValueChange={(nextValue) =>
+                    setForm((f) => ({ ...f, decision_gateway: nextValue || null }))
                   }
-                  className="mt-1 w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="mt-1 w-full font-mono"
                 >
-                  <option value="">Default decision gateway</option>
+                  <SelectItem value="">Default decision gateway</SelectItem>
                   {decisionGateways.map(([gid]) => (
-                    <option key={gid} value={gid}>
+                    <SelectItem key={gid} value={gid}>
                       {gid}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               </label>
 
               {(() => {
@@ -612,16 +613,16 @@ export function GroupProvidersTab({
                         <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
                           Scoring Mode ⓘ
                         </span>
-                        <select
+                        <Select
                           value={dr.mode}
-                          onChange={(e) =>
-                            patchDr({ mode: e.target.value as 'binary' | 'graded' })
+                          onValueChange={(nextValue) =>
+                            patchDr({ mode: nextValue as 'binary' | 'graded' })
                           }
-                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                          className="mt-0.5 w-full"
                         >
-                          <option value="binary">binary (noul, default)</option>
-                          <option value="graded">graded (multi-level score)</option>
-                        </select>
+                          <SelectItem value="binary">binary (noul, default)</SelectItem>
+                          <SelectItem value="graded">graded (multi-level score)</SelectItem>
+                        </Select>
                       </label>
                       <label
                         className="block"
@@ -630,16 +631,16 @@ export function GroupProvidersTab({
                         <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
                           Isolation ⓘ
                         </span>
-                        <select
+                        <Select
                           value={dr.isolation}
-                          onChange={(e) =>
-                            patchDr({ isolation: e.target.value as 'per_document' | 'batch' })
+                          onValueChange={(nextValue) =>
+                            patchDr({ isolation: nextValue as 'per_document' | 'batch' })
                           }
-                          className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                          className="mt-0.5 w-full"
                         >
-                          <option value="per_document">per_document (default)</option>
-                          <option value="batch">batch (lower RPM)</option>
-                        </select>
+                          <SelectItem value="per_document">per_document (default)</SelectItem>
+                          <SelectItem value="batch">batch (lower RPM)</SelectItem>
+                        </Select>
                       </label>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">

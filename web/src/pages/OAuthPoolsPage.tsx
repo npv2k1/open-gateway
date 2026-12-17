@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -449,18 +450,18 @@ export function OAuthPoolsPage({
           {presets.length > 0 && (
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Preset</span>
-              <select
+              <Select
                 value={form.preset || ''}
-                onChange={(e) => applyPreset(e.target.value)}
-                className="mt-1 w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                onValueChange={applyPreset}
+                className="mt-1 w-full"
               >
-                <option value="">-- Choose a preset (optional) --</option>
+                <SelectItem value="">Choose a preset (optional)</SelectItem>
                 {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
+                  <SelectItem key={p.id} value={p.id}>
                     {p.label} ({p.grant})
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
 
@@ -476,19 +477,19 @@ export function OAuthPoolsPage({
             </label>
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Grant Type</span>
-              <select
+              <Select
                 value={form.grant}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, grant: e.target.value as OAuthGrantType }))
+                onValueChange={(nextValue) =>
+                  setForm((f) => ({ ...f, grant: nextValue as OAuthGrantType }))
                 }
-                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full font-mono"
               >
-                <option value="authorization_code">authorization_code (PKCE)</option>
-                <option value="mcp_discovery">mcp_discovery (RFC 9728/8414/DCR)</option>
-                <option value="google_service_account">google_service_account (JWT)</option>
-                <option value="client_credentials">client_credentials</option>
-                <option value="static_token">static_token (temporary)</option>
-              </select>
+                <SelectItem value="authorization_code">authorization_code (PKCE)</SelectItem>
+                <SelectItem value="mcp_discovery">mcp_discovery (RFC 9728/8414/DCR)</SelectItem>
+                <SelectItem value="google_service_account">google_service_account (JWT)</SelectItem>
+                <SelectItem value="client_credentials">client_credentials</SelectItem>
+                <SelectItem value="static_token">static_token (temporary)</SelectItem>
+              </Select>
             </label>
           </div>
 
@@ -594,17 +595,17 @@ export function OAuthPoolsPage({
             </label>
             <label className="block">
               <span className="font-medium text-slate-600 dark:text-slate-300">Selection Strategy</span>
-              <select
+              <Select
                 value={form.strategy || 'failover'}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, strategy: e.target.value as OAuthPoolStrategy }))
+                onValueChange={(nextValue) =>
+                  setForm((f) => ({ ...f, strategy: nextValue as OAuthPoolStrategy }))
                 }
-                className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                className="mt-1 w-full font-mono"
               >
-                <option value="failover">failover (default)</option>
-                <option value="round_robin">round_robin</option>
-                <option value="least_used">least_used</option>
-              </select>
+                <SelectItem value="failover">failover (default)</SelectItem>
+                <SelectItem value="round_robin">round_robin</SelectItem>
+                <SelectItem value="least_used">least_used</SelectItem>
+              </Select>
             </label>
           </div>
 

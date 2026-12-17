@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowUp, Pencil, Plus, Trash2 } from 'lucide-react';
 import { Drawer } from '../components/Drawer';
@@ -53,9 +54,9 @@ function PluginEditor({ initial, route, onSave, onClose }: {
     footer={<><button onClick={onClose} className={action}>Cancel</button><button form="plugin-editor" type="submit" className={primary}>Save to draft</button></>}>
     <form id="plugin-editor" onSubmit={submit} className="space-y-5 text-sm">
       <label className="block">Plugin
-        <select className={field} value={name} onChange={e => { setName(e.target.value as RoutePlugin['name']); setError(''); }}>
-          {Object.entries(names).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-        </select>
+        <Select className="mt-1 w-full" value={name} onValueChange={(nextValue) => { setName(nextValue as RoutePlugin['name']); setError(''); }}>
+          {Object.entries(names).map(([id, label]) => <SelectItem key={id} value={id}>{label}</SelectItem>)}
+        </Select>
       </label>
       {name === 'key-auth' && <label className="block">SHA-256 key digests
         <textarea className={field + ' font-mono'} rows={5} required value={hashes} onChange={e => { setHashes(e.target.value); setError(''); }} />
@@ -101,9 +102,9 @@ export function PluginsPage({ draft, onChangeDraft }: {
 
   return <section className="space-y-5">
     <label className="block max-w-xl text-sm font-medium">Gateway route
-      <select className={field} value={index} onChange={e => { setRouteIndex(Number(e.target.value)); setEditor(null); }}>
-        {draft.routes.map((r, i) => <option value={i} key={i}>{r.name ? r.name + ' · ' : ''}{r.path} ({r.methods.join(', ') || 'all methods'}) · {r.plugins?.length ?? 0} plugins</option>)}
-      </select>
+      <Select className="mt-1 w-full" value={index} onValueChange={(nextValue) => { setRouteIndex(Number(nextValue)); setEditor(null); }}>
+        {draft.routes.map((r, i) => <SelectItem value={i} key={i}>{r.name ? r.name + ' · ' : ''}{r.path} ({r.methods.join(', ') || 'all methods'}) · {r.plugins?.length ?? 0} plugins</SelectItem>)}
+      </Select>
     </label>
     <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
       <div className="flex flex-wrap items-center justify-between gap-3 p-4">

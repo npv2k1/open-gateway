@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useQueryClient } from '@tanstack/react-query';
 import { catalogQuery } from '../features/providers/catalog';
 import {
@@ -418,20 +419,20 @@ export function ProviderSetupWizardModal({
                               {preset.requires_api_key ? (
                                 <>
                                   {preset.env_var && (
-                                    <select
+                                    <Select aria-label="Key source"
                                       value={sel.keyMode}
-                                      onChange={(e) =>
+                                      onValueChange={(nextValue) =>
                                         patchSelection(preset, {
-                                          keyMode: e.target.value as 'env' | 'literal',
+                                          keyMode: nextValue as 'env' | 'literal',
                                         })
                                       }
-                                      className="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                      className="text-[11px]"
                                     >
-                                      <option value="env">
+                                      <SelectItem value="env">
                                         Use env var {preset.env_var}
-                                      </option>
-                                      <option value="literal">Enter API key</option>
-                                    </select>
+                                      </SelectItem>
+                                      <SelectItem value="literal">Enter API key</SelectItem>
+                                    </Select>
                                   )}
                                   {sel.keyMode === 'env' && preset.env_var ? (
                                     <span className="font-mono text-[11px] px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">

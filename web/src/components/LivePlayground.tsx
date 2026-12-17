@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Copy, Mic, MicOff, Monitor, Send } from 'lucide-react';
 import { getAuthHeaders } from '../lib/api';
@@ -339,16 +340,16 @@ export function LivePlayground({ wsBase, combos, virtualKey, onVirtualKeyChange 
       <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         <label className="space-y-1">
           <span>Protocol</span>
-          <select className={field} value={protocol} disabled={active} onChange={(e) => setProtocol(e.target.value as LiveProtocol)}>
-            <option value="realtime">OpenAI Realtime (standard)</option>
-            <option value="gemini">Gemini native</option>
-          </select>
+          <Select className="w-full" value={protocol} disabled={active} onValueChange={(nextValue) => setProtocol(nextValue as LiveProtocol)}>
+            <SelectItem value="realtime">OpenAI Realtime (standard)</SelectItem>
+            <SelectItem value="gemini">Gemini native</SelectItem>
+          </Select>
         </label>
         <label className="space-y-1">
           <span>Combo</span>
-          <select className={field} value={combo} disabled={active} onChange={(e) => setSelectedCombo(e.target.value)}>
-            {combos.map(({ id }) => <option key={id}>{id}</option>)}
-          </select>
+          <Select className="w-full" value={combo} disabled={active} onValueChange={setSelectedCombo}>
+            {combos.map(({ id }) => <SelectItem value={id} key={id}>{id}</SelectItem>)}
+          </Select>
         </label>
         <label className="space-y-1">
           <span>Voice</span>

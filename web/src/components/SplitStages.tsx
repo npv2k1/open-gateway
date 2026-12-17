@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import type { UsageLogRow } from '../types';
@@ -17,18 +18,18 @@ export function SplitConfigFields({
       <legend className="px-1 font-semibold">Split stages</legend>
       <label>
         Merge mode
-        <select className={fieldClass} value={value.merge} onChange={(e) => onChange({ ...value, merge: e.target.value as ComboSplitConfig['merge'] })}>
-          <option value="aggregate">Aggregate with an LLM</option>
-          <option value="join">Join sections in order</option>
-        </select>
+        <Select className="mt-1 w-full text-xs" value={value.merge} onValueChange={(nextValue) => onChange({ ...value, merge: nextValue as ComboSplitConfig['merge'] })}>
+          <SelectItem value="aggregate">Aggregate with an LLM</SelectItem>
+          <SelectItem value="join">Join sections in order</SelectItem>
+        </Select>
       </label>
       {(['planner', 'worker', ...(value.merge === 'aggregate' ? ['aggregator'] as const : [])] as const).map((stage) => (
         <label key={stage} className="capitalize">
           {stage}
-          <select className={fieldClass} value={value[stage] ?? ''} onChange={(e) => onChange({ ...value, [stage]: e.target.value })}>
-            <option value="">Select combo</option>
-            {combos.map((combo) => <option key={combo} value={combo}>{combo}</option>)}
-          </select>
+          <Select className="mt-1 w-full text-xs" value={value[stage] ?? ''} onValueChange={(nextValue) => onChange({ ...value, [stage]: nextValue })}>
+            <SelectItem value="">Select combo</SelectItem>
+            {combos.map((combo) => <SelectItem key={combo} value={combo}>{combo}</SelectItem>)}
+          </Select>
         </label>
       ))}
       {([

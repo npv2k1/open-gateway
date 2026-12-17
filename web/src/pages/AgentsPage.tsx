@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useCallback, useEffect, useState } from 'react';
 import { Bot, RefreshCw, Square, Terminal } from 'lucide-react';
 import { Badge } from '../components/Badges';
@@ -97,19 +98,19 @@ export function AgentsPage({ onToast }: { onToast: (msg: string) => void }) {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <select
+          <Select aria-label="Status"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            onValueChange={setStatusFilter}
+            className="text-xs"
           >
-            <option value="">All statuses</option>
-            <option value="in_progress">in_progress</option>
-            <option value="completed">completed</option>
-            <option value="requires_action">requires_action</option>
-            <option value="failed">failed</option>
-            <option value="incomplete">incomplete</option>
-            <option value="cancelled">cancelled</option>
-          </select>
+            <SelectItem value="">All statuses</SelectItem>
+            <SelectItem value="in_progress">in_progress</SelectItem>
+            <SelectItem value="completed">completed</SelectItem>
+            <SelectItem value="requires_action">requires_action</SelectItem>
+            <SelectItem value="failed">failed</SelectItem>
+            <SelectItem value="incomplete">incomplete</SelectItem>
+            <SelectItem value="cancelled">cancelled</SelectItem>
+          </Select>
           <button
             type="button"
             onClick={load}

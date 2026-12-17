@@ -1,37 +1,8 @@
-import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
-import { Window } from 'happy-dom';
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { setupDom } from './dom';
 import { act, useState } from 'react';
 
-const browser = new Window({ url: 'http://localhost/_gateway/' });
-const globals = {
-  window: browser,
-  ...Object.fromEntries(
-    [
-      'document',
-      'HTMLElement',
-      'HTMLInputElement',
-      'Element',
-      'Node',
-      'MutationObserver',
-      'Event',
-      'NodeFilter',
-      'CustomEvent',
-      'DocumentFragment',
-    ].map((key) => [key, browser[key]]),
-  ),
-  getComputedStyle: browser.getComputedStyle.bind(browser),
-  IS_REACT_ACT_ENVIRONMENT: true,
-};
-const originals = Object.getOwnPropertyDescriptors(globalThis);
-Object.assign(globalThis, globals);
-afterAll(async () => {
-  await browser.happyDOM.close();
-  for (const key of Object.keys(globals)) {
-    if (originals[key]) Object.defineProperty(globalThis, key, originals[key]);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-});
-
+const browser = setupDom();
 const { createRoot } = await import('react-dom/client');
 const { useEditorGuard } = await import('../src/hooks/useEditorGuard');
 const { useRouter } = await import('../src/lib/router');

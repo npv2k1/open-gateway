@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { UsageLogsTable } from '../features/usage/UsageLogsTable';
 import { useQuery } from '@tanstack/react-query';
 import { McpUsageTrace } from '../components/McpToolTrace';
@@ -509,52 +510,52 @@ export function UsageLogsPage({
               </div>
 
               {scopeMode === 'account' && (
-                <select
+                <Select aria-label="Account"
                   value={selectedAccount}
-                  onChange={(e) => setSelectedAccount(e.target.value)}
-                  className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  onValueChange={setSelectedAccount}
+                  className="text-xs"
                 >
                   {summary.by_account.map((a) => (
-                    <option key={accountKey(a.account_id)} value={accountKey(a.account_id)}>
+                    <SelectItem key={accountKey(a.account_id)} value={accountKey(a.account_id)}>
                       {a.account_name} ({a.requests} req)
-                    </option>
+                    </SelectItem>
                   ))}
-                  {!summary.by_account.length && <option value="">No accounts</option>}
-                </select>
+                  {!summary.by_account.length && <SelectItem value="">No accounts</SelectItem>}
+                </Select>
               )}
 
               {scopeMode === 'key' && (
-                <select
+                <Select aria-label="Upstream key"
                   value={selectedKeyId}
-                  onChange={(e) => setSelectedKeyId(e.target.value)}
-                  className="px-2.5 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  onValueChange={setSelectedKeyId}
+                  className="text-xs font-mono"
                 >
                   {summary.by_upstream_key.map((k) => {
                     const id = upstreamKeyId(k.provider, k.key_label);
                     return (
-                      <option key={id} value={id}>
+                      <SelectItem key={id} value={id}>
                         {k.is_most_failing ? '⚠ ' : ''}
                         {k.provider} / {k.key_label} ({k.error_count} err)
-                      </option>
+                      </SelectItem>
                     );
                   })}
-                  {!summary.by_upstream_key.length && <option value="">No upstream keys</option>}
-                </select>
+                  {!summary.by_upstream_key.length && <SelectItem value="">No upstream keys</SelectItem>}
+                </Select>
               )}
 
               {scopeMode === 'provider' && (
-                <select
+                <Select aria-label="Provider"
                   value={selectedProvider}
-                  onChange={(e) => setSelectedProvider(e.target.value)}
-                  className="px-2.5 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  onValueChange={setSelectedProvider}
+                  className="text-xs font-mono"
                 >
                   {distinctProviders.map((p) => (
-                    <option key={p} value={p}>
+                    <SelectItem key={p} value={p}>
                       {p}
-                    </option>
+                    </SelectItem>
                   ))}
-                  {!distinctProviders.length && <option value="">No providers</option>}
-                </select>
+                  {!distinctProviders.length && <SelectItem value="">No providers</SelectItem>}
+                </Select>
               )}
             </div>
 
@@ -692,18 +693,18 @@ export function UsageLogsPage({
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold">By Upstream Key (Health &amp; Usage)</span>
-                <select
+                <Select aria-label="Filter keys by provider"
                   value={keyProviderFilter}
-                  onChange={(e) => setKeyProviderFilter(e.target.value)}
-                  className="px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  onValueChange={setKeyProviderFilter}
+                  className="text-[11px] font-mono"
                 >
-                  <option value="all">All providers</option>
+                  <SelectItem value="all">All providers</SelectItem>
                   {distinctProviders.map((p) => (
-                    <option key={p} value={p}>
+                    <SelectItem key={p} value={p}>
                       {p}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               </div>
               <div className="flex rounded-md border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
                 {(
@@ -936,67 +937,67 @@ export function UsageLogsPage({
                 className="pl-8 pr-3 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 w-48"
               />
             </div>
-            <select
+            <Select aria-label="Response status"
               value={statusClass}
-              onChange={(e) => {
+              onValueChange={(nextValue) => {
                 setOffset(0);
-                setStatusClass(e.target.value);
+                setStatusClass(nextValue);
               }}
-              className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="text-xs"
             >
-              <option value="all">All Statuses</option>
-              <option value="2xx">2xx Success</option>
-              <option value="4xx">4xx Client</option>
-              <option value="5xx">5xx Upstream</option>
-            </select>
-            <select
+              <SelectItem value="all">All Statuses</SelectItem>
+              <SelectItem value="2xx">2xx Success</SelectItem>
+              <SelectItem value="4xx">4xx Client</SelectItem>
+              <SelectItem value="5xx">5xx Upstream</SelectItem>
+            </Select>
+            <Select
               aria-label="Ingress format"
               value={ingress}
-              onChange={(e) => { setOffset(0); setIngress(e.target.value); }}
-              className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              onValueChange={(nextValue) => { setOffset(0); setIngress(nextValue); }}
+              className="text-xs"
             >
-              <option value="">All Ingress Formats</option>
-              <option value="responses">OpenAI Responses</option>
-              <option value="openai">OpenAI Chat</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="gemini">Gemini</option>
-              <option value="gemini_decision">Gemini Decision</option>
-              <option value="live">Live</option>
-              <option value="task">Tasks</option>
-            </select>
-            <select
+              <SelectItem value="">All Ingress Formats</SelectItem>
+              <SelectItem value="responses">OpenAI Responses</SelectItem>
+              <SelectItem value="openai">OpenAI Chat</SelectItem>
+              <SelectItem value="anthropic">Anthropic</SelectItem>
+              <SelectItem value="gemini">Gemini</SelectItem>
+              <SelectItem value="gemini_decision">Gemini Decision</SelectItem>
+              <SelectItem value="live">Live</SelectItem>
+              <SelectItem value="task">Tasks</SelectItem>
+            </Select>
+            <Select aria-label="Filter by account"
               value={accountFilter}
-              onChange={(e) => {
+              onValueChange={(nextValue) => {
                 setOffset(0);
-                setAccountFilter(e.target.value);
+                setAccountFilter(nextValue);
               }}
-              className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="text-xs"
             >
-              <option value="">All Accounts</option>
+              <SelectItem value="">All Accounts</SelectItem>
               {(summary?.by_account ?? []).map((a) => (
-                <option key={accountKey(a.account_id)} value={accountKey(a.account_id)}>
+                <SelectItem key={accountKey(a.account_id)} value={accountKey(a.account_id)}>
                   {a.account_name}
-                </option>
+                </SelectItem>
               ))}
-            </select>
-            <select
+            </Select>
+            <Select aria-label="Filter by upstream key"
               value={upstreamKeyFilter}
-              onChange={(e) => {
+              onValueChange={(nextValue) => {
                 setOffset(0);
-                setUpstreamKeyFilter(e.target.value);
+                setUpstreamKeyFilter(nextValue);
               }}
-              className="px-2.5 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              className="text-xs font-mono"
             >
-              <option value="">All Upstream Keys</option>
+              <SelectItem value="">All Upstream Keys</SelectItem>
               {upstreamKeyFilter && !distinctUpstreamKeyLabels.includes(upstreamKeyFilter) && (
-                <option value={upstreamKeyFilter}>{upstreamKeyFilter}</option>
+                <SelectItem value={upstreamKeyFilter}>{upstreamKeyFilter}</SelectItem>
               )}
               {distinctUpstreamKeyLabels.map((lbl) => (
-                <option key={lbl} value={lbl}>
+                <SelectItem key={lbl} value={lbl}>
                   {lbl}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
             {upstreamKeyFilter && keyFailedOnly && (
               <button
                 type="button"

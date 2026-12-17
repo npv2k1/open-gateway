@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { SandboxNetwork } from './SandboxNetwork';
 import { SandboxFiles } from './SandboxFiles';
 import { lazy, Suspense, useRef, useState } from 'react';
@@ -87,15 +88,15 @@ export function SandboxPlayground({ target, onChange }: {
   return <section className="lg:col-span-12 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-sm">
     {target === undefined && <h2 className="text-sm font-semibold">Sandbox Playground</h2>}
     <div className="flex flex-wrap items-center gap-2">
-      <label>Provider <select className="ml-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1.5 text-xs" value={provider} disabled={busy || !!session?.id}
-        onChange={e => { setProvider(e.target.value); setState(''); setError(''); }}>
-        <option value="e2b">E2B</option><option value="sbx">SBX</option>
-      </select></label>
-      {!target && !session?.id && provider === 'e2b' && <label>Outbound internet <select
-        className="ml-1 rounded-lg border bg-transparent px-2 py-1.5 text-xs" disabled={busy}
-        value={network} onChange={e => setNetwork(e.target.value)}>
-        <option value="default">Provider default</option><option value="allow">Allow</option><option value="block">Block</option>
-      </select></label>}
+      <label>Provider <Select className="ml-1 text-xs" value={provider} disabled={busy || !!session?.id}
+        onValueChange={(nextValue) => { setProvider(nextValue); setState(''); setError(''); }}>
+        <SelectItem value="e2b">E2B</SelectItem><SelectItem value="sbx">SBX</SelectItem>
+      </Select></label>
+      {!target && !session?.id && provider === 'e2b' && <label>Outbound internet <Select
+        className="ml-1 text-xs" disabled={busy}
+        value={network} onValueChange={setNetwork}>
+        <SelectItem value="default">Provider default</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem value="block">Block</SelectItem>
+      </Select></label>}
       {!target && <button className={button} disabled={busy || !!session?.id} onClick={() => perform('create')}>Create sandbox</button>}
       <button className={button} disabled={busy || !session?.id} onClick={() => perform('status')}>Check status</button>
       <button className={button} disabled={busy || !session?.id} onClick={() => perform('close')}>Close sandbox</button>

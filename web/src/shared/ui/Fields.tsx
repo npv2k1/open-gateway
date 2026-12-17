@@ -12,10 +12,6 @@ export function Textarea({ className, ...props }: ComponentProps<'textarea'>) {
   return <textarea {...props} className={cn(control, 'min-h-24 py-2', className)} />;
 }
 
-export function Select({ className, ...props }: ComponentProps<'select'>) {
-  return <select {...props} className={cn(control, 'h-9', className)} />;
-}
-
 interface FieldProps {
   label: ReactNode;
   hint?: string;

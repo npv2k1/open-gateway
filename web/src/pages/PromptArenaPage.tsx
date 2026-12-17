@@ -1,3 +1,4 @@
+import { Select, SelectItem } from '../shared/ui/Select';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Play, Square, Trash2 } from 'lucide-react';
 import { Drawer } from '../components/Drawer';
@@ -30,14 +31,14 @@ function TargetSelect({ label, value, onChange, choices }: {
   return (
     <label>
       {label}
-      <select required className={field} value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">Select combo</option>
+      <Select required className="mt-1 w-full" value={value} onValueChange={onChange}>
+        <SelectItem value="">Select combo</SelectItem>
         {choices.map((option) => (
-          <option key={targetKey(option)} value={targetKey(option)}>
+          <SelectItem key={targetKey(option)} value={targetKey(option)}>
             {targetLabel(option)}{option.decision ? ' (Decision)' : ''}
-          </option>
+          </SelectItem>
         ))}
-      </select>
+      </Select>
     </label>
   );
 }
@@ -309,10 +310,10 @@ export function PromptArenaPage({ draft, dirty, onToast }: {
         </div>
         <div className="grid gap-3 sm:grid-cols-3">
           <label>Source
-            <select className={field} value={source} onChange={(e) => setSource(e.target.value as Source)}>
-              <option value="paste">Pasted prompts</option><option value="saved">Saved prompt set</option>
-              <option value="captures">Captured requests</option>
-            </select>
+            <Select className="mt-1 w-full" value={source} onValueChange={(nextValue) => setSource(nextValue as Source)}>
+              <SelectItem value="paste">Pasted prompts</SelectItem><SelectItem value="saved">Saved prompt set</SelectItem>
+              <SelectItem value="captures">Captured requests</SelectItem>
+            </Select>
           </label>
           <label>Maximum pairs
             <input className={field} type="number" required min={1} max={200} value={n} onChange={(e) => setN(Number(e.target.value))} />
@@ -328,10 +329,10 @@ export function PromptArenaPage({ draft, dirty, onToast }: {
         )}
         {source === 'saved' && (
           <label className="block">Prompt set
-            <select className={field} required value={setId} onChange={(e) => setSetId(e.target.value)}>
-              <option value="">{promptSets.length ? 'Select a saved set' : 'No saved sets in this browser'}</option>
-              {promptSets.map((set) => <option key={set.id} value={set.id}>{set.name} ({set.prompts.length})</option>)}
-            </select>
+            <Select className="mt-1 w-full" required value={setId} onValueChange={setSetId}>
+              <SelectItem value="">{promptSets.length ? 'Select a saved set' : 'No saved sets in this browser'}</SelectItem>
+              {promptSets.map((set) => <SelectItem key={set.id} value={set.id}>{set.name} ({set.prompts.length})</SelectItem>)}
+            </Select>
           </label>
         )}
         {source === 'captures' && (
@@ -344,10 +345,10 @@ export function PromptArenaPage({ draft, dirty, onToast }: {
                 </datalist>
               </label>
               <label>Capture gateway
-                <select className={field} value={captureGateway} onChange={(e) => setCaptureGateway(e.target.value)}>
-                  <option value="">Any gateway</option>
-                  {Object.entries(draft?.gateways ?? {}).filter(([, group]) => group.kind === 'llm').map(([id]) => <option key={id}>{id}</option>)}
-                </select>
+                <Select className="mt-1 w-full" value={captureGateway} onValueChange={setCaptureGateway}>
+                  <SelectItem value="">Any gateway</SelectItem>
+                  {Object.entries(draft?.gateways ?? {}).filter(([, group]) => group.kind === 'llm').map(([id]) => <SelectItem value={id} key={id}>{id}</SelectItem>)}
+                </Select>
               </label>
               <label>Capture combo
                 <input className={field} value={captureCombo} onChange={(e) => setCaptureCombo(e.target.value)} placeholder="Any combo" />
@@ -376,14 +377,14 @@ export function PromptArenaPage({ draft, dirty, onToast }: {
         <section className={`${panel} flex flex-wrap items-end justify-between gap-3 p-4`}>
           <label className="min-w-0 flex-1 text-sm font-medium">
             Run history
-            <select className={field} value={selected} onChange={(e) => { setSelected(e.target.value); setPairIdx(undefined); }}>
-              {!runs.some((entry) => entry.id === selected) && selected && <option value={selected}>Loading current run…</option>}
+            <Select className="mt-1 w-full" value={selected} onValueChange={(nextValue) => { setSelected(nextValue); setPairIdx(undefined); }}>
+              {!runs.some((entry) => entry.id === selected) && selected && <SelectItem value={selected}>Loading current run…</SelectItem>}
               {runs.map((entry) => (
-                <option key={entry.id} value={entry.id}>
+                <SelectItem key={entry.id} value={entry.id}>
                   {time.format(new Date(entry.created_at))} · {targetLabel(entry.baseline)} vs {targetLabel(entry.candidate)} · {entry.status}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </label>
           {run && (run.status === 'running'
             ? <button className={button} type="button" disabled={pending} onClick={() => void manage('cancel')}><Square size={14} /> Cancel run</button>
