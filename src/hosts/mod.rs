@@ -134,6 +134,7 @@ impl Tunnel {
         let monitor = Arc::new(Monitor::new(Ollama {
             client: client.clone(),
             base: url.trim_end_matches("/v1").to_owned(),
+            pulls: Default::default(),
         }));
         runtime.spawn(run(
             name,

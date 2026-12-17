@@ -58,13 +58,30 @@ function RouteForm({ name, draft, update, model, info, done }: HostProps & {
 
 type Action = 'Details' | 'Create provider + combo' | 'Unload' | 'Delete';
 
-export function OllamaPanel({ name, draft, update, latest, revision, visible }: HostProps & {
+function PullStatus({ model, progress }: { model: string; progress: PullProgress }) {
+  const { status, error, total, completed, digest } = progress;
+  return (
+    <div className="space-y-1 break-words">
+      <p role={error ? 'alert' : 'status'}>
+        <strong>{model}</strong> · {error || status} {digest?.slice(0, 19)}
+      </p>
+      {!error && status !== 'success' && (
+        <>
+          <progress className="w-full" aria-label="Layer download" max={total || 1}
+            value={total ? completed ?? 0 : undefined} />
+          {!!total && <span>{size(completed ?? 0)} / {size(total)}</span>}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function OllamaPanel({ name, draft, update, latest, visible }: HostProps & {
   visible: boolean;
-  revision: string;
   latest: HostMetrics['latest'];
 }) {
   const client = useQueryClient();
-  const key = ['gateway', 'hosts', name, 'ollama', revision];
+  const key = ['gateway', 'hosts', name, 'ollama', draft.hosts?.[name]];
   const catalog = useQuery({
     queryKey: [...key, 'tags'],
     queryFn: ({ signal }) => api.ollamaList(name, 'tags', signal),
@@ -75,6 +92,21 @@ export function OllamaPanel({ name, draft, update, latest, revision, visible }: 
     queryFn: ({ signal }) => api.ollamaList(name, 'ps', signal),
     enabled: visible, refetchInterval: 15000,
   });
+  const jobs = useQuery({
+    queryKey: [...key, 'pulls'],
+    queryFn: ({ signal }) => api.ollamaPulls(name, signal),
+    enabled: visible,
+    refetchInterval: (query) => query.state.data?.pulls.some(({ progress }) =>
+      !progress.error && progress.status !== 'success') ? 2000 : 15000,
+  });
+  const pending = jobs.data?.pulls.filter(({ progress }) =>
+    !progress.error && progress.status !== 'success').length ?? 0;
+  const previousPending = useRef(pending);
+  const { refetch: reloadCatalog } = catalog;
+  useEffect(() => {
+    if (previousPending.current > pending) void reloadCatalog();
+    previousPending.current = pending;
+  }, [pending, reloadCatalog]);
   const [dialog, setDialog] = useState<{ action: Action; model: string } | null>(null);
   const { model = '', action } = dialog ?? {};
   const info = useQuery({
@@ -92,22 +124,19 @@ export function OllamaPanel({ name, draft, update, latest, revision, visible }: 
   const pull = useMutation({
     mutationFn: async (model: string) => {
       controller.current = new AbortController();
-      const response = await api.modelRequest(name, 'pull', model, { signal: controller.current.signal, revision });
+      const response = await api.modelRequest(name, 'pull', model, { signal: controller.current.signal });
       await readPull(response, setProgress);
     },
-    onSuccess: (_, model) => {
-      setTag('');
-      setMessage('Downloaded ' + model + '.');
-    },
-    onError: () => setMessage(controller.current?.signal.aborted
-      ? 'Stopped tracking the pull. Refresh to check the model on the host.'
-      : 'Pull failed. Check the model name, network and free disk space.'),
+    onSuccess: () => setTag(''),
+    onError: (error) => setMessage(controller.current?.signal.aborted
+      ? ''
+      : error.message),
     onSettled: refresh,
     retry: false,
   });
   const change = useMutation({
     mutationFn: (op: 'delete' | 'unload') => api.modelRequest(name, op, model, {
-      revision, embedding: op === 'unload' ? embeddingOnly(info.data) : undefined,
+      embedding: op === 'unload' ? embeddingOnly(info.data) : undefined,
     }),
     onSuccess: (_, op) => {
       setMessage((op === 'delete' ? 'Deleted ' : 'Unloaded ') + model + '.');
@@ -137,17 +166,20 @@ export function OllamaPanel({ name, draft, update, latest, revision, visible }: 
         <Button type="submit" loading={pull.isPending} disabled={!tag.trim()}>Pull model</Button>
       </form>
       {pull.isPending && (
-        <div className="space-y-1">
-          <p role="status">{progress?.status ?? 'Connecting…'} {progress?.digest?.slice(0, 19)}</p>
-          <progress className="w-full" aria-label="Layer download" max={progress?.total || 1}
-            value={progress?.total ? progress.completed ?? 0 : undefined} />
-          <div className="flex items-center justify-between">
-            <span>{progress?.total ? size(progress.completed ?? 0) + ' / ' + size(progress.total) : ''}</span>
-            <Button variant="ghost" size="sm" onClick={() => controller.current?.abort()}>Stop tracking</Button>
-          </div>
+        <div className="space-y-2">
+          <PullStatus model={pull.variables} progress={progress ?? { status: 'Connecting…' }} />
+          <Button variant="ghost" size="sm" onClick={() => controller.current?.abort()}>Run in background</Button>
         </div>
       )}
-      {message && <p role="status">{message}</p>}
+      {jobs.error && <p role="alert">Could not refresh background pulls.</p>}
+      {!!jobs.data?.pulls.length && !pull.isPending && <h4 className="font-medium">Recent pulls</h4>}
+      {jobs.data?.pulls.map((job) => (
+        job.model === pull.variables && pull.isPending ? null :
+          <PullStatus key={job.model} {...job} />
+      ))}
+      {message && !jobs.data?.pulls.some((job) => job.progress.error === message) && (
+        <p role="status">{message}</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold">Installed {catalog.data ? tags.length : '—'} · Running {running.data ? loaded.size : '—'}</h3>
         <Button size="sm" variant="secondary" onClick={() => void refresh()}>Refresh</Button>
@@ -193,7 +225,7 @@ export function OllamaPanel({ name, draft, update, latest, revision, visible }: 
             <Button variant="danger" disabled={!installed || !!catalog.error} loading={change.isPending}
               onClick={() => change.mutate('delete')}>Delete model</Button>
           </div>
-        ) : info.error ? <p role="alert">Could not read model details. Refresh the catalog and try again.</p>
+        ) : info.error ? <p role="alert">{info.error.message}</p>
           : !info.data ? <p>Loading details…</p>
           : action === 'Unload' ? (
             <div className="space-y-3">
@@ -210,7 +242,7 @@ export function OllamaPanel({ name, draft, update, latest, revision, visible }: 
               <pre className="whitespace-pre-wrap break-all text-xs">{JSON.stringify(info.data, null, 2)}</pre>
             </div>
           )}
-        {change.error && <p role="alert">Could not complete this action. Check the host and try again.</p>}
+        {change.error && <p role="alert">{change.error.message}</p>}
       </Dialog>
     </section>
   );

@@ -18,7 +18,7 @@ export interface ModelInfo extends Pick<LocalModel, 'details'> {
 }
 
 export interface PullProgress {
-  status: string;
+  status?: string;
   completed?: number;
   total?: number;
   digest?: string;
@@ -28,7 +28,7 @@ export interface PullProgress {
 // The server sends one JSON data line per SSE event, with optional heartbeat comments.
 export async function readPull(response: Response, update: (progress: PullProgress) => void) {
   const reader = response.body?.getReader();
-  const interrupted = new Error('Pull interrupted. Refresh the catalog before retrying.');
+  const interrupted = new Error('Progress connection lost. Check background pulls for updates.');
   if (!reader) throw interrupted;
   const decoder = new TextDecoder();
   let pending = '';
@@ -42,7 +42,8 @@ export async function readPull(response: Response, update: (progress: PullProgre
       for (const line of lines) {
         if (!line.startsWith('data:')) continue;
         const event: PullProgress = JSON.parse(line.slice(5));
-        if (event.error || !event.status) throw interrupted;
+        if (event.error) throw new Error(event.error);
+        if (!event.status) throw interrupted;
         update(event);
         if (event.status === 'success') return;
       }

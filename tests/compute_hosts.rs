@@ -145,25 +145,72 @@ impl server::Handler for Ssh {
 struct Gate {
     offline: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
+    pulls: Arc<AtomicUsize>,
+    finish_pull: Arc<tokio::sync::Notify>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
+fn missing_model() -> (axum::http::StatusCode, Json<Value>) {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        Json(json!({"error":"model not found","other":"private upstream"})),
+    )
+}
+
+async fn mock_pull(gate: Gate, req: Value) -> Result<Body, (axum::http::StatusCode, Json<Value>)> {
+    assert_eq!(req["stream"], true);
+    if req["model"] == "missing" {
+        return Err(missing_model());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::convert::Infallible>>(4);
+    tokio::spawn(async move {
+        let slow = req["model"] == "slow";
+        if slow {
+            gate.pulls.fetch_add(1, Ordering::SeqCst);
+        }
+        for part in [
+            "{\"sta",
+            "tus\":\"pulling\",\"completed\":5,\"total\":10}\n",
+        ] {
+            if tx.send(Ok(part.into())).await.is_err() {
+                return;
+            }
+        }
+        if slow {
+            gate.finish_pull.notified().await;
+        }
+        let last = match req["model"].as_str().unwrap() {
+            "llama:8b" | "slow" => json!({"status":"success"}),
+            "bad" => json!({"error":"pull model manifest: file does not exist"}),
+            "long" => json!({"error":"ế".repeat(350)}),
+            _ => return,
+        };
+        let _ = tx.send(Ok(last.to_string())).await;
+    });
+    Ok(Body::from_stream(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    ))
+}
+
 async fn mock_http(text: &'static str, gate: Gate) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let offline = gate.offline.clone();
+    let pull_gate = gate.clone();
     let app=Router::new().route("/api/version",get(move ||{
         let down=offline.load(Ordering::SeqCst);
         async move {if down {Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)}else{Ok(Json(json!({"version":"test"})))}}
     })).route("/api/ps",get(|| async {Json(json!({"models":[{"name":"llama:8b"}]}))}))
         .route("/api/tags",get(||async{Json(json!({"models":[{"name":"llama:8b","size":12345}]}))}))
         .route("/api/show",post(|Json(req):Json<Value>|async move{
+            if req["model"]=="missing"{return Err(missing_model())}
             assert_eq!(req,json!({"model":"llama:8b"}));
-            Json(json!({"capabilities":["completion"],"details":{"family":"llama"}}))
+            Ok(Json(json!({"capabilities":["completion"],"details":{"family":"llama"}})))
         }))
         .route("/api/delete",axum::routing::delete(|Json(req):Json<Value>|async move{
+            if req["model"]=="missing"{return Err(missing_model())}
             assert_eq!(req,json!({"model":"llama:8b"}));
-            axum::http::StatusCode::NO_CONTENT
+            Ok(axum::http::StatusCode::NO_CONTENT)
         }))
         .route("/api/generate",post(|Json(req):Json<Value>|async move{
             assert_eq!(req,json!({"model":"llama:8b","keep_alive":0,"stream":false}));
@@ -173,15 +220,7 @@ async fn mock_http(text: &'static str, gate: Gate) -> u16 {
             assert_eq!(req,json!({"model":"vector","keep_alive":0,"input":""}));
             Json(json!({}))
         }))
-        .route("/api/pull",post(|Json(req):Json<Value>|async move{
-            assert_eq!(req["stream"],true);
-            let last=match req["model"].as_str().unwrap(){
-                "llama:8b"=>r#"{"status":"success"}"#,
-                "bad"=>r#"{"error":"private upstream failure"}"#,
-                _=>""
-            };
-            Body::from_stream(tokio_stream::iter(["{\"sta","tus\":\"pulling\",\"completed\":5,\"total\":10}\n",last].map(Ok::<_,std::convert::Infallible>)))
-        }))
+        .route("/api/pull",post(move |Json(req):Json<Value>|mock_pull(pull_gate.clone(),req)))
         .route("/v1/chat/completions",post(move |Json(req):Json<Value>| {
             let gate=gate.clone();
             async move {
@@ -500,7 +539,7 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
         .unwrap()
         .unwrap();
     assert_eq!(logins.load(Ordering::SeqCst), 1);
-    exercise_ollama(&app).await;
+    exercise_ollama(&app, &gate).await;
     drop_conn.send_replace(());
     wait_state(&app, "disconnected").await;
     chat(&app, "cloud").await;
@@ -543,7 +582,7 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     assert!(!saved.contains("test-only-password") && !saved.contains("PRIVATE KEY"));
 }
 
-async fn exercise_ollama(app: &Router) {
+async fn exercise_ollama(app: &Router, gate: &Gate) {
     let url = |path: &str| format!("{HOST}/ollama/{path}");
     let unauthorized = app
         .clone()
@@ -563,7 +602,27 @@ async fn exercise_ollama(app: &Router) {
         )
         .await
         .unwrap();
-    assert_eq!(stale.status(), 409);
+    assert_eq!(stale.status(), 200);
+    for (method, path) in [("DELETE", "delete"), ("POST", "show")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(url(path))
+                    .header("Authorization", "admin-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(json!({"model":"missing"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap(),
+            "model not found"
+        );
+    }
     for path in ["tags", "ps"] {
         assert_eq!(
             call(app, "GET", &url(path), Value::Null, 200).await["models"][0]["name"],
@@ -584,32 +643,60 @@ async fn exercise_ollama(app: &Router) {
         422,
     )
     .await;
-    for name in ["llama:8b", "bad", "truncated"] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(url("pull"))
-                    .header("Authorization", "admin-token")
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(json!({"model":name}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.headers()["content-type"], "text/event-stream");
-        let body = String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
-            .unwrap();
+    // Disconnect after receiving progress. No subscriber remains until the next POST.
+    let first = start_pull(app, "slow").await;
+    let mut stream = first.into_data_stream();
+    use futures::StreamExt;
+    timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            if std::str::from_utf8(&chunk.unwrap())
+                .unwrap()
+                .contains("pulling")
+            {
+                return;
+            }
+        }
+        panic!("stream ended before progress");
+    })
+    .await
+    .unwrap();
+    drop(stream);
+    let jobs = call(app, "GET", &url("pulls"), Value::Null, 200).await;
+    assert_eq!(jobs["pulls"][0]["model"], "slow");
+    assert_eq!(jobs["pulls"][0]["progress"]["completed"], 5);
+    let mut resumed = start_pull(app, "slow").await.into_data_stream();
+    let first = resumed.next().await.unwrap().unwrap();
+    assert!(std::str::from_utf8(&first).unwrap().contains("pulling"));
+    gate.finish_pull.notify_one();
+    let last = timeout(Duration::from_secs(5), resumed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&last).unwrap().contains("success"));
+    assert_eq!(gate.pulls.load(Ordering::SeqCst), 1);
+    for name in ["llama:8b", "bad", "truncated", "long", "missing"] {
+        let body = String::from_utf8(
+            to_bytes(start_pull(app, name).await, 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(!body.contains("private upstream"));
-        let events: Vec<Value> = body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(events[0]["completed"], 5);
-        if name == "llama:8b" {
-            assert_eq!(events[1]["status"], "success")
-        } else {
-            assert!(events[1]["error"].is_string())
+        let last: Value = serde_json::from_str(
+            body.lines()
+                .rev()
+                .find_map(|l| l.strip_prefix("data:"))
+                .unwrap(),
+        )
+        .unwrap();
+        match name {
+            "llama:8b" => assert_eq!(last["status"], "success"),
+            "bad" => assert_eq!(last["error"], "pull model manifest: file does not exist"),
+            "long" => assert_eq!(last["error"], "ế".repeat(300)),
+            "missing" => assert_eq!(last["error"], "model not found"),
+            _ => assert!(last["error"].is_string()),
         }
     }
     call(app, "POST", &url("unload"), model.clone(), 200).await;
@@ -622,4 +709,21 @@ async fn exercise_ollama(app: &Router) {
     )
     .await;
     call(app, "DELETE", &url("delete"), model, 200).await;
+}
+
+async fn start_pull(app: &Router, name: &str) -> Body {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{HOST}/ollama/pull"))
+                .header("Authorization", "admin-token")
+                .header("If-Match", "old-config")
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"model":name}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    response.into_body()
 }

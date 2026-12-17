@@ -67,6 +67,11 @@ test('SSE progress survives partial data lines, comments and multiple events', a
   expect(events).toEqual([{ status: 'pulling', completed: 4, total: 8 }, { status: 'success' }]);
 });
 
+test('SSE shows the server error when Ollama cannot find a manifest', async () => {
+  const response = new Response('data: {"error":"pull model manifest: file does not exist"}\n\n');
+  await expect(readPull(response, () => {})).rejects.toThrow('pull model manifest: file does not exist');
+});
+
 test('pull cannot complete on premature EOF or an upstream error', async () => {
   for (const event of ['{"status":"verifying"}', '{"error":"failed"}']) {
     await expect(readPull(new Response('data: ' + event + '\n\n'), () => {})).rejects.toThrow();

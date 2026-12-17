@@ -76,19 +76,20 @@ Enable **Compute Host** in **Alerts** (rule kind `compute_host`) and select deli
 
 Open **Observe → Compute Hosts**, select a connected host and choose **Ollama**. The catalog and running models come directly from the forwarded Ollama instance. Use **Details** to check capabilities and model metadata.
 
-- **Pull model** downloads a named model on the selected machine. Progress reports individual layers. Closing the tab or stopping tracking disconnects the progress stream. Check the catalog before retrying.
+- **Pull model** downloads a named model on the selected machine. Progress reports individual layers. Closing the tab disconnects the progress stream while the gateway continues the pull. Reopen Ollama to see active pulls and results from the last five minutes. Repeating a pull for the same host and model joins the running job. Jobs live in memory and do not survive a gateway restart or tunnel replacement.
 - **Unload** releases memory while keeping the files. **Delete** removes the model on that machine. Confirm the host and model in the dialog. Both actions take effect immediately. Existing routes remain in the configuration.
 - **Create provider + combo** uses an installed tag and an enabled chat or embedding gateway. The new OpenAI-compatible provider uses the selected host and has no API key. The provider and combo share the chosen name. Review the draft and apply to start routing traffic.
 
 Fit estimates use the installed file size and total VRAM, Apple unified memory or CPU RAM. Above 80% of capacity the UI warns that space is tight. Leave room for context, runtime overhead and concurrent workloads. On CPU machines prefer small or quantized models.
 
-All endpoints below use the same host admin guard. Paths are relative to `/_gateway/api/hosts/{name}/ollama`. Send the host list revision as `If-Match` for mutations. A stale revision returns HTTP 409. Use JSON bodies such as `{"model":"qwen3:4b"}` for requests with a model.
+All endpoints below use the same host admin guard. Paths are relative to `/_gateway/api/hosts/{name}/ollama`. Model operations require the admin token and are independent of configuration revisions. Ollama error messages are limited to 300 characters. Use JSON bodies such as `{"model":"qwen3:4b"}` for requests with a model.
 
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | /tags | Installed models |
 | GET | /ps | Models in memory |
 | POST | /show | Metadata and capabilities |
+| GET | /pulls | Latest progress for each running or recently finished model pull on this host |
 | POST | /pull | SSE with JSON data lines containing layer status, digest and byte counts when available. Require a final success status. |
 | POST | /unload | Send keep_alive zero through generate or set `embedding` to true to use embed |
 | DELETE | /delete | Delete the specified local model |

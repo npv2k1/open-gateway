@@ -2,6 +2,8 @@
 use super::*;
 use crate::hosts::{Ollama, Tunnel};
 use serde_json::{json, Value};
+use std::time::Instant;
+use tokio::sync::watch;
 
 pub(super) fn routes(router: Router<AppState>, base: &str) -> Router<AppState> {
     let prefix = format!("{base}/api/hosts/:name/ollama");
@@ -10,6 +12,7 @@ pub(super) fn routes(router: Router<AppState>, base: &str) -> Router<AppState> {
         .route(&format!("{prefix}/ps"), get(ps))
         .route(&format!("{prefix}/show"), post(show))
         .route(&format!("{prefix}/pull"), post(pull))
+        .route(&format!("{prefix}/pulls"), get(pulls))
         .route(&format!("{prefix}/delete"), delete(remove))
         .route(&format!("{prefix}/unload"), post(unload))
 }
@@ -26,16 +29,20 @@ fn connected<'a>(state: &'a AppState, name: &str) -> Result<&'a Tunnel, StatusCo
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-type Reply = Result<Json<Value>, StatusCode>;
+type Reply = Result<Json<Value>, (StatusCode, String)>;
+fn failure(status: StatusCode) -> (StatusCode, String) {
+    (status, status.to_string())
+}
 async fn list(state: &AppState, name: &str, path: &'static str) -> Reply {
-    connected(state, name)?
+    connected(state, name)
+        .map_err(failure)?
         .monitor
         .ollama
         .get(path)
         .await
         .filter(|data| data["models"].is_array())
         .map(Json)
-        .ok_or(StatusCode::BAD_GATEWAY)
+        .ok_or_else(|| failure(StatusCode::BAD_GATEWAY))
 }
 async fn tags(State(state): State<AppState>, Path(name): Path<String>) -> Reply {
     list(&state, &name, "tags").await
@@ -76,9 +83,7 @@ struct Unload {
 }
 
 async fn action(tunnel: &Tunnel, request: reqwest::RequestBuilder) -> Reply {
-    let data = Ollama::json(request.timeout(Duration::from_secs(60)))
-        .await
-        .ok_or(StatusCode::BAD_GATEWAY)?;
+    let data = Ollama::json(request.timeout(Duration::from_secs(60))).await?;
     tunnel.monitor.request_detection();
     Ok(Json(data))
 }
@@ -87,61 +92,47 @@ async fn show(
     Path(name): Path<String>,
     Json(input): Json<Model>,
 ) -> Reply {
-    let api = &connected(&state, &name)?.monitor.ollama;
+    let api = &connected(&state, &name).map_err(failure)?.monitor.ollama;
     let request = api
         .client
         .post(format!("{}/api/show", api.base))
-        .json(&json!({"model": input.checked()?}))
+        .json(&json!({"model": input.checked().map_err(failure)?}))
         .timeout(Duration::from_secs(15));
-    Ollama::json(request)
-        .await
-        .map(Json)
-        .ok_or(StatusCode::BAD_GATEWAY)
+    Ollama::json(request).await.map(Json)
 }
 async fn remove(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    headers: HeaderMap,
     Json(input): Json<Model>,
 ) -> Reply {
-    crate::handlers::check_revision(&headers, &state.config).map_err(|_| StatusCode::CONFLICT)?;
-    let tunnel = connected(&state, &name)?;
+    let tunnel = connected(&state, &name).map_err(failure)?;
     let api = &tunnel.monitor.ollama;
     let request = api
         .client
         .delete(format!("{}/api/delete", api.base))
-        .json(&json!({"model":input.checked()?}));
+        .json(&json!({"model":input.checked().map_err(failure)?}));
     // Ollama versions differ on whether DELETE returns a JSON body.
-    let response = request
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !response.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
+    Ollama::send(request.timeout(Duration::from_secs(60))).await?;
     tunnel.monitor.request_detection();
     Ok(Json(json!({})))
 }
 async fn unload(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    headers: HeaderMap,
     Json(input): Json<Unload>,
 ) -> Reply {
-    crate::handlers::check_revision(&headers, &state.config).map_err(|_| StatusCode::CONFLICT)?;
-    let tunnel = connected(&state, &name)?;
+    let tunnel = connected(&state, &name).map_err(failure)?;
     let api = &tunnel.monitor.ollama;
     let id = Model { model: input.model };
     let (path, body) = if input.embedding {
         (
             "embed",
-            json!({"model":id.checked()?,"input":"","keep_alive":0}),
+            json!({"model":id.checked().map_err(failure)?,"input":"","keep_alive":0}),
         )
     } else {
         (
             "generate",
-            json!({"model":id.checked()?,"keep_alive":0,"stream":false}),
+            json!({"model":id.checked().map_err(failure)?,"keep_alive":0,"stream":false}),
         )
     };
     action(
@@ -153,53 +144,75 @@ async fn unload(
     .await
 }
 
+async fn pulls(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let api = &connected(&state, &name)?.monitor.ollama;
+    let jobs = api.pull_jobs();
+    let rows: Vec<_> = jobs
+        .iter()
+        .map(|(model, rx)| json!({"model":model,"progress":rx.borrow().1}))
+        .collect();
+    Ok(Json(json!({"pulls":rows})))
+}
+
 async fn pull(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    headers: HeaderMap,
     Json(input): Json<Model>,
 ) -> Result<Response, StatusCode> {
-    crate::handlers::check_revision(&headers, &state.config).map_err(|_| StatusCode::CONFLICT)?;
     let api = &connected(&state, &name)?.monitor.ollama;
-    let response = api
-        .client
-        .post(format!("{}/api/pull", api.base))
-        .json(&json!({"model":input.checked()?,"stream":true}))
-        .timeout(Duration::from_secs(7200))
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !response.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let (tx, rx) = mpsc::channel(16);
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = tx.closed() => {},
-            result = relay(response, &tx) => {
-                if result.is_err() {
-                    let event = Event::default().data(r#"{"error":"Pull failed or stream interrupted"}"#);
-                    let _ = tx.send(Ok(event)).await;
-                }
+    let model = input.checked()?;
+    let mut jobs = api.pull_jobs();
+    let mut rx = if let Some(job) = jobs.get(model).filter(|rx| rx.has_changed().is_ok()) {
+        job.clone()
+    } else {
+        let (tx, rx) = watch::channel((Instant::now(), json!({"status":"Starting"})));
+        jobs.insert(model.to_owned(), rx.clone());
+        let request = api
+            .client
+            .post(format!("{}/api/pull", api.base))
+            .json(&json!({"model":model,"stream":true}))
+            .timeout(Duration::from_secs(7200));
+        // The gateway owns the upstream request even with zero SSE subscribers.
+        tokio::spawn(async move {
+            if let Err(message) = relay(request, &tx).await {
+                tx.send_replace((Instant::now(), json!({"error":message})));
             }
-        }
+        });
+        rx
+    };
+    rx.mark_changed();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        let event = Event::default().data(rx.borrow_and_update().1.to_string());
+        Some((Ok::<_, Infallible>(event), rx))
     });
-    Ok(Sse::new(ReceiverStream::new(rx))
+    Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response())
 }
 
-type Progress = mpsc::Sender<Result<Event, Infallible>>;
+fn interrupted() -> String {
+    "Ollama pull stream interrupted.".into()
+}
 
 // HTTP chunks can split a JSON record or contain several records.
-async fn relay(mut response: reqwest::Response, tx: &Progress) -> Result<(), ()> {
+async fn relay(
+    request: reqwest::RequestBuilder,
+    tx: &watch::Sender<(Instant, Value)>,
+) -> Result<(), String> {
+    let mut response = Ollama::send(request)
+        .await
+        .map_err(|(_, message)| message)?;
     let mut pending = Vec::new();
     loop {
-        let chunk = response.chunk().await.map_err(|_| ())?;
+        let chunk = response.chunk().await.map_err(|_| interrupted())?;
         let bytes = chunk.as_deref().unwrap_or(b"\n");
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             if pending.len() + part.len() > 65536 {
-                return Err(());
+                return Err(interrupted());
             }
             pending.extend_from_slice(part);
             if !pending.ends_with(b"\n") {
@@ -209,23 +222,21 @@ async fn relay(mut response: reqwest::Response, tx: &Progress) -> Result<(), ()>
                 pending.clear();
                 continue;
             }
-            let row: Value = serde_json::from_slice(&pending).map_err(|_| ())?;
+            let row: Value = serde_json::from_slice(&pending).map_err(|_| interrupted())?;
             pending.clear();
             if row.get("error").is_some() {
-                return Err(());
+                return Err(Ollama::error_message(&row).unwrap_or_else(interrupted));
             }
-            let status = row["status"].as_str().ok_or(())?;
+            let status = row["status"].as_str().ok_or_else(interrupted)?;
             let progress = json!({"status":status,"digest":row["digest"].as_str(),
                 "completed":row["completed"].as_u64(),"total":row["total"].as_u64()});
-            tx.send(Ok(Event::default().json_data(progress).map_err(|_| ())?))
-                .await
-                .map_err(|_| ())?;
+            tx.send_replace((Instant::now(), progress));
             if status == "success" {
                 return Ok(());
             }
         }
         if chunk.is_none() {
-            return Err(());
+            return Err(interrupted());
         }
     }
 }

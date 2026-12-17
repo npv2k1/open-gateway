@@ -47,7 +47,7 @@ type DraftProps = {
 };
 
 function HostDetail({ name, children, config }: {
-  name: string; children: ReactNode; config?: DraftProps & { revision: string };
+  name: string; children: ReactNode; config?: DraftProps;
 }) {
   const [tab, setTab] = useState<'Metrics' | 'Ollama'>('Metrics');
   const [visited, setVisited] = useState(false);
@@ -155,7 +155,7 @@ export default function ComputeHostsPage({ draft, update }: DraftProps) {
             ))}
           </nav>
           <HostDetail key={JSON.stringify([active.name, active.config])} name={active.name}
-            config={query.data && sameConfig(draft.hosts?.[active.name], active.config) ? { draft, update, revision: query.data.revision } : undefined}>
+            config={query.data && sameConfig(draft.hosts?.[active.name], active.config) ? { draft, update } : undefined}>
             {query.data && sameConfig(draft.hosts?.[active.name], active.config) ? (
               <HostConnection key={JSON.stringify(active.config)} name={active.name} host={active.config}
                 status={active.status} revision={query.data.revision} update={update}

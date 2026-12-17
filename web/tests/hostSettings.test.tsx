@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { OllamaPanel } from '../src/features/hosts/OllamaPanel';
 import { HostSettings } from '../src/features/hosts/HostSettings';
 import type { ComputeHost, GatewayConfig } from '../src/types';
 
@@ -47,4 +48,24 @@ test('SSH credentials require a matching applied host, confirmed key and admin g
   const password = settings({ ...pinned, auth: 'password' });
   expect(password).toContain('name="password"');
   expect(password).not.toContain('name="private_key"');
+});
+
+test('reopening Ollama renders background job progress and errors without starting a new pull', () => {
+  const client = new QueryClient();
+  client.setQueryData(['gateway', 'hosts', 'gpu', 'ollama', host, 'pulls'], {
+    pulls: [
+      { model: 'qwen:4b', progress: { status: 'pulling', total: 100, completed: 42 } },
+      { model: 'missing', progress: { error: 'manifest not found' } },
+    ],
+  });
+  const draft = { hosts: { gpu: host } } as GatewayConfig;
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <OllamaPanel visible name="gpu" draft={draft} update={() => {}} latest={null} />
+    </QueryClientProvider>,
+  );
+  expect(html).toContain('qwen:4b');
+  expect(html).toContain('value="42"');
+  expect(html).toContain('manifest not found');
+  client.clear();
 });

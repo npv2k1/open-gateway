@@ -1,4 +1,4 @@
-import type { LocalModel, ModelInfo } from '../features/hosts/ollama';
+import type { LocalModel, ModelInfo, PullProgress } from '../features/hosts/ollama';
 import type {
   ComputeHost,
   HostMetrics,
@@ -130,10 +130,10 @@ function ollamaPath(host: string, action: string) {
 }
 
 function modelRequest(host: string, action: 'delete' | 'pull' | 'unload' | 'show',
-  model: string, options: { signal?: AbortSignal; embedding?: boolean; revision?: string }) {
+  model: string, options: { signal?: AbortSignal; embedding?: boolean }) {
   return request(ollamaPath(host, action), {
     method: action === 'delete' ? 'DELETE' : 'POST',
-    headers: { 'Content-Type': 'application/json', ...(options.revision && { 'If-Match': options.revision }) },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, embedding: options.embedding }),
     signal: options.signal,
   });
@@ -142,6 +142,8 @@ function modelRequest(host: string, action: 'delete' | 'pull' | 'unload' | 'show
 export const api = {
   ollamaList: (host: string, action: 'tags' | 'ps', signal?: AbortSignal) =>
     requestJson<{ models: LocalModel[] }>(ollamaPath(host, action), { signal }),
+  ollamaPulls: (host: string, signal?: AbortSignal) =>
+    requestJson<{ pulls: { model: string; progress: PullProgress }[] }>(ollamaPath(host, 'pulls'), { signal }),
   ollamaInfo: async (host: string, model: string, signal?: AbortSignal): Promise<ModelInfo> =>
     (await modelRequest(host, 'show', model, { signal })).json(),
   modelRequest,
