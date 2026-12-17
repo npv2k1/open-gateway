@@ -1,4 +1,5 @@
 import type {
+  KeyPoolStats,
   ActiveAlertState,
   AgentInteractionRecord,
   AlertEventRow,
@@ -157,6 +158,8 @@ export const api = {
     requestJson<TargetHealthSnapshot[]>(`${getBasePath()}/api/llm/health`),
   getProviderKeyHealth: () =>
     requestJson<ProviderKeyHealthSnapshot[]>(`${getBasePath()}/api/llm/provider-keys/health`),
+  getKeyPoolStats: (hours: number) =>
+    requestJson<KeyPoolStats>(`${getBasePath()}/api/key-pools/stats?hours=${hours}`),
   resetUpstreamQuota: (quotaId: string, counter: UpstreamCounter) =>
     requestJson<{ ok: boolean }>(`${getBasePath()}/api/llm/provider-keys/quota/reset`, {
       method: 'POST',

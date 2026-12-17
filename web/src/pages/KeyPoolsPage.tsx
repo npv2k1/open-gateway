@@ -1,11 +1,24 @@
-import { useEffect, useState } from 'react';
-import { Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
+import { Suspense, lazy, useEffect, useState } from 'react';
+import { BarChart3, Eye, EyeOff, FileText, Plus, Trash2 } from 'lucide-react';
 import { Badge, StrategyBadge } from '../components/Badges';
 import { Modal } from '../components/Drawer';
 import { UpstreamQuota, quotaKeyMatches } from '../components/UpstreamQuota';
 import { api } from '../lib/api';
+import { keyStat, poolKeyLabel } from '../lib/keyPoolStats';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
-import type { ApiKeyStrategy, GatewayConfig, ProviderKeyHealthSnapshot } from '../types';
+import { buildHref, isModifiedEvent } from '../lib/router';
+import type { ApiKeyStrategy, GatewayConfig, KeyPoolStats, ProviderKeyHealthSnapshot } from '../types';
+
+// ECharts is large; load it only when the key pools page shows charts
+const KeyPoolCharts = lazy(() =>
+  import('../components/KeyPoolCharts').then((m) => ({ default: m.KeyPoolCharts })),
+);
+
+const STAT_WINDOWS = [
+  { hours: 24, label: '24h' },
+  { hours: 24 * 7, label: '7d' },
+  { hours: 24 * 30, label: '30d' },
+];
 
 function maskKey(k: string) {
   if (k.length <= 8) return '•'.repeat(k.length || 4);
@@ -16,10 +29,13 @@ export function KeyPoolsPage({
   draft,
   onChangeDraft,
   onToast,
+  onOpenLogs,
 }: {
   draft: GatewayConfig | null;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
   onToast: (msg: string) => void;
+  /** Open the usage logs filtered by `query` (upstream_key, upstream_key_failed) */
+  onOpenLogs: (query: Record<string, string>) => void;
 }) {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [newKeyVal, setNewKeyVal] = useState<Record<string, string>>({});
@@ -39,6 +55,17 @@ export function KeyPoolsPage({
     return () => window.clearInterval(interval);
   }, []);
 
+  const [statHours, setStatHours] = useState(24);
+  const [statPool, setStatPool] = useState<string>('');
+  const [stats, setStats] = useState<KeyPoolStats | null>(null);
+  const [showCharts, setShowCharts] = useState(true);
+  useEffect(() => {
+    const load = () => { void api.getKeyPoolStats(statHours).then(setStats).catch(() => {}); };
+    load();
+    const interval = window.setInterval(load, 15000);
+    return () => window.clearInterval(interval);
+  }, [statHours]);
+
   if (!draft) {
     return (
       <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
@@ -48,6 +75,25 @@ export function KeyPoolsPage({
   }
 
   const pools = Object.entries(draft.api_key_pools).sort(([a], [b]) => a.localeCompare(b));
+  const statWindowLabel = STAT_WINDOWS.find((w) => w.hours === statHours)?.label ?? `${statHours}h`;
+  // Same window as the stats; the logs page reads `from` as UTC `YYYY-MM-DDTHH:MM`
+  const logsQuery = (pool: string, idx: number, errorsOnly = false): Record<string, string> => ({
+    upstream_key: poolKeyLabel(pool, idx),
+    from: new Date(Date.now() - statHours * 3_600_000).toISOString().slice(0, 16),
+    ...(errorsOnly ? { upstream_key_failed: 'true' } : {}),
+  });
+  const logsLink = (query: Record<string, string>) => ({
+    href: buildHref('usage', query),
+    onClick: (e: React.MouseEvent) => {
+      if (isModifiedEvent(e)) return;
+      e.preventDefault();
+      onOpenLogs(query);
+    },
+  });
+  const keyDisplayName = (pool: string, idx: number) => {
+    const k = draft.api_key_pools[pool]?.keys[idx];
+    return `${pool} #${idx + 1}${k ? ` ${maskKey(k.key)}` : ' (removed)'}`;
+  };
   const parsedModalKeys = parseBulkKeys(newPoolKeysText);
 
   const createPool = () => {
@@ -87,6 +133,59 @@ export function KeyPoolsPage({
           <Plus className="w-4 h-4" /> Add Pool
         </button>
       </div>
+
+      {pools.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCharts((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-sm font-semibold"
+            >
+              <BarChart3 className="w-4 h-4 text-[#1155CB]" /> Traffic statistics
+              <span className="text-xs font-normal text-slate-400">{showCharts ? 'hide charts' : 'show charts'}</span>
+            </button>
+            <div className="flex items-center gap-2">
+              <select
+                value={statPool}
+                onChange={(e) => setStatPool(e.target.value)}
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="">All pools</option>
+                {pools.map(([name]) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+              <div className="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
+                {STAT_WINDOWS.map((w) => (
+                  <button
+                    key={w.hours}
+                    type="button"
+                    onClick={() => setStatHours(w.hours)}
+                    className={`px-2.5 py-1.5 ${
+                      statHours === w.hours
+                        ? 'bg-[#1155CB] text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-500'
+                    }`}
+                  >
+                    {w.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          {showCharts && stats && (
+            <Suspense fallback={<div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 animate-pulse" />}>
+              <KeyPoolCharts
+                stats={stats}
+                pool={statPool || null}
+                keyName={(k) => keyDisplayName(k.pool, k.key_index)}
+                onOpenKey={(k) => onOpenLogs(logsQuery(k.pool, k.key_index))}
+              />
+            </Suspense>
+          )}
+        </div>
+      )}
 
       {pools.length === 0 ? (
         <div className="p-10 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
@@ -199,6 +298,11 @@ export function KeyPoolsPage({
                   <tr>
                     <th className="text-left px-4 py-2">Key</th>
                     <th className="text-left px-4 py-2">Account ID</th>
+                    <th className="text-right px-4 py-2" title={`Upstream attempts in the last ${statWindowLabel}`}>
+                      Requests <span className="font-normal text-slate-400">({statWindowLabel})</span>
+                    </th>
+                    <th className="text-right px-4 py-2">Success</th>
+                    <th className="text-right px-4 py-2">Errors</th>
                     <th className="text-right px-4 py-2">Weight</th>
                     <th className="text-center px-4 py-2">Enabled</th>
                     <th className="text-right px-4 py-2">Actions</th>
@@ -209,6 +313,9 @@ export function KeyPoolsPage({
                     const rk = `${name}|${idx}`;
                     const show = !!revealed[rk];
                     const kh = keyHealth.find((key) => key.pool === name && key.key_index === idx);
+                    const ks = keyStat(stats, name, idx);
+                    const successPct = ks && ks.requests ? (ks.success / ks.requests) * 100 : null;
+                    const errorPct = ks && ks.requests ? (ks.errors / ks.requests) * 100 : null;
                     return (
                       <tr key={idx}>
                         <td className="space-y-2 px-4 py-2">
@@ -250,6 +357,41 @@ export function KeyPoolsPage({
                             className="w-40 px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                           />
                         </td>
+                        <td className="px-4 py-2 text-right tabular-nums font-medium">
+                          {ks ? ks.requests.toLocaleString() : <span className="text-slate-300 dark:text-slate-600">0</span>}
+                          {ks && ks.avg_latency_ms > 0 && (
+                            <div className="text-[10px] font-normal text-slate-400">{Math.round(ks.avg_latency_ms)} ms avg</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums">
+                          <span className={ks?.success ? 'text-green-600 dark:text-green-400' : 'text-slate-300 dark:text-slate-600'}>
+                            {(ks?.success ?? 0).toLocaleString()}
+                          </span>
+                          {successPct !== null && (
+                            <div className="text-[10px] text-slate-400">{successPct.toFixed(1)}%</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums">
+                          {ks?.errors ? (
+                            <a
+                              {...logsLink(logsQuery(name, idx, true))}
+                              className="text-red-600 dark:text-red-400 hover:underline"
+                              title={[
+                                ks.rate_limited ? `429: ${ks.rate_limited}` : '',
+                                ks.auth_errors ? `auth: ${ks.auth_errors}` : '',
+                                ks.server_errors ? `5xx: ${ks.server_errors}` : '',
+                                ks.last_error_status ? `last: HTTP ${ks.last_error_status}` : '',
+                              ].filter(Boolean).join(' · ') || 'Open error logs'}
+                            >
+                              {ks.errors.toLocaleString()}
+                            </a>
+                          ) : (
+                            <span className="text-slate-300 dark:text-slate-600">0</span>
+                          )}
+                          {errorPct !== null && ks?.errors ? (
+                            <div className="text-[10px] text-slate-400">{errorPct.toFixed(1)}%</div>
+                          ) : null}
+                        </td>
                         <td className="px-4 py-2 text-right">
                           <input
                             type="number"
@@ -277,7 +419,14 @@ export function KeyPoolsPage({
                             }
                           />
                         </td>
-                        <td className="px-4 py-2 text-right space-x-1">
+                        <td className="px-4 py-2 text-right space-x-1 whitespace-nowrap">
+                          <a
+                            {...logsLink(logsQuery(name, idx))}
+                            className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-[#1155CB] dark:text-blue-400 align-middle"
+                            title="Open this key's request logs"
+                          >
+                            <FileText className="w-3 h-3" /> Logs
+                          </a>
                           <button
                             onClick={() => setRevealed((p) => ({ ...p, [rk]: !p[rk] }))}
                             className="p-1 rounded border border-slate-200 dark:border-slate-700"

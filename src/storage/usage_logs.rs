@@ -298,6 +298,12 @@ impl Storage {
                 clauses.push(
                     "(upstream_key_label IS NULL OR upstream_key_label = '' OR EXISTS (SELECT 1 FROM llm_provider_attempts a WHERE a.request_id = llm_usage_logs.request_id AND (a.key_label IS NULL OR a.key_label = '')))".to_string(),
                 );
+            } else if filter.upstream_key_failed {
+                values.push(rusqlite::types::Value::Text(uk.to_string()));
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM llm_provider_attempts a WHERE a.request_id = llm_usage_logs.request_id AND a.key_label = ?{} AND a.outcome NOT IN ('success', 'cancelled', 'client_disconnected'))",
+                    values.len()
+                ));
             } else {
                 values.push(rusqlite::types::Value::Text(uk.to_string()));
                 let p1 = values.len();
