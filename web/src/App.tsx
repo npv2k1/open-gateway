@@ -382,7 +382,12 @@ export function App() {
         <RoutesPage draft={draft} status={status} onChangeDraft={updateDraft} />
       )}
       {tab === 'key-pools' && (
-        <KeyPoolsPage draft={draft} onChangeDraft={updateDraft} onToast={showToast} />
+        <KeyPoolsPage
+          draft={draft}
+          onChangeDraft={updateDraft}
+          onToast={showToast}
+          onOpenLogs={(query) => navigate('usage', query)}
+        />
       )}
       {tab === 'oauth-pools' &&
         (route.oauthPoolId ? (

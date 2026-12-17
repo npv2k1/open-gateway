@@ -869,4 +869,26 @@ fn test_summary_and_timeseries_by_account_key_and_embedding() {
         })
         .unwrap();
     assert_eq!(bad_logs.total, 2);
+
+    // Failed attempts on key-bad: r1 (recovered on key-good, final 200) and r2
+    let failed_on = |key: &str| {
+        storage
+            .query_usage_logs(&UsageLogFilter {
+                upstream_key: Some(key.into()),
+                upstream_key_failed: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .total
+    };
+    assert_eq!(failed_on("key-bad"), 2);
+    assert_eq!(failed_on("key-good"), 0);
+    let final_errors = storage
+        .query_usage_logs(&UsageLogFilter {
+            upstream_key: Some("key-bad".into()),
+            status_class: Some("errors".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(final_errors.total, 1);
 }

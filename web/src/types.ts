@@ -863,6 +863,40 @@ export interface UsageTimeSeries {
   buckets: TimeSeriesBucket[];
 }
 
+export interface KeyPoolKeyStat {
+  pool: string;
+  /** 0-based index into the pool's keys */
+  key_index: number;
+  key_label: string;
+  requests: number;
+  success: number;
+  errors: number;
+  rate_limited: number;
+  auth_errors: number;
+  server_errors: number;
+  avg_latency_ms: number;
+  last_used_at: string | null;
+  last_error_status: number | null;
+  last_error_at: string | null;
+}
+
+export interface KeyPoolSeriesPoint {
+  /** UTC `YYYY-MM-DDTHH` (hour) or `YYYY-MM-DD` (day) */
+  bucket: string;
+  pool: string;
+  key_index: number;
+  requests: number;
+  success: number;
+  errors: number;
+}
+
+export interface KeyPoolStats {
+  window_hours: number;
+  bucket: 'hour' | 'day';
+  keys: KeyPoolKeyStat[];
+  series: KeyPoolSeriesPoint[];
+}
+
 export interface UsageSummary {
   window_hours: number;
   total_requests: number;

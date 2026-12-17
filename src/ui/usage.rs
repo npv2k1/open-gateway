@@ -15,6 +15,16 @@ pub(super) async fn llm_usage_summary_handler(
     }
 }
 
+pub(super) async fn key_pool_stats_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SummaryQuery>,
+) -> Response {
+    match state.storage.get_key_pool_stats(q.hours.unwrap_or(24)) {
+        Ok(stats) => Json(stats).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 pub(super) async fn llm_usage_timeseries_handler(
     State(state): State<AppState>,
     Query(filter): Query<UsageTimeSeriesFilter>,

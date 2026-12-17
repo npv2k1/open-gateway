@@ -133,6 +133,8 @@ impl LlmRouter {
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No decision targets succeeded");
         let mut attempted_targets = 0;
+        // (provider, model, key label) of the last upstream attempt, for the failure log
+        let mut last_attempt: Option<(String, String, String)> = None;
 
         for (attempt_idx, target) in route.targets.iter().enumerate() {
             if attempted_targets >= max_attempts {
@@ -265,6 +267,11 @@ impl LlmRouter {
                     attempted_targets += 1;
                 }
                 ordinal += 1;
+                last_attempt = Some((
+                    target.provider.clone(),
+                    target.model.clone(),
+                    key.label.clone(),
+                ));
                 let mut attempt = ProviderAttempt::new(
                     self.storage.clone(),
                     &request_id,
@@ -549,6 +556,16 @@ impl LlmRouter {
                             provider_had_retryable_failure = true;
                             continue;
                         }
+                        self.record_decision_failure(
+                            &client,
+                            &request_id,
+                            &requested_model,
+                            last_attempt,
+                            attempted_targets.saturating_sub(1) as u32,
+                            last_status,
+                            &last_error,
+                            started_at.elapsed().as_secs_f64() * 1000.0,
+                        );
                         return Err((last_status, "upstream_error", last_error, None));
                     }
                     Err(e) => {
@@ -603,7 +620,63 @@ impl LlmRouter {
                 max_attempts.saturating_sub(1) as u32,
             );
         }
+        self.record_decision_failure(
+            &client,
+            &request_id,
+            &requested_model,
+            last_attempt,
+            attempted_targets.saturating_sub(1) as u32,
+            last_status,
+            &last_error,
+            started_at.elapsed().as_secs_f64() * 1000.0,
+        );
         Err((last_status, "upstream_error", last_error, None))
+    }
+
+    /// Log a decision request that failed after reaching an upstream, so it shows in the usage
+    /// logs (and in per-key drill-downs) like failed chat and embedding requests do.
+    #[allow(clippy::too_many_arguments)]
+    fn record_decision_failure(
+        &self,
+        client: &AuthenticatedClient,
+        request_id: &str,
+        requested_model: &str,
+        last_attempt: Option<(String, String, String)>,
+        fallback_count: u32,
+        status: StatusCode,
+        error: &str,
+        latency_ms: f64,
+    ) {
+        let Some((provider, model, key_label)) = last_attempt else {
+            return;
+        };
+        self.record_completed_usage(
+            client,
+            None,
+            NewUsageLog {
+                request_id: request_id.to_string(),
+                gateway: self.gateway_id.clone(),
+                virtual_key_id: client.virtual_key().map(|k| k.id.clone()),
+                virtual_key_name: client.virtual_key().map(|k| k.name.clone()),
+                ingress_format: "decision".to_string(),
+                requested_model: requested_model.to_string(),
+                resolved_provider: provider,
+                resolved_model: model,
+                upstream_key_label: Some(key_label),
+                fallback_count,
+                stream: false,
+                status_code: status.as_u16(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                grounded: false,
+                prompt_cache: None,
+                latency_ms,
+                ttft_ms: None,
+                error_message: Some(error.to_string()),
+            },
+        );
     }
 
     pub async fn execute_jev(
