@@ -128,6 +128,7 @@ export function HostSettings({ draft, update }: { draft: GatewayConfig; update: 
             setEditing(null);
           }}
         >
+          {editing && <p className="sm:col-span-3">Changing the SSH address, port, user or authentication method clears the saved credential when applied. Re-enter it after saving.</p>}
           <label>
             Name
             <Input
@@ -290,6 +291,9 @@ function HostConnection({
             Confirm fingerprint in draft
           </Button>
         </>
+      )}
+      {host.fingerprint && status === 'missing_secret' && (
+        <p role="status">Enter or re-enter the SSH credential for this host to connect.</p>
       )}
       {host.fingerprint && (
         <details>

@@ -15,7 +15,7 @@ use russh::{
 use serde_json::{json, Value};
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -35,6 +35,7 @@ fn key(seed: u8) -> PrivateKey {
 struct Ssh {
     port: u16,
     logins: Arc<AtomicUsize>,
+    reject: Arc<AtomicBool>,
 }
 
 impl server::Handler for Ssh {
@@ -75,7 +76,10 @@ impl server::Handler for Ssh {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if dest != "127.0.0.1" || port != self.port as u32 {
+        if self.reject.swap(false, Ordering::SeqCst)
+            || dest != "127.0.0.1"
+            || port != self.port as u32
+        {
             return Ok(());
         }
         let mut upstream = TcpStream::connect(("127.0.0.1", self.port)).await?;
@@ -87,13 +91,25 @@ impl server::Handler for Ssh {
     }
 }
 
-async fn mock_http(text: &'static str) -> u16 {
+#[derive(Clone, Default)]
+struct Gate {
+    hold: Arc<AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+async fn mock_http(text: &'static str, gate: Gate) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let app=Router::new().route("/api/version",get(||async{Json(json!({"version":"test"}))}))
-        .route("/v1/chat/completions",post(move |Json(req):Json<Value>| async move {
+        .route("/v1/chat/completions",post(move |Json(req):Json<Value>| {
+            let gate=gate.clone();
+            async move {
+            if gate.hold.swap(false,Ordering::SeqCst) {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             Json(json!({"id":"mock","object":"chat.completion","created":1,"model":req["model"],"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}))
-        }));
+        }}));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     port
 }
@@ -179,14 +195,17 @@ async fn pinned_tunnel_routes_reconnects_and_fails_over() {
         "OPEN_GATEWAY_SECRET_KEY",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     );
-    let port = mock_http("ollama").await;
-    let fallback = mock_http("cloud").await;
+    let gate = Gate::default();
+    let reject = Arc::new(AtomicBool::new(false));
+    let port = mock_http("ollama", gate.clone()).await;
+    let fallback = mock_http("cloud", Gate::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_port = listener.local_addr().unwrap().port();
     let logins = Arc::new(AtomicUsize::new(0));
     let handler = Ssh {
         port,
         logins: logins.clone(),
+        reject: reject.clone(),
     };
     let (drop_conn, rx) = watch::channel(());
     tokio::spawn(async move {
@@ -279,7 +298,7 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     assert_eq!(logins.load(Ordering::SeqCst), 0);
     host["fingerprint"] = pin;
     call(&app, "PUT", HOST, host.clone(), 200).await;
-    wait_state(&app, "invalid_secret").await;
+    wait_state(&app, "missing_secret").await;
     let stale = app
         .clone()
         .oneshot(
@@ -321,6 +340,27 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     .await;
     chat(&app, "ollama").await;
     assert_eq!(logins.load(Ordering::SeqCst), 1);
+    // Hold request B open, then reject A on its own channel.
+    gate.hold.store(true, Ordering::SeqCst);
+    let other = app.clone();
+    let pending = tokio::spawn(async move {
+        chat(&other, "ollama").await;
+    });
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    reject.store(true, Ordering::SeqCst);
+    assert_eq!(
+        call(&app, "POST", &test, Value::Null, 200).await["ollama_reachable"],
+        false
+    );
+    assert!(!reject.load(Ordering::SeqCst));
+    gate.release.notify_one();
+    timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
     drop_conn.send_replace(());
     wait_state(&app, "disconnected").await;
     chat(&app, "cloud").await;
@@ -337,6 +377,13 @@ targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="
     assert!(!String::from_utf8_lossy(&blob).contains("test-only-password"));
     host["auth"] = json!("key");
     call(&app, "PUT", HOST, host, 200).await;
+    wait_state(&app, "missing_secret").await;
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM host_secrets", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     let pem = key(2).to_openssh(LineEnding::LF).unwrap();
     call(
         &app,

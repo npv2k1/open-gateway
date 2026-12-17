@@ -15,6 +15,24 @@ fn aad(name: &str, host: &ComputeHost) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Storage {
+    pub(crate) fn save_host_changes(
+        &self,
+        changed: &[String],
+        save: impl FnOnce() -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
+        if changed.is_empty() {
+            return Ok(save()?);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for name in changed {
+            tx.execute("DELETE FROM host_secrets WHERE name=?1", [name])?;
+        }
+        save()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn put_host_secret(
         &self,
         name: &str,
@@ -62,4 +80,30 @@ impl Storage {
             .execute("DELETE FROM host_secrets WHERE name=?1", [name])?;
         Ok(())
     }
+}
+
+#[test]
+fn rejected_config_write_keeps_credentials() {
+    let db = Storage::open_in_memory().unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO host_secrets VALUES ('gpu', x'01')", [])
+        .unwrap();
+    assert!(db
+        .save_host_changes(&["gpu".into()], || Err(std::io::Error::other(
+            "write failed"
+        )))
+        .is_err());
+    let count: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM host_secrets WHERE name='gpu'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }

@@ -15,7 +15,7 @@ const host: ComputeHost = {
 function settings(active: ComputeHost, draft = active, enabled = true) {
   const client = new QueryClient();
   client.setQueryData(['gateway', 'hosts'], {
-    hosts: [{ name: 'gpu', config: active, status: 'connecting' }],
+    hosts: [{ name: 'gpu', config: active, status: 'missing_secret' }],
     secret_key_configured: true,
     revision: 'test',
   });
@@ -42,6 +42,7 @@ test('SSH credentials require a matching applied host, confirmed key and admin g
   expect(settings(pinned, pinned, false)).not.toContain('name="private_key"');
   expect(settings(pinned)).toContain('name="private_key"');
   expect(settings(pinned)).toContain('name="passphrase"');
+  expect(settings(pinned)).toContain('re-enter the SSH credential');
   const password = settings({ ...pinned, auth: 'password' });
   expect(password).toContain('name="password"');
   expect(password).not.toContain('name="private_key"');

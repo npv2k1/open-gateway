@@ -71,6 +71,22 @@ pub(crate) struct Tunnel {
 }
 
 impl Hosts {
+    pub fn changed_identities(&self, config: &GatewayConfig) -> Vec<String> {
+        self.0
+            .iter()
+            .filter_map(|(name, tunnel)| {
+                let next = config.hosts.get(name)?;
+                let old = &tunnel.config;
+                (old.host != next.host
+                    || old.port != next.port
+                    || old.user != next.user
+                    || old.auth != next.auth
+                    || old.fingerprint != next.fingerprint)
+                    .then(|| name.clone())
+            })
+            .collect()
+    }
+
     pub fn reconcile(&mut self, config: &GatewayConfig, storage: &Arc<Storage>) {
         self.0.retain(|name, tunnel| {
             config.hosts.get(name) == Some(&tunnel.config) && Arc::ptr_eq(&tunnel.storage, storage)
@@ -229,9 +245,8 @@ async fn forward(session: ssh::Session, host: &ComputeHost, listener: &TcpListen
             _ = tick.tick() => {
                 if session.is_closed() { return Status::Disconnected; }
             }
-            Some(done) = channels.join_next() => {
-                if !matches!(done, Ok(true)) { return Status::ForwardFailed; }
-            }
+            // A rejected channel belongs to one request. Keep other streams alive.
+            Some(_) = channels.join_next() => {}
             accepted = listener.accept() => {
                 let Ok((mut socket, peer)) = accepted else { return Status::Disconnected };
                 let session = session.clone();
@@ -240,9 +255,8 @@ async fn forward(session: ssh::Session, host: &ComputeHost, listener: &TcpListen
                     let open = session.channel_open_direct_tcpip(
                         remote.host, remote.port.into(), "127.0.0.1", peer.port().into(),
                     );
-                    let Ok(Ok(channel)) = timeout(CONNECT_TIMEOUT, open).await else { return false };
+                    let Ok(Ok(channel)) = timeout(CONNECT_TIMEOUT, open).await else { return };
                     let _ = tokio::io::copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
-                    true
                 });
             }
         }

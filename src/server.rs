@@ -202,9 +202,15 @@ impl LiveGateway {
         let db_path = new_config.llm.db_path.clone();
         let storage = self.get_or_open_storage(&db_path)?;
         let retention = new_config.responses.retention_days;
+        // A rejected write must leave the live registry and its credentials intact.
+        let changed = self.hosts.lock().unwrap().changed_identities(&new_config);
+        self.storage_slot
+            .read()
+            .unwrap()
+            .1
+            .save_host_changes(&changed, before_publish)?;
         let new_router = self.build_router_for_config(new_config, storage.clone());
 
-        before_publish()?;
         self.responses_retention_days
             .store(retention, Ordering::Relaxed);
         *self
