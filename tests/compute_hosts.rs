@@ -1,0 +1,357 @@
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+    routing::{get, post},
+    Json, Router,
+};
+use open_gateway::{server::LiveGateway, GatewayConfig};
+use russh::{
+    keys::{
+        ssh_key::{private::Ed25519Keypair, LineEnding},
+        HashAlg, PrivateKey,
+    },
+    server, Channel,
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    time::{sleep, timeout},
+};
+use tower::ServiceExt;
+
+fn key(seed: u8) -> PrivateKey {
+    Ed25519Keypair::from_seed(&[seed; 32]).into()
+}
+
+#[derive(Clone)]
+struct Ssh {
+    port: u16,
+    logins: Arc<AtomicUsize>,
+}
+
+impl server::Handler for Ssh {
+    type Error = russh::Error;
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<server::Auth, Self::Error> {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        Ok(if user == "runner" && password == "test-only-password" {
+            server::Auth::Accept
+        } else {
+            server::Auth::reject()
+        })
+    }
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        verified: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        Ok(
+            if user == "runner" && verified.public_key == key(2).public_key() {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            },
+        )
+    }
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<server::Msg>,
+        dest: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if dest != "127.0.0.1" || port != self.port as u32 {
+            return Ok(());
+        }
+        let mut upstream = TcpStream::connect(("127.0.0.1", self.port)).await?;
+        reply.accept().await;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut upstream, &mut channel.into_stream()).await;
+        });
+        Ok(())
+    }
+}
+
+async fn mock_http(text: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app=Router::new().route("/api/version",get(||async{Json(json!({"version":"test"}))}))
+        .route("/v1/chat/completions",post(move |Json(req):Json<Value>| async move {
+            Json(json!({"id":"mock","object":"chat.completion","created":1,"model":req["model"],"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}))
+        }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+const HOST: &str = "/_gateway/api/hosts/gpu";
+async fn call(app: &Router, method: &str, path: &str, body: Value, expected: u16) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Content-Type", "application/json")
+                .header("Authorization", "admin-token")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let code = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(!text.contains("test-only-password") && !text.contains("PRIVATE KEY"));
+    assert_eq!(code, expected, "{method} {path}: {text}");
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+async fn wait_state(app: &Router, expected: &str) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if call(app, "GET", HOST, Value::Null, 200).await["status"] == expected {
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("host did not reach {expected}"));
+}
+
+async fn chat(app: &Router, expected: &str) {
+    let body = call(
+        app,
+        "POST",
+        "/llm/v1/chat/completions",
+        json!({"model":"local-first","messages":[{"role":"user","content":"hello"}]}),
+        200,
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], expected);
+}
+
+#[test]
+fn host_config_is_strict_and_defaults_to_key() {
+    let text = "[hosts.gpu]\nhost='gpu.local'\nuser='runner'\n";
+    let cfg = GatewayConfig::parse(text).unwrap();
+    let host = &cfg.hosts["gpu"];
+    assert_eq!(host.port, 22);
+    assert_eq!(host.ollama.port, 11434);
+    assert_eq!(host.ollama.host, "127.0.0.1");
+    assert_eq!(host.auth, open_gateway::config::HostAuth::Key);
+    for field in [
+        "password='bad'",
+        "private_key='bad'",
+        "passphrase='bad'",
+        "port=0",
+        "fingerprint='bad'",
+    ] {
+        let error = GatewayConfig::parse(&format!("{text}{field}")).unwrap_err();
+        assert!(!error.to_string().contains("'bad'"));
+    }
+    assert!(GatewayConfig::parse(
+        "[gateways.llm]\nkind='llm'\n[gateways.llm.providers.x]\nhost='missing'"
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("Unknown compute host"));
+}
+
+#[tokio::test]
+async fn pinned_tunnel_routes_reconnects_and_fails_over() {
+    std::env::set_var(
+        "OPEN_GATEWAY_SECRET_KEY",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    );
+    let port = mock_http("ollama").await;
+    let fallback = mock_http("cloud").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_port = listener.local_addr().unwrap().port();
+    let logins = Arc::new(AtomicUsize::new(0));
+    let handler = Ssh {
+        port,
+        logins: logins.clone(),
+    };
+    let (drop_conn, rx) = watch::channel(());
+    tokio::spawn(async move {
+        let config = Arc::new(server::Config {
+            keys: vec![key(1)],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut shutdown = rx.clone();
+            shutdown.borrow_and_update();
+            let handler = handler.clone();
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok((_, session)) = server::start_stream(config, socket, handler).await {
+                    tokio::select! {_ = session=>{},_ = shutdown.changed()=>{}}
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let db = dir.path().join("hosts.db");
+    let text = format!(
+        r#"
+[ui]
+enabled=true
+[admin]
+enabled=true
+[master_access_token]
+enabled=true
+tokens=["admin-token"]
+[llm]
+db_path="{}"
+[hosts.gpu]
+host="127.0.0.1"
+port={ssh_port}
+user="runner"
+auth="password"
+[hosts.gpu.ollama]
+port={port}
+[gateways.llm]
+kind="llm"
+path="/llm/v1"
+default=true
+[gateways.llm.providers.local]
+host="gpu"
+[gateways.llm.providers.cloud]
+base_url="http://127.0.0.1:{fallback}/v1"
+[[gateways.llm.combos]]
+id="local-first"
+targets=[{{provider="local",model="qwen",priority=1}},{{provider="cloud",model="backup",priority=2}}]
+"#,
+        db.display()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = GatewayConfig::parse(&text).unwrap();
+    let mut host = json!(config.hosts["gpu"]);
+    let app = LiveGateway::new(
+        path.to_string_lossy().into(),
+        config,
+        Some(text),
+        watch::channel(false).0,
+    )
+    .unwrap()
+    .outer_router();
+    let unauthorized = app
+        .clone()
+        .oneshot(Request::get(HOST).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    let list = call(&app, "GET", "/_gateway/api/hosts", Value::Null, 200).await;
+    assert_eq!(list["hosts"][0]["status"], "unpinned");
+    assert_eq!(list["secret_key_configured"], true);
+    let test = format!("{HOST}/test");
+    let secret = format!("{HOST}/secret");
+    let password = json!({"password":"test-only-password"});
+    call(&app, "PUT", &secret, password.clone(), 409).await;
+    let pin = call(&app, "POST", &test, Value::Null, 200).await["fingerprint"].clone();
+    assert_eq!(
+        pin,
+        key(1).public_key().fingerprint(HashAlg::Sha256).to_string()
+    );
+    chat(&app, "cloud").await;
+    host["fingerprint"] = json!(key(3).public_key().fingerprint(HashAlg::Sha256).to_string());
+    call(&app, "PUT", HOST, host.clone(), 200).await;
+    call(&app, "PUT", &secret, password.clone(), 204).await;
+    wait_state(&app, "fingerprint_mismatch").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
+    host["fingerprint"] = pin;
+    call(&app, "PUT", HOST, host.clone(), 200).await;
+    wait_state(&app, "invalid_secret").await;
+    let stale = app
+        .clone()
+        .oneshot(
+            Request::put(&secret)
+                .header("Authorization", "admin-token")
+                .header("If-Match", list["revision"].as_str().unwrap())
+                .header("Content-Type", "application/json")
+                .body(Body::from(password.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    call(&app, "PUT", &secret, password, 204).await;
+    wait_state(&app, "connected").await;
+    assert_eq!(
+        call(&app, "POST", &test, Value::Null, 200).await["ollama_reachable"],
+        true
+    );
+    chat(&app, "ollama").await;
+    chat(&app, "ollama").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    // An unrelated config reload must reuse the established SSH connection.
+    call(
+        &app,
+        "POST",
+        "/_gateway/api/hosts",
+        json!({"name":"other","config":{"host":"other.local","user":"runner"}}),
+        200,
+    )
+    .await;
+    call(
+        &app,
+        "DELETE",
+        "/_gateway/api/hosts/other",
+        Value::Null,
+        200,
+    )
+    .await;
+    chat(&app, "ollama").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    drop_conn.send_replace(());
+    wait_state(&app, "disconnected").await;
+    chat(&app, "cloud").await;
+    wait_state(&app, "connected").await;
+    chat(&app, "ollama").await;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT ciphertext FROM host_secrets WHERE name='gpu'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&blob).contains("test-only-password"));
+    host["auth"] = json!("key");
+    call(&app, "PUT", HOST, host, 200).await;
+    let pem = key(2).to_openssh(LineEnding::LF).unwrap();
+    call(
+        &app,
+        "PUT",
+        &secret,
+        json!({"private_key":pem.as_str()}),
+        204,
+    )
+    .await;
+    wait_state(&app, "connected").await;
+    chat(&app, "ollama").await;
+    call(&app, "DELETE", &secret, Value::Null, 204).await;
+    wait_state(&app, "missing_secret").await;
+    chat(&app, "cloud").await;
+    call(&app, "DELETE", HOST, Value::Null, 400).await;
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(!saved.contains("test-only-password") && !saved.contains("PRIVATE KEY"));
+}

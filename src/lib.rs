@@ -29,6 +29,7 @@ pub mod forecast;
 pub mod gateways;
 pub mod handlers;
 pub mod health;
+pub mod hosts;
 pub mod live;
 pub mod live_logs;
 pub mod llm;

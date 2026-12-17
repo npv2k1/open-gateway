@@ -59,6 +59,13 @@ impl LlmRouter {
         }
     }
 
+    pub(crate) fn with_hosts(mut self, hosts: crate::hosts::Hosts) -> Self {
+        Arc::get_mut(&mut self.selector)
+            .expect("new router owns its selector")
+            .hosts = hosts;
+        self
+    }
+
     pub fn with_live_logs(mut self, hub: Arc<LiveLogHub>) -> Self {
         self.live_logs = hub;
         self
@@ -226,7 +233,8 @@ impl LlmRouter {
         payload_bytes: &[u8],
     ) -> Result<reqwest::Response, reqwest::Error> {
         if collector.is_active() {
-            let built = req_builder.build()?;
+            let (client, built) = req_builder.build_split();
+            let built = built?;
             let hdrs_json =
                 header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
             let masked_url = clef::mask_cloudflare_url_account_id(built.url().as_str());
@@ -239,7 +247,7 @@ impl LlmRouter {
                 payload_bytes,
                 "application/json",
             );
-            return self.client.execute(built).await;
+            return client.execute(built).await;
         }
         req_builder.send().await
     }

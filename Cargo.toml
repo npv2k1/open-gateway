@@ -91,6 +91,7 @@ thiserror = "1.0"
 prometheus = "0.14"
 percent-encoding = "2.3.2"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "key-rsa", "key-encryption", "key-ecdsa"] }
 
 [dev-dependencies]
 tempfile = "3.0"

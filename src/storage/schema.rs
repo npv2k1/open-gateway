@@ -36,6 +36,11 @@ impl Storage {
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
 
+            CREATE TABLE IF NOT EXISTS host_secrets (
+                name TEXT PRIMARY KEY,
+                ciphertext BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS virtual_keys (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,

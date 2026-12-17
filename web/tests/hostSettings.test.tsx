@@ -1,0 +1,48 @@
+import { expect, test } from 'bun:test';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { HostSettings } from '../src/features/hosts/HostSettings';
+import type { ComputeHost, GatewayConfig } from '../src/types';
+
+const host: ComputeHost = {
+  host: 'gpu.local',
+  user: 'runner',
+  port: 22,
+  auth: 'key',
+  ollama: { host: '127.0.0.1', port: 11434 },
+};
+
+function settings(active: ComputeHost, draft = active, enabled = true) {
+  const client = new QueryClient();
+  client.setQueryData(['gateway', 'hosts'], {
+    hosts: [{ name: 'gpu', config: active, status: 'connecting' }],
+    secret_key_configured: true,
+    revision: 'test',
+  });
+  const config = {
+    hosts: { gpu: draft },
+    master_access_token: { enabled },
+    ui: { enabled: true },
+  } as GatewayConfig;
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <HostSettings draft={config} update={() => {}} />
+    </QueryClientProvider>,
+  );
+  client.clear();
+  return html;
+}
+
+test('SSH credentials require a matching applied host, confirmed key and admin guard', () => {
+  const pinned = { ...host, fingerprint: 'SHA256:fixture' };
+  expect(settings(host)).toContain('Get fingerprint');
+  expect(settings(host)).not.toContain('name="private_key"');
+  expect(settings(host, pinned)).not.toContain('name="private_key"');
+  expect(settings(pinned, { ...pinned, user: 'other' })).not.toContain('name="private_key"');
+  expect(settings(pinned, pinned, false)).not.toContain('name="private_key"');
+  expect(settings(pinned)).toContain('name="private_key"');
+  expect(settings(pinned)).toContain('name="passphrase"');
+  const password = settings({ ...pinned, auth: 'password' });
+  expect(password).toContain('name="password"');
+  expect(password).not.toContain('name="private_key"');
+});

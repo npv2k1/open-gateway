@@ -117,6 +117,7 @@ export function GroupProvidersTab({
     setCredMode('single');
     setForm((f) => ({
       ...f,
+      host: undefined,
       base_url: resolveTemplatedBaseUrl(preset.base_url, initUrlValues, preset.url_fields),
       format: validFormats.includes(fmt) ? fmt : validFormats[0],
       account_id:
@@ -267,6 +268,7 @@ export function GroupProvidersTab({
   };
 
   const hasValidEndpoint = () =>
+    !!form.host ||
     !!form.base_url.trim() ||
     form.format === 'cloudflare_clef' ||
     form.format === 'gemini_cli' ||
@@ -520,6 +522,7 @@ export function GroupProvidersTab({
                   setForm((f) => ({
                     ...f,
                     format: nextFmt,
+                    host: undefined,
                     base_url:
                       nextFmt === 'cloudflare_clef' && !f.base_url.trim()
                         ? 'https://api.cloudflare.com/client/v4'
@@ -740,6 +743,26 @@ export function GroupProvidersTab({
             </div>
           ) : (
             <>
+          {['llm', 'embedding'].includes(group.kind) && ['openai', 'openai_embedding'].includes(form.format)
+            && Object.keys(draft.hosts ?? {}).length > 0 && (
+            <fieldset className="flex flex-wrap gap-3">
+              <legend className="mb-1 font-medium">Connection</legend>
+              {[undefined, ...Object.keys(draft.hosts ?? {})].map((host) => (
+                <label key={host ? 'ssh-' + host : 'direct'} className="flex items-center gap-1">
+                  <input type="radio" name="provider-host" checked={form.host === host}
+                    onChange={() => {
+                      setSelectedPreset(null);
+                      setTestConnResult(null);
+                      setForm(f => ({ ...f, host, base_url: '' }));
+                    }} />
+                  {host ? `Ollama via SSH · ${host}` : 'Direct URL'}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {form.host ? (
+            <p className="text-xs text-muted-text">Uses the saved tunnel to {form.host}. Check provider credentials and headers before testing.</p>
+          ) : (
           <label className="block">
             <span className="font-medium text-slate-600 dark:text-slate-300">Base URL</span>
             <input
@@ -759,8 +782,10 @@ export function GroupProvidersTab({
               className="mt-1 w-full px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             />
           </label>
+          )}
 
           {(() => {
+            if (form.host) return null;
             const tplBase = selectedPreset?.base_url?.includes('{')
               ? selectedPreset.base_url
               : form.base_url;

@@ -813,6 +813,7 @@ mod tests {
         providers.insert(
             "openai".to_string(),
             LlmProviderConfig {
+                host: None,
                 code_assist: false,
                 native_tools: Vec::new(),
                 format: ProviderFormat::Openai,

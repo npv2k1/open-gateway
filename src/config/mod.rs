@@ -11,6 +11,8 @@ pub(crate) mod preview;
 pub use alerts::*;
 pub use budget::*;
 mod capture;
+mod hosts;
+pub use hosts::*;
 mod live;
 mod llm;
 mod mcp;
@@ -443,6 +445,8 @@ pub struct GatewayConfig {
     /// Global OAuth settings (`[oauth]`)
     #[serde(default)]
     pub oauth: OAuthGlobalConfig,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub hosts: IndexMap<String, ComputeHost>,
     /// OAuth credential pools (`[oauth_pools.<id>]`)
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub oauth_pools: IndexMap<String, OAuthPoolConfig>,
@@ -479,6 +483,7 @@ impl Default for GatewayConfig {
             tasks: TaskGatewayConfig::default(),
             capture: CaptureConfig::default(),
             oauth: OAuthGlobalConfig::default(),
+            hosts: IndexMap::new(),
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
             responses: ResponsesConfig::default(),
@@ -497,7 +502,16 @@ impl GatewayConfig {
 
     /// Load configuration from a TOML string
     pub fn parse(s: &str) -> anyhow::Result<Self> {
-        let mut config: GatewayConfig = toml::from_str(s)?;
+        let mut config: GatewayConfig = toml::from_str(s).map_err(|error: toml::de::Error| {
+            // A rejected inline credential must never be echoed in startup/reload logs.
+            if error.message().contains("unknown field") && s.contains("hosts") {
+                anyhow::anyhow!(
+                    "Unknown configuration field. Store SSH credentials via the admin API"
+                )
+            } else {
+                anyhow::Error::new(error)
+            }
+        })?;
         config.normalize_gateways();
         for w in &config.migration_warnings {
             tracing::warn!("Config migration: {}", w);

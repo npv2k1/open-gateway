@@ -35,6 +35,9 @@ impl GatewayConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, host) in &self.hosts {
+            host.validate(name)?;
+        }
         if self.responses.retention_days == 0 {
             anyhow::bail!("responses.retention_days must be greater than zero");
         }
@@ -227,7 +230,12 @@ impl GatewayConfig {
                 anyhow::bail!("Invalid upstream key quota for provider '{}'", name);
             }
             let url = provider.base_url.trim();
-            if !url.starts_with("http://") && !url.starts_with("https://") {
+            if let Some(host) = &provider.host {
+                self.validate_host_ref(
+                    host,
+                    provider.format == ProviderFormat::Openai && !provider.code_assist,
+                )?;
+            } else if !url.starts_with("http://") && !url.starts_with("https://") {
                 anyhow::bail!(
                     "LLM provider '{}' base_url must start with http:// or https://, got '{}'",
                     name,
@@ -667,7 +675,17 @@ impl GatewayConfig {
                     || ((group.kind == GatewayKind::Live
                         || prov.format == GatewayProviderFormat::EdgeTts)
                         && (url.starts_with("ws://") || url.starts_with("wss://")));
-                if !allow_empty_url && !valid_scheme {
+                if let Some(host) = &prov.host {
+                    self.validate_host_ref(
+                        host,
+                        matches!(group.kind, GatewayKind::Llm | GatewayKind::Embedding)
+                            && matches!(
+                                prov.format,
+                                GatewayProviderFormat::Openai
+                                    | GatewayProviderFormat::OpenaiEmbedding
+                            ),
+                    )?;
+                } else if !allow_empty_url && !valid_scheme {
                     anyhow::bail!(
                         "Gateway '{}' provider '{}' base_url must start with http:// or https://, got '{}'",
                         group_id,

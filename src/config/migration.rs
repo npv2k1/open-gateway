@@ -373,6 +373,7 @@ fn resolve_task_target_provider(
     } else if let Some(ref url) = target.url {
         let base_url = url.trim().to_string();
         let gp = GatewayProviderConfig {
+            host: None,
             format: fmt,
             base_url,
             account_id: None,
@@ -1021,6 +1022,7 @@ fn find_gemini_provider_for_live(
         GatewayProviderConfig::from(legacy_src)
     } else {
         GatewayProviderConfig {
+            host: None,
             format: GatewayProviderFormat::Gemini,
             base_url: "https://generativelanguage.googleapis.com".to_string(),
             account_id: None,

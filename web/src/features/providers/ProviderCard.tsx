@@ -89,7 +89,7 @@ export function ProviderCard({
             {cooling > 0 && <Badge tone="amber">{cooling} cooling</Badge>}
             <ProviderModelCountBadge gatewayId={gatewayId} provider={name} />
           </div>
-          <div className="mt-1 text-xs font-mono text-slate-500 break-all">{p.base_url}</div>
+          <div className="mt-1 text-xs font-mono text-slate-500 break-all">{p.host ? `Ollama via SSH · ${p.host}` : p.base_url}</div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <button

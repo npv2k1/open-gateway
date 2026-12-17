@@ -5,6 +5,7 @@ pub(crate) mod arena;
 pub mod captures;
 mod combo_slo;
 pub mod forecast;
+mod hosts;
 pub mod interactions;
 mod key_pool_stats;
 pub mod mcp_tool_logs;

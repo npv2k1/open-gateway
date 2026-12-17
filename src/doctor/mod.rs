@@ -276,6 +276,7 @@ mod tests {
         cfg.llm.providers.insert(
             "oa".into(),
             crate::config::LlmProviderConfig {
+                host: None,
                 format: crate::config::ProviderFormat::Openai,
                 base_url: "https://api.openai.com/v1".into(),
                 account_id: None,

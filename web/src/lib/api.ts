@@ -1,4 +1,5 @@
 import type {
+  ComputeHost,
   KeyPoolStats,
   ActiveAlertState,
   AgentInteractionRecord,
@@ -123,6 +124,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getHosts: (signal?: AbortSignal) =>
+    requestJson<{ revision: string; hosts: { name: string; config: ComputeHost; status: string }[]; secret_key_configured: boolean }>(
+      `${getBasePath()}/api/hosts`, { signal },
+    ),
+  testHost: (name: string) =>
+    requestJson<{ status: string; fingerprint?: string; ollama_reachable?: boolean }>(
+      `${getBasePath()}/api/hosts/${encodeURIComponent(name)}/test`, { method: 'POST' },
+    ),
+  saveHostSecret: (name: string, secret: FormData | null, revision: string) =>
+    request(`${getBasePath()}/api/hosts/${encodeURIComponent(name)}/secret`, {
+      method: secret ? 'PUT' : 'DELETE',
+      headers: { 'Content-Type': 'application/json', 'If-Match': revision },
+      body: secret ? JSON.stringify(Object.fromEntries(secret)) : undefined,
+    }),
   getStatus: (signal?: AbortSignal) => requestJson<UiStatus>(`${getBasePath()}/api/status`, { signal }),
   getNativeToolCapabilities: () =>
     requestJson<NativeToolCapabilities>(`${getBasePath()}/api/llm/native-tools`),

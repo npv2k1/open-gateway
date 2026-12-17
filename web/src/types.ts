@@ -66,6 +66,7 @@ export interface NativeToolCapabilities {
 }
 
 export interface GatewayProviderConfig {
+  host?: string;
   native_tools?: string[];
   format: GatewayProviderFormat;
   base_url: string;
@@ -640,7 +641,17 @@ export interface StaticFilesConfig {
   rewrite: boolean;
 }
 
+export interface ComputeHost {
+  host: string;
+  port: number;
+  user: string;
+  auth: 'key' | 'password';
+  fingerprint?: string;
+  ollama: { host: string; port: number };
+}
+
 export interface GatewayConfig {
+  hosts?: Record<string, ComputeHost>;
   server: {
     name: string | null;
     host: string;
