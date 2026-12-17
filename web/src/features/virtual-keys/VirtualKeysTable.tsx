@@ -22,6 +22,7 @@ export function VirtualKeysTable({
 }) {
   return (
     <DataTable
+      compact
       label="Virtual keys"
       data={keys}
       rowId={(k) => k.id}
@@ -47,7 +48,7 @@ export function VirtualKeysTable({
         {
           header: 'Key Prefix',
           sortValue: (k) => k.key_prefix,
-          className: 'font-mono text-slate-600 dark:text-slate-300',
+          className: 'whitespace-nowrap font-mono text-slate-600 dark:text-slate-300',
           render: (k) => k.key_prefix,
         },
         {
@@ -89,7 +90,7 @@ export function VirtualKeysTable({
         {
           header: 'Spend / Budget',
           sortValue: (k) => k.spend_usd,
-          className: 'min-w-[160px]',
+          className: 'min-w-28',
           render: (k) => {
             const pct =
               k.max_budget_usd && k.max_budget_usd > 0
@@ -119,7 +120,7 @@ export function VirtualKeysTable({
         },
         {
           header: 'Limits',
-          className: 'text-slate-500 font-mono',
+          className: 'whitespace-nowrap text-slate-500 font-mono',
           render: (k) => (
             <>
               {k.rpm_limit ? `${k.rpm_limit} rpm` : '∞ rpm'} ·{' '}
@@ -170,10 +171,11 @@ export function VirtualKeysTable({
                 type="button"
                 aria-label={'Edit ' + k.name}
                 disabled={!!actionId}
+                title="Edit key"
                 onClick={() => openEdit(k)}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1.5 dark:border-slate-700"
+                className="inline-flex rounded border border-slate-300 p-2 dark:border-slate-700"
               >
-                <Edit2 className="size-3" /> Edit
+                <Edit2 className="size-3" />
               </button>
               <button
                 type="button"

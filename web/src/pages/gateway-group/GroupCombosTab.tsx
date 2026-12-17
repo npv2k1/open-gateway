@@ -97,12 +97,11 @@ export function GroupCombosTab({
   const [formErr, setFormErr] = useState<string | null>(null);
   const catalog = useCatalog();
   const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const canDiscard = useEditorGuard(drawerOpen, { form, aliasesInput });
-  const closeEditor = () => {
-    if (!canDiscard()) return;
+  const { requestClose, discardDialog } = useEditorGuard(drawerOpen, { form, aliasesInput });
+  const closeEditor = () => requestClose(() => {
     setDrawerOpen(false);
     onEditIdChange(null);
-  };
+  });
   const appliedRef = useRef<string | null>(null);
 
 
@@ -414,6 +413,7 @@ export function GroupCombosTab({
         </div>
       )}
 
+      {discardDialog}
       <Drawer
         open={drawerOpen}
         title={editIdx !== null ? `Edit Combo: ${form.id}` : `New Combo in ${gatewayId}`}

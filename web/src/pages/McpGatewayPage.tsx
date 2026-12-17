@@ -121,8 +121,8 @@ export function McpGatewayPage({
   const [drawerTesting, setDrawerTesting] = useState(false);
   const [drawerInspect, setDrawerInspect] = useState<McpServerInspectResult | null>(null);
 
-  const canDiscard = useEditorGuard(drawerOpen, {form, nameInput, credMode, headersText, allowedInput, deniedInput, bulkText});
-  const closeEditor = () => { if (canDiscard()) setDrawerOpen(false); };
+  const { requestClose, discardDialog } = useEditorGuard(drawerOpen, {form, nameInput, credMode, headersText, allowedInput, deniedInput, bulkText});
+  const closeEditor = () => requestClose(() => setDrawerOpen(false));
 
   // Server Inspector Drawer state
   const [inspectServerName, setInspectServerName] = useState<string | null>(null);
@@ -924,6 +924,7 @@ export function McpGatewayPage({
       </div>
 
       {/* Add/Edit MCP Server Drawer (with inline Test Connection & Inspect!) */}
+      {discardDialog}
       <Drawer
         open={drawerOpen}
         width="max-w-2xl"

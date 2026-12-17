@@ -124,12 +124,11 @@ function Dashboard({
   resetSession: () => void;
 }) {
   const { route, navigate, navigateGateway, updateQuery, openEdit, closeEdit } = useRouter();
-  const tab = route.tab;
   const [addGatewayOpen, setAddGatewayOpen] = useState(false);
   const statusQuery = useQuery(gatewayQueries.status);
   const healthQuery = useQuery({
     ...gatewayQueries.health,
-    enabled: tab === 'overview' || tab === 'gateway' || tab === 'flow-graph',
+    enabled: ['overview', 'gateway', 'flow-graph'].includes(route.tab),
   });
   const status = statusQuery.data ?? null;
   const healthSnapshots = healthQuery.data ?? [];
@@ -152,13 +151,18 @@ function Dashboard({
     configError,
     retryConfig,
   } = useConfigDraft(admin?.enabled ? admin.path : undefined, showToast);
+  const waitingForConfig =
+    !draft &&
+    admin?.enabled !== false &&
+    ['gateway', 'mcp', 'key-pools', 'oauth-pools', 'settings', 'raw'].includes(route.tab);
+  const tab = waitingForConfig ? null : route.tab;
   const [reportedAuthError, setAuthError] = useState(false);
   const authError =
     reportedAuthError ||
     [statusQuery.error, healthQuery.error, configError].some((e) => e instanceof ApiAuthError);
   useEffect(() => {
     setAuthError(false);
-  }, [tab]);
+  }, [route.tab]);
   const [tokenOpen, setTokenOpen] = useState(false);
   const [tokHeader, setTokHeader] = useState(
     () => localStorage.getItem(LS_HEADER) || 'Authorization',
@@ -201,7 +205,7 @@ function Dashboard({
 
   return (
     <Layout
-      activeTab={tab}
+      activeTab={route.tab}
       activeGatewayId={route.gatewayId}
       activeGatewayTab={route.gatewayTab}
       onNavigate={navigate}
@@ -236,6 +240,7 @@ function Dashboard({
             onRetry={() => void retryConfig()}
           />
         )}
+        {waitingForConfig && !statusQuery.error && !configError && <Skeleton className="h-40" />}
         <Suspense fallback={<Skeleton className="h-40" />}>
           {tab === 'overview' && (
             <OverviewPage

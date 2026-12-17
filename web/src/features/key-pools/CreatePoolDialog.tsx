@@ -34,10 +34,8 @@ export function CreatePoolDialog({
     defaultValues: { name: '', keys: '' },
   });
   const count = parseBulkKeys(watch('keys')).length;
-  const canDiscard = useEditorGuard(open, watch());
-  const cancel = () => {
-    if (canDiscard()) close();
-  };
+  const { requestClose, discardDialog } = useEditorGuard(open, watch());
+  const cancel = () => requestClose(close);
   function close() {
     reset();
     onOpenChange(false);
@@ -58,6 +56,7 @@ export function CreatePoolDialog({
         </>
       }
     >
+      {discardDialog}
       <form
         id="create-key-pool"
         className="space-y-3"

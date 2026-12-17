@@ -48,7 +48,7 @@ export function VirtualKeysPage({
   const [enabled, setEnabled] = useState(true);
 
   const [saving, setSaving] = useState(false);
-  const canDiscard = useEditorGuard(
+  const { requestClose, discardDialog } = useEditorGuard(
     drawerOpen || createdKeys.length > 0,
     {
       batchMode,
@@ -65,9 +65,7 @@ export function VirtualKeysPage({
     },
     saving || createdKeys.length > 0,
   );
-  const closeEditor = () => {
-    if (canDiscard()) setDrawerOpen(false);
-  };
+  const closeEditor = () => requestClose(() => setDrawerOpen(false));
 
   const performAction = async (key: VirtualKeyRecord, action: 'delete' | 'reset') => {
     if (actionId) return;
@@ -307,6 +305,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
         </div>
       </div>
 
+      {discardDialog}
       <Drawer
         open={drawerOpen}
         title={editing ? `Edit Key: ${editing.name}` : 'Generate Virtual API Key(s)'}

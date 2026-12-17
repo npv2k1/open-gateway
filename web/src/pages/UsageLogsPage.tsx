@@ -131,15 +131,15 @@ export function UsageLogsPage({
   const [keyFailedOnly, setKeyFailedOnly] = useState(query?.upstream_key_failed === 'true');
   const logTableRef = useRef<HTMLDivElement>(null);
 
-  // Deep links (e.g. key pools "Logs") filter the table and scroll to it
+  const scrollToLogs = useRef(false);
   useEffect(() => {
+    scrollToLogs.current = !!query?.upstream_key;
     if (!query?.upstream_key) return;
     setOffset(0);
     setUpstreamKeyFilter(query.upstream_key);
     setKeyFailedOnly(query.upstream_key_failed === 'true');
     if (query.status_class) setStatusClass(query.status_class);
     if (query.from) setFromUtc(query.from);
-    logTableRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [query?.upstream_key, query?.upstream_key_failed, query?.status_class, query?.from]);
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -174,6 +174,13 @@ export function UsageLogsPage({
   });
   const summary = summaryQuery.data;
   const logs = logsQuery.data;
+
+  // Wait for the analytics above the table to settle, once per deep link.
+  useEffect(() => {
+    if (!scrollToLogs.current || summaryQuery.isPending || logsQuery.isPending || !logTableRef.current) return;
+    logTableRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scrollToLogs.current = false;
+  });
 
   // Keep default selections aligned with available entities
   useEffect(() => {

@@ -67,12 +67,11 @@ export function GroupProvidersTab({
     models: string[];
     error?: string | null;
   } | null>(null);
-  const canDiscard = useEditorGuard(drawerOpen, { form, nameInput, credMode, urlValues, bulkText });
-  const closeEditor = () => {
-    if (!canDiscard()) return;
+  const { requestClose, discardDialog } = useEditorGuard(drawerOpen, { form, nameInput, credMode, urlValues, bulkText });
+  const closeEditor = () => requestClose(() => {
     setDrawerOpen(false);
     onEditIdChange(null);
-  };
+  });
   const appliedRef = useRef<string | null>(null);
 
   const validFormats = GATEWAY_KIND_META[group.kind].validFormats;
@@ -468,6 +467,7 @@ export function GroupProvidersTab({
         />
       )}
 
+      {discardDialog}
       <Drawer
         open={drawerOpen}
         title={editingKey ? `Edit Provider: ${editingKey}` : `Add Provider to ${gatewayId}`}

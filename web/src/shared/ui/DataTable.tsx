@@ -19,6 +19,7 @@ interface Column<T> {
 }
 
 interface Props<T> {
+  compact?: boolean;
   label: string;
   data: T[];
   columns: Column<T>[];
@@ -31,6 +32,7 @@ interface Props<T> {
 }
 
 export function DataTable<T>({
+  compact,
   label,
   data,
   columns,
@@ -85,6 +87,7 @@ export function DataTable<T>({
                     }
                     className={cn(
                       'px-4 py-2.5 text-left font-medium whitespace-nowrap',
+                      compact && 'px-1.5 whitespace-normal 2xl:px-3',
                       columns[index].align === 'right' && 'text-right',
                     )}
                   >
@@ -126,6 +129,7 @@ export function DataTable<T>({
                     key={col.header}
                     className={cn(
                       'px-4 py-2.5',
+                      compact && 'px-1.5 2xl:px-3',
                       col.align === 'right' && 'text-right',
                       col.className,
                     )}
