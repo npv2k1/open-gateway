@@ -224,7 +224,12 @@ pub(crate) fn authenticated_body(credential: &str, allowed: bool) {
 pub(crate) fn identify(gateway: &str, request_id: Option<&str>, virtual_key_id: Option<&str>) {
     let _ = CURRENT.try_with(|scope| {
         let mut nodes = scope.trace.nodes.lock().unwrap();
-        nodes.gateway.get_or_insert_with(|| bounded(gateway));
+        nodes.gateway.get_or_insert_with(|| {
+            if let Some(capture) = &scope.trace.body_capture {
+                capture.identify(gateway);
+            }
+            bounded(gateway)
+        });
         if let Some(request_id) = request_id {
             nodes.request_id.get_or_insert_with(|| bounded(request_id));
         }
@@ -675,11 +680,14 @@ pub(crate) async fn middleware(
     let trace_id = Uuid::new_v4();
     let started_at = now_iso();
     let body_capture = body_capture.and_then(|(store, redactor)| {
-        store.capture(trace_id, started_at.clone(), group?, &redactor)
+        if group.is_none() && operation == "mcp" {
+            return None;
+        }
+        store.capture(trace_id, started_at.clone(), group, &redactor)
     });
     let req = if let Some(capture) = &body_capture {
         let (head, body) = req.into_parts();
-        let body = capture.tap(&head.headers, body, "client_request");
+        let body = capture.tap(&head.headers, body, crate::log_store::ClientBody::Request);
         Request::from_parts(head, body)
     } else {
         req
@@ -733,7 +741,7 @@ pub(crate) async fn middleware(
     }
     let (head, body) = response.into_parts();
     let body = if let Some(capture) = &trace.body_capture {
-        capture.tap(&head.headers, body, "client_response")
+        capture.tap(&head.headers, body, crate::log_store::ClientBody::Response)
     } else {
         body
     };

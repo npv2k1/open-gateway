@@ -3,6 +3,7 @@ use crate::{
     capture::redact::LogBodyRedactor,
     config::{CaptureConfig, GatewayConfig},
     server::LiveGateway,
+    storage::{CreateVirtualKeyRequest, Storage},
 };
 use axum::{
     body::{to_bytes, Body},
@@ -240,6 +241,12 @@ async fn timescale_http_bodies_spool_and_replay_with_original_identity() {
             "choices":[{"index":0,"message":{"role":"assistant","content":"safe output fixture-provider-key Bearer fixture-upstream-bearer"},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
         }))
+    })).route("/v1/embeddings", post(|| async {
+        Json(json!({
+            "object":"list","model":"mock-embed",
+            "data":[{"index":0,"object":"embedding","embedding":[0.1,0.2]}],
+            "usage":{"prompt_tokens":2,"total_tokens":2}
+        }))
     }));
     let provider = tokio::spawn(async move { axum::serve(upstream, mock).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
@@ -267,12 +274,13 @@ enabled = true
 tokens = ["Bearer fixture-admin"]
 [log_store]
 enabled = true
-gateways = ["chat"]
+gateways = ["chat", "embedding"]
 url_env = "{}"
 spool_key_env = "{}"
 spool_dir = {:?}
 [gateways.chat]
 kind = "llm"
+default = true
 path = "/chat/v1"
 [gateways.chat.providers.mock]
 format = "openai"
@@ -290,19 +298,39 @@ base_url = "http://{address}/v1"
 [[gateways.other.combos]]
 id = "demo"
 targets = [{{provider = "mock", model = "mock"}}]
+[gateways.embedding]
+kind = "embedding"
+path = "/embedding/v1"
+[gateways.embedding.providers.mock]
+format = "openai_embedding"
+base_url = "http://{address}/v1"
+[[gateways.embedding.combos]]
+id = "embed"
+targets = [{{provider = "mock", model = "mock-embed"}}]
 "#,
         sqlite, db_url.0, key_env.0, spool_path
     ))
     .unwrap();
+    let create_key = |policy| {
+        let storage = Storage::open(sqlite.to_str().unwrap()).unwrap();
+        let request: CreateVirtualKeyRequest = serde_json::from_value(json!({
+            "name": format!("fixture-{policy}"),
+            "capture": policy,
+        }))
+        .unwrap();
+        storage.create_virtual_key(request).unwrap().raw_key
+    };
+    let allow_key = create_key("allow");
+    let never_key = create_key("never");
     let (shutdown, _) = tokio::sync::watch::channel(false);
-    let app = LiveGateway::new(
+    let live = LiveGateway::new(
         "log-store-fixture.toml".into(),
         config.clone(),
         None,
         shutdown,
     )
-    .unwrap()
-    .outer_router();
+    .unwrap();
+    let app = live.outer_router();
     let payload = json!({"model":"demo","messages":[{"role":"user","content":"safe input","api_key":"fixture-user-key"}]});
     let uri = "/chat/v1/chat/completions";
 
@@ -401,6 +429,7 @@ targets = [{{provider = "mock", model = "mock"}}]
         StatusCode::UNAUTHORIZED
     );
     let verify = app
+        .clone()
         .oneshot(admin("POST", "/_gateway/api/log-store/verify"))
         .await
         .unwrap();
@@ -433,9 +462,92 @@ targets = [{{provider = "mock", model = "mock"}}]
     ).bind(&row.ts).bind(&id).fetch_one(&pg).await.unwrap();
     assert_eq!(stored, (1, true));
     wait_for(|| async { get_spooled(&spool_path).is_none().then_some(()) }).await;
+    let chat_body =
+        json!({"model":"demo","messages":[{"role":"user","content":"legacy chat input"}]});
+    let embedding_body = json!({"model":"embed","input":"legacy embedding input"});
+    let operations = [
+        ("/v1/chat/completions", "chat", chat_body),
+        ("/v1/embeddings", "embedding", embedding_body),
+    ];
+    let mut excluded_traces = Vec::new();
+    for (path, gateway, body) in &operations {
+        excluded_traces.push(post_with_virtual_key(&app, path, &never_key, body.clone()).await);
+        let trace_id = post_with_virtual_key(&app, path, &allow_key, body.clone()).await;
+        assert_complete_trace(&pg, &trace_id, gateway, body).await;
+    }
+
+    // Route the same legacy URL to a gateway outside the Log Store allowlist.
+    // Query TimescaleDB directly because the read API also filters by gateway.
+    let mut other_default = config;
+    other_default.gateways["chat"].default = false;
+    other_default.gateways["other"].default = true;
+    live.apply_config(other_default, None).unwrap();
+    excluded_traces.push(
+        post_with_virtual_key(&app, operations[0].0, &allow_key, operations[0].2.clone()).await,
+    );
+    let sentinel =
+        post_with_virtual_key(&app, operations[1].0, &allow_key, operations[1].2.clone()).await;
+    assert_complete_trace(&pg, &sentinel, operations[1].1, &operations[1].2).await;
+    for trace_id in excluded_traces {
+        let stored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.og_trace_bodies WHERE trace_id = $1::text::uuid)",
+        )
+        .bind(trace_id)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert!(!stored);
+    }
     pg.close().await;
     provider.abort();
     relay_task.abort();
+}
+
+async fn post_with_virtual_key(app: &Router, path: &str, key: &str, payload: Value) -> String {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "legacy route {path}");
+    let id = response.headers()["x-open-gateway-trace-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    id
+}
+
+async fn assert_complete_trace(pool: &sqlx::PgPool, id: &str, gateway: &str, request: &Value) {
+    let (stored_gateway, bodies): (String, String) = wait_for(|| async {
+        sqlx::query_as(
+            "SELECT gateway, bodies::text FROM public.og_trace_bodies WHERE trace_id = $1::text::uuid",
+        ).bind(id).fetch_optional(pool).await.unwrap()
+    }).await;
+    assert_eq!(stored_gateway, gateway);
+    let parts: Vec<BodyPart> = serde_json::from_str(&bodies).unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part.kind.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "client_request",
+            "upstream_request",
+            "upstream_response",
+            "client_response"
+        ]
+    );
+    assert_eq!(&parts[0].body, request);
+    assert_eq!(
+        parts.last().unwrap().body["object"],
+        if gateway == "embedding" {
+            "list"
+        } else {
+            "chat.completion"
+        }
+    );
 }
 
 #[test]
@@ -487,7 +599,7 @@ async fn body_tap_keeps_original_frames_when_the_capture_limit_is_hit() {
         store.clone(),
         Uuid::new_v4(),
         chrono::Utc::now().to_rfc3339(),
-        "chat".into(),
+        Some("chat".into()),
         Arc::new(LogBodyRedactor::new(&CaptureConfig::default())),
     );
     let capture = Arc::new(capture);
@@ -505,11 +617,65 @@ async fn body_tap_keeps_original_frames_when_the_capture_limit_is_hit() {
             .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk)))
             .collect::<Vec<_>>(),
     );
-    let body = capture.tap(&headers, Body::from_stream(frames), "client_request");
+    let body = capture.tap(&headers, Body::from_stream(frames), ClientBody::Request);
     let passed = to_bytes(body, 2048).await.unwrap();
     assert_eq!(passed.as_ref(), payload.as_bytes());
     capture.finish(Some(200));
     assert!(recv.try_recv().is_err());
     assert_eq!(store.stats.omitted_bodies.load(Relaxed), 1);
+    assert_eq!(store.budget.available_permits(), 1024);
+}
+
+#[tokio::test]
+async fn identifying_an_excluded_legacy_gateway_releases_partial_body_immediately() {
+    use axum::{
+        body::Bytes,
+        http::{header, HeaderMap, HeaderValue},
+    };
+    use http_body_util::BodyExt;
+    use std::convert::Infallible;
+
+    let (send, mut recv) = mpsc::channel(2);
+    let store = Arc::new(Store {
+        config: LogStoreConfig {
+            enabled: true,
+            gateways: vec!["chat".into()],
+            max_body_kb: 1,
+            ..Default::default()
+        },
+        spool_path: PathBuf::new(),
+        pool: None,
+        send,
+        budget: Arc::new(Semaphore::new(1024)),
+        stats: Arc::new(Stats::default()),
+    });
+    let capture = store
+        .capture(
+            Uuid::new_v4(),
+            chrono::Utc::now().to_rfc3339(),
+            None,
+            &Arc::new(LogBodyRedactor::new(&CaptureConfig::default())),
+        )
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let frames = futures::stream::iter([
+        Ok::<_, Infallible>(Bytes::from_static(b"{")),
+        Ok(Bytes::from_static(b"}")),
+    ]);
+    let mut body = capture.tap(&headers, Body::from_stream(frames), ClientBody::Request);
+
+    assert!(body.frame().await.unwrap().is_ok());
+    assert_eq!(store.budget.available_permits(), 0);
+    capture.identify("excluded");
+    assert_eq!(store.budget.available_permits(), 1024);
+    capture.identify("chat");
+    capture.authenticate("test-caller", true);
+    assert_eq!(to_bytes(body, 1024).await.unwrap().as_ref(), b"}");
+    capture.finish(Some(200));
+    assert!(recv.try_recv().is_err());
     assert_eq!(store.budget.available_permits(), 1024);
 }

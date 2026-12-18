@@ -17,7 +17,6 @@ pub(crate) struct Capture {
     store: Arc<Store>,
     id: Uuid,
     ts: String,
-    gateway: String,
     redactor: Arc<LogBodyRedactor>,
     state: Mutex<CaptureState>,
 }
@@ -26,10 +25,36 @@ pub(crate) struct Capture {
 struct CaptureState {
     // A body is eligible only after the router has authenticated its caller.
     // Once closed, detached work cannot append to this HTTP trace.
+    gateway: Option<String>,
     authenticated: bool,
     closed: bool,
     credentials: Vec<String>,
     parts: Vec<RawPart>,
+    pending: [Option<RawPart>; 2],
+}
+
+impl CaptureState {
+    fn close(&mut self) {
+        self.closed = true;
+        self.parts.clear();
+        self.pending = Default::default();
+        self.credentials.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ClientBody {
+    Request,
+    Response,
+}
+
+impl ClientBody {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Request => "client_request",
+            Self::Response => "client_response",
+        }
+    }
 }
 
 struct RawPart {
@@ -44,16 +69,31 @@ impl Capture {
         store: Arc<Store>,
         id: Uuid,
         ts: String,
-        gateway: String,
+        gateway: Option<String>,
         redactor: Arc<LogBodyRedactor>,
     ) -> Self {
         Self {
             store,
             id,
             ts,
-            gateway,
             redactor,
-            state: Mutex::new(CaptureState::default()),
+            state: Mutex::new(CaptureState {
+                gateway,
+                ..CaptureState::default()
+            }),
+        }
+    }
+
+    /// Bind legacy requests once to the gateway selected by the router.
+    pub(crate) fn identify(&self, gateway: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || state.gateway.is_some() {
+            return;
+        }
+        if self.store.enabled_for(gateway) {
+            state.gateway = Some(gateway.to_owned());
+        } else {
+            state.close();
         }
     }
 
@@ -63,8 +103,7 @@ impl Capture {
             return;
         }
         if !allowed {
-            state.closed = true;
-            state.parts.clear();
+            state.close();
             return;
         }
         state.authenticated = true;
@@ -78,20 +117,13 @@ impl Capture {
         const MAX_CREDENTIAL_BYTES: usize = 32 * 1024;
         let used: usize = state.credentials.iter().map(String::len).sum();
         if credential.len() > MAX_CREDENTIAL_BYTES - used {
-            state.closed = true;
-            state.parts.clear();
-            state.credentials.clear();
+            state.close();
         } else {
             state.credentials.push(credential.to_owned());
         }
     }
 
-    pub(crate) fn tap(
-        self: &Arc<Self>,
-        headers: &HeaderMap,
-        body: Body,
-        kind: &'static str,
-    ) -> Body {
+    pub(crate) fn tap(self: &Arc<Self>, headers: &HeaderMap, body: Body, side: ClientBody) -> Body {
         if body.is_end_stream() || !is_json(headers) || self.state.lock().unwrap().closed {
             return body;
         }
@@ -103,9 +135,8 @@ impl Capture {
         Body::new(TappedBody {
             body,
             capture: self.clone(),
-            kind,
+            side,
             limit,
-            part: None,
             done: false,
         })
     }
@@ -119,13 +150,13 @@ impl Capture {
         secret: Option<&str>,
     ) {
         let mut state = self.state.lock().unwrap();
-        if !state.authenticated || state.closed {
+        if !state.authenticated || state.closed || state.gateway.is_none() {
             return;
         }
         if let Some(secret) = secret {
             Self::remember(&mut state, secret);
         }
-        if state.closed || body.is_empty() || gateway != self.gateway {
+        if state.closed || body.is_empty() || state.gateway.as_deref() != Some(gateway) {
             return;
         }
         if state
@@ -153,17 +184,22 @@ impl Capture {
 
     pub(crate) fn finish(&self, status: Option<u16>) {
         let mut state = self.state.lock().unwrap();
-        state.closed = true;
         let parts = std::mem::take(&mut state.parts);
+        let gateway = state.gateway.take();
+        let credentials = std::mem::take(&mut state.credentials);
+        state.close();
+        let Some(gateway) = gateway else {
+            return;
+        };
         if !state.authenticated || matches!(status, None | Some(401 | 403)) || parts.is_empty() {
             return;
         }
         self.store.enqueue(QueuedTrace {
             id: self.id,
             ts: self.ts.clone(),
-            gateway: self.gateway.clone(),
+            gateway,
             redactor: self.redactor.clone(),
-            credentials: std::mem::take(&mut state.credentials),
+            credentials,
             parts,
             max_bytes: self.store.config.max_body_kb * 1024,
         });
@@ -199,9 +235,8 @@ fn is_json(headers: &HeaderMap) -> bool {
 struct TappedBody {
     body: Body,
     capture: Arc<Capture>,
-    kind: &'static str,
+    side: ClientBody,
     limit: usize,
-    part: Option<RawPart>,
     done: bool,
 }
 
@@ -210,43 +245,66 @@ impl TappedBody {
         if self.done || bytes.is_empty() {
             return;
         }
-        let used = self.part.as_ref().map_or(0, |part| part.bytes.len());
-        if bytes.len() > self.limit - used {
-            self.discard();
+        let mut state = self.capture.state.lock().unwrap();
+        if state.closed {
+            self.done = true;
             return;
         }
-        if self.part.is_none() {
+        // Keep partial frames in the capture state too, so closing the capture
+        // immediately releases the byte reservation even if the HTTP body is still alive.
+        let part = &mut state.pending[self.side as usize];
+        let used = part.as_ref().map_or(0, |part| part.bytes.len());
+        if bytes.len() > self.limit - used {
+            *part = None;
+            self.capture.omit();
+            self.done = true;
+            return;
+        }
+        if part.is_none() {
             let Some(permit) = self.capture.store.reserve(self.limit) else {
-                self.discard();
+                self.capture.omit();
+                self.done = true;
                 return;
             };
-            self.part = Some(RawPart {
-                kind: self.kind,
+            *part = Some(RawPart {
+                kind: self.side.kind(),
                 span_id: None,
                 bytes: Vec::with_capacity(self.limit),
                 _permit: permit,
             });
         }
-        if let Some(part) = &mut self.part {
+        if let Some(part) = part {
             part.bytes.extend_from_slice(bytes);
         }
     }
 
     fn complete(&mut self) {
+        if self.done {
+            return;
+        }
         self.done = true;
-        if let Some(part) = self.part.take() {
-            let mut state = self.capture.state.lock().unwrap();
-            if !state.closed {
-                state.parts.push(part);
-            }
+        let mut state = self.capture.state.lock().unwrap();
+        if let Some(part) = state.pending[self.side as usize].take() {
+            state.parts.push(part);
         }
     }
 
     fn discard(&mut self) {
         if !self.done {
-            self.capture.omit();
+            let mut state = self.capture.state.lock().unwrap();
+            if !state.closed {
+                self.capture.omit();
+            }
+            state.pending[self.side as usize] = None;
             self.done = true;
-            self.part = None;
+        }
+    }
+}
+
+impl Drop for TappedBody {
+    fn drop(&mut self) {
+        if !self.done {
+            self.capture.state.lock().unwrap().pending[self.side as usize] = None;
         }
     }
 }

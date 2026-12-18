@@ -7,8 +7,8 @@ mod spool;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use capture::Capture;
 use capture::QueuedTrace;
+pub(crate) use capture::{Capture, ClientBody};
 
 use crate::{capture::redact::LogBodyRedactor, config::LogStoreConfig};
 use serde::{Deserialize, Serialize};
@@ -130,17 +130,17 @@ impl Store {
         self: &Arc<Self>,
         id: Uuid,
         ts: String,
-        gateway: &str,
+        gateway: Option<&str>,
         redactor: &Arc<LogBodyRedactor>,
     ) -> Option<Arc<Capture>> {
-        if !self.enabled_for(gateway) {
+        if self.config.gateways.is_empty() || gateway.is_some_and(|id| !self.enabled_for(id)) {
             return None;
         }
         Some(Arc::new(Capture::new(
             self.clone(),
             id,
             ts,
-            gateway.to_owned(),
+            gateway.map(str::to_owned),
             redactor.clone(),
         )))
     }
