@@ -600,6 +600,16 @@ export const api = {
       `${getBasePath()}/api/logs/timeline/${encodeURIComponent(id)}?by_request_id=${byRequestId}`,
       { signal },
     ),
+  getLogBodies: (id: string, signal?: AbortSignal) =>
+    requestJson<import('./traceLogs').TraceBodyPart[]>(
+      `${getBasePath()}/api/logs/body/${encodeURIComponent(id)}`, { signal },
+    ),
+  getLogStoreStatus: (signal?: AbortSignal) =>
+    requestJson<import('../types').LogStoreStatus>(`${getBasePath()}/api/log-store/status`, { signal }),
+  verifyLogStore: () =>
+    requestJson<{ connected: boolean; migration_verified: boolean }>(
+      `${getBasePath()}/api/log-store/verify`, { method: 'POST' },
+    ),
   buildLogsStreamUrl: (params: {
     flow?: boolean;
     window?: number;

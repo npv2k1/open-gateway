@@ -41,6 +41,8 @@ impl GatewayConfig {
         if self.responses.retention_days == 0 {
             anyhow::bail!("responses.retention_days must be greater than zero");
         }
+        self.log_store
+            .validate(|id| self.gateways.contains_key(id))?;
         if self.tracing.retention_days == 0 {
             anyhow::bail!("tracing.retention_days must be greater than zero");
         }

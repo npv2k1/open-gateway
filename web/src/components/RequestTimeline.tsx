@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Camera } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
@@ -66,6 +67,44 @@ function AttemptRows({ attempts }: { attempts: (ProviderAttempt & { history?: st
   </ol>;
 }
 
+const bodyLabels: Record<string, string> = {
+  client_request: 'Client request',
+  client_response: 'Client response',
+  upstream_request: 'Upstream request',
+  upstream_response: 'Upstream response',
+};
+
+function StoredBodies({ traceId }: { traceId: string }) {
+  const [open, setOpen] = useState(false);
+  const bodies = useQuery({
+    queryKey: ['trace-bodies', traceId],
+    queryFn: ({ signal }) => api.getLogBodies(traceId, signal),
+    enabled: open,
+    retry: false,
+  });
+  const missing = bodies.error instanceof ApiError && bodies.error.status === 404;
+  return (
+    <details className="mt-3 rounded border border-slate-200 p-2 dark:border-slate-700"
+      onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium">Request and response bodies</summary>
+      {open && (
+        bodies.isPending ? <p role="status" className="mt-2">Loading bodies…</p> :
+        missing ? <p className="mt-2 text-slate-500">No stored bodies for this trace.</p> :
+        bodies.isError ? <p role="alert" className="mt-2 text-red-600">Log store unavailable.</p> :
+        bodies.data?.map((part, index) => (
+          <details key={`${part.kind}-${part.span_id ?? 'client'}-${index}`} className="mt-2">
+            <summary className="cursor-pointer">
+              {bodyLabels[part.kind] ?? part.kind}
+              {part.span_id && <span className="ml-2 font-mono text-slate-500">{part.span_id}</span>}
+            </summary>
+            <pre className="mt-1 max-h-72 overflow-auto rounded bg-slate-50 p-2 dark:bg-slate-900">{JSON.stringify(part.body, null, 2)}</pre>
+          </details>
+        ))
+      )}
+    </details>
+  );
+}
+
 export function TimelineContent({ timeline, captureId: linkedCapture }: {
   timeline: TraceTimelineData;
   captureId?: string | null;
@@ -84,6 +123,7 @@ export function TimelineContent({ timeline, captureId: linkedCapture }: {
     {!request.trace_id ? <AttemptRows attempts={attempts} /> : branches.length > 0 ? (
       <ol>{branches.map((branch) => <TimelineBranch key={branch.step.seq} branch={branch} rootCapture={captureId} />)}</ol>
     ) : <p className="text-slate-500">No trace steps recorded.</p>}
+    {timeline.body_store_enabled && request.trace_id && <StoredBodies traceId={request.trace_id} />}
   </>;
 }
 

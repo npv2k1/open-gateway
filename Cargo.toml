@@ -39,7 +39,7 @@ argon2 = "0.6"
 hmac = "0.12"
 subtle = "2"
 ring = "0.17"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 
 # Embedded Web UI
@@ -94,7 +94,7 @@ thiserror = "1.0"
 # Metrics
 prometheus = "0.14"
 percent-encoding = "2.3.2"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-native-tls"] }
 russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "key-rsa", "key-encryption", "key-ecdsa"] }
 
 [dev-dependencies]

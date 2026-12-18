@@ -48,7 +48,14 @@ export interface TraceStep {
   capture_id: string | null;
 }
 
+export interface TraceBodyPart {
+  kind: string;
+  span_id: string | null;
+  body: unknown;
+}
+
 export interface TraceTimelineData {
+  body_store_enabled?: boolean;
   request: TraceLogRow;
   capture_id: string | null;
   steps: TraceStep[];

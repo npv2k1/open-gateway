@@ -146,6 +146,12 @@ impl ProviderAttempt {
         }
     }
 
+    fn log_response_body(&self, raw: &[u8], secret: Option<&str>) {
+        if let Some(span) = &self.trace {
+            span.log_body("upstream_response", raw, secret);
+        }
+    }
+
     fn finish_trace(&mut self, error: Option<&'static str>) {
         if let Some(mut span) = self.trace.take() {
             span.finish(error);

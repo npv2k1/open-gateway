@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { LogStoreSettings } from '../components/LogStoreSettings';
 import { HostSettings } from '../features/hosts/HostSettings';
 import { Plus, Trash2 } from 'lucide-react';
 import { Modal } from '../components/Drawer';
@@ -403,6 +404,7 @@ export function SettingsPage({
         ))}
       </div>
 
+      <LogStoreSettings draft={draft} onChangeDraft={onChangeDraft} />
       {/* Request & Attempt Capture Settings */}
       {(() => {
         const cap = draft.capture || DEFAULT_CAPTURE;

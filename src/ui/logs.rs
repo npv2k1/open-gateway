@@ -96,17 +96,38 @@ pub(super) struct TimelineQuery {
     by_request_id: bool,
 }
 
+#[derive(Serialize)]
+struct TimelineReply {
+    #[serde(flatten)]
+    timeline: crate::storage::trace_logs::TraceTimeline,
+    body_store_enabled: bool,
+}
+
 pub(super) async fn trace_timeline_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<TimelineQuery>,
 ) -> Response {
+    let allowed = state.master_access_token.enabled && state.config.log_store.enabled;
+    let gateways = state.config.log_store.gateways.clone();
     match tokio::task::spawn_blocking(move || {
         state.storage.trace_timeline(&id, query.by_request_id)
     })
     .await
     {
-        Ok(Ok(Some(timeline))) => Json(timeline).into_response(),
+        Ok(Ok(Some(timeline))) => {
+            let body_store_enabled = allowed
+                && timeline
+                    .request
+                    .gateway
+                    .as_ref()
+                    .is_some_and(|gateway| gateways.contains(gateway));
+            Json(TimelineReply {
+                timeline,
+                body_store_enabled,
+            })
+            .into_response()
+        }
         Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,

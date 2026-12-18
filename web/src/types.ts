@@ -745,8 +745,31 @@ export interface GatewayConfig {
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
   capture?: CaptureConfig;
+  log_store?: LogStoreConfig;
   tracing?: { retention_days: number };
   budget?: BudgetConfig;
+}
+
+export interface LogStoreConfig {
+  enabled: boolean;
+  gateways: string[];
+  url_env: string;
+  spool_key_env: string;
+  spool_dir?: string;
+  max_body_kb: number;
+  queue_max_mb: number;
+  spool_max_mb: number;
+}
+
+export interface LogStoreStatus {
+  enabled: boolean;
+  ready: boolean;
+  spool_ready: boolean;
+  queued_rows: number;
+  spooled_rows: number;
+  dropped_rows: number;
+  omitted_bodies: number;
+  reserved_bytes: number;
 }
 
 export type BudgetScopeKind = 'virtual_key' | 'combo' | 'gateway';

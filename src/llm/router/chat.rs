@@ -1399,6 +1399,7 @@ impl LlmRouter {
                             continue;
                         }
                     };
+                    attempt.log_response_body(raw_text.as_bytes(), key.secret.as_deref());
                     if collector.is_active() {
                         collector.record_attempt_response(
                             ordinal,
@@ -1536,6 +1537,7 @@ impl LlmRouter {
                     "{}".to_string()
                 };
                 let mut err_body_raw = upstream_resp.text().await.unwrap_or_default();
+                attempt.log_response_body(err_body_raw.as_bytes(), key.secret.as_deref());
                 attempt.trace_error_body(&err_body_raw, key.secret.as_deref());
                 if provider_cfg.format == ProviderFormat::Gemini {
                     err_body_raw = redact_known_secret(err_body_raw, key.secret.as_deref());

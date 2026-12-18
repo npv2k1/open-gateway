@@ -35,6 +35,7 @@ pub mod live;
 mod live_flow;
 pub mod live_logs;
 pub mod llm;
+mod log_store;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;

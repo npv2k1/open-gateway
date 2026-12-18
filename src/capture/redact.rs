@@ -160,22 +160,29 @@ pub(crate) fn upstream_error_detail(value: &Value) -> Option<&str> {
     })
 }
 
-pub(crate) fn redact_error_detail(message: &str, secret: Option<&str>) -> Option<String> {
-    const MAX_BYTES: usize = 512;
+fn scrub_log_secrets(message: &str, secrets: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     static PATTERNS: OnceLock<[(Regex, &str); 3]> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| [
         (Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s<>"'\\]+|[?&][a-z0-9%_.-]+=[^\s<>"'\\]*"#).unwrap(), "[REDACTED:url]"),
         (Regex::new(r#"(?i)\b(Bearer|Basic)\s+["']?[^\s"'<>;,{}\[\]\\]+"#).unwrap(), "$1 [REDACTED]"),
         (Regex::new(r#"(?ix)\b((?:x[-_])?(?:goog[-_])?api[\s_-]?key|(?:access|refresh)[_-]?token|authorization|password|token|secret|client[_-]?secret)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;{}<>"'\[\]]+)"#).unwrap(), "$1=[REDACTED]"),
     ]);
-    let mut scrubbed = message.trim().to_owned();
-    if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
-        scrubbed = scrubbed.replace(secret, "[REDACTED:key]");
+    let mut scrubbed = message.to_owned();
+    for secret in secrets {
+        let secret = secret.as_ref();
+        if !secret.is_empty() {
+            scrubbed = scrubbed.replace(secret, "[REDACTED:key]");
+        }
     }
     for (pattern, replacement) in patterns {
         scrubbed = pattern.replace_all(&scrubbed, *replacement).into_owned();
     }
-    let mut scrubbed = redact_text_preview(&scrubbed, usize::MAX);
+    redact_text_preview(&scrubbed, usize::MAX)
+}
+
+pub(crate) fn redact_error_detail(message: &str, secret: Option<&str>) -> Option<String> {
+    const MAX_BYTES: usize = 512;
+    let mut scrubbed = scrub_log_secrets(message.trim(), secret);
     let mut end = scrubbed.len().min(MAX_BYTES);
     while !scrubbed.is_char_boundary(end) {
         end -= 1;
@@ -490,4 +497,95 @@ pub fn redact_and_bound_body(
         scrub_string(&text, &compiled)
     };
     (scrubbed.into_bytes(), mime.to_string(), was_truncated)
+}
+
+/// Fail-closed redaction for TimescaleDB. Only complete, bounded JSON is eligible.
+pub(crate) struct LogBodyRedactor {
+    paths: Vec<Vec<PathSeg>>,
+    patterns: Vec<(&'static str, Regex)>,
+    sensitive_headers: HashSet<String>,
+    valid: bool,
+}
+
+impl LogBodyRedactor {
+    pub(crate) fn new(config: &CaptureConfig) -> Self {
+        let patterns = compile_custom_patterns(&config.redact_patterns);
+        let valid = patterns.len()
+            == config
+                .redact_patterns
+                .iter()
+                .filter(|pattern| !pattern.trim().is_empty())
+                .count();
+        Self {
+            paths: config
+                .redact_json_paths
+                .iter()
+                .map(|path| parse_json_path(path))
+                .collect(),
+            patterns,
+            sensitive_headers: config
+                .redact_headers
+                .iter()
+                .map(|name| log_field_name(name))
+                .collect(),
+            valid,
+        }
+    }
+
+    pub(crate) fn redact(&self, raw: &[u8], max_bytes: usize, secrets: &[String]) -> Option<Value> {
+        if !self.valid || raw.len() > max_bytes {
+            return None;
+        }
+        let mut body: Value = serde_json::from_slice(raw).ok()?;
+        for path in &self.paths {
+            redact_at_segments(&mut body, path);
+        }
+        scrub_json_binary_fields(&mut body);
+        self.scrub(&mut body, secrets);
+        (serde_json::to_vec(&body).ok()?.len() <= max_bytes).then_some(body)
+    }
+
+    fn scrub(&self, value: &mut Value, secrets: &[String]) {
+        let redact_string =
+            |value: &str| scrub_string(&scrub_log_secrets(value, secrets), &self.patterns);
+        match value {
+            Value::String(text) => *text = redact_string(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.scrub(item, secrets)),
+            Value::Object(values) => {
+                for (key, mut value) in std::mem::take(values) {
+                    let name = log_field_name(&key);
+                    if name.contains("apikey")
+                        || name.ends_with("token")
+                        || name.ends_with("secret")
+                        || name.ends_with("password")
+                        || self.sensitive_headers.contains(&name)
+                        || matches!(
+                            name.as_str(),
+                            "authorization"
+                                | "proxyauthorization"
+                                | "cookie"
+                                | "setcookie"
+                                | "credentials"
+                                | "privatekey"
+                                | "accesskey"
+                        )
+                    {
+                        value = Value::String("[REDACTED]".into());
+                    } else {
+                        self.scrub(&mut value, secrets);
+                    }
+                    values.insert(redact_string(&key), value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn log_field_name(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
 }

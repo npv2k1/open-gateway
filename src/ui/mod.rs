@@ -9,6 +9,7 @@ mod auth_api;
 mod captures;
 mod hosts_api;
 mod llm_api;
+mod log_store;
 mod logs;
 mod mcp_api;
 mod oauth_api;
@@ -304,6 +305,18 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     .route(
         &format!("{}/api/logs/timeline/:id", base),
         get(trace_timeline_handler),
+    )
+    .route(
+        &format!("{}/api/logs/body/:trace_id", base),
+        get(log_store::read_log_bodies),
+    )
+    .route(
+        &format!("{}/api/log-store/status", base),
+        get(log_store::log_store_status),
+    )
+    .route(
+        &format!("{}/api/log-store/verify", base),
+        post(log_store::verify_log_store),
     )
     .route(
         &format!("{}/api/tasks/health", base),

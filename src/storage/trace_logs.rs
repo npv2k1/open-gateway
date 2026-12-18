@@ -46,7 +46,7 @@ pub(crate) struct TraceLogRow {
     request_id: Option<String>,
     started_at: Option<String>,
     operation: String,
-    gateway: Option<String>,
+    pub(crate) gateway: Option<String>,
     combo: Option<String>,
     http_status: Option<u16>,
     upstream_error_status: Option<u16>,
@@ -88,7 +88,7 @@ struct KeyCount {
 
 #[derive(Serialize)]
 pub(crate) struct TraceTimeline {
-    request: TraceLogRow,
+    pub(crate) request: TraceLogRow,
     capture_id: Option<String>,
     steps: Vec<TimelineStep>,
     legacy_attempts: Vec<LegacyTimelineAttempt>,

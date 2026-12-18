@@ -3,7 +3,7 @@ use axum::{
     http::Request,
     middleware,
     routing::{get, post},
-    Router,
+    Extension, Router,
 };
 use notify::{RecursiveMode, Watcher};
 use std::future::poll_fn;
@@ -58,6 +58,7 @@ pub struct LiveGateway {
     trace_cleanup_wakeup: Arc<tokio::sync::Notify>,
     responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
+    log_store: std::sync::Mutex<Option<Arc<crate::log_store::Store>>>,
     live_logs: Arc<crate::live_logs::LiveLogHub>,
     oauth: Arc<crate::oauth::OAuthManager>,
     alerts: Arc<crate::alerts::AlertManager>,
@@ -122,6 +123,7 @@ impl LiveGateway {
             trace_cleanup_wakeup: Arc::new(tokio::sync::Notify::new()),
             responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
+            log_store: Default::default(),
             live_logs,
             oauth,
             alerts,
@@ -489,6 +491,26 @@ impl LiveGateway {
 pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     let trace_writer =
         crate::request_trace::Writer::start(state.storage.clone(), state.metrics.clone());
+    let store = if let Some(live) = &state.live {
+        let mut current = live.log_store.lock().unwrap();
+        if !current
+            .as_ref()
+            .is_some_and(|store| store.matches(&config.log_store, &config.llm.db_path))
+        {
+            *current = crate::log_store::Store::start(&config.log_store, &config.llm.db_path);
+        }
+        current.clone()
+    } else {
+        crate::log_store::Store::start(&config.log_store, &config.llm.db_path)
+    };
+    let body_capture = store.as_ref().map(|store| {
+        (
+            store.clone(),
+            Arc::new(crate::capture::redact::LogBodyRedactor::new(
+                &config.capture,
+            )),
+        )
+    });
     let mut app = Router::new()
         .route(&config.health.path, get(health_handler))
         .route(&config.metrics.path, get(metrics_handler));
@@ -518,6 +540,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     app = add_static_file_routes(app, &config.static_files);
 
     app.fallback(proxy_handler)
+        .layer(Extension(store))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             master_access_token_guard,
@@ -527,6 +550,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
                 trace_writer,
                 Arc::new(config.clone()),
                 state.live_logs.flow.clone(),
+                body_capture,
             ),
             crate::request_trace::middleware,
         ))

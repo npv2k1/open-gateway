@@ -167,6 +167,7 @@ struct Trace {
     upstream_sends: AtomicU32,
     nodes: Mutex<RequestNodes>,
     stream_failed: AtomicBool,
+    body_capture: Option<Arc<crate::log_store::Capture>>,
     flow: Option<FlowLifecycle>,
 }
 
@@ -210,6 +211,14 @@ pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
             None => future.await,
         }
     }
+}
+
+pub(crate) fn authenticated_body(credential: &str, allowed: bool) {
+    let _ = CURRENT.try_with(|scope| {
+        if let Some(capture) = &scope.trace.body_capture {
+            capture.authenticate(credential, allowed);
+        }
+    });
 }
 
 pub(crate) fn identify(gateway: &str, request_id: Option<&str>, virtual_key_id: Option<&str>) {
@@ -391,6 +400,16 @@ impl Span {
         }
     }
 
+    pub(crate) fn log_body(&self, kind: &'static str, raw: &[u8], secret: Option<&str>) {
+        if let (Some(capture), Some(id), Some(gateway)) = (
+            &self.trace.body_capture,
+            self.row.span_id,
+            self.row.gateway.as_deref(),
+        ) {
+            capture.upstream(gateway, id, kind, raw, secret);
+        }
+    }
+
     pub(crate) fn error_body(&mut self, raw: &[u8], secret: Option<&str>) {
         if let Ok(text) = std::str::from_utf8(raw) {
             self.row.error_message = crate::capture::redact::upstream_error_preview(text, secret);
@@ -462,6 +481,7 @@ pub(crate) fn discarded_error(
             Some(bytes)
         };
         if let Ok(Some(bytes)) = tokio::time::timeout(Duration::from_secs(1), read).await {
+            span.log_body("upstream_response", &bytes, secret.as_deref());
             span.error_body(&bytes, secret.as_deref());
         }
     });
@@ -488,6 +508,9 @@ pub(crate) async fn send(
     };
     event("key_selected", target);
     let mut span = Span::start(target);
+    if let (Some(span), Some(raw)) = (&span, built.body().and_then(reqwest::Body::as_bytes)) {
+        span.log_body("upstream_request", raw, None);
+    }
     let result = client.execute(built).await;
     if let Some(span) = &mut span {
         span.received(&result);
@@ -561,6 +584,9 @@ impl Drop for RequestGuard {
             *flow.request.lock().unwrap() = Some(record.clone());
         }
         self.trace.writer.emit(Record::Request(record));
+        if let Some(capture) = &self.trace.body_capture {
+            capture.finish(self.status);
+        }
     }
 }
 
@@ -602,16 +628,27 @@ impl HttpBody for TracedBody {
     }
 }
 
+type BodyCapture = (
+    Arc<crate::log_store::Store>,
+    Arc<crate::capture::redact::LogBodyRedactor>,
+);
+
 pub(crate) async fn middleware(
-    State((writer, config, flow)): State<(Writer, Arc<GatewayConfig>, Arc<FlowHub>)>,
+    State((writer, config, flow, body_capture)): State<(
+        Writer,
+        Arc<GatewayConfig>,
+        Arc<FlowHub>,
+        Option<BodyCapture>,
+    )>,
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(operation) = operation(&config, &req) else {
+    let operation = operation(&config, &req);
+    if operation.is_none() && body_capture.is_none() {
         return next.run(req).await;
-    };
+    }
     let path = req.uri().path();
-    let gateway = config
+    let group = config
         .gateways
         .iter()
         .filter(|(id, group)| {
@@ -621,10 +658,35 @@ pub(crate) async fn middleware(
                     .is_some_and(|suffix| suffix.starts_with('/'))
         })
         .max_by_key(|(id, group)| group.effective_path(id).len())
-        .map(|(id, _)| bounded(id))
+        .map(|(id, _)| id.as_str());
+    let Some(operation) = operation.or_else(|| {
+        let (store, _) = body_capture.as_ref()?;
+        (req.method() == axum::http::Method::POST
+            && crate::gateways::is_gateway_path(&config, path)
+            && req.extensions().get::<MatchedPath>().is_some()
+            && store.enabled_for(group?))
+        .then_some("gateway")
+    }) else {
+        return next.run(req).await;
+    };
+    let gateway = group
+        .map(bounded)
         .or_else(|| (operation == "mcp").then(|| "mcp".to_owned()));
+    let trace_id = Uuid::new_v4();
+    let started_at = now_iso();
+    let body_capture = body_capture.and_then(|(store, redactor)| {
+        store.capture(trace_id, started_at.clone(), group?, &redactor)
+    });
+    let req = if let Some(capture) = &body_capture {
+        let (head, body) = req.into_parts();
+        let body = capture.tap(&head.headers, body, "client_request");
+        Request::from_parts(head, body)
+    } else {
+        req
+    };
     let trace = Arc::new(Trace {
-        id: Uuid::new_v4(),
+        id: trace_id,
+        body_capture,
         writer,
         seq: AtomicU32::new(1),
         upstream_sends: AtomicU32::new(0),
@@ -642,7 +704,7 @@ pub(crate) async fn middleware(
     let mut guard = RequestGuard {
         trace: trace.clone(),
         operation,
-        started_at: now_iso(),
+        started_at,
         started: Instant::now(),
         status: None,
         outcome: "client_disconnected",
@@ -669,12 +731,19 @@ pub(crate) async fn middleware(
         guard.outcome = "complete";
         return response;
     }
-    response.map(|body| {
+    let (head, body) = response.into_parts();
+    let body = if let Some(capture) = &trace.body_capture {
+        capture.tap(&head.headers, body, "client_response")
+    } else {
+        body
+    };
+    Response::from_parts(
+        head,
         Body::new(TracedBody {
             body,
             guard: Some(guard),
-        })
-    })
+        }),
+    )
 }
 
 fn operation(config: &GatewayConfig, req: &Request) -> Option<&'static str> {
@@ -736,6 +805,7 @@ mod tests {
             upstream_sends: AtomicU32::new(0),
             nodes: Mutex::new(RequestNodes::default()),
             stream_failed: AtomicBool::new(false),
+            body_capture: None,
             flow: None,
         });
         let scope = Scope {

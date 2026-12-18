@@ -20,10 +20,12 @@ mod oauth;
 mod task;
 mod validation;
 pub use capture::*;
+mod log_store;
 pub use gateways::*;
 use indexmap::IndexMap;
 pub use live::*;
 pub use llm::*;
+pub use log_store::LogStoreConfig;
 pub use mcp::*;
 pub use oauth::*;
 use serde::{Deserialize, Serialize};
@@ -462,6 +464,8 @@ pub struct GatewayConfig {
     /// Opt-in request/response capture log configuration (`[capture]`)
     #[serde(default)]
     pub capture: CaptureConfig,
+    #[serde(default)]
+    pub log_store: LogStoreConfig,
     /// Global OAuth settings (`[oauth]`)
     #[serde(default)]
     pub oauth: OAuthGlobalConfig,
@@ -504,6 +508,7 @@ impl Default for GatewayConfig {
             mcp: McpGatewayConfig::default(),
             tasks: TaskGatewayConfig::default(),
             capture: CaptureConfig::default(),
+            log_store: LogStoreConfig::default(),
             oauth: OAuthGlobalConfig::default(),
             hosts: IndexMap::new(),
             oauth_pools: IndexMap::new(),

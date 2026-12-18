@@ -395,6 +395,11 @@ impl LlmRouter {
                         }
                         let parsed = serde_json::from_str(&raw_resp_txt);
                         if let Some(mut span) = trace {
+                            span.log_body(
+                                "upstream_response",
+                                raw_resp_txt.as_bytes(),
+                                key.secret.as_deref(),
+                            );
                             span.finish(
                                 body_error.or_else(|| parsed.is_err().then_some("invalid_json")),
                             );
@@ -503,6 +508,7 @@ impl LlmRouter {
                         attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
                         let mut err_raw = resp.text().await.unwrap_or_default();
+                        attempt.log_response_body(err_raw.as_bytes(), key.secret.as_deref());
                         attempt.trace_error_body(&err_raw, key.secret.as_deref());
                         last_error = if provider_cfg.format == ProviderFormat::Gemini {
                             err_raw = redact_known_secret(err_raw, key.secret.as_deref());

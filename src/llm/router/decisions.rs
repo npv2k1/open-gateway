@@ -372,6 +372,7 @@ impl LlmRouter {
                                 "application/json",
                             );
                         }
+                        attempt.log_response_body(raw_text.as_bytes(), key.secret.as_deref());
                         let parsed: Value = match serde_json::from_str(&raw_text) {
                             Ok(v) => v,
                             Err(e) => {
@@ -547,6 +548,7 @@ impl LlmRouter {
                             "{}".to_string()
                         };
                         let err_txt = resp.text().await.unwrap_or_default();
+                        attempt.log_response_body(err_txt.as_bytes(), key.secret.as_deref());
                         attempt.trace_error_body(&err_txt, key.secret.as_deref());
                         if collector.is_active() {
                             collector.record_attempt_response(

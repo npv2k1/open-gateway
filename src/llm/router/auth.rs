@@ -61,6 +61,7 @@ impl LlmRouter {
                     }
                 }
                 crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
+                crate::request_trace::authenticated_body(raw_token, vk.capture != "never");
                 return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
             }
         }
@@ -85,6 +86,16 @@ impl LlmRouter {
                     && (master.validate_token(raw_token)
                         || master.validate_token(&format!("Bearer {}", raw_token))));
             if master.enabled && valid {
+                let credential = if !header_val.is_empty() && master.validate_token(header_val) {
+                    header_val
+                        .strip_prefix("Bearer ")
+                        .or_else(|| header_val.strip_prefix("bearer "))
+                        .unwrap_or(header_val)
+                        .trim()
+                } else {
+                    raw_token
+                };
+                crate::request_trace::authenticated_body(credential, true);
                 return Ok(AuthenticatedClient::Master);
             }
             return Err((

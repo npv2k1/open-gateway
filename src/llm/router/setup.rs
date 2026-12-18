@@ -166,7 +166,7 @@ impl LlmRouter {
                 collector,
                 attempt,
                 provider_cfg.host.as_deref(),
-                &key.label,
+                key,
                 req_builder,
                 budget.as_deref_mut(),
                 payload_bytes,
@@ -203,7 +203,7 @@ impl LlmRouter {
                                 collector,
                                 attempt,
                                 provider_cfg.host.as_deref(),
-                                &next_key.label,
+                                &next_key,
                                 retry_req,
                                 budget,
                                 payload_bytes,
@@ -236,7 +236,7 @@ impl LlmRouter {
         collector: &mut CaptureCollector,
         attempt: &mut ProviderAttempt,
         host: Option<&str>,
-        key_label: &str,
+        key: &ResolvedProviderKey,
         req_builder: reqwest::RequestBuilder,
         budget: Option<&mut super::nested::SendBudget>,
         payload_bytes: &[u8],
@@ -280,7 +280,13 @@ impl LlmRouter {
                 "application/json",
             );
         }
-        attempt.start_trace(key_label, host);
+        attempt.start_trace(&key.label, host);
+        if let (Some(span), Some(raw)) = (
+            &attempt.trace,
+            built.body().and_then(reqwest::Body::as_bytes),
+        ) {
+            span.log_body("upstream_request", raw, key.secret.as_deref());
+        }
         let result = client.execute(built).await;
         if let Some(span) = &mut attempt.trace {
             span.received(&result);
