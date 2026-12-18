@@ -2020,7 +2020,7 @@ impl McpGateway {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "protocolVersion": "2025-03-26",
+                        "protocolVersion": negotiate_protocol_version(&params),
                         "capabilities": {
                             "tools": { "listChanged": true },
                             "resources": {},
@@ -2307,7 +2307,37 @@ pub fn is_mcp_path(config: &GatewayConfig, path: &str) -> bool {
     path == config.mcp.base_path()
 }
 
-async fn mcp_info_handler(State(state): State<AppState>) -> Response {
+/// Protocol versions this endpoint speaks; `initialize` echoes the client's
+/// version when it is one of them, else answers with the newest.
+const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    MCP_PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| **v == requested)
+        .copied()
+        .unwrap_or(MCP_PROTOCOL_VERSIONS[0])
+}
+
+async fn mcp_info_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // Streamable HTTP clients GET the endpoint to open a server-to-client SSE
+    // stream. This server sends none, which the spec says to signal with 405.
+    let wants_sse = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/event-stream"));
+    if wants_sse {
+        info!("MCP: GET with Accept: text/event-stream answered 405 (no server stream)");
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(axum::http::header::ALLOW, "POST")],
+        )
+            .into_response();
+    }
     let mut servers: Vec<Value> = state
         .config
         .mcp
@@ -2348,10 +2378,14 @@ async fn mcp_rpc_handler(
 ) -> Response {
     let client = match oauth_server::authenticate(&state, &headers) {
         Some(Ok(c)) => c,
-        Some(Err(resp)) => return resp,
+        Some(Err(resp)) => {
+            warn!("MCP: OAuth access token rejected ({})", resp.status());
+            return resp;
+        }
         None => match state.llm.authenticate(&headers, &state.master_access_token) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                info!("MCP: request without a valid credential: {status} {msg}");
                 let mut resp = openai_error_response(status, err_type, &msg);
                 oauth_server::add_challenge(&state.config, &headers, &mut resp);
                 return resp;

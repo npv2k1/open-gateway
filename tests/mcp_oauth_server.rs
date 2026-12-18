@@ -551,3 +551,32 @@ async fn mcp_oauth_routes_absent_when_disabled() {
     let meta = get(&app, "/.well-known/oauth-authorization-server").await;
     assert_ne!(meta.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn mcp_streamable_http_compat() {
+    let (app, _, _, _) = build_app(CONFIG, [7u8; 32]);
+    let sse = send(
+        &app,
+        Request::get("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sse.status, StatusCode::METHOD_NOT_ALLOWED);
+    for (asked, answered) in [("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-11-25")] {
+        let resp = send(
+            &app,
+            Request::post("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "master-secret")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion": asked}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.json()["result"]["protocolVersion"], answered);
+    }
+}

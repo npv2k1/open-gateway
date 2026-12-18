@@ -1010,6 +1010,11 @@ fn issue_tokens(state: &AppState, grant: McpOAuthToken) -> Response {
             "Could not issue tokens",
         );
     }
+    tracing::info!(
+        "MCP OAuth: issued tokens to client {} as {}",
+        grant.client_id,
+        grant.subject
+    );
     no_store(
         Json(json!({
             "access_token": access,
