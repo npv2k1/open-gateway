@@ -747,12 +747,11 @@ impl McpGateway {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let key_label = crate::request_trace::key_label(&key.label);
         let (result, mut span) = crate::request_trace::send(
             req.json(rpc_body),
             crate::request_trace::Target {
                 provider: Some(server_name),
-                key_label: key_label.as_deref(),
+                key_label: Some(&key.label),
                 ..Default::default()
             },
         )
@@ -777,6 +776,7 @@ impl McpGateway {
         while let Some(chunk) = resp.chunk().await.map_err(|e| {
             if let Some(span) = &mut span {
                 span.finish(Some(crate::request_trace::transport_error(&e)));
+                span.error_detail(&e.to_string(), key.secret.as_deref());
             }
             (
                 Some(sc),
@@ -818,6 +818,7 @@ impl McpGateway {
         if !status.is_success() {
             if let Some(span) = &mut span {
                 span.finish(Some("http_error"));
+                span.error_body(&body, key.secret.as_deref());
             }
             let retryable = is_retryable_status(sc);
             return Err((
@@ -854,6 +855,11 @@ impl McpGateway {
 
         if let Some(span) = &mut span {
             span.finish(parsed.get("error").is_some().then_some("rpc_error"));
+            if let Some(detail) = crate::capture::redact::upstream_error_detail(&parsed) {
+                if parsed.get("error").is_some() {
+                    span.error_detail(detail, key.secret.as_deref());
+                }
+            }
         }
         Ok((parsed, new_session_id))
     }

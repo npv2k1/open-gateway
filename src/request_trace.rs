@@ -1,4 +1,4 @@
-//! Best-effort HTTP request metadata. This path never reads a payload or writes billing data.
+//! Best-effort HTTP request metadata and redacted upstream error details.
 
 use std::{
     future::Future,
@@ -43,12 +43,6 @@ fn bounded(value: &str) -> String {
     value[..end].to_owned()
 }
 
-pub(crate) fn key_label(value: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let value = value.trim();
-    (!value.is_empty()).then(|| format!("key:{:x}", Sha256::digest(value.as_bytes())))
-}
-
 pub(crate) struct RequestRecord {
     pub trace_id: Uuid,
     pub started_at: String,
@@ -80,7 +74,7 @@ pub(crate) struct Step {
     pub host: Option<String>,
     pub http_status: Option<u16>,
     pub error_type: Option<&'static str>,
-    pub error_message: Option<&'static str>,
+    pub error_message: Option<String>,
     pub latency_ms: Option<f64>,
 }
 
@@ -327,10 +321,35 @@ impl Span {
 
     pub(crate) fn status(&mut self, status: StatusCode) {
         self.row.http_status = Some(status.as_u16());
+        if let Some(kind) = http_error_type(status.as_u16()) {
+            self.row.error_type = Some(kind);
+        }
     }
 
     pub(crate) fn finish(&mut self, error_type: Option<&'static str>) {
-        self.row.error_type = error_type;
+        self.row.error_type = error_type.map(|kind| {
+            self.row
+                .http_status
+                .and_then(http_error_type)
+                .unwrap_or(kind)
+        });
+        if self.row.error_type.is_none() {
+            self.row.error_message = None;
+        }
+    }
+
+    pub(crate) fn error_body(&mut self, raw: &[u8], secret: Option<&str>) {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            self.row.error_message = crate::capture::redact::upstream_error_preview(text, secret);
+        }
+    }
+
+    pub(crate) fn error_detail(&mut self, text: &str, secret: Option<&str>) {
+        self.row.error_message = crate::capture::redact::redact_error_detail(text, secret);
+    }
+
+    pub(crate) fn set_error_preview(&mut self, preview: String) {
+        self.row.error_message = Some(preview);
     }
 
     pub(crate) fn stream_failed(&self) {
@@ -342,9 +361,54 @@ impl Span {
     pub(crate) fn received(&mut self, result: &Result<reqwest::Response, reqwest::Error>) {
         match result {
             Ok(response) => self.status(response.status()),
-            Err(error) => self.finish(Some(transport_error(error))),
+            Err(error) => {
+                self.finish(Some(transport_error(error)));
+                self.error_detail(&error.to_string(), None);
+            }
         }
     }
+}
+
+fn http_error_type(status: u16) -> Option<&'static str> {
+    match status {
+        429 => Some("rate_limit"),
+        401 | 403 => Some("auth"),
+        400..=499 => Some("client_4xx"),
+        500..=599 => Some("server_5xx"),
+        _ => None,
+    }
+}
+
+/// Read only responses the caller would otherwise discard. A slow error body
+/// cannot delay the retry, failover or synchronous usage path.
+pub(crate) fn discarded_error(
+    mut span: Span,
+    mut response: reqwest::Response,
+    secret: Option<&str>,
+) {
+    const MAX_PREVIEW_INPUT: usize = 8192;
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    span.finish(Some("http_error"));
+    let Ok(permit) = READERS.try_acquire() else {
+        return;
+    };
+    let secret = secret.map(str::to_owned);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let read = async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if chunk.len() > MAX_PREVIEW_INPUT - bytes.len() {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Some(bytes)
+        };
+        if let Ok(Some(bytes)) = tokio::time::timeout(Duration::from_secs(1), read).await {
+            span.error_body(&bytes, secret.as_deref());
+        }
+    });
 }
 
 pub(crate) fn transport_error(error: &reqwest::Error) -> &'static str {
@@ -380,17 +444,20 @@ impl Drop for Span {
         if self.row.span_id.is_some() {
             self.row.latency_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
         }
-        // Error summaries come from fixed categories. Upstream messages may echo
-        // credentials, request data or query strings even on authenticated calls.
-        self.row.error_message = self.row.error_type.map(|kind| match kind {
-            "timeout" => "Upstream timed out",
-            "transport_error" => "Upstream transport failed",
-            "invalid_json" => "Upstream returned an invalid response",
-            "stream_error" => "Upstream stream failed",
-            "client_disconnected" => "Client disconnected",
-            "cancelled" => "Operation cancelled",
-            _ => "Upstream returned an error",
-        });
+        if self.row.error_message.is_none() {
+            self.row.error_message = self.row.error_type.map(|kind| {
+                match kind {
+                    "timeout" => "Upstream timed out",
+                    "transport_error" => "Upstream transport failed",
+                    "invalid_json" => "Upstream returned an invalid response",
+                    "stream_error" => "Upstream stream failed",
+                    "client_disconnected" => "Client disconnected",
+                    "cancelled" => "Operation cancelled",
+                    _ => "Upstream returned an error",
+                }
+                .to_owned()
+            });
+        }
         let row = std::mem::take(&mut self.row);
         self.trace.writer.emit(Record::Step(row));
     }
@@ -567,6 +634,21 @@ fn operation(config: &GatewayConfig, req: &Request) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_errors_keep_distinct_categories() {
+        for (status, kind) in [
+            (400, Some("client_4xx")),
+            (401, Some("auth")),
+            (403, Some("auth")),
+            (429, Some("rate_limit")),
+            (500, Some("server_5xx")),
+            (503, Some("server_5xx")),
+            (200, None),
+        ] {
+            assert_eq!(http_error_type(status), kind);
+        }
+    }
 
     #[tokio::test]
     async fn trace_queue_full_drops_metadata_and_keeps_sequence() {

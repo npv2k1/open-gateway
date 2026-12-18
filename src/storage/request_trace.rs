@@ -37,6 +37,11 @@ pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
             latency_ms REAL,
             PRIMARY KEY (trace_id, seq)
         );
+        CREATE INDEX IF NOT EXISTS idx_trace_steps_request_id ON request_trace_steps(request_id);
+        CREATE INDEX IF NOT EXISTS idx_trace_steps_started_at ON request_trace_steps(started_at);
+        CREATE INDEX IF NOT EXISTS idx_trace_steps_key_started_at ON request_trace_steps(key_label, started_at);
+        CREATE INDEX IF NOT EXISTS idx_request_traces_started_at ON request_traces(started_at);
+        CREATE INDEX IF NOT EXISTS idx_request_traces_request_id ON request_traces(request_id);
         CREATE TABLE IF NOT EXISTS request_trace_backfill (
             id INTEGER PRIMARY KEY CHECK(id = 1),
             last_rowid INTEGER NOT NULL,
@@ -191,6 +196,26 @@ fn insert_step(conn: &Connection, row: &Step) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_indexes_cover_request_time_and_key_queries() {
+        let storage = Storage::open_in_memory().unwrap();
+        let conn = storage.conn.lock().unwrap();
+        for (index, columns) in [
+            ("idx_trace_steps_request_id", "request_id"),
+            ("idx_trace_steps_started_at", "started_at"),
+            ("idx_trace_steps_key_started_at", "key_label,started_at"),
+            ("idx_request_traces_started_at", "started_at"),
+            ("idx_request_traces_request_id", "request_id"),
+        ] {
+            let indexed: String = conn.query_row(
+                "SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info(?1) ORDER BY seqno)",
+                [index],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(indexed, columns);
+        }
+    }
 
     #[test]
     fn backfill_resumes_at_checkpoint_and_preserves_legacy_primary_key() {

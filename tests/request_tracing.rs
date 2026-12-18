@@ -80,6 +80,15 @@ async fn request_metadata_covers_early_errors_cache_and_disconnect_with_billing_
     let upstream = Router::new().route("/v1/chat/completions", post(move |Json(input): Json<Value>| {
         let resume = upstream_resume.clone();
         async move {
+            if input["messages"][0]["content"] == "simulate rate limit" {
+                let message = format!(
+                    "Quota exhausted. Sent opaque-test-credential, api-key=arbitrary-test-key, Bearer fixture-bearer-token, endpoint https://example.invalid/v1?query=fixture-query-data. {}",
+                    "ứ".repeat(240),
+                );
+                return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+                    "error":{"message":message,"private_metadata":"irrelevant-provider-payload"}
+                }))).into_response();
+            }
             if input["stream"] == true {
                 let frames = stream::iter([Ok::<_, Infallible>(Bytes::from_static(
                     b"data: {\"id\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"}}]}\n\n",
@@ -116,6 +125,7 @@ ingress = ["openai", "gemini"]
 [gateways.chat.providers.up]
 format = "openai"
 base_url = "http://{address}/v1"
+api_key = "opaque-test-credential"
 [[gateways.chat.combos]]
 id = "demo"
 cache = {{ enabled = true }}
@@ -195,7 +205,7 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
         .header("x-og-cache", "bypass")
         .body(Body::from(input))
         .unwrap();
-    let response = app.oneshot(stream_request).await.unwrap();
+    let response = app.clone().oneshot(stream_request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let stream_id = trace_id(&response);
     let mut body = response.into_body();
@@ -227,5 +237,41 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
         [], |row| row.get::<_, u32>(0),
     ).unwrap();
     assert_eq!(metadata, 0);
+
+    let failure = PAYLOAD.replace("trace-private-prompt", "simulate rate limit");
+    let response = app.oneshot(request(CHAT, failure, true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let id = trace_id(&response);
+    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let (kind, message, label, joined) = eventually(|| {
+        conn.query_row(
+            "SELECT s.error_type, s.error_message, s.key_label, a.key_label
+             FROM request_trace_steps s
+             JOIN llm_provider_attempts a ON s.request_id = a.request_id AND s.key_label = a.key_label
+             WHERE s.trace_id = ?1 AND s.kind = 'send' AND s.http_status = 429",
+            [&id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+        ).optional().unwrap()
+    }).await;
+    assert_eq!(kind, "rate_limit");
+    assert_eq!(label, "default");
+    assert_eq!(joined, label);
+    assert!(message.starts_with("Quota exhausted."));
+    assert!(message.contains("[REDACTED"));
+    assert!((510..=512).contains(&message.len()));
+    for forbidden in [
+        "opaque-test-credential",
+        "arbitrary-test-key",
+        "fixture-bearer-token",
+        "example.invalid",
+        "fixture-query-data",
+        "irrelevant-provider-payload",
+    ] {
+        assert!(
+            !message.contains(forbidden),
+            "trace error leaked fixture {forbidden}"
+        );
+    }
     upstream.abort();
 }

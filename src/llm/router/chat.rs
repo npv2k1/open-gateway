@@ -1035,7 +1035,7 @@ impl LlmRouter {
                                 combo: Some(&route.virtual_model_id),
                                 provider: Some(&target.provider),
                                 model: Some(&target.model),
-                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                key_label: Some(&key.label),
                                 host: provider_cfg.host.as_deref(),
                             },
                         );
@@ -1168,12 +1168,14 @@ impl LlmRouter {
                     let key_label_opt = key.key_index.map(|_| key.label.as_str());
 
                     if stream {
+                        let trace_secret = attempt.trace.as_ref().and(key.secret.as_ref()).cloned();
                         let body = spawn_sse_stream(
                             upstream_resp,
                             provider_cfg.format,
                             attempt,
                             reservation,
                             shop_hold.take(),
+                            trace_secret,
                             StreamLogContext {
                                 request_id: request_id.clone(),
                                 gateway: self.gateway_id.clone(),
@@ -1260,9 +1262,10 @@ impl LlmRouter {
                         Ok(t) => t,
                         Err(e) => {
                             last_status = StatusCode::BAD_GATEWAY;
-                            attempt.finish("body_error");
                             last_error =
                                 format!("Failed reading upstream body: {}", e.without_url());
+                            attempt.trace_error_body(&last_error, key.secret.as_deref());
+                            attempt.finish("body_error");
                             if collector.is_active() {
                                 collector.record_attempt_response(
                                     ordinal,
@@ -1293,8 +1296,9 @@ impl LlmRouter {
                         Ok(v) => v,
                         Err(e) => {
                             last_status = StatusCode::BAD_GATEWAY;
-                            attempt.finish("invalid_json");
                             last_error = format!("Upstream returned invalid JSON: {}", e);
+                            attempt.trace_error_body(&last_error, None);
+                            attempt.finish("invalid_json");
                             provider_had_retryable_failure = true;
                             continue;
                         }
@@ -1413,6 +1417,7 @@ impl LlmRouter {
                     "{}".to_string()
                 };
                 let mut err_body_raw = upstream_resp.text().await.unwrap_or_default();
+                attempt.trace_error_body(&err_body_raw, key.secret.as_deref());
                 if provider_cfg.format == ProviderFormat::Gemini {
                     err_body_raw = redact_known_secret(err_body_raw, key.secret.as_deref());
                 }

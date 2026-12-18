@@ -427,7 +427,7 @@ impl LlmRouter {
                         combo: Some(requested_model_label),
                         provider: Some(&target.provider),
                         model: Some(&target.model),
-                        key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                        key_label: Some(&key.label),
                         host: provider.host.as_deref(),
                     },
                 );
@@ -451,7 +451,11 @@ impl LlmRouter {
                 }
             };
             attempt.start_trace(&key.label, provider.host.as_deref());
-            let response = match client.execute(request).await {
+            let result = client.execute(request).await;
+            if let Some(span) = &mut attempt.trace {
+                span.received(&result);
+            }
+            let response = match result {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => {
                     attempt.finish("timeout");
@@ -463,11 +467,11 @@ impl LlmRouter {
                 }
             };
             let status = response.status();
-            if let Some(span) = &mut attempt.trace {
-                span.status(status);
-            }
             attempt.record.status_code = Some(status.as_u16());
             if !status.is_success() {
+                if let Some(span) = attempt.trace.take() {
+                    crate::request_trace::discarded_error(span, response, key.secret.as_deref());
+                }
                 attempt.finish("http_error");
                 return Err(if status == StatusCode::TOO_MANY_REQUESTS {
                     "strong-decision-rate-limited"
@@ -478,10 +482,12 @@ impl LlmRouter {
             let body: Value = match response.json().await {
                 Ok(body) => body,
                 Err(error) if error.is_timeout() => {
+                    attempt.trace_error_body(&error.to_string(), key.secret.as_deref());
                     attempt.finish("timeout");
                     return Err("strong-decision-timeout");
                 }
-                Err(_) => {
+                Err(error) => {
+                    attempt.trace_error_body(&error.to_string(), key.secret.as_deref());
                     attempt.finish("invalid_json");
                     return Err("strong-decision-invalid");
                 }

@@ -283,7 +283,7 @@ impl LlmRouter {
                                 combo: Some(&route.virtual_model_id),
                                 provider: Some(&target.provider),
                                 model: Some(&target.model),
-                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                key_label: Some(&key.label),
                                 host: provider_cfg.host.as_deref(),
                             },
                         );
@@ -499,6 +499,7 @@ impl LlmRouter {
                         attempt.record.status_code = Some(sc);
                         last_status = StatusCode::from_u16(sc).unwrap_or(StatusCode::BAD_GATEWAY);
                         let mut err_raw = resp.text().await.unwrap_or_default();
+                        attempt.trace_error_body(&err_raw, key.secret.as_deref());
                         last_error = if provider_cfg.format == ProviderFormat::Gemini {
                             err_raw = redact_known_secret(err_raw, key.secret.as_deref());
                             sanitize_gemini_error_body(sc, &err_raw)

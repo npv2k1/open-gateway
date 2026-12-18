@@ -831,13 +831,12 @@ impl InteractionCancelGuard {
             self.api_revision.as_deref(),
             self.default_timeout_secs,
         );
-        let key_label = crate::request_trace::key_label(&self.key.label);
         let (result, mut span) = crate::request_trace::send(
             req,
             crate::request_trace::Target {
                 provider: Some(&self.provider),
                 model: Some(&self.model),
-                key_label: key_label.as_deref(),
+                key_label: Some(&self.key.label),
                 host: self.provider_cfg.host.as_deref(),
                 ..Default::default()
             },
@@ -848,6 +847,15 @@ impl InteractionCancelGuard {
                 let status = resp.status();
                 let body = resp.json::<Value>().await;
                 if let Some(span) = &mut span {
+                    if !status.is_success() {
+                        if let Ok(value) = &body {
+                            if let Some(detail) =
+                                crate::capture::redact::upstream_error_detail(value)
+                            {
+                                span.error_detail(detail, self.key.secret.as_deref());
+                            }
+                        }
+                    }
                     span.finish(if !status.is_success() {
                         Some("http_error")
                     } else if body.is_err() {
@@ -913,20 +921,23 @@ impl Drop for InteractionCancelGuard {
                 api_rev.as_deref(),
                 timeout,
             );
-            let key_label = crate::request_trace::key_label(&key.label);
             let (result, mut span) = crate::request_trace::send(
                 req,
                 crate::request_trace::Target {
                     provider: Some(&provider),
                     model: Some(&model),
-                    key_label: key_label.as_deref(),
+                    key_label: Some(&key.label),
                     host: provider_cfg.host.as_deref(),
                     ..Default::default()
                 },
             )
             .await;
-            if let (Some(span), Ok(response)) = (&mut span, result) {
-                span.finish((!response.status().is_success()).then_some("http_error"));
+            if let (Some(mut span), Ok(response)) = (span.take(), result) {
+                if response.status().is_success() {
+                    span.finish(None);
+                } else {
+                    crate::request_trace::discarded_error(span, response, key.secret.as_deref());
+                }
             }
             drop(span);
             let _ = storage.update_agent_interaction(
@@ -1184,7 +1195,6 @@ async fn create_interaction_with_failover(
             )
             .json(payload);
 
-            let key_label = crate::request_trace::key_label(&key.label);
             let (result, mut span) = crate::request_trace::send(
                 req,
                 crate::request_trace::Target {
@@ -1192,7 +1202,7 @@ async fn create_interaction_with_failover(
                     combo: Some(&route.virtual_model_id),
                     provider: Some(&target.provider),
                     model: Some(&target.model),
-                    key_label: key_label.as_deref(),
+                    key_label: Some(&key.label),
                     host: provider_cfg.host.as_deref(),
                     ..Default::default()
                 },
@@ -1220,6 +1230,9 @@ async fn create_interaction_with_failover(
                     }
                     let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
                     if let Some(span) = &mut span {
+                        if !sc.is_success() {
+                            span.error_body(&body_bytes, key.secret.as_deref());
+                        }
                         span.finish(body_error.or_else(|| {
                             if !sc.is_success() {
                                 Some("http_error")
@@ -1441,14 +1454,13 @@ async fn send_poll_or_cancel(
         inbound_revision,
         router.config.default_timeout_seconds,
     );
-    let key_label = crate::request_trace::key_label(&key.label);
     let (result, mut span) = crate::request_trace::send(
         req,
         crate::request_trace::Target {
             gateway: Some(&router.gateway_id),
             provider: Some(&rec.provider),
             model: Some(&rec.model),
-            key_label: key_label.as_deref(),
+            key_label: Some(&key.label),
             host: provider_cfg.host.as_deref(),
             ..Default::default()
         },
@@ -1491,6 +1503,7 @@ async fn send_poll_or_cancel(
     if !sc.is_success() {
         if let Some(span) = &mut span {
             span.finish(body_error.or(Some("http_error")));
+            span.error_body(&bytes, key.secret.as_deref());
         }
         return Err((sc, String::from_utf8_lossy(&bytes).to_string()));
     }

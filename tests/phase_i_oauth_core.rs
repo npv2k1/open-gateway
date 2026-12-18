@@ -1112,7 +1112,7 @@ targets = [{{ provider = "oa", model = "m" }}]
     let conn = rusqlite::Connection::open(&db).unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT span_id, parent_span_id, seq, http_status, error_type, request_id
+            "SELECT span_id, parent_span_id, seq, http_status, error_type, request_id, error_message, key_label
          FROM request_trace_steps WHERE trace_id = ?1 AND kind = 'send' ORDER BY seq",
         )
         .unwrap();
@@ -1127,6 +1127,8 @@ targets = [{{ provider = "oa", model = "m" }}]
                         r.get::<_, u16>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 })
                 .unwrap()
@@ -1144,15 +1146,16 @@ targets = [{{ provider = "oa", model = "m" }}]
     assert_ne!(spans[0].0, spans[1].0);
     assert!(spans[0].2 < spans[1].2);
     assert_eq!((spans[0].3, spans[1].3), (401, 200));
-    assert_eq!(spans[0].4.as_deref(), Some("http_error"));
+    assert_eq!(spans[0].4.as_deref(), Some("auth"));
+    assert_eq!(spans[0].6.as_deref(), Some("expired"));
     assert_eq!(spans[1].4, None);
+    assert!(spans.iter().all(|row| row.7.starts_with("oauth:p/")));
     assert!(spans
         .iter()
         .all(|row| row.1 == trace_id && row.5 == request_id));
-    assert_eq!(
-        storage.query_provider_attempts(&request_id).unwrap().len(),
-        1
-    );
+    let attempts = storage.query_provider_attempts(&request_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].key_label.as_deref(), Some(spans[0].7.as_str()));
 
     // Case B: conn1 keeps 401ing even after refresh -> fails over to conn2 (tok_conn2_2)!
     seen_upstreams.lock().unwrap().clear();

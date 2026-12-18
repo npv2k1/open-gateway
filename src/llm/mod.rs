@@ -127,18 +127,23 @@ impl ProviderAttempt {
         let Some((_, gateway, combo)) = &self.live else {
             return;
         };
-        let key_label = crate::request_trace::key_label(key_label);
         let target = crate::request_trace::Target {
             request_id: Some(&self.record.request_id),
             gateway: Some(gateway),
             combo: Some(combo),
             provider: Some(&self.record.provider),
             model: Some(&self.record.model),
-            key_label: key_label.as_deref(),
+            key_label: Some(key_label),
             host,
         };
         crate::request_trace::event("key_selected", target);
         self.trace = crate::request_trace::Span::start(target);
+    }
+
+    fn trace_error_body(&mut self, body: &str, secret: Option<&str>) {
+        if let Some(span) = &mut self.trace {
+            span.error_body(body.as_bytes(), secret);
+        }
     }
 
     fn finish_trace(&mut self, error: Option<&'static str>) {

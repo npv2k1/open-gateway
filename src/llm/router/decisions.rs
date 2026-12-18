@@ -267,7 +267,7 @@ impl LlmRouter {
                                 combo: Some(&route.virtual_model_id),
                                 provider: Some(&target.provider),
                                 model: Some(&target.model),
-                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                key_label: Some(&key.label),
                                 host: provider_cfg.host.as_deref(),
                             },
                         );
@@ -352,8 +352,9 @@ impl LlmRouter {
                         let raw_text = match resp.text().await {
                             Ok(t) => t,
                             Err(e) => {
-                                attempt.finish("invalid_json");
                                 last_error = format!("Invalid decision response body: {}", e);
+                                attempt.trace_error_body(&last_error, key.secret.as_deref());
+                                attempt.finish("invalid_json");
                                 provider_had_retryable_failure = true;
                                 continue;
                             }
@@ -372,8 +373,9 @@ impl LlmRouter {
                         let parsed: Value = match serde_json::from_str(&raw_text) {
                             Ok(v) => v,
                             Err(e) => {
-                                attempt.finish("invalid_json");
                                 last_error = format!("Invalid decision JSON response: {}", e);
+                                attempt.trace_error_body(&last_error, None);
+                                attempt.finish("invalid_json");
                                 provider_had_retryable_failure = true;
                                 continue;
                             }
@@ -396,8 +398,9 @@ impl LlmRouter {
                             3 => match clef::parse_clef_response(&parsed, &requested_model) {
                                 Ok((ans, u)) => (ans, u, false),
                                 Err(err) if err.retryable => {
-                                    attempt.finish("retryable_upstream_error");
                                     last_error = err.message.clone();
+                                    attempt.trace_error_body(&last_error, key.secret.as_deref());
+                                    attempt.finish("retryable_upstream_error");
                                     let sc = if err.code == Some(429) { 429 } else { 503 };
                                     self.key_balancer.record_key_failure(
                                         &target.provider,
@@ -410,6 +413,7 @@ impl LlmRouter {
                                     continue;
                                 }
                                 Err(err) => {
+                                    attempt.trace_error_body(&err.message, key.secret.as_deref());
                                     attempt.finish("upstream_error");
                                     return Err((
                                         StatusCode::BAD_REQUEST,
@@ -541,6 +545,7 @@ impl LlmRouter {
                             "{}".to_string()
                         };
                         let err_txt = resp.text().await.unwrap_or_default();
+                        attempt.trace_error_body(&err_txt, key.secret.as_deref());
                         if collector.is_active() {
                             collector.record_attempt_response(
                                 ordinal,

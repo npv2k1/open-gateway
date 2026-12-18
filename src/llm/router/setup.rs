@@ -174,7 +174,6 @@ impl LlmRouter {
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
-                attempt.finish_trace(Some("http_error"));
                 if let Ok(refreshed) = oauth
                     .force_refresh_connection(cid, Some("runtime_401"), key.secret.as_deref())
                     .await
@@ -190,6 +189,13 @@ impl LlmRouter {
                         let mut retry_req = retry_builder.json(payload);
                         if let Some(t) = timeout_override {
                             retry_req = retry_req.timeout(t);
+                        }
+                        if let Some(span) = attempt.trace.take() {
+                            crate::request_trace::discarded_error(
+                                span,
+                                resp,
+                                key.secret.as_deref(),
+                            );
                         }
                         let retry_resp = self
                             .execute_captured_upstream(

@@ -54,6 +54,7 @@ pub(super) fn spawn_sse_stream(
     mut attempt: super::ProviderAttempt,
     reservation: Option<super::BudgetReservation>,
     hold: Option<super::shop::Hold>,
+    trace_secret: Option<String>,
     mut ctx: StreamLogContext,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
@@ -88,6 +89,7 @@ pub(super) fn spawn_sse_stream(
     };
     tokio::spawn(async move {
         let mut state = StreamState::new(ctx.requested_model.clone());
+        state.trace_secret = trace_secret;
         let mut buffer = BytesMut::new();
         let mut byte_stream = upstream_resp.bytes_stream();
         let mut stream_err: Option<String> = None;
@@ -167,6 +169,11 @@ pub(super) fn spawn_sse_stream(
                     .is_some_and(|error| error != "Client disconnected")
             {
                 span.stream_failed();
+                if let Some(message) = state.trace_error.take() {
+                    span.set_error_preview(message);
+                } else if let Some(error) = &stream_err {
+                    span.error_detail(error, state.trace_secret.as_deref());
+                }
             } else if tx.sender.is_closed() {
                 attempt.finish_trace(Some("client_disconnected"));
             }
@@ -333,6 +340,8 @@ enum AnthropicBlockKind {
 
 struct StreamState {
     provider_reported_error: bool,
+    trace_error: Option<String>,
+    trace_secret: Option<String>,
     grounded: bool,
     stream_id: String,
     requested_model: String,
@@ -355,6 +364,19 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn note_provider_error(&mut self, event: &Value) {
+        self.provider_reported_error = true;
+        if self.trace_error.is_none() {
+            self.trace_error =
+                crate::capture::redact::upstream_error_detail(event).and_then(|message| {
+                    crate::capture::redact::redact_error_detail(
+                        message,
+                        self.trace_secret.as_deref(),
+                    )
+                });
+        }
+    }
+
     fn new(requested_model: String) -> Self {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -362,6 +384,8 @@ impl StreamState {
             .unwrap_or(0);
         Self {
             provider_reported_error: false,
+            trace_error: None,
+            trace_secret: None,
             grounded: false,
             stream_id: format!(
                 "og-{}-{}",
@@ -559,8 +583,11 @@ async fn process_sse_line(
 
     let parsed = serde_json::from_str::<Value>(data);
     if let Ok(event) = &parsed {
-        state.provider_reported_error |= event.get("error").is_some_and(|error| !error.is_null())
-            || event.get("type").and_then(Value::as_str) == Some("error");
+        if event.get("error").is_some_and(|error| !error.is_null())
+            || event.get("type").and_then(Value::as_str) == Some("error")
+        {
+            state.note_provider_error(event);
+        }
     }
 
     match (ctx.ingress_format.wire(), provider_fmt) {
@@ -653,7 +680,7 @@ async fn handle_gemini_translated_event(
     tx: &StreamOutput,
 ) -> Result<(), String> {
     if v.get("error").is_some_and(|e| !e.is_null()) {
-        state.provider_reported_error = true;
+        state.note_provider_error(v);
     }
     state.grounded |= super::native_tools::response_grounded(v);
     let chunks = gemini_event_to_openai_chunks(
@@ -780,8 +807,11 @@ async fn emit_gemini_event(
             }
             event
         }
-        _ => {
+        invalid => {
             state.provider_reported_error = true;
+            if let Ok(event) = invalid {
+                state.note_provider_error(&event);
+            }
             json!({"error": {"code": 502, "status": "UNAVAILABLE", "message": "Gemini upstream stream error"}})
         }
     };

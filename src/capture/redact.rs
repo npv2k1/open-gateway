@@ -130,6 +130,60 @@ pub fn redact_text_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Extract an upstream error detail without storing the surrounding response payload.
+pub(crate) fn upstream_error_preview(raw: &str, secret: Option<&str>) -> Option<String> {
+    let raw = raw.trim();
+    let parsed;
+    let message = match raw.as_bytes().first()? {
+        b'{' | b'[' | b'"' => {
+            parsed = serde_json::from_str::<Value>(raw).ok()?;
+            upstream_error_detail(&parsed)?
+        }
+        b'<' => return None,
+        _ => raw,
+    };
+    redact_error_detail(message, secret)
+}
+
+pub(crate) fn upstream_error_detail(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| {
+        [
+            "/error/message",
+            "/error/detail",
+            "/error_description",
+            "/message",
+            "/detail",
+            "/error",
+        ]
+        .iter()
+        .find_map(|path| value.pointer(path).and_then(Value::as_str))
+    })
+}
+
+pub(crate) fn redact_error_detail(message: &str, secret: Option<&str>) -> Option<String> {
+    const MAX_BYTES: usize = 512;
+    static PATTERNS: OnceLock<[(Regex, &str); 3]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| [
+        (Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s<>"'\\]+|[?&][a-z0-9%_.-]+=[^\s<>"'\\]*"#).unwrap(), "[REDACTED:url]"),
+        (Regex::new(r#"(?i)\b(Bearer|Basic)\s+["']?[^\s"'<>;,{}\[\]\\]+"#).unwrap(), "$1 [REDACTED]"),
+        (Regex::new(r#"(?ix)\b((?:x[-_])?(?:goog[-_])?api[\s_-]?key|(?:access|refresh)[_-]?token|authorization|password|token|secret|client[_-]?secret)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;{}<>"'\[\]]+)"#).unwrap(), "$1=[REDACTED]"),
+    ]);
+    let mut scrubbed = message.trim().to_owned();
+    if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+        scrubbed = scrubbed.replace(secret, "[REDACTED:key]");
+    }
+    for (pattern, replacement) in patterns {
+        scrubbed = pattern.replace_all(&scrubbed, *replacement).into_owned();
+    }
+    let mut scrubbed = redact_text_preview(&scrubbed, usize::MAX);
+    let mut end = scrubbed.len().min(MAX_BYTES);
+    while !scrubbed.is_char_boundary(end) {
+        end -= 1;
+    }
+    scrubbed.truncate(end);
+    (!scrubbed.is_empty()).then_some(scrubbed)
+}
+
 pub fn redact_headers<'a, I>(headers: I, extra_redact: &[String]) -> Value
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
