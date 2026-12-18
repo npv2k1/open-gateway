@@ -110,6 +110,48 @@ pub fn verify_session(auth: &MasterAccessTokenConfig, token: &str) -> bool {
 
 static FAILURES: LazyLock<Mutex<VecDeque<Instant>>> = LazyLock::new(Default::default);
 
+/// Sign-in attempts run one at a time so parallel guesses cannot slip past the
+/// failure limit, and only one Argon2 computation (~19 MiB) is in flight.
+pub static SIGN_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CredentialCheck {
+    Ok,
+    Wrong,
+    /// Too many failures recently: seconds to wait
+    Locked(u64),
+}
+
+/// Check a master access token or the master PIN/password, counting failures
+/// toward the same lockout as the web UI sign-in.
+pub async fn check_master_credential(
+    master: &MasterAccessTokenConfig,
+    credential: &str,
+) -> CredentialCheck {
+    let credential = credential.trim();
+    if !master.enabled || credential.is_empty() {
+        return CredentialCheck::Wrong;
+    }
+    let _turn = SIGN_IN.lock().await;
+    if let Some(wait) = locked_for() {
+        return CredentialCheck::Locked(wait);
+    }
+    if master.validate_token(credential) {
+        return CredentialCheck::Ok;
+    }
+    if let Some(hash) = master.password_hash.clone() {
+        let password = credential.to_string();
+        if tokio::task::spawn_blocking(move || verify_password(&hash, &password))
+            .await
+            .unwrap_or(false)
+        {
+            return CredentialCheck::Ok;
+        }
+    }
+    record_failure();
+    CredentialCheck::Wrong
+}
+
 /// Seconds until sign-in is allowed again, if too many attempts failed recently.
 pub fn locked_for() -> Option<u64> {
     let mut failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());

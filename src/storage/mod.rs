@@ -8,6 +8,7 @@ pub mod forecast;
 mod hosts;
 pub mod interactions;
 mod key_pool_stats;
+pub mod mcp_oauth;
 pub mod mcp_tool_logs;
 pub mod oauth;
 mod provider_models;

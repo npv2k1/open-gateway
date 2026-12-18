@@ -91,6 +91,102 @@ pub struct McpGatewayConfig {
     /// Number of tool call log rows kept in the database (default: 5000)
     #[serde(default = "default_mcp_log_retention")]
     pub log_retention: u32,
+    /// OAuth 2.1 authorization server in front of the MCP endpoint, for clients
+    /// that cannot send a static token (Gemini, ChatGPT connectors, ...)
+    #[serde(default)]
+    pub oauth: McpOAuthConfig,
+}
+
+/// `[mcp.oauth]`: OAuth 2.1 authorization server for the MCP endpoint.
+///
+/// Serves RFC 9728 protected resource metadata, RFC 8414 server metadata,
+/// RFC 7591 dynamic client registration, and the authorization code flow
+/// with PKCE (S256). The owner approves each client by signing in with the
+/// master access token or the master PIN/password.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpOAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Public base URL clients reach the gateway at (e.g. `https://og.example.com`).
+    /// Unset: derived from `X-Forwarded-Proto` / `X-Forwarded-Host` / `Host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Let clients register themselves (RFC 7591). Default: true
+    #[serde(default = "default_enabled")]
+    pub allow_dynamic_registration: bool,
+    /// Redirect URI prefixes allowed for dynamically registered clients
+    /// (empty = any https or loopback URI)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_uri_allowlist: Vec<String>,
+    /// Access token lifetime in seconds. Default: 3600
+    #[serde(default = "default_mcp_oauth_access_ttl")]
+    pub access_token_ttl_seconds: u64,
+    /// Refresh token lifetime in seconds. Default: 30 days
+    #[serde(default = "default_mcp_oauth_refresh_ttl")]
+    pub refresh_token_ttl_seconds: u64,
+    /// Pre-registered clients, for apps that ask for a client ID and secret
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<McpOAuthClientConfig>,
+}
+
+impl Default for McpOAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: None,
+            allow_dynamic_registration: true,
+            redirect_uri_allowlist: Vec::new(),
+            access_token_ttl_seconds: default_mcp_oauth_access_ttl(),
+            refresh_token_ttl_seconds: default_mcp_oauth_refresh_ttl(),
+            clients: Vec::new(),
+        }
+    }
+}
+
+/// A pre-registered OAuth client of the MCP authorization server
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpOAuthClientConfig {
+    pub client_id: String,
+    /// Client secret (literal or `$ENV_VAR`). Unset: public client (PKCE only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// Name shown on the consent page
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Exact redirect URIs this client may use
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+}
+
+/// Prefix of client IDs issued by dynamic client registration
+pub const MCP_OAUTH_DCR_CLIENT_PREFIX: &str = "ogmcp_c_";
+
+/// Whether `uri` may be used as an OAuth redirect URI: https, http on a
+/// loopback host, or a private-use scheme of a native app. No fragment.
+pub fn valid_oauth_redirect_uri(uri: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    if url.fragment().is_some() || uri.len() > 2048 {
+        return false;
+    }
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "javascript" | "data" | "file" | "vbscript" | "about" | "blob" | "ftp" | "ws" | "wss" => {
+            false
+        }
+        // Private-use schemes (RFC 8252 §7.1) use a reverse domain name.
+        scheme => scheme.contains('.'),
+    }
+}
+
+fn default_mcp_oauth_access_ttl() -> u64 {
+    3600
+}
+
+fn default_mcp_oauth_refresh_ttl() -> u64 {
+    30 * 24 * 3600
 }
 
 /// A named MCP combo: a subset of upstream servers and tools selected per request
@@ -231,6 +327,7 @@ impl Default for McpGatewayConfig {
             workflows: HashMap::new(),
             log_tool_calls: true,
             log_retention: default_mcp_log_retention(),
+            oauth: McpOAuthConfig::default(),
         }
     }
 }
@@ -269,6 +366,78 @@ impl McpGatewayConfig {
         } else {
             h
         }
+    }
+
+    /// Validate `[mcp.oauth]`
+    pub fn validate_oauth(&self) -> anyhow::Result<()> {
+        let oauth = &self.oauth;
+        if !oauth.enabled {
+            return Ok(());
+        }
+        if let Some(issuer) = oauth.issuer.as_deref() {
+            let url = reqwest::Url::parse(issuer)
+                .map_err(|e| anyhow::anyhow!("mcp.oauth.issuer '{issuer}' is not a URL: {e}"))?;
+            if !matches!(url.scheme(), "https" | "http")
+                || url.host_str().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.path().trim_end_matches('/').is_empty()
+            {
+                anyhow::bail!(
+                    "mcp.oauth.issuer must be an http(s) origin without path, query or fragment, got '{issuer}'"
+                );
+            }
+        }
+        if oauth.access_token_ttl_seconds < 60
+            || oauth.refresh_token_ttl_seconds < oauth.access_token_ttl_seconds
+        {
+            anyhow::bail!(
+                "mcp.oauth: access_token_ttl_seconds must be >= 60 and refresh_token_ttl_seconds >= access_token_ttl_seconds"
+            );
+        }
+        for prefix in &oauth.redirect_uri_allowlist {
+            if prefix.trim().is_empty() {
+                anyhow::bail!("mcp.oauth.redirect_uri_allowlist entries cannot be empty");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for client in &oauth.clients {
+            let id = client.client_id.as_str();
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+            {
+                anyhow::bail!(
+                    "mcp.oauth client_id '{id}' must be 1-128 characters of letters, digits, '-', '_', '.', '~'"
+                );
+            }
+            if id.starts_with(MCP_OAUTH_DCR_CLIENT_PREFIX) {
+                anyhow::bail!(
+                    "mcp.oauth client_id '{id}' uses the prefix reserved for registered clients"
+                );
+            }
+            if !seen.insert(id) {
+                anyhow::bail!("mcp.oauth client_id '{id}' is listed twice");
+            }
+            if client.redirect_uris.is_empty() {
+                anyhow::bail!("mcp.oauth client '{id}' needs at least one redirect_uri");
+            }
+            for uri in &client.redirect_uris {
+                if !valid_oauth_redirect_uri(uri) {
+                    anyhow::bail!("mcp.oauth client '{id}' has an invalid redirect_uri '{uri}'");
+                }
+            }
+            if client
+                .client_secret
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                anyhow::bail!("mcp.oauth client '{id}' has an empty client_secret");
+            }
+        }
+        Ok(())
     }
 
     /// Validate combo and workflow references

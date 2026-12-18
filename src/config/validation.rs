@@ -415,6 +415,12 @@ impl GatewayConfig {
 
         // Validate MCP gateway configuration
         self.mcp.validate_combos_and_workflows()?;
+        self.mcp.validate_oauth()?;
+        if self.mcp.enabled && self.mcp.oauth.enabled && !self.master_access_token.enabled {
+            anyhow::bail!(
+                "mcp.oauth requires master_access_token.enabled: the owner approves clients by signing in"
+            );
+        }
         if self.mcp.enabled {
             let base = self.mcp.base_path();
             if !self.mcp.path.starts_with('/') || base.is_empty() {

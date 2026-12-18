@@ -9,6 +9,7 @@
 
 pub mod codemode;
 pub mod combo;
+pub mod oauth_server;
 
 pub use combo::McpCallContext;
 
@@ -2294,7 +2295,8 @@ pub fn add_mcp_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<A
     }
     let path = config.mcp.base_path();
     info!("  MCP Gateway endpoint at {}", path);
-    app.route(&path, get(mcp_info_handler).post(mcp_rpc_handler))
+    let app = app.route(&path, get(mcp_info_handler).post(mcp_rpc_handler));
+    oauth_server::add_routes(app, config)
 }
 
 /// Whether an incoming path targets the unified MCP Gateway endpoint
@@ -2344,11 +2346,17 @@ async fn mcp_rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let client = match state.llm.authenticate(&headers, &state.master_access_token) {
-        Ok(c) => c,
-        Err((status, err_type, msg)) => {
-            return openai_error_response(status, err_type, &msg);
-        }
+    let client = match oauth_server::authenticate(&state, &headers) {
+        Some(Ok(c)) => c,
+        Some(Err(resp)) => return resp,
+        None => match state.llm.authenticate(&headers, &state.master_access_token) {
+            Ok(c) => c,
+            Err((status, err_type, msg)) => {
+                let mut resp = openai_error_response(status, err_type, &msg);
+                oauth_server::add_challenge(&state.config, &headers, &mut resp);
+                return resp;
+            }
+        },
     };
 
     let parsed: Value = match serde_json::from_slice(&body) {

@@ -29,6 +29,7 @@ impl Storage {
         db_path: Option<&str>,
     ) -> anyhow::Result<Self> {
         response_cache::init(&conn)?;
+        mcp_oauth::init(&conn)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;

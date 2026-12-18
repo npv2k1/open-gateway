@@ -422,6 +422,7 @@ pub async fn master_access_token_guard(
         || crate::llm::is_llm_path(&state.config, path)
         || crate::gateways::is_gateway_path(&state.config, path)
         || crate::mcp::is_mcp_path(&state.config, path)
+        || crate::mcp::oauth_server::is_oauth_path(&state.config, path)
         || crate::tasks::is_task_path(&state.config, path)
     {
         return next.run(req).await;

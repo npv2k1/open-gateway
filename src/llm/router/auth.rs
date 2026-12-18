@@ -42,24 +42,7 @@ impl LlmRouter {
         // 1. Check Virtual API Key in SQLite
         if !raw_token.is_empty() {
             if let Ok(Some(vk)) = self.storage.get_virtual_key_by_raw(raw_token) {
-                if !vk.enabled {
-                    return Err((
-                        StatusCode::UNAUTHORIZED,
-                        "authentication_error",
-                        "Virtual API key is disabled".to_string(),
-                    ));
-                }
-                if let Some(ref exp) = vk.expires_at {
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
-                        if dt < chrono::Utc::now() {
-                            return Err((
-                                StatusCode::UNAUTHORIZED,
-                                "authentication_error",
-                                "Virtual API key has expired".to_string(),
-                            ));
-                        }
-                    }
-                }
+                usable_virtual_key(&vk)?;
                 crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
                 crate::request_trace::authenticated_body(raw_token, vk.capture != "never");
                 return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
@@ -106,6 +89,46 @@ impl LlmRouter {
         }
 
         Ok(AuthenticatedClient::Anonymous)
+    }
+
+    /// Authenticate an MCP request that carries an OAuth access token issued by
+    /// the MCP authorization server. `subject` is what the owner approved on
+    /// the consent page: `master` or `vk:<virtual key id>`.
+    pub fn authenticate_oauth_subject(
+        &self,
+        subject: &str,
+        credential: &str,
+        master: &MasterAccessTokenConfig,
+    ) -> Result<AuthenticatedClient, (StatusCode, &'static str, String)> {
+        let denied = |msg: &str| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                msg.to_string(),
+            )
+        };
+        let client = if subject == "master" {
+            if !master.enabled {
+                return Err(denied("Master access is not enabled"));
+            }
+            crate::request_trace::authenticated_body(credential, true);
+            AuthenticatedClient::Master
+        } else if let Some(id) = subject.strip_prefix("vk:") {
+            let vk = self
+                .storage
+                .get_virtual_key(id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| denied("The virtual API key of this grant no longer exists"))?;
+            usable_virtual_key(&vk)?;
+            crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
+            crate::request_trace::authenticated_body(credential, vk.capture != "never");
+            AuthenticatedClient::VirtualKey(Box::new(vk))
+        } else {
+            return Err(denied("Invalid OAuth grant"));
+        };
+        self.enforce_client_limits(&client)?;
+        Ok(client)
     }
 
     pub(crate) fn enforce_client_limits(
@@ -222,4 +245,26 @@ impl LlmRouter {
         }
         Ok(())
     }
+}
+
+fn usable_virtual_key(vk: &VirtualKeyRecord) -> Result<(), (StatusCode, &'static str, String)> {
+    if !vk.enabled {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Virtual API key is disabled".to_string(),
+        ));
+    }
+    if let Some(ref exp) = vk.expires_at {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+            if dt < chrono::Utc::now() {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Virtual API key has expired".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

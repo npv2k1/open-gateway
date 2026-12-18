@@ -43,10 +43,6 @@ fn reject(status: StatusCode, message: String) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-// Attempts run one at a time so parallel guesses cannot slip past the failure
-// limit, and only one Argon2 computation (~19 MiB) is in flight.
-static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 async fn login(State(state): State<AppState>, Json(input): Json<Password>) -> Response {
     let master = state.master_access_token.clone();
     let Some(hash) = master.password_hash.clone().filter(|_| master.enabled) else {
@@ -55,7 +51,7 @@ async fn login(State(state): State<AppState>, Json(input): Json<Password>) -> Re
             "PIN/password sign-in is not configured".into(),
         );
     };
-    let _turn = LOGIN.lock().await;
+    let _turn = auth::SIGN_IN.lock().await;
     if let Some(wait) = auth::locked_for() {
         return reject(
             StatusCode::TOO_MANY_REQUESTS,
