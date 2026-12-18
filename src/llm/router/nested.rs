@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use std::time::{Duration, Instant};
 use tokio::time::Instant as Deadline;
 
-const MAX_TREE_SENDS: u32 = 16;
-const TREE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_SENDS: u32 = 16;
+const MIN_DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 pub(super) struct SendBudget {
     remaining: u32,
@@ -36,10 +36,20 @@ impl Limit {
 }
 
 impl SendBudget {
-    pub(super) fn new(started: Instant) -> Self {
+    pub(super) fn new(
+        started: Instant,
+        default_timeout_seconds: u64,
+        timeout_seconds: Option<u64>,
+        max_sends: Option<u32>,
+    ) -> Self {
+        let started = Deadline::from_std(started);
+        let seconds =
+            timeout_seconds.unwrap_or(default_timeout_seconds.max(MIN_DEFAULT_TIMEOUT_SECONDS));
         Self {
-            remaining: MAX_TREE_SENDS,
-            deadline: Deadline::from_std(started) + TREE_TIMEOUT,
+            remaining: max_sends.unwrap_or(DEFAULT_MAX_SENDS),
+            deadline: started
+                .checked_add(Duration::from_secs(seconds))
+                .unwrap_or_else(|| started + Duration::from_secs(86_400)),
         }
     }
 
@@ -220,8 +230,21 @@ mod tests {
 
     #[test]
     fn deadline_applies_even_with_sends_remaining() {
-        let mut budget = SendBudget::new(Instant::now() - TREE_TIMEOUT);
+        let mut budget = SendBudget::new(Instant::now() - Duration::from_secs(60), 30, None, None);
         assert!(matches!(budget.take_send(), Err(Limit::Deadline)));
-        assert_eq!(budget.remaining, MAX_TREE_SENDS);
+        assert_eq!(budget.remaining, DEFAULT_MAX_SENDS);
+    }
+
+    #[test]
+    fn root_limits_override_defaults_and_default_timeout_has_a_floor() {
+        let started = Instant::now();
+        let budget = |default, timeout, sends| SendBudget::new(started, default, timeout, sends);
+        let deadline_after = |seconds| Deadline::from_std(started) + Duration::from_secs(seconds);
+        assert_eq!(budget(30, None, None).deadline(), deadline_after(60));
+        assert_eq!(budget(180, None, None).deadline(), deadline_after(180));
+        let mut custom = budget(180, Some(240), Some(1));
+        assert_eq!(custom.deadline(), deadline_after(240));
+        assert!(custom.take_send().is_ok());
+        assert!(matches!(custom.take_send(), Err(Limit::Sends)));
     }
 }

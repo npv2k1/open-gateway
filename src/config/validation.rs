@@ -951,6 +951,16 @@ impl GatewayConfig {
             validate_nested_combos(group_id, group)?;
             let mut seen_names = std::collections::HashSet::new();
             for combo in &group.combos {
+                anyhow::ensure!(
+                    combo.nested_timeout_seconds.is_none_or(|value| (1..=86_400).contains(&value)),
+                    "Gateway '{group_id}' combo '{}' nested_timeout_seconds must be between 1 and 86400",
+                    combo.id
+                );
+                anyhow::ensure!(
+                    combo.nested_max_sends.is_none_or(|value| value > 0),
+                    "Gateway '{group_id}' combo '{}' nested_max_sends must be positive",
+                    combo.id
+                );
                 if let Some(tools) = &combo.mcp_tools {
                     use gateways::McpToolLoopConfig;
                     if group.kind != GatewayKind::Llm || combo.strategy == LlmRoutingStrategy::Split

@@ -857,6 +857,10 @@ pub struct GatewayComboConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_max_sends: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -880,6 +884,8 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             audio_bridge_prompt: m.audio_bridge_prompt.clone(),
             cooldown_seconds: m.cooldown_seconds,
             max_retries: m.max_retries,
+            nested_timeout_seconds: m.nested_timeout_seconds,
+            nested_max_sends: m.nested_max_sends,
             description: m.description.clone(),
             enabled: m.enabled,
         }
@@ -903,6 +909,8 @@ impl GatewayComboConfig {
             audio_bridge_prompt: self.audio_bridge_prompt.clone(),
             cooldown_seconds: self.cooldown_seconds,
             max_retries: self.max_retries,
+            nested_timeout_seconds: self.nested_timeout_seconds,
+            nested_max_sends: self.nested_max_sends,
             auto: self.auto.clone(),
             split: self.split.clone(),
             description: self.description.clone(),

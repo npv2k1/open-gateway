@@ -202,6 +202,10 @@ pub struct LlmModelConfig {
     /// Max fallback retries override for this model
     #[serde(default)]
     pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_max_sends: Option<u32>,
     /// Combo-scoped auto-routing settings when `strategy == auto`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::config::gateways::ComboAutoConfig>,

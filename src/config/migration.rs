@@ -509,6 +509,8 @@ fn migrate_pipeline_to_group(
         audio_bridge_prompt: None,
         cooldown_seconds: pipeline.cooldown_seconds,
         max_retries: pipeline.max_retries,
+        nested_timeout_seconds: None,
+        nested_max_sends: None,
         description: pipeline.description.clone(),
         enabled: pipeline.enabled,
     });
@@ -710,6 +712,8 @@ impl GatewayConfig {
                         audio_bridge_prompt: None,
                         cooldown_seconds: None,
                         max_retries: None,
+                        nested_timeout_seconds: None,
+                        nested_max_sends: None,
                         description: Some("Migrated auto-routing classifier".to_string()),
                         enabled: true,
                     });
@@ -744,6 +748,8 @@ impl GatewayConfig {
                                 audio_bridge_prompt: None,
                                 cooldown_seconds: am.cooldown_seconds,
                                 max_retries: am.max_retries,
+                                nested_timeout_seconds: None,
+                                nested_max_sends: None,
                                 description: Some("Migrated auto strong tier".to_string()),
                                 enabled: true,
                             });
@@ -776,6 +782,8 @@ impl GatewayConfig {
                                 audio_bridge_prompt: None,
                                 cooldown_seconds: am.cooldown_seconds,
                                 max_retries: am.max_retries,
+                                nested_timeout_seconds: None,
+                                nested_max_sends: None,
                                 description: Some("Migrated auto fast tier".to_string()),
                                 enabled: true,
                             });
@@ -811,6 +819,8 @@ impl GatewayConfig {
                         audio_bridge_prompt: am.audio_bridge_prompt.clone(),
                         cooldown_seconds: am.cooldown_seconds,
                         max_retries: am.max_retries,
+                        nested_timeout_seconds: None,
+                        nested_max_sends: None,
                         description: am.description.clone(),
                         enabled: am.enabled,
                     });
@@ -1160,6 +1170,8 @@ fn ensure_default_live_gateway(
         audio_bridge_prompt: None,
         cooldown_seconds: None,
         max_retries: None,
+        nested_timeout_seconds: None,
+        nested_max_sends: None,
         description: Some("Gemini 4 Live with Gemini 3.8 Live fallback".to_string()),
         enabled: true,
     });

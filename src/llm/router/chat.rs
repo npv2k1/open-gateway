@@ -799,7 +799,14 @@ impl LlmRouter {
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0;
         let mut walk = Walk::new(route.clone());
-        let mut budget = nested.then(|| SendBudget::new(started_at));
+        let mut budget = nested.then(|| {
+            SendBudget::new(
+                started_at,
+                self.config.default_timeout_seconds,
+                route.nested_timeout_seconds,
+                route.nested_max_sends,
+            )
+        });
         let deadline = budget.as_ref().map(SendBudget::deadline);
         let mut leaf_index = 0;
         let mut last_status = StatusCode::BAD_GATEWAY;

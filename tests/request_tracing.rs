@@ -427,6 +427,8 @@ targets = [
 [[gateways.chat.combos]]
 id = "budget-root"
 max_retries = 1
+nested_max_sends = 4
+nested_timeout_seconds = 180
 targets = [{{ combo = "budget-child", priority = 1 }}, {{ provider = "healthy", model = "backup", priority = 2 }}]
 [[gateways.chat.combos]]
 id = "budget-child"
@@ -567,7 +569,7 @@ targets = [{{ provider = "cap", model = "limited" }}]
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("exhausted its upstream send budget"));
     assert_eq!(traced_request(&conn, &trace).await.0, 503);
-    assert_eq!(sends(&conn, &trace), 16);
+    assert_eq!(sends(&conn, &trace), 4);
     upstream.abort();
 }
 
@@ -590,6 +592,22 @@ targets = [{{ combo = "b" }}]
     };
     for (extra, expected) in [
         ("", "unknown or disabled combo 'b'"),
+        (
+            r#"nested_timeout_seconds = 0
+[[gateways.chat.combos]]
+id = "b"
+targets = [{ provider = "fixture", model = "model" }]
+"#,
+            "nested_timeout_seconds",
+        ),
+        (
+            r#"nested_max_sends = 0
+[[gateways.chat.combos]]
+id = "b"
+targets = [{ provider = "fixture", model = "model" }]
+"#,
+            "nested_max_sends",
+        ),
         (
             r#"[[gateways.chat.combos]]
 id = "b"

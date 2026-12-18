@@ -38,6 +38,8 @@ pub struct ResolvedRoute {
     pub audio_bridge_prompt: Option<String>,
     pub cooldown_seconds: u64,
     pub max_retries: u32,
+    pub nested_timeout_seconds: Option<u64>,
+    pub nested_max_sends: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +160,8 @@ impl LlmSelector {
                     audio_bridge_prompt: None,
                     cooldown_seconds: self.config.default_cooldown_seconds,
                     max_retries: 0,
+                    nested_timeout_seconds: None,
+                    nested_max_sends: None,
                 });
             }
         }
@@ -282,6 +286,8 @@ impl LlmSelector {
             cooldown_seconds: model_cfg
                 .cooldown_seconds
                 .unwrap_or(self.config.default_cooldown_seconds),
+            nested_timeout_seconds: model_cfg.nested_timeout_seconds,
+            nested_max_sends: model_cfg.nested_max_sends,
             max_retries: model_cfg
                 .max_retries
                 .unwrap_or(self.config.default_max_retries),
@@ -658,6 +664,8 @@ mod tests {
                 audio_bridge_prompt: None,
                 cooldown_seconds: Some(30),
                 max_retries: Some(2),
+                nested_timeout_seconds: None,
+                nested_max_sends: None,
                 auto: None,
                 split: None,
                 description: None,

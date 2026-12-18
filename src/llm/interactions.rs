@@ -1113,6 +1113,8 @@ fn find_native_create_route(router: &LlmRouter, req_body: &Value) -> Option<Reso
         audio_bridge_prompt: None,
         cooldown_seconds: router.config.default_cooldown_seconds,
         max_retries: router.config.default_max_retries,
+        nested_timeout_seconds: None,
+        nested_max_sends: None,
     })
 }
 

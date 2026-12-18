@@ -259,6 +259,8 @@ export interface McpToolLoopTrace {
 }
 
 export interface GatewayComboConfig {
+  nested_timeout_seconds?: number | null;
+  nested_max_sends?: number | null;
   mcp_tools?: McpToolLoopConfig | null;
   split?: ComboSplitConfig | null;
   id: string;
