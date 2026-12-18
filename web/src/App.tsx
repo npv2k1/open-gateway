@@ -338,7 +338,8 @@ function Dashboard({
           )}
           {tab === 'usage' && (
             route.query.tab === 'flow'
-              ? <FlowLogsPage key={JSON.stringify(route.query)} query={route.query} onClear={() => navigate('usage')} />
+              ? <FlowLogsPage key={JSON.stringify(route.query)} query={route.query}
+                  onFilter={(query) => navigate('usage', query)} onClear={() => navigate('usage')} />
               : <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
           )}
           {tab === 'live-flow' && <LiveFlowChart onNavigate={navigate} />}

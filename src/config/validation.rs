@@ -41,6 +41,9 @@ impl GatewayConfig {
         if self.responses.retention_days == 0 {
             anyhow::bail!("responses.retention_days must be greater than zero");
         }
+        if self.tracing.retention_days == 0 {
+            anyhow::bail!("tracing.retention_days must be greater than zero");
+        }
         // Validate [oauth] and [oauth_pools]
         if let Some(ref base) = self.oauth.public_base_url {
             let trimmed = base.trim();

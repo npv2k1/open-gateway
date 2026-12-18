@@ -302,6 +302,10 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     )
     .route(&format!("{}/api/logs/flow", base), get(flow_logs_handler))
     .route(
+        &format!("{}/api/logs/timeline/:id", base),
+        get(trace_timeline_handler),
+    )
+    .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),
     )

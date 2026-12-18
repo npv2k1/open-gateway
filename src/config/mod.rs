@@ -398,6 +398,19 @@ pub struct StaticFilesConfig {
     pub rewrite: bool,
 }
 
+/// Retention for request trace metadata in the LLM SQLite database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TracingConfig {
+    pub retention_days: u32,
+}
+
+impl Default for TracingConfig {
+    fn default() -> Self {
+        Self { retention_days: 30 }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -462,6 +475,8 @@ pub struct GatewayConfig {
     pub live: LiveGatewayConfig,
     #[serde(default)]
     pub responses: ResponsesConfig,
+    #[serde(default)]
+    pub tracing: TracingConfig,
     /// Alerts & notifications configuration (`[alerts]`)
     #[serde(default)]
     pub alerts: AlertsConfig,
@@ -494,6 +509,7 @@ impl Default for GatewayConfig {
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
             responses: ResponsesConfig::default(),
+            tracing: TracingConfig::default(),
             alerts: AlertsConfig::default(),
             budget: BudgetConfig::default(),
         }

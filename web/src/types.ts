@@ -742,6 +742,7 @@ export interface GatewayConfig {
   mcp?: McpGatewayConfig;
   tasks?: TaskGatewayConfig;
   capture?: CaptureConfig;
+  tracing?: { retention_days: number };
   budget?: BudgetConfig;
 }
 

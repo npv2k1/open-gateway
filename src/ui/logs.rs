@@ -75,16 +75,42 @@ pub(super) async fn logs_stream_handler(
 
 pub(super) async fn flow_logs_handler(
     State(state): State<AppState>,
-    Query(filter): Query<crate::storage::request_trace::FlowLogFilter>,
+    Query(filter): Query<crate::storage::trace_logs::TraceLogFilter>,
 ) -> Response {
-    if !(1..=900).contains(&filter.to.saturating_sub(filter.from)) {
-        return (StatusCode::BAD_REQUEST, "Invalid flow time range").into_response();
+    if !filter.valid_range() {
+        return (StatusCode::BAD_REQUEST, "Invalid request log time range").into_response();
     }
     match tokio::task::spawn_blocking(move || state.storage.flow_logs(&filter)).await {
         Ok(Ok(page)) => Json(page).into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to read flow logs",
+            "Failed to read request logs",
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TimelineQuery {
+    #[serde(default)]
+    by_request_id: bool,
+}
+
+pub(super) async fn trace_timeline_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<TimelineQuery>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        state.storage.trace_timeline(&id, query.by_request_id)
+    })
+    .await
+    {
+        Ok(Ok(Some(timeline))) => Json(timeline).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read request timeline",
         )
             .into_response(),
     }

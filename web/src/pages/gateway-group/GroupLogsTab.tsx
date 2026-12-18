@@ -5,10 +5,11 @@ import { useEffect, useState } from 'react';
 import { Activity, Camera, RefreshCw } from 'lucide-react';
 import { StatusCodeBadge } from '../../components/Badges';
 import { Drawer } from '../../components/Drawer';
+import { RequestTimeline } from '../../components/RequestTimeline';
 import { LiveLogsPanel } from '../../components/LiveLogsPanel';
 import { api } from '../../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../../lib/router';
-import { type ProviderAttempt, type UsageLogRow } from '../../types';
+import type { UsageLogRow } from '../../types';
 
 export function GroupLogsTab({
   gatewayId,
@@ -23,7 +24,6 @@ export function GroupLogsTab({
   const [loading, setLoading] = useState(true);
   const [statusClass, setStatusClass] = useState('all');
   const [selected, setSelected] = useState<UsageLogRow | null>(null);
-  const [attempts, setAttempts] = useState<ProviderAttempt[] | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -47,18 +47,6 @@ export function GroupLogsTab({
     if (mode === 'history') load();
   }, [gatewayId, statusClass, mode]);
 
-  useEffect(() => {
-    if (!selected) {
-      setAttempts(null);
-      return;
-    }
-    const ctrl = new AbortController();
-    api
-      .getProviderAttempts(selected.request_id, ctrl.signal)
-      .then((res) => !ctrl.signal.aborted && setAttempts(res.attempts))
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, [selected]);
 
   return (
     <div className="space-y-3">
@@ -107,7 +95,7 @@ export function GroupLogsTab({
       </div>
 
       {mode === 'live' ? (
-        <LiveLogsPanel fixedGateway={gatewayId} onToast={onToast} />
+        <LiveLogsPanel fixedGateway={gatewayId} />
       ) : (
         <>
 
@@ -198,11 +186,6 @@ export function GroupLogsTab({
               {selected.total_tokens.toLocaleString()} ·{' '}
               <span className="text-slate-500">Cost:</span> ${selected.cost_usd.toFixed(4)}
             </div>
-            {selected.error_message && (
-              <div className="p-2.5 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-mono">
-                {selected.error_message}
-              </div>
-            )}
             <McpUsageTrace key={selected.request_id} row={selected} />
             {(selected.split_parent_id || selected.resolved_provider === 'split') && (
               <SplitUsageGroup
@@ -210,30 +193,7 @@ export function GroupLogsTab({
                 parentId={selected.split_parent_id ?? selected.request_id}
               />
             )}
-            <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
-              <div className="font-semibold mb-2">Attempts</div>
-              {!attempts ? (
-                <p className="text-slate-400">Loading…</p>
-              ) : attempts.length === 0 ? (
-                <p className="text-slate-400">No attempts recorded.</p>
-              ) : (
-                <ul className="space-y-1.5">
-                  {attempts.map((a) => (
-                    <li
-                      key={a.ordinal}
-                      className="flex items-center justify-between p-2 rounded border border-slate-200 dark:border-slate-800 font-mono"
-                    >
-                      <span>
-                        #{a.ordinal} {a.provider}/{a.model} ({a.key_label || '—'})
-                      </span>
-                      <span>
-                        {a.outcome} · {a.latency_ms.toFixed(0)}ms
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            <RequestTimeline requestId={selected.request_id} captureId={selected.capture_id} />
           </div>
         )}
       </Drawer>

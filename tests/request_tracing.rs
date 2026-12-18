@@ -319,6 +319,7 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
         snapshot["from"], snapshot["to"]
     );
     let logs = app
+        .clone()
         .oneshot(
             Request::get(logs_path)
                 .header("authorization", "Bearer local-test")
@@ -332,5 +333,29 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
         serde_json::from_slice(&to_bytes(logs.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(page["rows"].as_array().unwrap().len(), 1);
     assert_eq!(page["rows"][0]["trace_id"], id);
+    assert_eq!(page["counts"]["requests"], 1);
+    assert_eq!(page["statuses"][0], json!({"status":429,"requests":1}));
+
+    let timeline = app
+        .oneshot(
+            Request::get(format!("/_gateway/api/logs/timeline/{id}"))
+                .header("authorization", "Bearer local-test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timeline.status(), StatusCode::OK);
+    let timeline: Value =
+        serde_json::from_slice(&to_bytes(timeline.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let upstream_span = timeline["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["kind"] == "send")
+        .unwrap();
+    assert_eq!(upstream_span["error_message"], message);
+    assert_eq!(upstream_span["error_type"], "rate_limit");
+    assert_eq!(upstream_span["http_status"], 429);
     upstream.abort();
 }

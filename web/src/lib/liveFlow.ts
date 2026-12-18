@@ -55,22 +55,6 @@ export interface FlowSpan {
   last: boolean;
 }
 
-export interface FlowLogPage {
-  rows: {
-    trace_id: string;
-    request_id: string | null;
-    started_at: string;
-    operation: string;
-    gateway: string | null;
-    combo: string | null;
-    http_status: number | null;
-    upstream_error_status: number | null;
-    outcome: string;
-    latency_ms: number;
-  }[];
-  more: boolean;
-}
-
 export const flowNodeId = (node: FlowNode) =>
   JSON.stringify([node.kind, node.label, node.depth, node.gateway ?? null, node.provider ?? null]);
 
@@ -123,6 +107,7 @@ export function buildFlowGraph(snapshot: FlowSnapshot, keyNames: ReadonlyMap<str
 export function flowLogsQuery(snapshot: FlowSnapshot, filters: FlowFilters, node: FlowNode) {
   return {
     tab: 'flow',
+    traced_only: 'true',
     from: String(snapshot.from),
     to: String(snapshot.to),
     ...(filters.gateway && { gateway: filters.gateway }),

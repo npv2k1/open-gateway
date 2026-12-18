@@ -619,6 +619,7 @@ mod tests {
             outcome: "complete",
             cache_hit: false,
             latency_ms: 40.0,
+            upstream_sends: 0,
         }
     }
 

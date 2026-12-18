@@ -36,7 +36,7 @@ describe('live flow chart data', () => {
     expect(graph.nodes[5].recentError).toBe(true);
     expect(graph.nodes[7].recentError).toBe(false);
     expect(flowLogsQuery(snapshot, { window: 60, gateway: 'chat', combo: 'general', errors_only: true }, fallback)).toEqual({
-      tab: 'flow', from: '40', to: '100', gateway: 'chat', combo: 'general', errors_only: 'true',
+      tab: 'flow', traced_only: 'true', from: '40', to: '100', gateway: 'chat', combo: 'general', errors_only: 'true',
       kind: 'key', label: 'default', depth: '0', node_gateway: 'chat', node_provider: 'remote',
     });
   });

@@ -15,7 +15,8 @@ pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
             http_status INTEGER,
             outcome TEXT NOT NULL,
             cache_hit INTEGER NOT NULL,
-            latency_ms REAL NOT NULL
+            latency_ms REAL NOT NULL,
+            upstream_sends INTEGER
         );
         CREATE TABLE IF NOT EXISTS request_trace_steps (
             trace_id TEXT NOT NULL,
@@ -50,7 +51,19 @@ pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
         INSERT OR IGNORE INTO request_trace_backfill
             SELECT 1, 0, COALESCE(MAX(rowid), 0) FROM llm_provider_attempts;
         ",
-    )
+    )?;
+    let has_sends = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_traces') WHERE name = 'upstream_sends')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_sends {
+        conn.execute(
+            "ALTER TABLE request_traces ADD COLUMN upstream_sends INTEGER",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) enum TraceConnection {
@@ -99,6 +112,45 @@ impl TraceConnection {
                 }
             }
             Ok(())
+        })
+    }
+
+    pub(crate) fn cleanup_batch(&mut self, cutoff: &str, limit: u32) -> rusqlite::Result<usize> {
+        self.with_transaction(|tx| {
+            let steps = tx.execute(
+                "WITH expired AS MATERIALIZED (
+                    SELECT trace_id FROM request_traces WHERE started_at < ?1 ORDER BY started_at LIMIT ?2
+                 )
+                 DELETE FROM request_trace_steps WHERE rowid IN (
+                    SELECT s.rowid FROM expired e JOIN request_trace_steps s USING(trace_id) LIMIT ?2
+                 )",
+                params![cutoff, limit],
+            )?;
+            let roots = tx.execute(
+                "WITH expired AS MATERIALIZED (
+                    SELECT trace_id FROM request_traces WHERE started_at < ?1 ORDER BY started_at LIMIT ?2
+                 )
+                 DELETE FROM request_traces WHERE trace_id IN (
+                    SELECT trace_id FROM expired e WHERE NOT EXISTS (
+                        SELECT 1 FROM request_trace_steps s WHERE s.trace_id = e.trace_id
+                    )
+                 )",
+                params![cutoff, limit],
+            )?;
+            if steps + roots > 0 {
+                return Ok(steps + roots);
+            }
+            // The bounded trace queue can persist a step whose root was dropped.
+            tx.execute(
+                "DELETE FROM request_trace_steps WHERE rowid IN (
+                    SELECT s.rowid FROM request_trace_steps s
+                    WHERE s.started_at < ?1 AND NOT EXISTS (
+                        SELECT 1 FROM request_traces r WHERE r.trace_id = s.trace_id
+                    )
+                    ORDER BY s.started_at LIMIT ?2
+                 )",
+                params![cutoff, limit],
+            )
         })
     }
 
@@ -158,8 +210,8 @@ fn insert_request(conn: &Connection, row: &RequestRecord) -> rusqlite::Result<()
     conn.execute(
         "INSERT INTO request_traces
          (trace_id, started_at, operation, request_id, gateway, combo, virtual_key_id,
-          http_status, outcome, cache_hit, latency_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+          http_status, outcome, cache_hit, latency_ms, upstream_sends)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             row.trace_id.to_string(),
             row.started_at,
@@ -171,7 +223,8 @@ fn insert_request(conn: &Connection, row: &RequestRecord) -> rusqlite::Result<()
             row.http_status,
             row.outcome,
             row.cache_hit,
-            row.latency_ms
+            row.latency_ms,
+            row.upstream_sends,
         ],
     )?;
     Ok(())
@@ -284,149 +337,69 @@ mod tests {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct FlowLogFilter {
-    pub from: i64,
-    pub to: i64,
-    pub offset: Option<u64>,
-    pub gateway: Option<String>,
-    pub combo: Option<String>,
-    pub errors_only: Option<bool>,
-    pub kind: Option<crate::live_flow::NodeKind>,
-    pub label: Option<String>,
-    pub depth: Option<u8>,
-    pub node_gateway: Option<String>,
-    pub node_provider: Option<String>,
-}
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
 
-#[derive(Serialize)]
-pub(crate) struct FlowLogRow {
-    trace_id: String,
-    request_id: Option<String>,
-    started_at: String,
-    operation: String,
-    gateway: Option<String>,
-    combo: Option<String>,
-    http_status: Option<u16>,
-    upstream_error_status: Option<u16>,
-    outcome: String,
-    latency_ms: f64,
-}
+    #[test]
+    fn retention_defaults_to_30_days_and_accepts_an_override() {
+        use crate::config::GatewayConfig;
+        assert_eq!(GatewayConfig::default().tracing.retention_days, 30);
+        let config = GatewayConfig::parse("[tracing]\nretention_days = 4").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.tracing.retention_days, 4);
+        let invalid = GatewayConfig {
+            tracing: crate::config::TracingConfig { retention_days: 0 },
+            ..GatewayConfig::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
 
-#[derive(Serialize)]
-pub(crate) struct FlowLogPage {
-    rows: Vec<FlowLogRow>,
-    more: bool,
-}
-
-impl Storage {
-    pub(crate) fn flow_logs(&self, filter: &FlowLogFilter) -> anyhow::Result<FlowLogPage> {
-        use crate::live_flow::NodeKind;
-        const FAILED_SPAN: &str =
-            "s.kind = 'send' AND s.error_type NOT IN ('cancelled', 'client_disconnected')";
-        const PAGE_SIZE: usize = 25;
-        let from =
-            chrono::DateTime::from_timestamp(filter.from, 0).context("invalid flow start")?;
-        let to = chrono::DateTime::from_timestamp(filter.to, 0).context("invalid flow end")?;
-        let mut values: Vec<rusqlite::types::Value> =
-            vec![from.to_rfc3339().into(), to.to_rfc3339().into()];
-        let mut predicates = vec!["r.started_at >= ? AND r.started_at < ?".to_owned()];
-        for (column, value) in [("r.gateway", &filter.gateway), ("r.combo", &filter.combo)] {
-            if let Some(value) = value {
-                predicates.push(format!("{column} = ?"));
-                values.push(value.clone().into());
-            }
-        }
-
-        if let (Some(kind), Some(label)) = (filter.kind, &filter.label) {
-            match kind {
-                NodeKind::VirtualKey => predicates.push("r.virtual_key_id = ?".into()),
-                NodeKind::Application => {
-                    predicates.push("(r.virtual_key_id IS NULL AND r.operation = ?)".into())
-                }
-                NodeKind::Gateway => predicates.push(if filter.node_gateway.is_some() {
-                    "r.gateway = ?".into()
-                } else {
-                    "(r.gateway IS NULL AND ? = 'Unresolved gateway')".into()
-                }),
-                NodeKind::Combo => {
-                    if let Some(gateway) = &filter.node_gateway {
-                        predicates.push("r.gateway = ?".into());
-                        values.push(gateway.clone().into());
-                    }
-                    let depth = filter.depth.unwrap_or_default().min(7);
-                    let child = format!(
-                        "EXISTS (SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND s.kind = 'send' AND json_extract(s.combo_path, '$[{depth}]') = ?)"
-                    );
-                    if depth == 0 {
-                        predicates.push(format!("(r.combo = ? OR {child})"));
-                        values.push(label.clone().into());
-                    } else {
-                        predicates.push(child);
-                    }
-                }
-                NodeKind::Provider | NodeKind::Host | NodeKind::Key => {
-                    let mut clause = String::from("EXISTS (SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND s.kind = 'send'");
-                    for (column, value) in [
-                        ("s.gateway", &filter.node_gateway),
-                        ("s.provider", &filter.node_provider),
-                    ] {
-                        if let Some(value) = value {
-                            clause.push_str(&format!(" AND {column} = ?"));
-                            values.push(value.clone().into());
-                        }
-                    }
-                    clause.push_str(match kind {
-                        NodeKind::Provider => " AND s.host IS NULL AND s.provider = ?)",
-                        NodeKind::Host => " AND s.host = ?)",
-                        _ => " AND s.key_label = ?)",
-                    });
-                    predicates.push(clause);
-                }
-            }
-            values.push(label.clone().into());
-        }
-
-        if filter.errors_only.unwrap_or(false) {
-            predicates.push(format!(
-                "(r.http_status >= 400 OR r.outcome = 'stream_error' OR EXISTS (
-                    SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND {FAILED_SPAN}
-                ))"
-            ));
-        }
-        values.push((PAGE_SIZE as i64 + 1).into());
-        values.push((filter.offset.unwrap_or_default().min(i64::MAX as u64) as i64).into());
-        let query = format!(
-            "SELECT r.trace_id, r.request_id, r.started_at, r.operation, r.gateway, r.combo, r.http_status,
-                (SELECT s.http_status FROM request_trace_steps s
-                 WHERE s.trace_id = r.trace_id AND {FAILED_SPAN} ORDER BY s.seq DESC LIMIT 1),
-                r.outcome, r.latency_ms
-             FROM request_traces r WHERE {} ORDER BY r.started_at DESC, r.trace_id LIMIT ? OFFSET ?",
-            predicates.join(" AND ")
-        );
-        let conn = self
+    #[test]
+    fn retention_batches_remove_old_roots_children_and_orphans_only() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        storage.conn.lock().unwrap().execute_batch(
+            "INSERT INTO request_traces (trace_id,started_at,operation,request_id,http_status,outcome,cache_hit,latency_ms)
+                VALUES ('old','2026-01-01T00:00:00Z','chat','billing',200,'complete',0,10),
+                       ('new','2026-03-01T00:00:00Z','chat','new-billing',200,'complete',0,10);
+             INSERT INTO request_trace_steps (trace_id,seq,parent_span_id,kind,started_at,combo_path)
+                VALUES ('old',1,'old','send','2026-01-01T00:00:00Z','[]'),
+                       ('old',2,'old','send','2026-03-01T00:00:00Z','[]'),
+                       ('orphan-old',1,'orphan-old','send','2026-01-01T00:00:00Z','[]'),
+                       ('orphan-new',1,'orphan-new','send','2026-03-01T00:00:00Z','[]'),
+                       ('new',1,'new','send','2026-03-01T00:00:00Z','[]');
+             INSERT INTO llm_provider_attempts (request_id,ordinal,provider,model,outcome,latency_ms)
+                VALUES ('billing',1,'provider','model','success',10);"
+        ).unwrap();
+        let mut writer = TraceConnection::open(storage.clone()).unwrap();
+        let cutoff = "2026-02-01T00:00:00Z";
+        assert_eq!(writer.cleanup_batch(cutoff, 1).unwrap(), 1);
+        let remaining_roots = |storage: &Storage| {
+            storage
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM request_traces", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(remaining_roots(&storage), 2);
+        assert_eq!(writer.cleanup_batch(cutoff, 1).unwrap(), 2);
+        assert_eq!(writer.cleanup_batch(cutoff, 1).unwrap(), 1);
+        assert_eq!(writer.cleanup_batch(cutoff, 1).unwrap(), 0);
+        assert_eq!(remaining_roots(&storage), 1);
+        let remaining_steps = storage
             .conn
             .lock()
-            .map_err(|_| anyhow::anyhow!("DB lock error"))?;
-        let mut query = conn.prepare(&query)?;
-        let mut rows = query
-            .query_map(rusqlite::params_from_iter(values), |r| {
-                Ok(FlowLogRow {
-                    trace_id: r.get(0)?,
-                    request_id: r.get(1)?,
-                    started_at: r.get(2)?,
-                    operation: r.get(3)?,
-                    gateway: r.get(4)?,
-                    combo: r.get(5)?,
-                    http_status: r.get(6)?,
-                    upstream_error_status: r.get(7)?,
-                    outcome: r.get(8)?,
-                    latency_ms: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = rows.len() > PAGE_SIZE;
-        rows.truncate(PAGE_SIZE);
-        Ok(FlowLogPage { rows, more })
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM request_trace_steps WHERE trace_id IN ('new','orphan-new')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_steps, 2);
+        assert_eq!(storage.query_provider_attempts("billing").unwrap().len(), 1);
     }
 }

@@ -57,6 +57,7 @@ pub(crate) struct RequestRecord {
     pub outcome: &'static str,
     pub cache_hit: bool,
     pub latency_ms: f64,
+    pub upstream_sends: u32,
 }
 
 #[derive(Default)]
@@ -163,6 +164,7 @@ struct Trace {
     id: Uuid,
     writer: Writer,
     seq: AtomicU32,
+    upstream_sends: AtomicU32,
     nodes: Mutex<RequestNodes>,
     stream_failed: AtomicBool,
     flow: Option<FlowLifecycle>,
@@ -281,6 +283,9 @@ impl Scope {
 fn start_step(kind: &'static str, target: Target<'_>, is_span: bool) -> Option<Span> {
     CURRENT
         .try_with(|scope| {
+            if kind == "send" {
+                scope.trace.upstream_sends.fetch_add(1, Ordering::Relaxed);
+            }
             let seq = scope.trace.seq.fetch_add(1, Ordering::Relaxed);
             if seq >= MAX_STEPS {
                 scope.trace.writer.metrics.record_trace_dropped(1);
@@ -519,6 +524,7 @@ impl Drop for RequestGuard {
             outcome,
             cache_hit: self.cache_hit,
             latency_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            upstream_sends: self.trace.upstream_sends.load(Ordering::Relaxed),
         };
         if let Some(flow) = &self.trace.flow {
             *flow.request.lock().unwrap() = Some(record.clone());
@@ -590,6 +596,7 @@ pub(crate) async fn middleware(
         id: Uuid::new_v4(),
         writer,
         seq: AtomicU32::new(1),
+        upstream_sends: AtomicU32::new(0),
         nodes: Mutex::new(RequestNodes {
             gateway,
             ..Default::default()
@@ -695,6 +702,7 @@ mod tests {
                 metrics: metrics.clone(),
             },
             seq: AtomicU32::new(1),
+            upstream_sends: AtomicU32::new(0),
             nodes: Mutex::new(RequestNodes::default()),
             stream_failed: AtomicBool::new(false),
             flow: None,

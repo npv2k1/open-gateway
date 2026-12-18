@@ -16,6 +16,7 @@ pub mod response_cache;
 pub(crate) mod responses;
 mod schema;
 mod thought_signatures;
+pub(crate) mod trace_logs;
 mod upstream_quota;
 mod usage_logs;
 mod usage_stats;

@@ -54,7 +54,8 @@ pub struct LiveGateway {
     health: Arc<HealthChecker>,
     listener_addr: (String, u16),
     hosts: std::sync::Mutex<crate::hosts::Hosts>,
-    storage_slot: RwLock<(String, Arc<Storage>)>,
+    storage_slot: RwLock<(String, Arc<Storage>, u32)>,
+    trace_cleanup_wakeup: Arc<tokio::sync::Notify>,
     responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
     live_logs: Arc<crate::live_logs::LiveLogHub>,
@@ -113,7 +114,12 @@ impl LiveGateway {
             health,
             listener_addr,
             hosts: Default::default(),
-            storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
+            storage_slot: RwLock::new((
+                initial_config.llm.db_path.clone(),
+                storage.clone(),
+                initial_config.tracing.retention_days,
+            )),
+            trace_cleanup_wakeup: Arc::new(tokio::sync::Notify::new()),
             responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
             live_logs,
@@ -132,6 +138,7 @@ impl LiveGateway {
             .expect("active_router lock poisoned") = router;
 
         live.start_responses_cleanup();
+        live.start_trace_cleanup();
         Ok(live)
     }
 
@@ -159,6 +166,57 @@ impl LiveGateway {
                 }
             });
         }
+    }
+
+    fn start_trace_cleanup(self: &Arc<Self>) {
+        let gateway = Arc::downgrade(self);
+        let wakeup = self.trace_cleanup_wakeup.clone();
+        let mut shutdown = self.restart_tx.subscribe();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(3600));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown.wait_for(|restart| *restart) => break,
+                    _ = timer.tick() => {}
+                    _ = wakeup.notified() => {}
+                }
+                let Some(live) = gateway.upgrade() else { break };
+                let storage = live.storage_slot.read().unwrap().1.clone();
+                drop(live);
+                let gateway = gateway.clone();
+                let shutdown = shutdown.clone();
+                let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let mut conn =
+                        crate::storage::request_trace::TraceConnection::open(storage.clone())?;
+                    while !*shutdown.borrow() {
+                        let Some(live) = gateway.upgrade() else { break };
+                        {
+                            let slot = live.storage_slot.read().unwrap();
+                            if !Arc::ptr_eq(&slot.1, &storage) {
+                                break;
+                            }
+                            let cutoff = chrono::Utc::now()
+                                .checked_sub_days(chrono::Days::new(u64::from(slot.2)))
+                                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+                                .to_rfc3339();
+                            if conn.cleanup_batch(&cutoff, 256)? == 0 {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    warn!("Request trace retention cleanup failed");
+                }
+            }
+        });
     }
 
     /// Cheaply clone the current inner `Router` (Axum `Router` is `Arc`-backed)
@@ -211,6 +269,7 @@ impl LiveGateway {
         let db_path = new_config.llm.db_path.clone();
         let storage = self.get_or_open_storage(&db_path)?;
         let retention = new_config.responses.retention_days;
+        let trace_retention = new_config.tracing.retention_days;
         // A rejected write must leave the live registry and its credentials intact.
         let changed = self.hosts.lock().unwrap().changed_identities(&new_config);
         self.storage_slot
@@ -225,7 +284,8 @@ impl LiveGateway {
         *self
             .storage_slot
             .write()
-            .expect("storage_slot lock poisoned") = (db_path, storage);
+            .expect("storage_slot lock poisoned") = (db_path, storage, trace_retention);
+        self.trace_cleanup_wakeup.notify_one();
 
         *self
             .active_router

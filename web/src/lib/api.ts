@@ -101,6 +101,15 @@ export class ApiAuthError extends Error {
 
 export class ConfigConflictError extends Error {}
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request(url: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(url, {
     ...init,
@@ -116,7 +125,7 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   if (res.status === 409) throw new ConfigConflictError(await res.text());
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(text || `HTTP ${res.status}`);
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
   }
   return res;
 }
@@ -585,7 +594,12 @@ export const api = {
       { signal },
     ),
   getFlowLogs: (query: URLSearchParams, signal?: AbortSignal) =>
-    requestJson<import('./liveFlow').FlowLogPage>(`${getBasePath()}/api/logs/flow?${query}`, { signal }),
+    requestJson<import('./traceLogs').TraceLogPage>(`${getBasePath()}/api/logs/flow?${query}`, { signal }),
+  getRequestTimeline: (id: string, byRequestId: boolean, signal?: AbortSignal) =>
+    requestJson<import('./traceLogs').TraceTimelineData>(
+      `${getBasePath()}/api/logs/timeline/${encodeURIComponent(id)}?by_request_id=${byRequestId}`,
+      { signal },
+    ),
   buildLogsStreamUrl: (params: {
     flow?: boolean;
     window?: number;
