@@ -136,6 +136,7 @@ export interface ComboAutoConfig {
 }
 
 export interface GatewayTargetConfig {
+  combo?: string;
   native_tools?: string[] | null;
   provider: string;
   model: string;
@@ -1798,6 +1799,7 @@ export interface RoutePreviewTarget {
   eligible: boolean;
   reasons: RouteExclusion[];
   notes: string[];
+  combo?: string;
   cooling_down: boolean;
   within_attempt_budget: boolean;
 }

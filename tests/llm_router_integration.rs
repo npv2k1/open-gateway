@@ -360,6 +360,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![
                     LlmModelTarget {
+                        combo: None,
                         provider: "tier1_oa".to_string(),
                         model: "gpt-4o".to_string(),
                         priority: 1,
@@ -373,6 +374,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                         enabled: true,
                     },
                     LlmModelTarget {
+                        combo: None,
                         provider: "tier2_ant".to_string(),
                         model: "claude-3-5-sonnet-latest".to_string(),
                         priority: 2,
@@ -402,6 +404,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 aliases: vec![],
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![LlmModelTarget {
+                    combo: None,
                     provider: "oa_direct".to_string(),
                     model: "gpt-4o-mini".to_string(),
                     priority: 1,
@@ -430,6 +433,7 @@ async fn test_llm_fallback_cross_format_and_virtual_keys() {
                 aliases: vec![],
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![LlmModelTarget {
+                    combo: None,
                     provider: "gem".to_string(),
                     model: "gemini-2.5-flash".to_string(),
                     priority: 1,
@@ -896,6 +900,7 @@ async fn test_provider_multi_key_load_balancing_and_failover() {
             aliases: vec![],
             strategy: LlmRoutingStrategy::Priority,
             targets: vec![LlmModelTarget {
+                combo: None,
                 provider: "oa_multi".to_string(),
                 model: "gpt-4o-mini".to_string(),
                 priority: 1,
@@ -1108,6 +1113,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
             aliases: vec![],
             strategy: LlmRoutingStrategy::Priority,
             targets: vec![LlmModelTarget {
+                combo: None,
                 provider: "mock".to_string(),
                 model: "gpt-v1".to_string(),
                 priority: 1,
@@ -1169,6 +1175,7 @@ async fn test_zero_downtime_config_hot_swap_keeps_inflight_stream_alive() {
         aliases: vec![],
         strategy: LlmRoutingStrategy::Priority,
         targets: vec![LlmModelTarget {
+            combo: None,
             provider: "mock".to_string(),
             model: "gpt-v2".to_string(),
             priority: 1,

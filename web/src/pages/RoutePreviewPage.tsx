@@ -255,7 +255,7 @@ function Result({ result }: { result: RoutePreview }) {
             <div className="min-w-0 text-sm">
               <div className="font-medium">
                 <span className="font-mono">
-                  {t.provider}/{t.model}
+                  {t.combo ? `Combo ${t.combo}` : `${t.provider}/${t.model}`}
                 </span>
                 <span className="ml-2 text-xs text-slate-500">
                   priority {t.priority} · weight {t.weight}

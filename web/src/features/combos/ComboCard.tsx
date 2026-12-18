@@ -79,7 +79,7 @@ export function ComboCard({
               const h = healthMap.get(`${c.id}|${t.provider}|${t.model}`);
               return (
                 <div
-                  key={`${t.provider}:${t.model}:${i}`}
+                  key={`${t.combo ?? `${t.provider}:${t.model}`}:${i}`}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono ${
                     !t.enabled
                       ? 'opacity-50 border-slate-200 dark:border-slate-800'
@@ -89,9 +89,8 @@ export function ComboCard({
                   }`}
                 >
                   <span className="text-slate-400">#{t.priority}</span>
-                  <span>
-                    {t.provider}/{t.model}
-                  </span>
+                  {t.combo && <Badge tone="blue">Combo</Badge>}
+                  <span>{t.combo ?? `${t.provider}/${t.model}`}</span>
                   {t.enabled && h && !h.healthy && <span>Unhealthy</span>}
                   {!t.enabled && <span className="text-[10px] text-amber-600">off</span>}
                   {t.unit_cost != null && (

@@ -109,7 +109,7 @@ impl LlmRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::llm) async fn send_upstream_with_oauth_retry(
+    pub(super) async fn send_upstream_with_oauth_retry(
         &self,
         collector: &mut CaptureCollector,
         attempt: &mut ProviderAttempt,
@@ -120,6 +120,7 @@ impl LlmRouter {
         upstream_model: &str,
         stream: bool,
         timeout_override: Option<Duration>,
+        mut budget: Option<&mut super::nested::SendBudget>,
         payload: &Value,
         payload_bytes: &[u8],
     ) -> Result<(reqwest::Response, ResolvedProviderKey), UpstreamSendErr> {
@@ -167,10 +168,10 @@ impl LlmRouter {
                 provider_cfg.host.as_deref(),
                 &key.label,
                 req_builder,
+                budget.as_deref_mut(),
                 payload_bytes,
             )
-            .await
-            .map_err(UpstreamSendErr::Transport)?;
+            .await?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
@@ -204,10 +205,10 @@ impl LlmRouter {
                                 provider_cfg.host.as_deref(),
                                 &next_key.label,
                                 retry_req,
+                                budget,
                                 payload_bytes,
                             )
-                            .await
-                            .map_err(UpstreamSendErr::Transport)?;
+                            .await?;
                         let retry_resp = if code_assist_chat {
                             code_assist::unwrap_upstream_response(retry_resp, stream).await
                         } else {
@@ -230,17 +231,41 @@ impl LlmRouter {
         &self.capture
     }
 
-    pub(in crate::llm) async fn execute_captured_upstream(
+    async fn execute_captured_upstream(
         &self,
         collector: &mut CaptureCollector,
         attempt: &mut ProviderAttempt,
         host: Option<&str>,
         key_label: &str,
         req_builder: reqwest::RequestBuilder,
+        budget: Option<&mut super::nested::SendBudget>,
         payload_bytes: &[u8],
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, UpstreamSendErr> {
         let (client, built) = req_builder.build_split();
-        let built = built?;
+        let mut built = built.map_err(UpstreamSendErr::Transport)?;
+        let client = if let Some(budget) = budget {
+            // Keep one budget entry per HTTP inference request, including OAuth
+            // replays. Disable implicit redirects for requests under that budget.
+            let client = if host.is_some() {
+                // Tunnel clients already disable redirects and keep traffic off proxies.
+                &client
+            } else {
+                self.probe_client.as_ref().ok_or_else(|| {
+                    UpstreamSendErr::Build(anyhow::anyhow!("Nested combo HTTP client unavailable"))
+                })?
+            };
+            let remaining = budget
+                .take_send()
+                .map_err(|limit| UpstreamSendErr::Build(limit.into()))?;
+            *built.timeout_mut() = Some(
+                built
+                    .timeout()
+                    .map_or(remaining, |timeout| remaining.min(*timeout)),
+            );
+            client
+        } else {
+            &client
+        };
         if collector.is_active() {
             let hdrs_json =
                 header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
@@ -260,7 +285,7 @@ impl LlmRouter {
         if let Some(span) = &mut attempt.trace {
             span.received(&result);
         }
-        result
+        result.map_err(UpstreamSendErr::Transport)
     }
 
     /// Replay a previously captured upstream attempt payload directly against `(provider, model)`.

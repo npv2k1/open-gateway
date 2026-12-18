@@ -326,6 +326,10 @@ impl GatewayConfig {
                 anyhow::bail!("Duplicate LLM model id '{}'", id);
             }
             for target in &model.targets {
+                anyhow::ensure!(
+                    target.combo.is_none(),
+                    "Nested combo targets require a gateway group"
+                );
                 if !self.llm.providers.contains_key(&target.provider) {
                     anyhow::bail!(
                         "LLM model '{}' target references unknown provider '{}'",
@@ -944,6 +948,7 @@ impl GatewayConfig {
                 }
             }
 
+            validate_nested_combos(group_id, group)?;
             let mut seen_names = std::collections::HashSet::new();
             for combo in &group.combos {
                 if let Some(tools) = &combo.mcp_tools {
@@ -1029,6 +1034,9 @@ impl GatewayConfig {
                     }
                 }
                 for target in &combo.targets {
+                    if target.combo.is_some() {
+                        continue;
+                    }
                     if !group.providers.contains_key(&target.provider) {
                         anyhow::bail!(
                             "Gateway '{}' combo '{}' target references unknown provider '{}' (must belong to the same group)",
@@ -1136,6 +1144,10 @@ impl GatewayConfig {
                             "Gateway '{group_id}' combo '{cid}' split cannot reference split or auto combo '{stage}' (cycle prevention)"
                         );
                         anyhow::ensure!(
+                            !stage_combo.targets.iter().any(|target| target.combo.is_some()),
+                            "Gateway '{group_id}' combo '{cid}' split cannot reference nested combo '{stage}'"
+                        );
+                        anyhow::ensure!(
                             !stage_combo.targets.iter().any(|target| {
                                 target.enabled && group.providers.get(&target.provider).is_some_and(|provider| {
                                     provider.enabled && (provider.format == GatewayProviderFormat::GeminiInteractions
@@ -1220,9 +1232,13 @@ impl GatewayConfig {
                         if matches!(
                             target_combo.strategy,
                             LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split
-                        ) {
+                        ) || target_combo
+                            .targets
+                            .iter()
+                            .any(|target| target.combo.is_some())
+                        {
                             anyhow::bail!(
-                                "Gateway '{}' combo '{}' auto cannot target an 'auto' or 'split' combo '{}' (cycle prevention)",
+                                "Gateway '{}' combo '{}' auto cannot reference auto, split or nested combo '{}' (cycle prevention)",
                                 group_id,
                                 combo.id,
                                 ref_combo
@@ -1234,4 +1250,81 @@ impl GatewayConfig {
         }
         Ok(())
     }
+}
+
+fn validate_nested_combos(group_id: &str, group: &GatewayGroupConfig) -> anyhow::Result<()> {
+    let combos: HashMap<_, _> = group
+        .combos
+        .iter()
+        .map(|combo| (combo.id.as_str(), combo))
+        .collect();
+    for combo in &group.combos {
+        if combo.targets.iter().any(|target| target.combo.is_some()) {
+            validate_combo_branch(group_id, group, &combos, combo, &mut Vec::new())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_combo_branch<'a>(
+    group_id: &str,
+    group: &GatewayGroupConfig,
+    combos: &HashMap<&str, &'a GatewayComboConfig>,
+    combo: &'a GatewayComboConfig,
+    path: &mut Vec<&'a str>,
+) -> anyhow::Result<()> {
+    use GatewayProviderFormat::*;
+    let id = combo.id.as_str();
+    anyhow::ensure!(
+        !path.contains(&id),
+        "Gateway '{group_id}' nested combo cycle: {} -> {id}",
+        path.join(" -> ")
+    );
+    anyhow::ensure!(
+        path.len() < gateways::MAX_COMBO_DEPTH,
+        "Gateway '{group_id}' nested combo '{id}' exceeds maximum depth of {}",
+        gateways::MAX_COMBO_DEPTH
+    );
+    anyhow::ensure!(
+        group.kind == GatewayKind::Llm
+            && !matches!(
+                combo.strategy,
+                LlmRoutingStrategy::Auto | LlmRoutingStrategy::Split
+            )
+            && combo.auto.is_none()
+            && combo.split.is_none(),
+        "Gateway '{group_id}' combo '{id}' must be an ordinary chat combo to use nested routing"
+    );
+
+    path.push(id);
+    for target in &combo.targets {
+        if let Some(child_id) = target.combo.as_deref() {
+            anyhow::ensure!(
+                target.provider.is_empty() && target.model.is_empty() && !child_id.trim().is_empty(),
+                "Gateway '{group_id}' combo '{id}' target must specify exactly one combo or provider/model"
+            );
+            let child = combos.get(child_id).filter(|child| child.enabled).ok_or_else(|| {
+                anyhow::anyhow!("Gateway '{group_id}' combo '{id}' references unknown or disabled combo '{child_id}' in the same group")
+            })?;
+            validate_combo_branch(group_id, group, combos, child, path)?;
+        } else {
+            let model = target
+                .model
+                .strip_prefix("models/")
+                .unwrap_or(&target.model);
+            anyhow::ensure!(
+                group.providers.get(&target.provider).is_some_and(|provider| match provider.format {
+                    Openai | Anthropic => true,
+                    Gemini | GeminiCli => !crate::llm::catalog::is_gemini_decision_model(model)
+                        && !crate::llm::interactions::is_antigravity_model(model)
+                        && !model.starts_with("gemini-embedding")
+                        && !model.starts_with("text-embedding"),
+                    _ => false,
+                }) && !model.trim().is_empty(),
+                "Gateway '{group_id}' combo '{id}' requires ordinary chat targets for nested routing"
+            );
+        }
+    }
+    path.pop();
+    Ok(())
 }

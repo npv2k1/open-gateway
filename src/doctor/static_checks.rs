@@ -500,6 +500,7 @@ pub fn run_static_checks(
 
                 // Cost tracking blind spot check for LLM combos.
                 if gw.kind == GatewayKind::Llm
+                    && target.combo.is_none()
                     && target.input_cost_per_million == 0.0
                     && target.output_cost_per_million == 0.0
                 {

@@ -41,6 +41,21 @@ describe('live flow chart data', () => {
     });
   });
 
+  test('puts both nested combo depths in separate columns and links root fallback directly', () => {
+    const grandchild: FlowNode = { kind: 'combo', label: 'fast-local', depth: 2, gateway: 'chat' };
+    const graph = buildFlowGraph({
+      ...snapshot,
+      nodes: [...snapshot.nodes, { ...metrics, node: grandchild }],
+      edges: [[0, 1], [1, 2], [2, 3], [3, 8], [8, 4], [4, 5], [2, 6], [6, 7]]
+        .map(([source, target]) => ({ source, target, ...metrics })),
+    }, new Map());
+    expect(graph.columns).toEqual(['Source', 'Gateway', 'Combo', 'Child combo', 'Child combo', 'Provider / host', 'Key']);
+    expect(graph.nodes.map((node) => node.depth)).toEqual([0, 1, 2, 3, 5, 6, 5, 6, 4]);
+    expect(graph.links.some((link) =>
+      link.source === flowNodeId(combo) && link.target === flowNodeId(provider),
+    )).toBe(true);
+  });
+
   test('one particle stops at the error and reverses to the branch before taking the fallback', () => {
     const spans: FlowSpan[] = [
       { trace_id: 'trace', span_id: 'second', seq: 4, path: [source, gateway, combo, child, provider, fallback],

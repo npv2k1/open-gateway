@@ -235,21 +235,49 @@ pub(crate) fn combo(name: &str) {
 }
 
 pub(crate) async fn branch<F: Future>(target: Target<'_>, future: F) -> F::Output {
-    let Some(mut span) = start_step("stage", target, true) else {
-        return future.await;
-    };
-    let mut scope = CURRENT.with(Clone::clone);
-    scope.parent = span.row.span_id.expect("stage span ID");
-    scope.path = scope.combo_path(target.combo);
-    if let Some(gateway) = target.gateway {
-        scope.gateway = Some(bounded(gateway));
+    if let Some(branch) = Branch::start(target) {
+        let result = branch.scope(future).await;
+        branch.finish(None);
+        result
+    } else {
+        future.await
     }
-    if let Some(request_id) = target.request_id {
-        scope.request_id = Some(bounded(request_id));
+}
+
+pub(crate) struct Branch {
+    span: Span,
+    scope: Scope,
+}
+
+impl Branch {
+    pub(crate) fn start(target: Target<'_>) -> Option<Self> {
+        let span = start_step("stage", target, true)?;
+        let mut scope = CURRENT.with(Clone::clone);
+        scope.parent = span.row.span_id.expect("stage span ID");
+        scope.path = scope.combo_path(target.combo);
+        if let Some(gateway) = target.gateway {
+            scope.gateway = Some(bounded(gateway));
+        }
+        if let Some(request_id) = target.request_id {
+            scope.request_id = Some(bounded(request_id));
+        }
+        Some(Self { span, scope })
     }
-    let result = CURRENT.scope(scope, future).await;
-    span.finish(None);
-    result
+
+    pub(crate) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        CURRENT.sync_scope(self.scope.clone(), f)
+    }
+
+    pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        CURRENT.scope(self.scope.clone(), future)
+    }
+
+    pub(crate) fn finish(mut self, status: Option<StatusCode>) {
+        self.span.finish(None);
+        if let Some(status) = status {
+            self.span.status(status);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -378,7 +406,10 @@ impl Span {
     }
 
     pub(crate) fn stream_failed(&self) {
-        if self.row.parent_span_id == self.trace.id {
+        let nodes = self.trace.nodes.lock().unwrap();
+        if self.row.parent_span_id == self.trace.id
+            || (self.row.request_id.is_some() && self.row.request_id == nodes.request_id)
+        {
             self.trace.stream_failed.store(true, Ordering::Relaxed);
         }
     }

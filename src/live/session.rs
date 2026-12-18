@@ -1132,6 +1132,7 @@ mod tests {
         assert_eq!(stats.text_output_tokens, 100);
 
         let target = ResolvedTarget {
+            combo: None,
             provider: "gemini".into(),
             model: "gemini-4-live".into(),
             priority: 1,

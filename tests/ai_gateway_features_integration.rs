@@ -250,6 +250,7 @@ async fn test_multimodal_vision_and_audio_fallback_bridge() {
                 aliases: vec![],
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![LlmModelTarget {
+                    combo: None,
                     provider: "deepseek_mock".into(),
                     model: "deepseek-reasoner".into(),
                     priority: 1,
@@ -368,6 +369,7 @@ async fn test_batch_embeddings_openai_and_gemini_with_base64() {
                 aliases: vec![],
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![LlmModelTarget {
+                    combo: None,
                     provider: "gem".into(),
                     model: "models/gemini-embedding-2".into(),
                     priority: 1,
@@ -502,6 +504,7 @@ async fn test_jev_native_and_llm_fallback_emulation() {
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![
                     LlmModelTarget {
+                        combo: None,
                         provider: "typesafe".into(),
                         model: "jev-latest".into(),
                         priority: 1,
@@ -515,6 +518,7 @@ async fn test_jev_native_and_llm_fallback_emulation() {
                         enabled: true,
                     },
                     LlmModelTarget {
+                        combo: None,
                         provider: "oa".into(),
                         model: "gpt-4o-mini".into(),
                         priority: 2,
@@ -1438,6 +1442,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                     aliases: vec![],
                     strategy: LlmRoutingStrategy::Priority,
                     targets: vec![LlmModelTarget {
+                        combo: None,
                         provider: "gem".into(),
                         model: "gemini-embedding-2".into(),
                         priority: 1,
@@ -1466,6 +1471,7 @@ async fn test_embedding_input_token_counting_and_account_summary() {
                     aliases: vec![],
                     strategy: LlmRoutingStrategy::Priority,
                     targets: vec![LlmModelTarget {
+                        combo: None,
                         provider: "oa".into(),
                         model: "text-embedding-3-small".into(),
                         priority: 1,
@@ -1744,6 +1750,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                     aliases: vec![],
                     strategy: LlmRoutingStrategy::Priority,
                     targets: vec![LlmModelTarget {
+                        combo: None,
                         provider: "inline_prov".into(),
                         model: "m1".into(),
                         priority: 1,
@@ -1772,6 +1779,7 @@ async fn test_most_failing_key_and_scoped_timeseries() {
                     aliases: vec![],
                     strategy: LlmRoutingStrategy::Priority,
                     targets: vec![LlmModelTarget {
+                        combo: None,
                         provider: "pool_prov".into(),
                         model: "m2".into(),
                         priority: 1,
@@ -2349,6 +2357,7 @@ async fn test_groq_llm_tpd_quota_failover() {
                 aliases: vec![],
                 strategy: LlmRoutingStrategy::Priority,
                 targets: vec![LlmModelTarget {
+                    combo: None,
                     provider: "groq".into(),
                     model: "llama-3.3-70b-versatile".into(),
                     priority: 1,

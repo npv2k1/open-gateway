@@ -269,10 +269,13 @@ impl LlmRouter {
 
     fn ready_combo(&self, id: &str) -> Option<ResolvedRoute> {
         self.selector.resolve_combo(id).ok().filter(|combo| {
-            combo
-                .targets
-                .iter()
-                .any(|target| !self.selector.is_cooling_down(target))
+            combo.targets.iter().any(|target| {
+                !self.selector.is_combo_target_cooling_down(
+                    Some(&combo.virtual_model_id),
+                    &target.provider,
+                    &target.model,
+                )
+            })
         })
     }
 
@@ -361,6 +364,7 @@ impl LlmRouter {
             .filter(|provider| provider.enabled)
             .ok_or("strong-decision-unavailable")?;
         let target = ResolvedTarget {
+            combo: None,
             provider: config.decision_provider.clone(),
             model: DECISION_MODEL.into(),
             priority: 1,

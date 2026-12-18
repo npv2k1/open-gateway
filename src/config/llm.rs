@@ -128,9 +128,11 @@ pub struct LlmProviderConfig {
     pub enabled: bool,
 }
 
-/// Single upstream deployment target for a virtual model / combo
+/// One upstream deployment or child combo for a virtual model
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmModelTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo: Option<String>,
     /// Provider key in `[llm.providers.<name>]`
     pub provider: String,
     /// Upstream model identifier sent to that provider
@@ -377,6 +379,30 @@ impl LlmConfig {
                             && !model_id.starts_with("text-embedding")
                     }
                     _ => true,
+                })
+    }
+
+    /// Inspect enabled leaves without changing strategy order or runtime counters.
+    pub(crate) fn any_combo_leaf(
+        &self,
+        id: &str,
+        depth: usize,
+        test: &impl Fn(&LlmModelTarget) -> bool,
+    ) -> bool {
+        depth < super::gateways::MAX_COMBO_DEPTH
+            && self
+                .models
+                .iter()
+                .find(|combo| combo.id == id && combo.enabled)
+                .is_some_and(|combo| {
+                    combo
+                        .targets
+                        .iter()
+                        .filter(|target| target.enabled)
+                        .any(|target| match &target.combo {
+                            Some(child) => self.any_combo_leaf(child, depth + 1, test),
+                            None => test(target),
+                        })
                 })
     }
 

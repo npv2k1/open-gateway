@@ -63,6 +63,7 @@ impl LlmRouter {
 
         let route = self
             .resolve_targets_or_empty_gateway_msg(&requested_model)
+            .and_then(super::nested::require_flat)
             .map_err(|msg| {
                 self.emit_early_rejection(
                     &request_id,
@@ -315,6 +316,7 @@ impl LlmRouter {
                         &target.model,
                         false,
                         timeout_override,
+                        None,
                         &payload,
                         &payload_bytes,
                     )

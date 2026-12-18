@@ -249,6 +249,9 @@ async fn create_response(
     if let Err(err) = llm.check_model_acl(&client, &create.model, &route.virtual_model_id) {
         return access_error(err);
     }
+    if route.targets.iter().any(|target| target.combo.is_some()) {
+        return invalid("Nested combos are available only for ordinary chat requests");
+    }
     if route.strategy == LlmRoutingStrategy::Split {
         return invalid("Responses API does not support Split combos");
     }

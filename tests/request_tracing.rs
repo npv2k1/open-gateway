@@ -359,3 +359,287 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
     assert_eq!(upstream_span["http_status"], 429);
     upstream.abort();
 }
+
+#[tokio::test]
+async fn nested_combos_retry_their_own_leaves_then_bill_one_root_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new()
+        .route("/limited/chat/completions", post(|| async {
+            (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"message":"Rate limited"}})))
+        }))
+        .route("/healthy/chat/completions", post(|| async {
+            Json(json!({
+                "id":"mock","object":"chat.completion","model":"backup",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            }))
+        }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("nested.sqlite");
+    let cap_keys = (0..17)
+        .map(|i| format!(r#"{{ key = "fixture-cap-{i}" }}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cfg = GatewayConfig::parse(&format!(r#"
+[llm]
+db_path = {:?}
+[master_access_token]
+enabled = true
+tokens = ["Bearer local-test"]
+[gateways.chat]
+kind = "llm"
+path = "/chat/v1"
+[gateways.chat.providers.limited]
+format = "openai"
+base_url = "http://{address}/limited"
+api_keys = [{{ key = "fixture-key-one" }}, {{ key = "fixture-key-two" }}]
+[gateways.chat.providers.healthy]
+format = "openai"
+base_url = "http://{address}/healthy"
+api_key = "fixture-fallback-key"
+[gateways.chat.providers.cap]
+format = "openai"
+base_url = "http://{address}/limited"
+api_keys = [{cap_keys}]
+[[gateways.chat.combos]]
+id = "demo"
+max_retries = 1
+targets = [
+    {{ combo = "middle", priority = 1 }},
+    {{ provider = "healthy", model = "backup", priority = 2, input_cost_per_million = 2.0, output_cost_per_million = 4.0 }},
+]
+[[gateways.chat.combos]]
+id = "middle"
+max_retries = 0
+targets = [{{ combo = "child" }}]
+[[gateways.chat.combos]]
+id = "child"
+strategy = "priority"
+max_retries = 1
+cooldown_seconds = 30
+targets = [
+    {{ provider = "limited", model = "tools-only", priority = 2, supports_vision = false }},
+    {{ provider = "limited", model = "vision-only", priority = 1, supports_tools = false }},
+]
+[[gateways.chat.combos]]
+id = "budget-root"
+max_retries = 1
+targets = [{{ combo = "budget-child", priority = 1 }}, {{ provider = "healthy", model = "backup", priority = 2 }}]
+[[gateways.chat.combos]]
+id = "budget-child"
+targets = [{{ provider = "cap", model = "limited" }}]
+"#, db_path.to_str().unwrap())).unwrap();
+    let (shutdown, _) = watch::channel(false);
+    let app = LiveGateway::new("trace-nested-test.toml".into(), cfg, None, shutdown)
+        .unwrap()
+        .outer_router();
+    let conn = Connection::open(db_path).unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, PAYLOAD, true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let trace = trace_id(&response);
+    let root_request = response.headers()["x-open-gateway-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        traced_request(&conn, &trace).await,
+        (200, "complete".into(), false)
+    );
+
+    let mut query = conn.prepare(
+        "SELECT kind, span_id, parent_span_id, combo_path, model, key_label, http_status, error_type
+         FROM request_trace_steps WHERE trace_id = ?1 AND kind IN ('stage', 'send') ORDER BY seq"
+    ).unwrap();
+    let steps = query
+        .query_map([&trace], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, u16>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(steps.len(), 7);
+    assert_eq!(
+        (&*steps[0].0, &*steps[0].2, &*steps[0].3, steps[0].6),
+        ("stage", trace.as_str(), r#"["demo","middle"]"#, 429)
+    );
+    assert_eq!(
+        (&*steps[1].0, &*steps[1].2, &*steps[1].3, steps[1].6),
+        (
+            "stage",
+            steps[0].1.as_str(),
+            r#"["demo","middle","child"]"#,
+            429
+        )
+    );
+    for (step, expected) in steps[2..6].iter().zip([
+        ("vision-only", "key#1"),
+        ("vision-only", "key#2"),
+        ("tools-only", "key#1"),
+        ("tools-only", "key#2"),
+    ]) {
+        assert_eq!(
+            (&*step.0, &*step.2, &*step.3, step.6, step.7.as_deref()),
+            (
+                "send",
+                steps[1].1.as_str(),
+                r#"["demo","middle","child"]"#,
+                429,
+                Some("rate_limit")
+            )
+        );
+        assert_eq!(
+            (step.4.as_deref().unwrap(), step.5.as_deref().unwrap()),
+            expected
+        );
+    }
+    assert_eq!(
+        (
+            &*steps[6].0,
+            &*steps[6].2,
+            &*steps[6].3,
+            steps[6].4.as_deref(),
+            steps[6].6
+        ),
+        ("send", trace.as_str(), r#"["demo"]"#, Some("backup"), 200)
+    );
+
+    let attempts: String = conn
+        .query_row(
+            "SELECT group_concat(status_code) FROM (
+             SELECT status_code FROM llm_provider_attempts WHERE request_id = ?1 ORDER BY ordinal
+         )",
+            [&root_request],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, "429,429,429,429,200");
+    let usage: (u32, u32, u32, f64, String, u16) = conn.query_row(
+        "SELECT COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(cost_usd), MAX(request_id), MAX(status_code)
+         FROM llm_usage_logs", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+    ).unwrap();
+    assert_eq!(
+        (usage.0, usage.1, usage.2, usage.4, usage.5),
+        (1, 10, 5, root_request, 200)
+    );
+    assert!((usage.3 - (10.0 * 2.0 + 5.0 * 4.0) / 1_000_000.0).abs() < 1e-12);
+
+    // A branch that could serve either feature separately cannot serve both.
+    let multimodal = json!({
+        "model":"demo",
+        "messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    });
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, multimodal.to_string(), true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let trace = trace_id(&response);
+    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(traced_request(&conn, &trace).await.0, 200);
+    assert_eq!(sends(&conn, &trace), 1);
+
+    let response = app
+        .oneshot(request(CHAT, PAYLOAD.replace("demo", "budget-root"), true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let trace = trace_id(&response);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("exhausted its upstream send budget"));
+    assert_eq!(traced_request(&conn, &trace).await.0, 503);
+    assert_eq!(sends(&conn, &trace), 16);
+    upstream.abort();
+}
+
+#[test]
+fn nested_combo_validation_rejects_invalid_graphs() {
+    let parse = |extra: &str| {
+        GatewayConfig::parse(&format!(
+            r#"
+[gateways.chat]
+kind = "llm"
+[gateways.chat.providers.fixture]
+format = "openai"
+base_url = "https://example.invalid"
+[[gateways.chat.combos]]
+id = "a"
+targets = [{{ combo = "b" }}]
+{extra}
+"#
+        ))
+    };
+    for (extra, expected) in [
+        ("", "unknown or disabled combo 'b'"),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+enabled = false
+"#,
+            "unknown or disabled combo 'b'",
+        ),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+targets = [{ combo = "a" }]
+"#,
+            "cycle",
+        ),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+targets = [{ combo = "c" }]
+[[gateways.chat.combos]]
+id = "c"
+targets = [{ combo = "d" }]
+[[gateways.chat.combos]]
+id = "d"
+targets = [{ provider = "fixture", model = "model" }]
+"#,
+            "maximum depth of 3",
+        ),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+targets = [{ combo = "a", provider = "fixture", model = "model" }]
+"#,
+            "exactly one combo or provider/model",
+        ),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+strategy = "auto"
+"#,
+            "ordinary chat combo",
+        ),
+        (
+            r#"[[gateways.chat.combos]]
+id = "b"
+strategy = "split"
+"#,
+            "ordinary chat combo",
+        ),
+    ] {
+        let error = parse(extra).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}

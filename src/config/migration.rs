@@ -458,6 +458,7 @@ fn migrate_pipeline_to_group(
             ));
         }
         targets.push(GatewayTargetConfig {
+            combo: None,
             provider: provider_name,
             model: t.model.clone(),
             priority: t.priority,
@@ -670,6 +671,7 @@ impl GatewayConfig {
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
                         targets: vec![GatewayTargetConfig {
+                            combo: None,
                             provider: auto.decision_provider.clone(),
                             model: clf_model,
                             priority: 1,
@@ -1086,6 +1088,7 @@ fn ensure_default_live_gateway(
         strategy: LlmRoutingStrategy::Priority,
         targets: vec![
             GatewayTargetConfig {
+                combo: None,
                 provider: "gemini".to_string(),
                 model: "gemini-4-live".to_string(),
                 priority: 1,
@@ -1117,6 +1120,7 @@ fn ensure_default_live_gateway(
                 enabled: true,
             },
             GatewayTargetConfig {
+                combo: None,
                 provider: "gemini".to_string(),
                 model: "gemini-3.8-live".to_string(),
                 priority: 2,

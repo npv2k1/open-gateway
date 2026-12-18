@@ -1095,6 +1095,7 @@ fn find_native_create_route(router: &LlmRouter, req_body: &Value) -> Option<Reso
         auto: None,
         split: None,
         targets: vec![ResolvedTarget {
+            combo: None,
             provider: pname.clone(),
             model: model_name,
             priority: 1,

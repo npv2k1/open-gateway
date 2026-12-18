@@ -11,7 +11,7 @@ use crate::AppState;
 use axum::http::HeaderMap;
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -430,12 +430,6 @@ async fn probe_chat_combo(
     let subj = format!("{}:{}", gid, combo_id);
 
     let health_before = rt.llm.health_snapshot();
-    let cooling: HashSet<(String, String)> = health_before
-        .iter()
-        .filter(|h| h.cooldown_remaining_secs > 0)
-        .map(|h| (h.provider.clone(), h.target_model.clone()))
-        .collect();
-
     let rp = preview(
         rt.llm.config(),
         "doctor",
@@ -447,7 +441,7 @@ async fn probe_chat_combo(
             image: false,
             audio: false,
         },
-        &|p, m| cooling.contains(&(p.to_string(), m.to_string())),
+        &|combo, p, m| rt.llm.selector().is_combo_target_cooling_down(combo, p, m),
     );
     let Ok(rp) = rp else {
         return Vec::new();
@@ -688,7 +682,10 @@ async fn probe_chat_combo(
     if !reported_specific {
         let mut discovered = None;
         if status.as_u16() == 404 || body_msg.to_ascii_lowercase().contains("not found") {
-            if let Some((p, _)) = eligible_targets.first() {
+            if let Some((p, _)) = eligible_targets
+                .iter()
+                .find(|(provider, _)| !provider.is_empty())
+            {
                 discovered = model_cache.get_models(gid, &rt.llm, p).await;
             }
         }

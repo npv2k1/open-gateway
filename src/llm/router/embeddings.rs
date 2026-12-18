@@ -89,7 +89,10 @@ impl LlmRouter {
             return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
         }
 
-        let route = match self.resolve_targets_or_empty_gateway_msg(&requested_model) {
+        let route = match self
+            .resolve_targets_or_empty_gateway_msg(&requested_model)
+            .and_then(super::nested::require_flat)
+        {
             Ok(r) => r,
             Err(msg) => {
                 self.emit_early_rejection(
@@ -328,6 +331,7 @@ impl LlmRouter {
                         upstream_endpoint,
                         &target.model,
                         false,
+                        None,
                         None,
                         &payload,
                         &payload_bytes,
