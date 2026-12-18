@@ -3,7 +3,7 @@ use axum::{
     http::Request,
     middleware,
     routing::{get, post},
-    Router,
+    Extension, Router,
 };
 use notify::{RecursiveMode, Watcher};
 use std::future::poll_fn;
@@ -54,9 +54,12 @@ pub struct LiveGateway {
     health: Arc<HealthChecker>,
     listener_addr: (String, u16),
     hosts: std::sync::Mutex<crate::hosts::Hosts>,
-    storage_slot: RwLock<(String, Arc<Storage>)>,
+    storage_slot: RwLock<(String, Arc<Storage>, u32)>,
+    trace_cleanup_wakeup: Arc<tokio::sync::Notify>,
     responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
+    log_store: std::sync::Mutex<Option<Arc<crate::log_store::Store>>>,
+    live_logs: Arc<crate::live_logs::LiveLogHub>,
     oauth: Arc<crate::oauth::OAuthManager>,
     alerts: Arc<crate::alerts::AlertManager>,
     doctor: Arc<crate::doctor::DoctorService>,
@@ -96,7 +99,7 @@ impl LiveGateway {
             &initial_config,
             storage.clone(),
             metrics.clone(),
-            live_logs,
+            live_logs.clone(),
         );
         oauth.set_alerts(alerts.clone());
         oauth.start_background_refresh();
@@ -112,9 +115,16 @@ impl LiveGateway {
             health,
             listener_addr,
             hosts: Default::default(),
-            storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
+            storage_slot: RwLock::new((
+                initial_config.llm.db_path.clone(),
+                storage.clone(),
+                initial_config.tracing.retention_days,
+            )),
+            trace_cleanup_wakeup: Arc::new(tokio::sync::Notify::new()),
             responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
+            log_store: Default::default(),
+            live_logs,
             oauth,
             alerts,
             doctor: Arc::new(crate::doctor::DoctorService::new()),
@@ -130,6 +140,7 @@ impl LiveGateway {
             .expect("active_router lock poisoned") = router;
 
         live.start_responses_cleanup();
+        live.start_trace_cleanup();
         Ok(live)
     }
 
@@ -157,6 +168,57 @@ impl LiveGateway {
                 }
             });
         }
+    }
+
+    fn start_trace_cleanup(self: &Arc<Self>) {
+        let gateway = Arc::downgrade(self);
+        let wakeup = self.trace_cleanup_wakeup.clone();
+        let mut shutdown = self.restart_tx.subscribe();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(3600));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown.wait_for(|restart| *restart) => break,
+                    _ = timer.tick() => {}
+                    _ = wakeup.notified() => {}
+                }
+                let Some(live) = gateway.upgrade() else { break };
+                let storage = live.storage_slot.read().unwrap().1.clone();
+                drop(live);
+                let gateway = gateway.clone();
+                let shutdown = shutdown.clone();
+                let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let mut conn =
+                        crate::storage::request_trace::TraceConnection::open(storage.clone())?;
+                    while !*shutdown.borrow() {
+                        let Some(live) = gateway.upgrade() else { break };
+                        {
+                            let slot = live.storage_slot.read().unwrap();
+                            if !Arc::ptr_eq(&slot.1, &storage) {
+                                break;
+                            }
+                            let cutoff = chrono::Utc::now()
+                                .checked_sub_days(chrono::Days::new(u64::from(slot.2)))
+                                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+                                .to_rfc3339();
+                            if conn.cleanup_batch(&cutoff, 256)? == 0 {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    warn!("Request trace retention cleanup failed");
+                }
+            }
+        });
     }
 
     /// Cheaply clone the current inner `Router` (Axum `Router` is `Arc`-backed)
@@ -209,6 +271,7 @@ impl LiveGateway {
         let db_path = new_config.llm.db_path.clone();
         let storage = self.get_or_open_storage(&db_path)?;
         let retention = new_config.responses.retention_days;
+        let trace_retention = new_config.tracing.retention_days;
         // A rejected write must leave the live registry and its credentials intact.
         let changed = self.hosts.lock().unwrap().changed_identities(&new_config);
         self.storage_slot
@@ -223,7 +286,8 @@ impl LiveGateway {
         *self
             .storage_slot
             .write()
-            .expect("storage_slot lock poisoned") = (db_path, storage);
+            .expect("storage_slot lock poisoned") = (db_path, storage, trace_retention);
+        self.trace_cleanup_wakeup.notify_one();
 
         *self
             .active_router
@@ -297,7 +361,7 @@ impl LiveGateway {
         };
         self.capture.update_config(config.capture.clone());
         self.oauth.update_config(&config);
-        let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let live_logs = self.live_logs.clone();
         let mcp = Arc::new(
             McpGateway::new(config.mcp.clone(), api_key_selectors.clone())
                 .with_oauth(self.oauth.clone())
@@ -425,6 +489,28 @@ impl LiveGateway {
 
 /// Build the full inner Axum `Router` from `AppState` and `GatewayConfig`
 pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
+    let trace_writer =
+        crate::request_trace::Writer::start(state.storage.clone(), state.metrics.clone());
+    let store = if let Some(live) = &state.live {
+        let mut current = live.log_store.lock().unwrap();
+        if !current
+            .as_ref()
+            .is_some_and(|store| store.matches(&config.log_store, &config.llm.db_path))
+        {
+            *current = crate::log_store::Store::start(&config.log_store, &config.llm.db_path);
+        }
+        current.clone()
+    } else {
+        crate::log_store::Store::start(&config.log_store, &config.llm.db_path)
+    };
+    let body_capture = store.as_ref().map(|store| {
+        (
+            store.clone(),
+            Arc::new(crate::capture::redact::LogBodyRedactor::new(
+                &config.capture,
+            )),
+        )
+    });
     let mut app = Router::new()
         .route(&config.health.path, get(health_handler))
         .route(&config.metrics.path, get(metrics_handler));
@@ -454,9 +540,19 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     app = add_static_file_routes(app, &config.static_files);
 
     app.fallback(proxy_handler)
+        .layer(Extension(store))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             master_access_token_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            (
+                trace_writer,
+                Arc::new(config.clone()),
+                state.live_logs.flow.clone(),
+                body_capture,
+            ),
+            crate::request_trace::middleware,
         ))
         .layer(
             CorsLayer::new()
@@ -467,6 +563,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
                     axum::http::header::ETAG,
                     axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
                     axum::http::HeaderName::from_static("x-og-json-guard"),
+                    axum::http::HeaderName::from_static("x-open-gateway-trace-id"),
                 ]),
         )
         .layer(TraceLayer::new_for_http())

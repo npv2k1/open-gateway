@@ -33,6 +33,17 @@ pub fn config_exclusion(config: &LlmConfig, target: &LlmModelTarget) -> Option<E
     if !target.enabled {
         return exclusion("target_disabled", "The target is disabled");
     }
+    if let Some(id) = &target.combo {
+        return if config
+            .models
+            .iter()
+            .any(|model| model.enabled && model.id == *id)
+        {
+            None
+        } else {
+            exclusion("combo_missing", format!("Combo '{id}' is unavailable"))
+        };
+    }
     match config.providers.get(&target.provider) {
         None => exclusion(
             "provider_missing",
@@ -153,6 +164,8 @@ fn parse_ingress(value: &str) -> Result<IngressFormat, String> {
 /// One configured target and how the router would treat it
 #[derive(Debug, Serialize)]
 pub struct TargetPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combo: Option<String>,
     pub provider: String,
     pub model: String,
     pub priority: u32,
@@ -195,12 +208,12 @@ pub struct RoutePreview {
 
 /// Evaluate routing for a sample request against `config`.
 ///
-/// `cooling_down(provider, model)` reads cooldown state; it must not modify it.
+/// `cooling_down(combo, provider, model)` reads cooldown state; it must not modify it.
 pub fn preview(
     config: &LlmConfig,
     source: &str,
     request: &SampleRequest,
-    cooling_down: &dyn Fn(&str, &str) -> bool,
+    cooling_down: &dyn Fn(Option<&str>, &str, &str) -> bool,
 ) -> Result<RoutePreview, String> {
     let ingress = parse_ingress(request.ingress.trim())?;
     let requested = request.model.trim();
@@ -252,6 +265,7 @@ pub fn preview(
                     return Ok(out);
                 }
                 let passthrough = LlmModelTarget {
+                    combo: None,
                     provider: provider_name.into(),
                     model: upstream.into(),
                     priority: 1,
@@ -377,9 +391,11 @@ pub fn preview(
         &config.default_audio_fallback_model,
     );
 
+    let nested = targets.iter().any(|target| target.combo.is_some());
     let mut eligible: Vec<usize> = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let mut item = TargetPreview {
+            combo: target.combo.clone(),
             provider: target.provider.clone(),
             model: target.model.clone(),
             priority: target.priority,
@@ -392,7 +408,38 @@ pub fn preview(
             within_attempt_budget: false,
         };
         item.reasons.extend(config_exclusion(config, target));
-        if item.reasons.is_empty() {
+        if let Some(child) = &target.combo {
+            if item.reasons.is_empty() {
+                let chat = matches!(
+                    ingress,
+                    IngressFormat::OpenAi | IngressFormat::Anthropic | IngressFormat::Gemini
+                );
+                let eligible_leaf = chat
+                    && config.any_combo_leaf(child, 1, &|leaf| {
+                        config_exclusion(config, leaf).is_none()
+                            && request_exclusion(
+                                config,
+                                &leaf.provider,
+                                &leaf.model,
+                                leaf.supports_tools,
+                                ingress,
+                                request.tools,
+                            )
+                            .is_none()
+                            && (!request.image || leaf.supports_vision)
+                            && (!request.audio || leaf.supports_audio)
+                    });
+                if !eligible_leaf {
+                    item.reasons.extend(exclusion(
+                        "no_eligible_leaf",
+                        "No enabled leaf can serve the request",
+                    ));
+                }
+                item.notes.push(
+                    "This combo applies its own strategy and retry budget when reached".into(),
+                );
+            }
+        } else if item.reasons.is_empty() {
             item.reasons.extend(request_exclusion(
                 config,
                 &target.provider,
@@ -402,15 +449,23 @@ pub fn preview(
                 request.tools,
             ));
         }
-        if item.reasons.is_empty() && ingress != IngressFormat::GeminiDecision {
+        if target.combo.is_none()
+            && item.reasons.is_empty()
+            && ingress != IngressFormat::GeminiDecision
+        {
             for (needed, native, helper, kind) in [
                 (
                     request.image,
                     target.supports_vision,
-                    &vision_helper,
+                    if nested { &None } else { &vision_helper },
                     "vision",
                 ),
-                (request.audio, target.supports_audio, &audio_helper, "audio"),
+                (
+                    request.audio,
+                    target.supports_audio,
+                    if nested { &None } else { &audio_helper },
+                    "audio",
+                ),
             ] {
                 if !needed || native {
                     continue;
@@ -428,7 +483,12 @@ pub fn preview(
         }
         if item.reasons.is_empty() {
             item.eligible = true;
-            item.cooling_down = cooling_down(&target.provider, &target.model);
+            item.cooling_down = target.combo.is_none()
+                && cooling_down(
+                    model_cfg.map(|combo| combo.id.as_str()),
+                    &target.provider,
+                    &target.model,
+                );
             eligible.push(index);
         }
         out.targets.push(item);
@@ -537,7 +597,10 @@ mod tests {
     #[test]
     fn tools_request_keeps_only_tool_capable_target_with_reason() {
         let cfg = config(false);
-        let out = preview(&cfg, "active", &sample("combo-alias", true), &|_, _| false).unwrap();
+        let out = preview(&cfg, "active", &sample("combo-alias", true), &|_, _, _| {
+            false
+        })
+        .unwrap();
         assert_eq!(out.resolved_model.as_deref(), Some("combo"));
         assert_eq!(out.matched_by, Some("alias"));
         assert!(out.deterministic);
@@ -548,7 +611,7 @@ mod tests {
         assert_eq!(out.targets[1].order, None);
         assert_eq!(out.targets[1].reasons[0].code, "tools_unsupported");
 
-        let plain = preview(&cfg, "active", &sample("combo", false), &|_, _| false).unwrap();
+        let plain = preview(&cfg, "active", &sample("combo", false), &|_, _, _| false).unwrap();
         assert!(plain.targets.iter().all(|t| t.eligible));
         assert_eq!(plain.targets[1].order, Some(2));
     }
@@ -557,13 +620,13 @@ mod tests {
     fn random_strategies_and_cooldown_are_flagged() {
         let mut cfg = config(true);
         cfg.models[0].strategy = LlmRoutingStrategy::Weighted;
-        let out = preview(&cfg, "draft", &sample("combo", false), &|_, _| false).unwrap();
+        let out = preview(&cfg, "draft", &sample("combo", false), &|_, _, _| false).unwrap();
         assert!(!out.deterministic);
         assert!(out.uncertainties.iter().any(|u| u.kind == "random"));
         // Cooldown is reported, but a single healthy target is still deterministic.
         let mut cfg = config(true);
         cfg.models[0].targets[1].enabled = false;
-        let out = preview(&cfg, "draft", &sample("combo", false), &|_, _| true).unwrap();
+        let out = preview(&cfg, "draft", &sample("combo", false), &|_, _, _| true).unwrap();
         assert!(out.targets[0].cooling_down);
         assert_eq!(out.targets[1].reasons[0].code, "target_disabled");
         assert!(out.uncertainties.iter().any(|u| u.kind == "cooldown"));
@@ -581,7 +644,7 @@ mod tests {
             "auto_routing": {"decision_provider": "g", "fast_combo": "fast"}
         }))
         .unwrap();
-        let out = preview(&cfg, "active", &sample("auto", false), &|_, _| false).unwrap();
+        let out = preview(&cfg, "active", &sample("auto", false), &|_, _, _| false).unwrap();
         assert!(!out.deterministic);
         assert_eq!(out.uncertainties[0].kind, "classifier");
         assert_eq!(out.candidate_combos, vec!["fast".to_string()]);
@@ -590,11 +653,11 @@ mod tests {
     #[test]
     fn unknown_model_and_bad_ingress() {
         let cfg = config(true);
-        let out = preview(&cfg, "active", &sample("nope", false), &|_, _| false).unwrap();
+        let out = preview(&cfg, "active", &sample("nope", false), &|_, _, _| false).unwrap();
         assert_eq!(out.error.as_deref(), Some("Unknown model 'nope'"));
         let mut bad = sample("combo", false);
         bad.ingress = "grpc".into();
-        assert!(preview(&cfg, "active", &bad, &|_, _| false).is_err());
+        assert!(preview(&cfg, "active", &bad, &|_, _, _| false).is_err());
     }
 
     #[test]

@@ -27,6 +27,10 @@ import { ADMIN_DISABLED_MESSAGE, computeOnboardingSteps, gatewayIcon } from '../
 import { buildGatewayHref, buildHref, isModifiedEvent, type GatewayTab, type NavTab } from '../lib/router';
 import type { GatewayConfig, TargetHealthSnapshot, UiStatus } from '../types';
 
+const LiveFlowChart = lazy(() =>
+  import('../components/LiveFlowChart').then((m) => ({ default: m.LiveFlowChart })),
+);
+
 const ProviderSetupWizardModal = lazy(() => import('../components/ProviderSetupWizardModal')
   .then(m => ({ default: m.ProviderSetupWizardModal })));
 
@@ -211,6 +215,9 @@ export function OverviewPage({
 
   return (
     <div className="space-y-5">
+      <Suspense fallback={null}>
+        <LiveFlowChart compact onNavigate={onNavigate} />
+      </Suspense>
       {/* Gateway Doctor quick health score badge */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
         <div className="flex items-center gap-2.5 text-xs">

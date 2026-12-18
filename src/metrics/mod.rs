@@ -34,6 +34,7 @@ pub struct GatewayMetrics {
     llm_fallbacks_counter: CounterVec,
     capture_written_total: IntCounter,
     capture_dropped_total: IntCounter,
+    trace_dropped_total: IntCounter,
     capture_storage_bytes: IntGauge,
     oauth_refresh_total: CounterVec,
     oauth_connections: GaugeVec,
@@ -151,6 +152,14 @@ impl GatewayMetrics {
         )
         .expect("Failed to create capture_written_total metric");
 
+        let trace_dropped_total = IntCounter::new(
+            "request_trace_dropped_total",
+            "Total request trace metadata records dropped before persistence",
+        )
+        .expect("Failed to create request_trace_dropped_total metric");
+        registry
+            .register(Box::new(trace_dropped_total.clone()))
+            .expect("Failed to register request_trace_dropped_total");
         let capture_dropped_total = IntCounter::new(
             "capture_dropped_total",
             "Total number of request captures dropped due to full queue",
@@ -229,6 +238,7 @@ impl GatewayMetrics {
             llm_fallbacks_counter,
             capture_written_total,
             capture_dropped_total,
+            trace_dropped_total,
             capture_storage_bytes,
             oauth_refresh_total,
             oauth_connections,
@@ -243,6 +253,10 @@ impl GatewayMetrics {
 
     pub fn record_capture_written(&self) {
         self.capture_written_total.inc();
+    }
+
+    pub(crate) fn record_trace_dropped(&self, count: u64) {
+        self.trace_dropped_total.inc_by(count);
     }
 
     pub fn record_capture_dropped(&self) {

@@ -357,17 +357,16 @@ impl LlmRouter {
         };
         CHILD
             .scope(child, async {
-                let response = self
-                    .execute_chat_inner(
-                        request.ingress,
-                        request.ingress_headers,
-                        request.ingress_path,
-                        request.client.clone(),
-                        body,
-                        true,
-                        request.shop_hold.take(),
-                    )
-                    .await;
+                let response = Box::pin(self.execute_chat_inner(
+                    request.ingress,
+                    request.ingress_headers,
+                    request.ingress_path,
+                    request.client.clone(),
+                    body,
+                    true,
+                    request.shop_hold.take(),
+                ))
+                .await;
                 let resolved = CHILD.with(|scope| scope.resolved.take());
                 (response, resolved)
             })

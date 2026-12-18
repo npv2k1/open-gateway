@@ -4,9 +4,11 @@ import { McpUsageTrace } from '../components/McpToolTrace';
 import { SplitUsageGroup } from '../components/SplitStages';
 import { formatTokens } from '../shared/lib/format';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Camera, Download, Flame, RefreshCw, Search } from 'lucide-react';
+import { AlertTriangle, Download, Flame, RefreshCw, Search } from 'lucide-react';
 import { Badge, StatusCodeBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
+import { RequestTimeline } from '../components/RequestTimeline';
+import { traceLogRange } from '../lib/traceLogs';
 import { LiveLogsPanel } from '../components/LiveLogsPanel';
 import {
   BarSeries,
@@ -15,11 +17,7 @@ import {
   type HorizontalBarItem,
 } from '../components/MiniCharts';
 import { api } from '../lib/api';
-import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
-import type {
-  ProviderAttempt,
-  UsageLogRow,
-} from '../types';
+import type { UsageLogRow } from '../types';
 
 type ChartScopeMode = 'all' | 'account' | 'key' | 'provider';
 type AccountMetric = 'requests' | 'tokens' | 'embedding_tokens' | 'errors';
@@ -37,62 +35,6 @@ function parseUpstreamKeyId(id: string): { provider: string; key_label: string }
   const idx = id.indexOf('::');
   if (idx < 0) return null;
   return { provider: id.slice(0, idx), key_label: id.slice(idx + 2) };
-}
-
-function ProviderAttempts({ requestId }: { requestId: string }) {
-  const [attempts, setAttempts] = useState<ProviderAttempt[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    api.getProviderAttempts(requestId, controller.signal)
-      .then((data) => {
-        if (!controller.signal.aborted) setAttempts(data.attempts);
-      })
-      .catch((err: Error) => {
-        if (!controller.signal.aborted) setError(err.message);
-      });
-    return () => controller.abort();
-  }, [requestId]);
-
-  return (
-    <section className="border-t border-slate-200 dark:border-slate-800 pt-4 text-xs">
-      <h4 className="font-semibold mb-2">Provider attempts</h4>
-      {error !== null ? (
-        <p role="alert" className="text-red-600 dark:text-red-400">Could not load provider attempts. {error}</p>
-      ) : attempts === null ? (
-        <p role="status" className="text-slate-500">Loading attempts…</p>
-      ) : attempts.length === 0 ? (
-        <p className="text-slate-500">No provider attempts recorded for this request.</p>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left">
-            <thead className="text-slate-500">
-              <tr>
-                {['Attempt', 'Provider / model', 'Key', 'Outcome', 'HTTP', 'Latency'].map((label) => (
-                  <th key={label} scope="col" className="pr-3 py-1.5 font-medium">{label}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {attempts.map((attempt) => (
-                <tr key={attempt.ordinal}>
-                  <td className="pr-3 py-2 tabular-nums">{attempt.ordinal}</td>
-                  <td className="pr-3 py-2 font-mono">{attempt.provider}/{attempt.model}</td>
-                  <td className="pr-3 py-2 font-mono text-slate-500">{attempt.key_label || '—'}</td>
-                  <td className="pr-3 py-2">{attempt.outcome}</td>
-                  <td className="pr-3 py-2">
-                    {attempt.status_code == null ? '—' : <StatusCodeBadge code={attempt.status_code} />}
-                  </td>
-                  <td className="py-2 whitespace-nowrap tabular-nums">{attempt.latency_ms.toFixed(1)} ms</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
-  );
 }
 
 export function UsageLogsPage({
@@ -377,6 +319,13 @@ export function UsageLogsPage({
             >
               Live
             </button>
+            <button
+              type="button"
+              onClick={() => onUpdateQuery?.({ tab: 'flow', ...traceLogRange(1) }, { replace: false })}
+              className="rounded-md px-3 py-1 font-medium text-slate-600 dark:text-slate-300"
+            >
+              Request logs
+            </button>
           </div>
         </div>
         {activeTab === 'analytics' && (
@@ -411,7 +360,7 @@ export function UsageLogsPage({
       </div>
 
       {activeTab === 'live' ? (
-        <LiveLogsPanel initialEvent={query?.event} onToast={onToast} />
+        <LiveLogsPanel initialEvent={query?.event} />
       ) : (
       <>
 
@@ -1148,21 +1097,7 @@ export function UsageLogsPage({
               <dd className="mt-0.5 flex flex-wrap items-center gap-1.5">
                 <StatusCodeBadge code={selected.status_code} />
                 {selected.stream ? <Badge tone="blue">SSE</Badge> : null}
-                {selected.capture_id && (
-                  <a
-                    href={buildCaptureDetailHref(selected.capture_id)}
-                    onClick={(e) => {
-                      if (isModifiedEvent(e)) return;
-                      e.preventDefault();
-                      window.history.pushState(null, '', buildCaptureDetailHref(selected.capture_id!));
-                      window.dispatchEvent(new PopStateEvent('popstate'));
-                    }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:border-rose-400 font-medium"
-                  >
-                    <Camera className="w-3 h-3" />
-                    Inspect Capture
-                  </a>
-                )}
+
               </dd>
             </div>
             <div>
@@ -1215,14 +1150,7 @@ export function UsageLogsPage({
                 {selected.ttft_ms != null ? ` (TTFT ${selected.ttft_ms.toFixed(1)} ms)` : ''}
               </dd>
             </div>
-            {selected.error_message && (
-              <div className="col-span-2">
-                <dt className="text-slate-400">Error</dt>
-                <dd className="mt-1 p-2.5 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap">
-                  {selected.error_message}
-                </dd>
-              </div>
-            )}
+
           </dl>
         )}
         {selected && <McpUsageTrace key={selected.request_id} row={selected} />}
@@ -1233,7 +1161,7 @@ export function UsageLogsPage({
             parentId={selected.split_parent_id ?? selected.request_id}
           />
         )}
-        {selected && <ProviderAttempts key={selected.request_id} requestId={selected.request_id} />}
+        {selected && <RequestTimeline requestId={selected.request_id} captureId={selected.capture_id} />}
       </Drawer>
       </>
       )}

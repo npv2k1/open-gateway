@@ -249,6 +249,9 @@ async fn create_response(
     if let Err(err) = llm.check_model_acl(&client, &create.model, &route.virtual_model_id) {
         return access_error(err);
     }
+    if route.targets.iter().any(|target| target.combo.is_some()) {
+        return invalid("Nested combos are available only for ordinary chat requests");
+    }
     if route.strategy == LlmRoutingStrategy::Split {
         return invalid("Responses API does not support Split combos");
     }
@@ -312,6 +315,7 @@ async fn create_response(
         return access_error(err);
     }
     let response = create.response();
+    crate::request_trace::identify(&llm.gateway_id, response["id"].as_str(), None);
     if create.store {
         let scope = scope.as_ref().expect("owner checked");
         if let Err(error) = storage.insert_response(scope, &response, &input) {
@@ -358,10 +362,14 @@ async fn create_response(
         let queued = job.response.clone();
         if create.stream {
             let (events, reply) = Events::new();
-            tokio::spawn(async move { job.run_background(run_chat, Some(events)).await });
+            tokio::spawn(crate::request_trace::inherit(async move {
+                job.run_background(run_chat, Some(events)).await
+            }));
             return reply.into_response();
         }
-        tokio::spawn(async move { job.run_background(run_chat, None).await });
+        tokio::spawn(crate::request_trace::inherit(async move {
+            job.run_background(run_chat, None).await
+        }));
         return Json(queued).into_response();
     }
     let upstream = run_chat.await;

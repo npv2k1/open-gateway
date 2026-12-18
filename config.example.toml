@@ -30,6 +30,20 @@ path = "/admin/config"
 enabled = false
 path = "/_gateway"
 
+# Store redacted JSON bodies for authenticated requests in explicitly selected gateway groups.
+# [log_store]
+# enabled = false
+# gateways = ["llm"]
+# url_env = "OG_LOGS_DB_URL"
+# spool_key_env = "OPEN_GATEWAY_SECRET_KEY"
+# max_body_kb = 256
+# queue_max_mb = 16
+# spool_max_mb = 256
+
+# Number of days to keep request trace metadata in SQLite.
+[tracing]
+retention_days = 30
+
 # Master Access Token Guard Configuration
 # When enabled, all requests must include a valid token in the specified header
 # to access the gateway. This protects the gateway from unauthorized access.

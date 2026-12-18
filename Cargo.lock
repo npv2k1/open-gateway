@@ -2244,6 +2244,7 @@ dependencies = [
  "crossterm 0.27.0",
  "futures",
  "hmac 0.12.1",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -3539,6 +3540,7 @@ dependencies = [
  "indexmap",
  "log",
  "memchr",
+ "native-tls",
  "once_cell",
  "percent-encoding",
  "serde",
@@ -4315,6 +4317,7 @@ checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

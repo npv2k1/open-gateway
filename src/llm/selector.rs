@@ -3,7 +3,7 @@
 use crate::config::{LlmConfig, LlmModelConfig, LlmModelTarget, LlmRoutingStrategy};
 use rand::Rng;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 /// Resolved target deployment selected for an attempt
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
+    pub combo: Option<String>,
     pub provider: String,
     pub model: String,
     pub priority: u32,
@@ -37,6 +38,8 @@ pub struct ResolvedRoute {
     pub audio_bridge_prompt: Option<String>,
     pub cooldown_seconds: u64,
     pub max_retries: u32,
+    pub nested_timeout_seconds: Option<u64>,
+    pub nested_max_sends: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,25 +68,34 @@ pub struct TargetHealthSnapshot {
     pub last_error: Option<String>,
 }
 
+type CooldownKey = (Option<String>, String, String);
+
 /// Selector managing virtual model resolution, strategies, and per-target cooldowns
 pub struct LlmSelector {
     pub(crate) hosts: crate::hosts::Hosts,
     config: LlmConfig,
     rr_counters: HashMap<String, AtomicUsize>,
-    states: RwLock<HashMap<(String, String), TargetRuntimeState>>,
+    states: RwLock<HashMap<CooldownKey, TargetRuntimeState>>,
+    nested_combos: HashSet<String>,
 }
 
 impl LlmSelector {
     /// Create a new selector from `LlmConfig`
     pub fn new(config: LlmConfig) -> Self {
         let mut rr_counters = HashMap::new();
+        let mut nested_combos = HashSet::new();
         for m in &config.models {
+            for child in m.targets.iter().filter_map(|target| target.combo.as_ref()) {
+                nested_combos.insert(m.id.clone());
+                nested_combos.insert(child.clone());
+            }
             rr_counters.insert(m.id.clone(), AtomicUsize::new(0));
         }
         Self {
             hosts: Default::default(),
             config,
             rr_counters,
+            nested_combos,
             states: RwLock::new(HashMap::new()),
         }
     }
@@ -130,6 +142,7 @@ impl LlmSelector {
                     auto: None,
                     split: None,
                     targets: vec![ResolvedTarget {
+                        combo: None,
                         provider: provider_name.to_string(),
                         model: upstream_model.to_string(),
                         priority: 1,
@@ -147,6 +160,8 @@ impl LlmSelector {
                     audio_bridge_prompt: None,
                     cooldown_seconds: self.config.default_cooldown_seconds,
                     max_retries: 0,
+                    nested_timeout_seconds: None,
+                    nested_max_sends: None,
                 });
             }
         }
@@ -181,6 +196,16 @@ impl LlmSelector {
         Ok(route)
     }
 
+    pub(super) fn resolve_child_combo(&self, id: &str) -> anyhow::Result<ResolvedRoute> {
+        let model = self
+            .config
+            .models
+            .iter()
+            .find(|model| model.id == id && model.enabled)
+            .ok_or_else(|| anyhow::anyhow!("No enabled chat combo '{id}'"))?;
+        self.resolve_configured_model(model)
+    }
+
     fn resolve_configured_model(
         &self,
         model_cfg: &LlmModelConfig,
@@ -188,7 +213,7 @@ impl LlmSelector {
         let candidates: Vec<LlmModelTarget> = model_cfg
             .targets
             .iter()
-            .filter(|t| self.tunnel_available(&t.provider))
+            .filter(|t| t.combo.is_some() || self.tunnel_available(&t.provider))
             .filter(|t| super::route_preview::config_exclusion(&self.config, t).is_none())
             .cloned()
             .collect();
@@ -234,6 +259,7 @@ impl LlmSelector {
         let targets = ordered
             .into_iter()
             .map(|t| ResolvedTarget {
+                combo: t.combo,
                 provider: t.provider,
                 model: t.model,
                 priority: t.priority,
@@ -260,6 +286,8 @@ impl LlmSelector {
             cooldown_seconds: model_cfg
                 .cooldown_seconds
                 .unwrap_or(self.config.default_cooldown_seconds),
+            nested_timeout_seconds: model_cfg.nested_timeout_seconds,
+            nested_max_sends: model_cfg.nested_max_sends,
             max_retries: model_cfg
                 .max_retries
                 .unwrap_or(self.config.default_max_retries),
@@ -286,15 +314,34 @@ impl LlmSelector {
 
     /// Read-only cooldown check for `(provider, model)`
     pub fn is_target_cooling_down(&self, provider: &str, model: &str) -> bool {
+        self.is_combo_target_cooling_down(None, provider, model)
+    }
+
+    pub(crate) fn is_combo_target_cooling_down(
+        &self,
+        combo: Option<&str>,
+        provider: &str,
+        model: &str,
+    ) -> bool {
         self.states
             .read()
             .ok()
             .and_then(|states| {
                 states
-                    .get(&(provider.to_string(), model.to_string()))
+                    .get(&self.cooldown_key(combo, provider, model))
                     .and_then(|state| state.cooldown_until)
             })
             .is_some_and(|until| until > Instant::now())
+    }
+
+    fn cooldown_key(&self, combo: Option<&str>, provider: &str, model: &str) -> CooldownKey {
+        (
+            combo
+                .filter(|name| self.nested_combos.contains(*name))
+                .map(str::to_owned),
+            provider.to_owned(),
+            model.to_owned(),
+        )
     }
 
     fn order_candidates(
@@ -308,7 +355,7 @@ impl LlmSelector {
         let cooldown_at = |provider: &str, model: &str| -> Option<Instant> {
             states
                 .as_ref()
-                .and_then(|s| s.get(&(provider.to_string(), model.to_string())))
+                .and_then(|s| s.get(&self.cooldown_key(Some(&model_cfg.id), provider, model)))
                 .and_then(|st| st.cooldown_until)
                 .filter(|until| *until > now)
         };
@@ -317,7 +364,21 @@ impl LlmSelector {
         let mut cooled: Vec<(LlmModelTarget, Instant)> = Vec::new();
 
         for c in candidates.drain(..) {
-            if let Some(until) = cooldown_at(&c.provider, &c.model) {
+            if let Some(until) = c
+                .combo
+                .is_none()
+                .then(|| cooldown_at(&c.provider, &c.model))
+                .flatten()
+            {
+                crate::request_trace::event(
+                    "cooldown_deferred",
+                    crate::request_trace::Target {
+                        combo: Some(&model_cfg.id),
+                        provider: Some(&c.provider),
+                        model: Some(&c.model),
+                        ..Default::default()
+                    },
+                );
                 cooled.push((c, until));
             } else {
                 healthy.push(c);
@@ -358,9 +419,13 @@ impl LlmSelector {
 
     /// Record a successful upstream call for `(provider, model)`
     pub fn record_success(&self, provider: &str, model: &str) {
+        self.record_combo_success(None, provider, model);
+    }
+
+    pub(super) fn record_combo_success(&self, combo: Option<&str>, provider: &str, model: &str) {
         if let Ok(mut states) = self.states.write() {
             let entry = states
-                .entry((provider.to_string(), model.to_string()))
+                .entry(self.cooldown_key(combo, provider, model))
                 .or_default();
             entry.consecutive_failures = 0;
             entry.cooldown_until = None;
@@ -379,9 +444,21 @@ impl LlmSelector {
         error: String,
         cooldown_secs: u64,
     ) {
+        self.record_combo_failure(None, provider, model, status, error, cooldown_secs);
+    }
+
+    pub(super) fn record_combo_failure(
+        &self,
+        combo: Option<&str>,
+        provider: &str,
+        model: &str,
+        status: Option<u16>,
+        error: String,
+        cooldown_secs: u64,
+    ) {
         if let Ok(mut states) = self.states.write() {
             let entry = states
-                .entry((provider.to_string(), model.to_string()))
+                .entry(self.cooldown_key(combo, provider, model))
                 .or_default();
             entry.consecutive_failures += 1;
             entry.total_requests += 1;
@@ -397,7 +474,7 @@ impl LlmSelector {
     /// Clear cooldown state for a specific `(provider, model)` or all targets
     pub fn reset_cooldown(&self, provider: Option<&str>, model: Option<&str>) {
         if let Ok(mut states) = self.states.write() {
-            for ((p, m), st) in states.iter_mut() {
+            for ((_, p, m), st) in states.iter_mut() {
                 let match_p = provider.map(|x| x == p).unwrap_or(true);
                 let match_m = model.map(|x| x == m).unwrap_or(true);
                 if match_p && match_m {
@@ -429,10 +506,10 @@ impl LlmSelector {
         let mut out = Vec::new();
 
         for m in &self.config.models {
-            for t in &m.targets {
+            for t in m.targets.iter().filter(|target| target.combo.is_none()) {
                 let st = states
                     .as_ref()
-                    .and_then(|s| s.get(&(t.provider.clone(), t.model.clone())));
+                    .and_then(|s| s.get(&self.cooldown_key(Some(&m.id), &t.provider, &t.model)));
                 let remaining = st
                     .and_then(|s| s.cooldown_until)
                     .and_then(|u| u.checked_duration_since(now))
@@ -553,6 +630,7 @@ mod tests {
                 strategy,
                 targets: vec![
                     LlmModelTarget {
+                        combo: None,
                         provider: "p2".to_string(),
                         model: "claude-sonnet".to_string(),
                         priority: 2,
@@ -566,6 +644,7 @@ mod tests {
                         enabled: true,
                     },
                     LlmModelTarget {
+                        combo: None,
                         provider: "p1".to_string(),
                         model: "gpt-4o".to_string(),
                         priority: 1,
@@ -585,6 +664,8 @@ mod tests {
                 audio_bridge_prompt: None,
                 cooldown_seconds: Some(30),
                 max_retries: Some(2),
+                nested_timeout_seconds: None,
+                nested_max_sends: None,
                 auto: None,
                 split: None,
                 description: None,
@@ -639,5 +720,51 @@ mod tests {
         let err = selector.resolve_targets("combo").unwrap_err().to_string();
         assert!(err.contains("p1") && err.contains("p2"), "err={}", err);
         assert!(err.contains("disabled"));
+    }
+    #[test]
+    fn nested_combo_keeps_its_own_round_robin_and_provider_cooldown() {
+        let mut config = test_llm_config(LlmRoutingStrategy::RoundRobin);
+        let mut root = config.models[0].clone();
+        root.id = "root".into();
+        root.strategy = LlmRoutingStrategy::Priority;
+        root.targets = vec![
+            serde_json::from_value(serde_json::json!({"combo":"combo","provider":"","model":""}))
+                .unwrap(),
+            root.targets[0].clone(),
+        ];
+        config.models.push(root);
+        let selector = LlmSelector::new(config);
+
+        for expected in ["p2", "p1"] {
+            assert_eq!(
+                selector.resolve_targets("root").unwrap().targets[0]
+                    .combo
+                    .as_deref(),
+                Some("combo")
+            );
+            assert_eq!(
+                selector.resolve_child_combo("combo").unwrap().targets[0].provider,
+                expected
+            );
+        }
+        selector.record_combo_failure(
+            Some("combo"),
+            "p2",
+            "claude-sonnet",
+            Some(429),
+            "rate limit".into(),
+            30,
+        );
+        assert_eq!(
+            selector.resolve_child_combo("combo").unwrap().targets[0].provider,
+            "p1"
+        );
+        let health = selector.health_snapshot();
+        assert!(health
+            .iter()
+            .any(|h| h.model_id == "combo" && h.provider == "p2" && !h.healthy));
+        assert!(health
+            .iter()
+            .any(|h| h.model_id == "root" && h.provider == "p2" && h.healthy));
     }
 }

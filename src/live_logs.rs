@@ -230,6 +230,7 @@ impl LiveLogFilter {
 #[derive(Clone)]
 pub struct LiveLogHub {
     tx: broadcast::Sender<LiveLogEvent>,
+    pub(crate) flow: std::sync::Arc<crate::live_flow::FlowHub>,
 }
 
 impl Default for LiveLogHub {
@@ -245,7 +246,10 @@ impl LiveLogHub {
 
     pub fn with_capacity(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(16));
-        Self { tx }
+        Self {
+            tx,
+            flow: Default::default(),
+        }
     }
 
     pub fn emit(&self, event: LiveLogEvent) {

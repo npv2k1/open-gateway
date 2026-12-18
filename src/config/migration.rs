@@ -458,6 +458,7 @@ fn migrate_pipeline_to_group(
             ));
         }
         targets.push(GatewayTargetConfig {
+            combo: None,
             provider: provider_name,
             model: t.model.clone(),
             priority: t.priority,
@@ -508,6 +509,8 @@ fn migrate_pipeline_to_group(
         audio_bridge_prompt: None,
         cooldown_seconds: pipeline.cooldown_seconds,
         max_retries: pipeline.max_retries,
+        nested_timeout_seconds: None,
+        nested_max_sends: None,
         description: pipeline.description.clone(),
         enabled: pipeline.enabled,
     });
@@ -670,6 +673,7 @@ impl GatewayConfig {
                         aliases: Vec::new(),
                         strategy: LlmRoutingStrategy::Priority,
                         targets: vec![GatewayTargetConfig {
+                            combo: None,
                             provider: auto.decision_provider.clone(),
                             model: clf_model,
                             priority: 1,
@@ -708,6 +712,8 @@ impl GatewayConfig {
                         audio_bridge_prompt: None,
                         cooldown_seconds: None,
                         max_retries: None,
+                        nested_timeout_seconds: None,
+                        nested_max_sends: None,
                         description: Some("Migrated auto-routing classifier".to_string()),
                         enabled: true,
                     });
@@ -742,6 +748,8 @@ impl GatewayConfig {
                                 audio_bridge_prompt: None,
                                 cooldown_seconds: am.cooldown_seconds,
                                 max_retries: am.max_retries,
+                                nested_timeout_seconds: None,
+                                nested_max_sends: None,
                                 description: Some("Migrated auto strong tier".to_string()),
                                 enabled: true,
                             });
@@ -774,6 +782,8 @@ impl GatewayConfig {
                                 audio_bridge_prompt: None,
                                 cooldown_seconds: am.cooldown_seconds,
                                 max_retries: am.max_retries,
+                                nested_timeout_seconds: None,
+                                nested_max_sends: None,
                                 description: Some("Migrated auto fast tier".to_string()),
                                 enabled: true,
                             });
@@ -809,6 +819,8 @@ impl GatewayConfig {
                         audio_bridge_prompt: am.audio_bridge_prompt.clone(),
                         cooldown_seconds: am.cooldown_seconds,
                         max_retries: am.max_retries,
+                        nested_timeout_seconds: None,
+                        nested_max_sends: None,
                         description: am.description.clone(),
                         enabled: am.enabled,
                     });
@@ -1086,6 +1098,7 @@ fn ensure_default_live_gateway(
         strategy: LlmRoutingStrategy::Priority,
         targets: vec![
             GatewayTargetConfig {
+                combo: None,
                 provider: "gemini".to_string(),
                 model: "gemini-4-live".to_string(),
                 priority: 1,
@@ -1117,6 +1130,7 @@ fn ensure_default_live_gateway(
                 enabled: true,
             },
             GatewayTargetConfig {
+                combo: None,
                 provider: "gemini".to_string(),
                 model: "gemini-3.8-live".to_string(),
                 priority: 2,
@@ -1156,6 +1170,8 @@ fn ensure_default_live_gateway(
         audio_bridge_prompt: None,
         cooldown_seconds: None,
         max_retries: None,
+        nested_timeout_seconds: None,
+        nested_max_sends: None,
         description: Some("Gemini 4 Live with Gemini 3.8 Live fallback".to_string()),
         enabled: true,
     });

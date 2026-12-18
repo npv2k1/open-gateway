@@ -1,3 +1,4 @@
+use super::nested::{Limit, SendBudget, Walk};
 use crate::llm::*;
 
 impl LlmRouter {
@@ -28,9 +29,11 @@ impl LlmRouter {
             .trim()
             .to_string();
         let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        crate::request_trace::identify(&self.gateway_id, None, None);
         let client = match self.authenticate(headers, master) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                crate::request_trace::identify(&self.gateway_id, Some(&early_id), None);
                 self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
                 return format_error_response(ingress, status, err_type, &msg);
             }
@@ -205,6 +208,11 @@ impl LlmRouter {
             .or_else(mcp_tool_loop::child_request_id)
             .or_else(|| responses::request_id(ingress))
             .unwrap_or_else(crate::arena::request_id);
+        crate::request_trace::identify(
+            &self.gateway_id,
+            Some(&request_id),
+            client.virtual_key().map(|key| key.id.as_str()),
+        );
         let guard_disabled = req_body
             .as_object_mut()
             .and_then(|body| body.remove("og_json_guard"))
@@ -257,6 +265,25 @@ impl LlmRouter {
                 );
             }
         };
+
+        crate::request_trace::combo(&route.virtual_model_id);
+        let nested = route.targets.iter().any(|target| target.combo.is_some());
+        if nested && (!super::nested::is_chat(ingress) || split::is_child()) {
+            let message = "Nested combos are available only for ordinary chat requests";
+            self.emit_early_rejection(
+                &request_id,
+                &requested_model,
+                StatusCode::BAD_REQUEST,
+                message,
+                started_at.elapsed().as_secs_f64() * 1000.0,
+            );
+            return format_error_response(
+                ingress,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+            );
+        }
 
         let model_access = if split::is_child() {
             Ok(())
@@ -496,6 +523,16 @@ impl LlmRouter {
         let bypass_response_cache = native_tools::has_request_tools(&req_body)
             || auto_route_bypasses_response_cache
             || split_route_bypasses_response_cache
+            || (nested
+                && self
+                    .config
+                    .any_combo_leaf(&route.virtual_model_id, 0, &|target| {
+                        target_bypasses_response_cache(
+                            &target.provider,
+                            &target.model,
+                            target.native_tools.as_deref(),
+                        )
+                    }))
             || route.targets.iter().any(|target| {
                 target_bypasses_response_cache(
                     &target.provider,
@@ -723,6 +760,9 @@ impl LlmRouter {
         };
         let mut exclusions = Vec::new();
         route.targets.retain(|target| {
+            if target.combo.is_some() {
+                return true;
+            }
             match route_preview::request_exclusion(
                 &self.config,
                 &target.provider,
@@ -758,7 +798,17 @@ impl LlmRouter {
 
         let max_attempts = (1 + route.max_retries as usize).min(route.targets.len());
         let mut ordinal = 0;
-        let mut attempted_targets = 0;
+        let mut walk = Walk::new(route.clone());
+        let mut budget = nested.then(|| {
+            SendBudget::new(
+                started_at,
+                self.config.default_timeout_seconds,
+                route.nested_timeout_seconds,
+                route.nested_max_sends,
+            )
+        });
+        let deadline = budget.as_ref().map(SendBudget::deadline);
+        let mut leaf_index = 0;
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_error = String::from("No upstream targets succeeded");
         let mut last_provider = String::new();
@@ -770,9 +820,38 @@ impl LlmRouter {
         let mut cached_vision_text: Option<String> = None;
         let mut cached_audio_text: Option<String> = None;
 
-        for (attempt_idx, target) in route.targets.iter().enumerate() {
-            if attempted_targets >= max_attempts {
+        'targets: while let Some(target) = walk.next(&self.selector) {
+            let target = &target;
+            let attempt_idx = leaf_index;
+            leaf_index += 1;
+            let (combo_id, cooldown_seconds) = walk.current();
+            let combo_id = combo_id.to_owned();
+            if let Some(Err(limit)) = budget.as_ref().map(SendBudget::check) {
+                last_status = limit.status();
+                last_error = limit.to_string();
+                walk.finish(last_status);
                 break;
+            }
+            if nested {
+                let excluded = route_preview::request_exclusion(
+                    &self.config,
+                    &target.provider,
+                    &target.model,
+                    target.supports_tools,
+                    ingress,
+                    has_tools,
+                );
+                if excluded.is_some()
+                    || (modalities.has_image && !target.supports_vision)
+                    || (modalities.has_audio && !target.supports_audio)
+                {
+                    if ordinal == 0 && last_status == StatusCode::BAD_GATEWAY {
+                        last_status = StatusCode::BAD_REQUEST;
+                        last_error =
+                            "No eligible leaf can serve all requested chat capabilities".into();
+                    }
+                    continue;
+                }
             }
             let Some(provider_cfg) = self.config.providers.get(&target.provider) else {
                 continue;
@@ -985,10 +1064,21 @@ impl LlmRouter {
                 }
             };
 
-            let candidate_keys = match self
-                .resolve_candidate_keys(&target.provider, provider_cfg)
-                .await
-            {
+            let resolve_keys = self.resolve_candidate_keys(&target.provider, provider_cfg);
+            let candidates = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, Box::pin(resolve_keys)).await {
+                    Ok(keys) => keys,
+                    Err(_) => {
+                        last_status = Limit::Deadline.status();
+                        last_error = Limit::Deadline.to_string();
+                        walk.finish(last_status);
+                        break;
+                    }
+                }
+            } else {
+                resolve_keys.await
+            };
+            let candidate_keys = match candidates {
                 Ok(k) => k,
                 Err(msg) => {
                     last_status = StatusCode::BAD_GATEWAY;
@@ -1000,6 +1090,12 @@ impl LlmRouter {
             let mut target_attempted = false;
 
             for key in &candidate_keys {
+                if let Some(Err(limit)) = budget.as_ref().map(SendBudget::check) {
+                    last_status = limit.status();
+                    last_error = limit.to_string();
+                    walk.finish(last_status);
+                    break 'targets;
+                }
                 if provider_cfg.format == ProviderFormat::CloudflareClef
                     && key.account_id.is_none()
                     && !provider_cfg.base_url.contains("/accounts/")
@@ -1019,6 +1115,20 @@ impl LlmRouter {
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
+                        walk.enter(|| {
+                            crate::request_trace::event(
+                                "quota_skipped",
+                                crate::request_trace::Target {
+                                    request_id: Some(&request_id),
+                                    gateway: Some(&self.gateway_id),
+                                    combo: Some(&combo_id),
+                                    provider: Some(&target.provider),
+                                    model: Some(&target.model),
+                                    key_label: Some(&key.label),
+                                    host: provider_cfg.host.as_deref(),
+                                },
+                            )
+                        });
                         last_status = StatusCode::TOO_MANY_REQUESTS;
                         last_error = message.into();
                         continue;
@@ -1026,7 +1136,7 @@ impl LlmRouter {
                 };
                 if !target_attempted {
                     target_attempted = true;
-                    attempted_targets += 1;
+                    walk.admit_leaf();
                 }
                 last_provider = target.provider.clone();
                 last_model = target.model.clone();
@@ -1040,35 +1150,50 @@ impl LlmRouter {
                     target,
                     Some(key.label.as_str()),
                 )
-                .with_live(
-                    &self.live_logs,
-                    &self.gateway_id,
-                    &route.virtual_model_id,
-                );
+                .with_live(&self.live_logs, &self.gateway_id, &combo_id);
 
                 let upstream_bytes = if collector.is_active() {
                     serde_json::to_vec(&upstream_payload).unwrap_or_default()
                 } else {
                     Vec::new()
                 };
-                let (upstream_resp, key) = match self
-                    .send_upstream_with_oauth_retry(
-                        &mut collector,
-                        ordinal,
-                        &target.provider,
-                        provider_cfg,
-                        key,
-                        endpoint,
-                        &target.model,
-                        stream,
-                        None,
-                        &upstream_payload,
-                        &upstream_bytes,
-                    )
-                    .await
-                {
+                let send = self.send_upstream_with_oauth_retry(
+                    &mut collector,
+                    &mut attempt,
+                    &target.provider,
+                    provider_cfg,
+                    key,
+                    endpoint,
+                    &target.model,
+                    stream,
+                    None,
+                    budget.as_mut(),
+                    &upstream_payload,
+                    &upstream_bytes,
+                );
+                let sent = if let Some(deadline) = deadline {
+                    let timed_send = tokio::time::timeout_at(deadline, Box::pin(send));
+                    match walk.trace() {
+                        Some(trace) => trace.scope(timed_send).await,
+                        None => timed_send.await,
+                    }
+                    .unwrap_or_else(|_| Err(UpstreamSendErr::Build(Limit::Deadline.into())))
+                } else {
+                    send.await
+                };
+                let (upstream_resp, key) = match sent {
                     Ok(res) => res,
                     Err(UpstreamSendErr::Build(e)) => {
+                        if let Some(limit) = e.downcast_ref::<Limit>() {
+                            last_status = limit.status();
+                            last_error = limit.to_string();
+                            attempt.finish(match limit {
+                                Limit::Deadline => "timeout",
+                                Limit::Sends => "send_budget_exhausted",
+                            });
+                            walk.finish(last_status);
+                            break 'targets;
+                        }
                         last_status = StatusCode::BAD_GATEWAY;
                         attempt.finish("build_error");
                         last_error = e.to_string();
@@ -1077,7 +1202,7 @@ impl LlmRouter {
                             key,
                             None,
                             last_error.clone(),
-                            route.cooldown_seconds,
+                            cooldown_seconds,
                         );
                         provider_had_retryable_failure = true;
                         continue;
@@ -1119,7 +1244,7 @@ impl LlmRouter {
                             key,
                             Some(last_status.as_u16()),
                             last_error.clone(),
-                            route.cooldown_seconds,
+                            cooldown_seconds,
                         );
                         provider_had_retryable_failure = true;
                         continue;
@@ -1131,6 +1256,11 @@ impl LlmRouter {
                 let status = upstream_resp.status();
                 let status_code = status.as_u16();
                 attempt.record.status_code = Some(status_code);
+                let fallback_count = if nested {
+                    walk.admitted_leaves.saturating_sub(1)
+                } else {
+                    attempt_idx as u32
+                };
 
                 if status.is_success() {
                     let pricing = self
@@ -1138,22 +1268,27 @@ impl LlmRouter {
                         .prompt_cache_pricing
                         .get(&format!("{}/{}", target.provider, target.model))
                         .copied();
-                    self.selector
-                        .record_success(&target.provider, &target.model);
+                    self.selector.record_combo_success(
+                        Some(&combo_id),
+                        &target.provider,
+                        &target.model,
+                    );
                     self.key_balancer.record_key_success(&target.provider, key);
                     if let Some(ref secret) = key.secret {
                         self.metrics.record_api_key_usage(secret, &target.provider);
                     }
-                    let fallback_count = attempt_idx as u32;
                     let key_label_opt = key.key_index.map(|_| key.label.as_str());
 
                     if stream {
+                        walk.finish(status);
+                        let trace_secret = attempt.trace.as_ref().and(key.secret.as_ref()).cloned();
                         let body = spawn_sse_stream(
                             upstream_resp,
                             provider_cfg.format,
                             attempt,
                             reservation,
                             shop_hold.take(),
+                            trace_secret,
                             StreamLogContext {
                                 request_id: request_id.clone(),
                                 gateway: self.gateway_id.clone(),
@@ -1239,10 +1374,16 @@ impl LlmRouter {
                     let raw_text = match upstream_resp.text().await {
                         Ok(t) => t,
                         Err(e) => {
-                            last_status = StatusCode::BAD_GATEWAY;
-                            attempt.finish("body_error");
+                            let timed_out = nested && e.is_timeout();
+                            last_status = if timed_out {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
                             last_error =
                                 format!("Failed reading upstream body: {}", e.without_url());
+                            attempt.trace_error_body(&last_error, key.secret.as_deref());
+                            attempt.finish(if timed_out { "timeout" } else { "body_error" });
                             if collector.is_active() {
                                 collector.record_attempt_response(
                                     ordinal,
@@ -1258,6 +1399,7 @@ impl LlmRouter {
                             continue;
                         }
                     };
+                    attempt.log_response_body(raw_text.as_bytes(), key.secret.as_deref());
                     if collector.is_active() {
                         collector.record_attempt_response(
                             ordinal,
@@ -1273,8 +1415,9 @@ impl LlmRouter {
                         Ok(v) => v,
                         Err(e) => {
                             last_status = StatusCode::BAD_GATEWAY;
-                            attempt.finish("invalid_json");
                             last_error = format!("Upstream returned invalid JSON: {}", e);
+                            attempt.trace_error_body(&last_error, None);
+                            attempt.finish("invalid_json");
                             provider_had_retryable_failure = true;
                             continue;
                         }
@@ -1288,6 +1431,7 @@ impl LlmRouter {
                         persist.then_some(self.storage.as_ref()),
                     );
                     attempt.finish("success");
+                    walk.finish(status);
                     let usage = usage.normalize();
                     if let Some(quota) = quota {
                         quota.finish(&self.storage, usage);
@@ -1393,6 +1537,8 @@ impl LlmRouter {
                     "{}".to_string()
                 };
                 let mut err_body_raw = upstream_resp.text().await.unwrap_or_default();
+                attempt.log_response_body(err_body_raw.as_bytes(), key.secret.as_deref());
+                attempt.trace_error_body(&err_body_raw, key.secret.as_deref());
                 if provider_cfg.format == ProviderFormat::Gemini {
                     err_body_raw = redact_known_secret(err_body_raw, key.secret.as_deref());
                 }
@@ -1449,12 +1595,13 @@ impl LlmRouter {
                         key,
                         Some(status_code),
                         last_error.clone(),
-                        route.cooldown_seconds,
+                        cooldown_seconds,
                     );
                     provider_had_retryable_failure = true;
                     continue;
                 }
 
+                walk.finish(status);
                 // Non-retryable 4xx error — log & propagate immediately
                 if let Some(h) = &shop_hold {
                     h.finish(UsageInfo::default(), true).await;
@@ -1466,7 +1613,7 @@ impl LlmRouter {
                     &request_id,
                     &target.provider,
                     &target.model,
-                    attempt_idx as u32,
+                    fallback_count,
                     None,
                 );
                 native_tools::attach_skipped(response.headers_mut(), &native_tools_skipped);
@@ -1484,7 +1631,7 @@ impl LlmRouter {
                         &self.capture,
                         last_status.as_u16(),
                         latency_ms,
-                        attempt_idx as u32,
+                        fallback_count,
                     )
                 } else {
                     None
@@ -1502,7 +1649,7 @@ impl LlmRouter {
                         resolved_provider: target.provider.clone(),
                         resolved_model: target.model.clone(),
                         upstream_key_label: Some(key.label.clone()),
-                        fallback_count: attempt_idx as u32,
+                        fallback_count,
                         stream,
                         status_code,
                         prompt_tokens: 0,
@@ -1524,19 +1671,29 @@ impl LlmRouter {
                 return response;
             }
 
+            walk.status(last_status);
             if provider_had_retryable_failure {
-                self.selector.record_failure(
+                self.selector.record_combo_failure(
+                    Some(&combo_id),
                     &target.provider,
                     &target.model,
                     Some(last_status.as_u16()),
                     last_error.clone(),
-                    route.cooldown_seconds,
+                    cooldown_seconds,
                 );
             }
         }
 
         // All attempts exhausted
-        let fallback_count = max_attempts.saturating_sub(1) as u32;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            last_status = Limit::Deadline.status();
+            last_error = Limit::Deadline.to_string();
+        }
+        let fallback_count = if nested {
+            walk.admitted_leaves.saturating_sub(1)
+        } else {
+            max_attempts.saturating_sub(1) as u32
+        };
         if let Some(h) = &shop_hold {
             h.finish(UsageInfo::default(), true).await;
         }

@@ -1,3 +1,4 @@
+import { Badge } from '../../components/Badges';
 import { EditorSections } from '../../shared/ui/EditorSections';
 import { useEditorGuard } from '../../hooks/useEditorGuard';
 import { ComboCard } from '../../features/combos/ComboCard';
@@ -111,10 +112,12 @@ export function GroupCombosTab({
     () => Object.entries(draft.gateways || {}).filter(([, g]) => g.kind === 'decision'),
     [draft.gateways],
   );
-  const nonAutoCombos = useMemo(
-    () => group.combos.filter((c) => c.id !== form.id && c.strategy !== 'auto' && c.strategy !== 'split'),
-    [group.combos, form.id],
+  const chatCombos = group.combos.filter((c, i) =>
+    i !== editIdx && c.id !== form.id.trim() && c.strategy !== 'auto' && c.strategy !== 'split',
   );
+  const nestedOptions = group.kind === 'llm' ? chatCombos.filter((c) => c.enabled) : [];
+  const nonAutoCombos = chatCombos.filter((c) => !c.targets.some((target) => target.combo));
+
   const splitCombos = nonAutoCombos.filter((combo) => combo.enabled && !combo.targets.some((target) => {
     const provider = group.providers[target.provider];
     return target.enabled && provider?.enabled && isAntigravityTarget(target.model, provider.format);
@@ -195,6 +198,12 @@ export function GroupCombosTab({
         return setFormErr('Add at least one upstream target.');
       }
       for (const t of form.targets) {
+        if (t.combo) {
+          if (!nestedOptions.some((combo) => combo.id === t.combo)) {
+            return setFormErr(`Choose an enabled ordinary chat combo for target "${t.combo}".`);
+          }
+          continue;
+        }
         if (!t.provider || !group.providers[t.provider]) {
           return setFormErr(`Unknown provider "${t.provider}" in group "${gatewayId}".`);
         }
@@ -261,13 +270,13 @@ export function GroupCombosTab({
   };
 
   const filtered = group.combos.filter((c) => {
-    const isMulti = c.targets.length > 1 || c.strategy === 'auto' || c.strategy === 'split';
+    const isMulti = c.targets.length > 1 || c.targets.some((target) => target.combo) || c.strategy === 'auto' || c.strategy === 'split';
     if (kindFilter === 'combo' && !isMulti) return false;
     if (kindFilter === 'single' && isMulti) return false;
     if (strategyFilter !== 'all' && c.strategy !== strategyFilter) return false;
     if (search.trim()) {
       const q = search.trim().toLowerCase();
-      const hay = [c.id, ...(c.aliases || []), ...c.targets.map((t) => `${t.provider}/${t.model}`)]
+      const hay = [c.id, ...(c.aliases || []), ...c.targets.map((t) => t.combo ?? `${t.provider}/${t.model}`)]
         .join(' ')
         .toLowerCase();
       if (!hay.includes(q)) return false;
@@ -499,13 +508,15 @@ export function GroupCombosTab({
               </span>
               <button
                 type="button"
-                disabled={!providerNames.length}
+                disabled={!providerNames.length && !nestedOptions.length}
                 onClick={() =>
                   setForm((f) => ({
                     ...f,
                     targets: [
                       ...f.targets,
-                      emptyTarget(providerNames[0] || '', group.kind, f.targets.length + 1),
+                      providerNames.length
+                        ? emptyTarget(providerNames[0], group.kind, f.targets.length + 1)
+                        : { ...emptyTarget('', group.kind, f.targets.length + 1), combo: nestedOptions[0].id },
                     ],
                   }))
                 }
@@ -546,28 +557,43 @@ export function GroupCombosTab({
                   </span>
                   <div className="flex-1 min-w-0 grid grid-cols-1 gap-2">
                     <select
-                      value={t.provider}
+                      aria-label={`Target ${idx + 1} provider or combo`}
+                      value={t.combo ? `combo:${t.combo}` : `provider:${t.provider}`}
                       onChange={(e) => {
-                        const nextProv = e.target.value;
-                        setForm((f) => {
-                          const arr = [...f.targets];
-                          arr[idx] = { ...t, provider: nextProv };
-                          return { ...f, targets: arr };
-                        });
+                        const value = e.target.value;
+                        const combo = value.startsWith('combo:') ? value.slice('combo:'.length) : undefined;
+                        const provider = combo ? '' : value.slice('provider:'.length);
+                        const next = combo || t.combo ? emptyTarget(provider, group.kind, t.priority) : t;
+                        setForm((f) => ({
+                          ...f,
+                          targets: f.targets.map((target, index) =>
+                            index === idx
+                              ? { ...next, provider, combo, weight: target.weight, enabled: target.enabled }
+                              : target,
+                          ),
+                        }));
                       }}
                       className="px-2 py-1 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                     >
-                      {!providerNames.includes(t.provider) && (
-                        <option value={t.provider}>{t.provider} (missing)</option>
+                      {!t.combo && !providerNames.includes(t.provider) && (
+                        <option value={`provider:${t.provider}`}>{t.provider} (missing)</option>
                       )}
-                      {providerNames.map((p) => (
-                        <option key={p} value={p}>
-                          {p}
-                        </option>
-                      ))}
+                      {t.combo && !nestedOptions.some((combo) => combo.id === t.combo) && (
+                        <option value={`combo:${t.combo}`}>{t.combo} (unavailable combo)</option>
+                      )}
+                      <optgroup label="Providers">
+                        {providerNames.map((p) => <option key={p} value={`provider:${p}`}>{p}</option>)}
+                      </optgroup>
+                      {nestedOptions.length > 0 && (
+                        <optgroup label="Combos">
+                          {nestedOptions.map((c) => <option key={c.id} value={`combo:${c.id}`}>{c.id}</option>)}
+                        </optgroup>
+                      )}
                     </select>
 
-                    <TargetModelInput
+                    {t.combo ? (
+                      <div><Badge tone="blue">Combo</Badge></div>
+                    ) : <TargetModelInput
                       key={JSON.stringify([gatewayId, t.provider])}
                       gatewayId={gatewayId}
                       kind={group.kind}
@@ -606,7 +632,7 @@ export function GroupCombosTab({
                                 return { ...f, targets: arr };
                               })
                       }
-                    />
+                    />}
                   </div>
                 </div>
 
@@ -660,7 +686,7 @@ export function GroupCombosTab({
                     />
                   </label>
 
-                  {isUnitCostKind ? (
+                  {!t.combo && (isUnitCostKind ? (
                     <label className="inline-flex items-center gap-1">
                       <span className="text-slate-500">{unitCostLabelForKind(group.kind)}</span>
                       <input
@@ -722,9 +748,9 @@ export function GroupCombosTab({
                         />
                       </label>
                     </>
-                  )}
+                  ))}
 
-                  {group.kind === 'llm' && (
+                  {!t.combo && group.kind === 'llm' && (
                     <div className="flex items-center gap-2.5 text-[11px] text-slate-600 dark:text-slate-300">
                       <label className="inline-flex items-center gap-1">
                         <input
@@ -771,7 +797,7 @@ export function GroupCombosTab({
                     </div>
                   )}
 
-                  {group.kind === 'llm' && t.supports_tools !== false && nativeTools && (
+                  {!t.combo && group.kind === 'llm' && t.supports_tools !== false && nativeTools && (
                     <TargetNativeTools
                       capabilities={nativeTools}
                       target={t}
@@ -1026,7 +1052,7 @@ export function GroupCombosTab({
             </label>
           </div>
 
-          {(group.kind === 'llm' ||
+          {!form.targets.some((target) => target.combo) && (group.kind === 'llm' ||
             form.vision_fallback_model ||
             form.audio_fallback_model ||
             form.vision_bridge_prompt ||

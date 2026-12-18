@@ -10,6 +10,8 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub(crate) const MAX_COMBO_DEPTH: usize = 3;
+
 /// Functional kind of a Gateway Group.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -577,7 +579,11 @@ pub enum LiveContextCompression {
 /// Target deployment inside a Gateway Group combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayTargetConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo: Option<String>,
+    #[serde(default)]
     pub provider: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_priority")]
     pub priority: u32,
@@ -639,6 +645,7 @@ pub struct GatewayTargetConfig {
 impl From<&LlmModelTarget> for GatewayTargetConfig {
     fn from(t: &LlmModelTarget) -> Self {
         Self {
+            combo: t.combo.clone(),
             provider: t.provider.clone(),
             model: t.model.clone(),
             priority: t.priority,
@@ -682,6 +689,7 @@ impl GatewayTargetConfig {
     }
     pub fn to_llm_target(&self) -> LlmModelTarget {
         LlmModelTarget {
+            combo: self.combo.clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             priority: self.priority,
@@ -849,6 +857,10 @@ pub struct GatewayComboConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_max_sends: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -872,6 +884,8 @@ impl From<&LlmModelConfig> for GatewayComboConfig {
             audio_bridge_prompt: m.audio_bridge_prompt.clone(),
             cooldown_seconds: m.cooldown_seconds,
             max_retries: m.max_retries,
+            nested_timeout_seconds: m.nested_timeout_seconds,
+            nested_max_sends: m.nested_max_sends,
             description: m.description.clone(),
             enabled: m.enabled,
         }
@@ -895,6 +909,8 @@ impl GatewayComboConfig {
             audio_bridge_prompt: self.audio_bridge_prompt.clone(),
             cooldown_seconds: self.cooldown_seconds,
             max_retries: self.max_retries,
+            nested_timeout_seconds: self.nested_timeout_seconds,
+            nested_max_sends: self.nested_max_sends,
             auto: self.auto.clone(),
             split: self.split.clone(),
             description: self.description.clone(),

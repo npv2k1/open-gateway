@@ -35,6 +35,7 @@ impl LlmRouter {
     ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
         let request_id = request_id_override.unwrap_or_else(crate::arena::request_id);
+        crate::request_trace::identify(&self.gateway_id, Some(&request_id), None);
 
         let canonical = validate_decision_request(&req_body).map_err(|e| {
             let msg = e.to_string();
@@ -62,6 +63,7 @@ impl LlmRouter {
 
         let route = self
             .resolve_targets_or_empty_gateway_msg(&requested_model)
+            .and_then(super::nested::require_flat)
             .map_err(|msg| {
                 self.emit_early_rejection(
                     &request_id,
@@ -73,6 +75,7 @@ impl LlmRouter {
                 (StatusCode::NOT_FOUND, "invalid_request_error", msg, None)
             })?;
 
+        crate::request_trace::combo(&route.virtual_model_id);
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
@@ -257,6 +260,18 @@ impl LlmRouter {
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
+                        crate::request_trace::event(
+                            "quota_skipped",
+                            crate::request_trace::Target {
+                                request_id: Some(&request_id),
+                                gateway: Some(&self.gateway_id),
+                                combo: Some(&route.virtual_model_id),
+                                provider: Some(&target.provider),
+                                model: Some(&target.model),
+                                key_label: Some(&key.label),
+                                host: provider_cfg.host.as_deref(),
+                            },
+                        );
                         last_status = StatusCode::TOO_MANY_REQUESTS;
                         last_error = message.into();
                         continue;
@@ -293,7 +308,7 @@ impl LlmRouter {
                 let (dec_resp, eff_key) = match self
                     .send_upstream_with_oauth_retry(
                         &mut collector,
-                        ordinal,
+                        &mut attempt,
                         &target.provider,
                         provider_cfg,
                         key,
@@ -301,6 +316,7 @@ impl LlmRouter {
                         &target.model,
                         false,
                         timeout_override,
+                        None,
                         &payload,
                         &payload_bytes,
                     )
@@ -338,8 +354,9 @@ impl LlmRouter {
                         let raw_text = match resp.text().await {
                             Ok(t) => t,
                             Err(e) => {
-                                attempt.finish("invalid_json");
                                 last_error = format!("Invalid decision response body: {}", e);
+                                attempt.trace_error_body(&last_error, key.secret.as_deref());
+                                attempt.finish("invalid_json");
                                 provider_had_retryable_failure = true;
                                 continue;
                             }
@@ -355,11 +372,13 @@ impl LlmRouter {
                                 "application/json",
                             );
                         }
+                        attempt.log_response_body(raw_text.as_bytes(), key.secret.as_deref());
                         let parsed: Value = match serde_json::from_str(&raw_text) {
                             Ok(v) => v,
                             Err(e) => {
-                                attempt.finish("invalid_json");
                                 last_error = format!("Invalid decision JSON response: {}", e);
+                                attempt.trace_error_body(&last_error, None);
+                                attempt.finish("invalid_json");
                                 provider_had_retryable_failure = true;
                                 continue;
                             }
@@ -382,8 +401,9 @@ impl LlmRouter {
                             3 => match clef::parse_clef_response(&parsed, &requested_model) {
                                 Ok((ans, u)) => (ans, u, false),
                                 Err(err) if err.retryable => {
-                                    attempt.finish("retryable_upstream_error");
                                     last_error = err.message.clone();
+                                    attempt.trace_error_body(&last_error, key.secret.as_deref());
+                                    attempt.finish("retryable_upstream_error");
                                     let sc = if err.code == Some(429) { 429 } else { 503 };
                                     self.key_balancer.record_key_failure(
                                         &target.provider,
@@ -396,6 +416,7 @@ impl LlmRouter {
                                     continue;
                                 }
                                 Err(err) => {
+                                    attempt.trace_error_body(&err.message, key.secret.as_deref());
                                     attempt.finish("upstream_error");
                                     return Err((
                                         StatusCode::BAD_REQUEST,
@@ -527,6 +548,8 @@ impl LlmRouter {
                             "{}".to_string()
                         };
                         let err_txt = resp.text().await.unwrap_or_default();
+                        attempt.log_response_body(err_txt.as_bytes(), key.secret.as_deref());
+                        attempt.trace_error_body(&err_txt, key.secret.as_deref());
                         if collector.is_active() {
                             collector.record_attempt_response(
                                 ordinal,

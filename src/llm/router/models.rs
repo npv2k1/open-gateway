@@ -29,7 +29,7 @@ impl LlmRouter {
             let owners: Vec<&str> = m
                 .targets
                 .iter()
-                .filter(|t| t.enabled)
+                .filter(|t| t.enabled && t.combo.is_none())
                 .map(|t| t.provider.as_str())
                 .collect();
             data.push(json!({

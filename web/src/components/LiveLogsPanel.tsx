@@ -15,19 +15,16 @@ import {
 } from 'lucide-react';
 import { Badge, StatusCodeBadge } from './Badges';
 import { Drawer } from './Drawer';
+import { RequestTimeline } from './RequestTimeline';
 import { useLiveLogs, type LiveRequestRow } from '../hooks/useLiveLogs';
-import { api } from '../lib/api';
 import { buildCaptureDetailHref, isModifiedEvent } from '../lib/router';
-import type { ProviderAttempt } from '../types';
 
 export function LiveLogsPanel({
   fixedGateway,
   initialEvent,
-  onToast,
 }: {
   fixedGateway?: string;
   initialEvent?: string;
-  onToast?: (msg: string) => void;
 }) {
   const [gateway, setGateway] = useState(fixedGateway || '');
   const [combo, setCombo] = useState('');
@@ -36,7 +33,6 @@ export function LiveLogsPanel({
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [eventFilter, setEventFilter] = useState(initialEvent || '');
   const [selected, setSelected] = useState<LiveRequestRow | null>(null);
-  const [dbAttempts, setDbAttempts] = useState<ProviderAttempt[] | null>(null);
 
   useEffect(() => {
     if (fixedGateway !== undefined) setGateway(fixedGateway);
@@ -66,22 +62,6 @@ export function LiveLogsPanel({
   const before = visible[0]?.start ?? 0;
   const after = virtualizer.getTotalSize() - (visible.at(-1)?.end ?? 0);
 
-  useEffect(() => {
-    if (!selected) {
-      setDbAttempts(null);
-      return;
-    }
-    const ctrl = new AbortController();
-    api
-      .getProviderAttempts(selected.request_id, ctrl.signal)
-      .then((res) => {
-        if (!ctrl.signal.aborted) setDbAttempts(res.attempts);
-      })
-      .catch((err: Error) => {
-        if (!ctrl.signal.aborted && onToast) onToast(err.message);
-      });
-    return () => ctrl.abort();
-  }, [selected, onToast]);
 
   return (
     <div className="space-y-3 text-xs">
@@ -308,23 +288,7 @@ export function LiveLogsPanel({
                 <span className="text-slate-500">Cost:</span> ${selected.cost_usd.toFixed(4)}
                 {selected.saved_cost_usd != null && <> · Saved ${selected.saved_cost_usd.toFixed(6)}</>}
               </div>
-              {selected.capture_id && (
-                <div className="col-span-2">
-                  <a
-                    href={buildCaptureDetailHref(selected.capture_id)}
-                    onClick={(e) => {
-                      if (isModifiedEvent(e)) return;
-                      e.preventDefault();
-                      window.history.pushState(null, '', buildCaptureDetailHref(selected.capture_id!));
-                      window.dispatchEvent(new PopStateEvent('popstate'));
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:border-rose-400 font-medium"
-                  >
-                    <Camera className="w-3.5 h-3.5" />
-                    Inspect Capture ({selected.capture_id})
-                  </a>
-                </div>
-              )}
+
             </div>
             {selected.autoDecision && (
               <div className="p-2.5 rounded-lg bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800 font-mono">
@@ -333,28 +297,8 @@ export function LiveLogsPanel({
                 {selected.autoDecision.latency_ms.toFixed(0)}ms
               </div>
             )}
-            {selected.error && (
-              <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-mono">
-                {selected.error}
-              </div>
-            )}
-            <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2">
-              <div className="font-semibold">Attempts ({dbAttempts?.length ?? selected.attempts.length})</div>
-              {(dbAttempts || selected.attempts).map((a) => (
-                <div
-                  key={a.ordinal}
-                  className="flex items-center justify-between p-2 rounded border border-slate-200 dark:border-slate-800 font-mono"
-                >
-                  <span>
-                    #{a.ordinal} {a.provider}/{a.model} ({a.key_label || '—'})
-                  </span>
-                  <span>
-                    {a.outcome} · {('status_code' in a ? a.status_code : a.status) ?? '—'} ·{' '}
-                    {a.latency_ms.toFixed(0)}ms
-                  </span>
-                </div>
-              ))}
-            </div>
+            <RequestTimeline requestId={selected.request_id} captureId={selected.capture_id}
+              liveAttempts={selected.attempts.map((attempt) => ({ ...attempt, request_id: selected.request_id, status_code: attempt.status }))} />
           </div>
         )}
       </Drawer>

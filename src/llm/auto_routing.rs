@@ -269,10 +269,13 @@ impl LlmRouter {
 
     fn ready_combo(&self, id: &str) -> Option<ResolvedRoute> {
         self.selector.resolve_combo(id).ok().filter(|combo| {
-            combo
-                .targets
-                .iter()
-                .any(|target| !self.selector.is_cooling_down(target))
+            combo.targets.iter().any(|target| {
+                !self.selector.is_combo_target_cooling_down(
+                    Some(&combo.virtual_model_id),
+                    &target.provider,
+                    &target.model,
+                )
+            })
         })
     }
 
@@ -321,15 +324,23 @@ impl LlmRouter {
             "questions": { "route": question }
         });
         let criteria = req_body["questions"]["route"]["criteria"].clone();
-        match decision_router
-            .execute_decision_internal(
-                AuthenticatedClient::Master,
-                req_body,
-                Some(timeout),
-                Some(decision_id),
-                None,
-            )
-            .await
+        let decision = decision_router.execute_decision_internal(
+            AuthenticatedClient::Master,
+            req_body,
+            Some(timeout),
+            Some(decision_id.clone()),
+            None,
+        );
+        match crate::request_trace::branch(
+            crate::request_trace::Target {
+                request_id: Some(&decision_id),
+                gateway: Some(&auto_cfg.decision_gateway),
+                combo: Some(&auto_cfg.decision_combo),
+                ..Default::default()
+            },
+            decision,
+        )
+        .await
         {
             Ok(res) => parse_decision(&res["body"], &criteria),
             Err((StatusCode::GATEWAY_TIMEOUT, _, _, _)) => Err("strong-decision-timeout"),
@@ -353,6 +364,7 @@ impl LlmRouter {
             .filter(|provider| provider.enabled)
             .ok_or("strong-decision-unavailable")?;
         let target = ResolvedTarget {
+            combo: None,
             provider: config.decision_provider.clone(),
             model: DECISION_MODEL.into(),
             priority: 1,
@@ -411,6 +423,18 @@ impl LlmRouter {
                 )
                 .map_err(|_| "strong-decision-unavailable")?;
             let Ok(quota) = self.admit_upstream(key, target) else {
+                crate::request_trace::event(
+                    "quota_skipped",
+                    crate::request_trace::Target {
+                        request_id: Some(decision_id),
+                        gateway: Some(&self.gateway_id),
+                        combo: Some(requested_model_label),
+                        provider: Some(&target.provider),
+                        model: Some(&target.model),
+                        key_label: Some(&key.label),
+                        host: provider.host.as_deref(),
+                    },
+                );
                 continue;
             };
             let started_at = Instant::now();
@@ -422,7 +446,20 @@ impl LlmRouter {
                 Some(&key.label),
             )
             .with_live(&self.live_logs, &self.gateway_id, requested_model_label);
-            let response = match request.timeout(timeout).json(payload).send().await {
+            let (client, request) = request.timeout(timeout).json(payload).build_split();
+            let request = match request {
+                Ok(request) => request,
+                Err(_) => {
+                    attempt.finish("transport_error");
+                    return Err("strong-decision-error");
+                }
+            };
+            attempt.start_trace(&key.label, provider.host.as_deref());
+            let result = client.execute(request).await;
+            if let Some(span) = &mut attempt.trace {
+                span.received(&result);
+            }
+            let response = match result {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => {
                     attempt.finish("timeout");
@@ -436,6 +473,9 @@ impl LlmRouter {
             let status = response.status();
             attempt.record.status_code = Some(status.as_u16());
             if !status.is_success() {
+                if let Some(span) = attempt.trace.take() {
+                    crate::request_trace::discarded_error(span, response, key.secret.as_deref());
+                }
                 attempt.finish("http_error");
                 return Err(if status == StatusCode::TOO_MANY_REQUESTS {
                     "strong-decision-rate-limited"
@@ -446,10 +486,12 @@ impl LlmRouter {
             let body: Value = match response.json().await {
                 Ok(body) => body,
                 Err(error) if error.is_timeout() => {
+                    attempt.trace_error_body(&error.to_string(), key.secret.as_deref());
                     attempt.finish("timeout");
                     return Err("strong-decision-timeout");
                 }
-                Err(_) => {
+                Err(error) => {
+                    attempt.trace_error_body(&error.to_string(), key.secret.as_deref());
                     attempt.finish("invalid_json");
                     return Err("strong-decision-invalid");
                 }

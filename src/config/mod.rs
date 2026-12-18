@@ -20,10 +20,12 @@ mod oauth;
 mod task;
 mod validation;
 pub use capture::*;
+mod log_store;
 pub use gateways::*;
 use indexmap::IndexMap;
 pub use live::*;
 pub use llm::*;
+pub use log_store::LogStoreConfig;
 pub use mcp::*;
 pub use oauth::*;
 use serde::{Deserialize, Serialize};
@@ -398,6 +400,19 @@ pub struct StaticFilesConfig {
     pub rewrite: bool,
 }
 
+/// Retention for request trace metadata in the LLM SQLite database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TracingConfig {
+    pub retention_days: u32,
+}
+
+impl Default for TracingConfig {
+    fn default() -> Self {
+        Self { retention_days: 30 }
+    }
+}
+
 /// Main gateway configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -449,6 +464,8 @@ pub struct GatewayConfig {
     /// Opt-in request/response capture log configuration (`[capture]`)
     #[serde(default)]
     pub capture: CaptureConfig,
+    #[serde(default)]
+    pub log_store: LogStoreConfig,
     /// Global OAuth settings (`[oauth]`)
     #[serde(default)]
     pub oauth: OAuthGlobalConfig,
@@ -462,6 +479,8 @@ pub struct GatewayConfig {
     pub live: LiveGatewayConfig,
     #[serde(default)]
     pub responses: ResponsesConfig,
+    #[serde(default)]
+    pub tracing: TracingConfig,
     /// Alerts & notifications configuration (`[alerts]`)
     #[serde(default)]
     pub alerts: AlertsConfig,
@@ -489,11 +508,13 @@ impl Default for GatewayConfig {
             mcp: McpGatewayConfig::default(),
             tasks: TaskGatewayConfig::default(),
             capture: CaptureConfig::default(),
+            log_store: LogStoreConfig::default(),
             oauth: OAuthGlobalConfig::default(),
             hosts: IndexMap::new(),
             oauth_pools: IndexMap::new(),
             live: LiveGatewayConfig::default(),
             responses: ResponsesConfig::default(),
+            tracing: TracingConfig::default(),
             alerts: AlertsConfig::default(),
             budget: BudgetConfig::default(),
         }

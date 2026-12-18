@@ -109,10 +109,10 @@ impl LlmRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::llm) async fn send_upstream_with_oauth_retry(
+    pub(super) async fn send_upstream_with_oauth_retry(
         &self,
         collector: &mut CaptureCollector,
-        ordinal: u32,
+        attempt: &mut ProviderAttempt,
         provider_name: &str,
         provider_cfg: &LlmProviderConfig,
         key: &ResolvedProviderKey,
@@ -120,6 +120,7 @@ impl LlmRouter {
         upstream_model: &str,
         stream: bool,
         timeout_override: Option<Duration>,
+        mut budget: Option<&mut super::nested::SendBudget>,
         payload: &Value,
         payload_bytes: &[u8],
     ) -> Result<(reqwest::Response, ResolvedProviderKey), UpstreamSendErr> {
@@ -163,14 +164,14 @@ impl LlmRouter {
         let resp = self
             .execute_captured_upstream(
                 collector,
-                ordinal,
-                provider_name,
-                upstream_model,
+                attempt,
+                provider_cfg.host.as_deref(),
+                key,
                 req_builder,
+                budget.as_deref_mut(),
                 payload_bytes,
             )
-            .await
-            .map_err(UpstreamSendErr::Transport)?;
+            .await?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
@@ -190,17 +191,24 @@ impl LlmRouter {
                         if let Some(t) = timeout_override {
                             retry_req = retry_req.timeout(t);
                         }
+                        if let Some(span) = attempt.trace.take() {
+                            crate::request_trace::discarded_error(
+                                span,
+                                resp,
+                                key.secret.as_deref(),
+                            );
+                        }
                         let retry_resp = self
                             .execute_captured_upstream(
                                 collector,
-                                ordinal,
-                                provider_name,
-                                upstream_model,
+                                attempt,
+                                provider_cfg.host.as_deref(),
+                                &next_key,
                                 retry_req,
+                                budget,
                                 payload_bytes,
                             )
-                            .await
-                            .map_err(UpstreamSendErr::Transport)?;
+                            .await?;
                         let retry_resp = if code_assist_chat {
                             code_assist::unwrap_upstream_response(retry_resp, stream).await
                         } else {
@@ -223,33 +231,67 @@ impl LlmRouter {
         &self.capture
     }
 
-    pub(in crate::llm) async fn execute_captured_upstream(
+    async fn execute_captured_upstream(
         &self,
         collector: &mut CaptureCollector,
-        attempt_no: u32,
-        provider: &str,
-        model: &str,
+        attempt: &mut ProviderAttempt,
+        host: Option<&str>,
+        key: &ResolvedProviderKey,
         req_builder: reqwest::RequestBuilder,
+        budget: Option<&mut super::nested::SendBudget>,
         payload_bytes: &[u8],
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, UpstreamSendErr> {
+        let (client, built) = req_builder.build_split();
+        let mut built = built.map_err(UpstreamSendErr::Transport)?;
+        let client = if let Some(budget) = budget {
+            // Keep one budget entry per HTTP inference request, including OAuth
+            // replays. Disable implicit redirects for requests under that budget.
+            let client = if host.is_some() {
+                // Tunnel clients already disable redirects and keep traffic off proxies.
+                &client
+            } else {
+                self.probe_client.as_ref().ok_or_else(|| {
+                    UpstreamSendErr::Build(anyhow::anyhow!("Nested combo HTTP client unavailable"))
+                })?
+            };
+            let remaining = budget
+                .take_send()
+                .map_err(|limit| UpstreamSendErr::Build(limit.into()))?;
+            *built.timeout_mut() = Some(
+                built
+                    .timeout()
+                    .map_or(remaining, |timeout| remaining.min(*timeout)),
+            );
+            client
+        } else {
+            &client
+        };
         if collector.is_active() {
-            let (client, built) = req_builder.build_split();
-            let built = built?;
             let hdrs_json =
                 header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
             let masked_url = clef::mask_cloudflare_url_account_id(built.url().as_str());
             collector.record_attempt_request(
-                attempt_no,
-                provider,
-                model,
+                attempt.record.ordinal,
+                &attempt.record.provider,
+                &attempt.record.model,
                 &masked_url,
                 hdrs_json,
                 payload_bytes,
                 "application/json",
             );
-            return client.execute(built).await;
         }
-        req_builder.send().await
+        attempt.start_trace(&key.label, host);
+        if let (Some(span), Some(raw)) = (
+            &attempt.trace,
+            built.body().and_then(reqwest::Body::as_bytes),
+        ) {
+            span.log_body("upstream_request", raw, key.secret.as_deref());
+        }
+        let result = client.execute(built).await;
+        if let Some(span) = &mut attempt.trace {
+            span.received(&result);
+        }
+        result.map_err(UpstreamSendErr::Transport)
     }
 
     /// Replay a previously captured upstream attempt payload directly against `(provider, model)`.
@@ -391,6 +433,21 @@ impl LlmRouter {
 
     pub fn active_cooldown_count(&self) -> usize {
         self.selector.active_cooldown_count()
+    }
+
+    pub(crate) fn flow_node_cooling(&self, node: &crate::live_flow::Node) -> bool {
+        let Some(provider) = &node.provider else {
+            return false;
+        };
+        match node.kind {
+            crate::live_flow::NodeKind::Key => self.key_balancer.key_cooling(provider, &node.label),
+            crate::live_flow::NodeKind::Host => {
+                self.selector.health_snapshot().iter().any(|target| {
+                    &target.provider == provider && target.cooldown_remaining_secs > 0
+                })
+            }
+            _ => false,
+        }
     }
 
     pub fn health_snapshot(&self) -> Vec<TargetHealthSnapshot> {

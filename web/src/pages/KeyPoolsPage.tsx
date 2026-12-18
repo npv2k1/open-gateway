@@ -9,6 +9,7 @@ import { api } from '../lib/api';
 import { keyStat, poolKeyLabel } from '../lib/keyPoolStats';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
 import { buildHref, isModifiedEvent } from '../lib/router';
+import { traceLogParams, traceLogRange, traceStatusQuery } from '../lib/traceLogs';
 import type { ApiKeyStrategy, GatewayConfig } from '../types';
 
 // ECharts is large; load it only when the key pools page shows charts
@@ -63,6 +64,17 @@ export function KeyPoolsPage({
     refetchInterval: 15000,
   });
 
+  const { data: requestStats } = useQuery({
+    queryKey: ['gateway', 'key-request-stats', statHours],
+    enabled: !!draft,
+    refetchInterval: 15000,
+    queryFn: async ({ signal }) => {
+      const range = traceLogRange(statHours);
+      const filter = { ...range, attempt_errors: 'true', summary_only: 'true', group_by_key: 'true' };
+      const page = await api.getFlowLogs(traceLogParams(filter), signal);
+      return { range, keys: new Map(page.by_key.map((key) => [key.key_label, key])) };
+    },
+  });
   if (!draft) {
     return (
       <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
@@ -73,11 +85,11 @@ export function KeyPoolsPage({
 
   const pools = Object.entries(draft.api_key_pools).sort(([a], [b]) => a.localeCompare(b));
   const statWindowLabel = STAT_WINDOWS.find((w) => w.hours === statHours)?.label ?? `${statHours}h`;
-  // Same window as the stats; the logs page reads `from` as UTC `YYYY-MM-DDTHH:MM`
   const logsQuery = (pool: string, idx: number, errorsOnly = false): Record<string, string> => ({
+    tab: 'flow',
+    ...(requestStats?.range ?? traceLogRange(statHours)),
     upstream_key: poolKeyLabel(pool, idx),
-    from: new Date(Date.now() - statHours * 3_600_000).toISOString().slice(0, 16),
-    ...(errorsOnly ? { upstream_key_failed: 'true' } : {}),
+    ...(errorsOnly ? { attempt_errors: 'true' } : {}),
   });
   const logsLink = (query: Record<string, string>) => ({
     href: buildHref('usage', query),
@@ -297,6 +309,7 @@ export function KeyPoolsPage({
                     const show = !!revealed[rk];
                     const kh = keyHealth.find((key) => key.pool === name && key.key_index === idx);
                     const ks = keyStat(stats, name, idx);
+                    const requestKey = requestStats?.keys.get(poolKeyLabel(name, idx));
                     const successPct = ks && ks.requests ? (ks.success / ks.requests) * 100 : null;
                     const errorPct = ks && ks.requests ? (ks.errors / ks.requests) * 100 : null;
                     return (
@@ -355,24 +368,27 @@ export function KeyPoolsPage({
                           )}
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums">
-                          {ks?.errors ? (
-                            <a
-                              {...logsLink(logsQuery(name, idx, true))}
-                              className="text-red-600 dark:text-red-400 hover:underline"
-                              title={[
-                                ks.rate_limited ? `429: ${ks.rate_limited}` : '',
-                                ks.auth_errors ? `auth: ${ks.auth_errors}` : '',
-                                ks.server_errors ? `5xx: ${ks.server_errors}` : '',
-                                ks.last_error_status ? `last: HTTP ${ks.last_error_status}` : '',
-                              ].filter(Boolean).join(' · ') || 'Open error logs'}
-                            >
-                              {ks.errors.toLocaleString()}
-                            </a>
-                          ) : (
-                            <span className="text-slate-300 dark:text-slate-600">0</span>
+                          <span className="text-slate-600 dark:text-slate-300" title="Errors in recorded attempt rows">
+                            {(ks?.errors ?? 0).toLocaleString()}
+                          </span>
+                          {!!requestKey?.requests && (
+                            <div className="text-[11px]">
+                              <a {...logsLink(logsQuery(name, idx, true))}
+                                className="text-red-600 hover:underline dark:text-red-400">
+                                {requestKey.requests.toLocaleString()} requests
+                              </a>
+                            </div>
+                          )}
+                          {!!requestKey?.rate_limited_requests && (
+                            <div className="text-[11px]">
+                              <a {...logsLink(traceStatusQuery(logsQuery(name, idx, true), 429))}
+                                className="text-amber-700 hover:underline dark:text-amber-400">
+                                429: {requestKey.rate_limited_requests.toLocaleString()}
+                              </a>
+                            </div>
                           )}
                           {errorPct !== null && ks?.errors ? (
-                            <div className="text-[10px] text-slate-400">{errorPct.toFixed(1)}%</div>
+                            <div className="text-[10px] text-slate-400">{errorPct.toFixed(1)}% of attempts</div>
                           ) : null}
                         </td>
                         <td className="px-4 py-2 text-right">

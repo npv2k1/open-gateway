@@ -228,7 +228,9 @@ pub async fn route_preview_handler(
         (None, None) => state.llm.config(),
     };
     let selector = selector.unwrap_or_else(|| state.llm.selector());
-    let cooling = |provider: &str, model: &str| selector.is_target_cooling_down(provider, model);
+    let cooling = |combo: Option<&str>, provider: &str, model: &str| {
+        selector.is_combo_target_cooling_down(combo, provider, model)
+    };
     match crate::llm::route_preview::preview(llm, source, &body.request, &cooling) {
         Ok(result) => Json(result).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
