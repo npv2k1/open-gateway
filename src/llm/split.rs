@@ -397,20 +397,28 @@ impl Pipeline<'_> {
             parent,
             next_id: std::cell::Cell::new(Some(log.id.clone())),
         };
-        let mut response = CHILD_SCOPE
-            .scope(
-                scope,
-                Box::pin(self.router.execute_chat_inner(
-                    IngressFormat::OpenAi,
-                    &headers,
-                    "/internal/split",
-                    self.input.client.clone(),
-                    request,
-                    true,
-                    None,
-                )),
-            )
-            .await;
+        let child = CHILD_SCOPE.scope(
+            scope,
+            Box::pin(self.router.execute_chat_inner(
+                IngressFormat::OpenAi,
+                &headers,
+                "/internal/split",
+                self.input.client.clone(),
+                request,
+                true,
+                None,
+            )),
+        );
+        let mut response = crate::request_trace::branch(
+            crate::request_trace::Target {
+                request_id: Some(&log.id),
+                gateway: Some(&self.router.gateway_id),
+                combo: Some(combo),
+                ..Default::default()
+            },
+            child,
+        )
+        .await;
         log.status = Some(response.status());
         if !response.headers().contains_key("x-open-gateway-request-id") {
             if let Ok(header) = HeaderValue::from_str(&log.id) {
@@ -737,7 +745,7 @@ impl LlmRouter {
             };
             let router = self.clone();
             let keepalive = events.sender.clone();
-            tokio::spawn(async move {
+            tokio::spawn(crate::request_trace::inherit(async move {
                 let pipeline = router.finish_split(input, Some(&events));
                 tokio::pin!(pipeline);
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -759,7 +767,7 @@ impl LlmRouter {
                         }
                     }
                 }
-            });
+            }));
             let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,

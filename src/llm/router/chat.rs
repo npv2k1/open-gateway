@@ -28,9 +28,11 @@ impl LlmRouter {
             .trim()
             .to_string();
         let early_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        crate::request_trace::identify(&self.gateway_id, None, None);
         let client = match self.authenticate(headers, master) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
+                crate::request_trace::identify(&self.gateway_id, Some(&early_id), None);
                 self.emit_early_rejection(&early_id, &req_model, status, &msg, 0.0);
                 return format_error_response(ingress, status, err_type, &msg);
             }
@@ -205,6 +207,11 @@ impl LlmRouter {
             .or_else(mcp_tool_loop::child_request_id)
             .or_else(|| responses::request_id(ingress))
             .unwrap_or_else(crate::arena::request_id);
+        crate::request_trace::identify(
+            &self.gateway_id,
+            Some(&request_id),
+            client.virtual_key().map(|key| key.id.as_str()),
+        );
         let guard_disabled = req_body
             .as_object_mut()
             .and_then(|body| body.remove("og_json_guard"))
@@ -258,6 +265,7 @@ impl LlmRouter {
             }
         };
 
+        crate::request_trace::combo(&route.virtual_model_id);
         let model_access = if split::is_child() {
             Ok(())
         } else {
@@ -1019,6 +1027,18 @@ impl LlmRouter {
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
+                        crate::request_trace::event(
+                            "quota_skipped",
+                            crate::request_trace::Target {
+                                request_id: Some(&request_id),
+                                gateway: Some(&self.gateway_id),
+                                combo: Some(&route.virtual_model_id),
+                                provider: Some(&target.provider),
+                                model: Some(&target.model),
+                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                host: provider_cfg.host.as_deref(),
+                            },
+                        );
                         last_status = StatusCode::TOO_MANY_REQUESTS;
                         last_error = message.into();
                         continue;
@@ -1054,7 +1074,7 @@ impl LlmRouter {
                 let (upstream_resp, key) = match self
                     .send_upstream_with_oauth_retry(
                         &mut collector,
-                        ordinal,
+                        &mut attempt,
                         &target.provider,
                         provider_cfg,
                         key,

@@ -88,6 +88,7 @@ pub(crate) struct ProviderAttempt {
     started_at: Instant,
     live: Option<(Arc<LiveLogHub>, String, String)>,
     reason: Option<String>,
+    trace: Option<crate::request_trace::Span>,
 }
 
 impl ProviderAttempt {
@@ -103,6 +104,7 @@ impl ProviderAttempt {
             started_at: Instant::now(),
             live: None,
             reason: None,
+            trace: None,
             record: NewProviderAttempt {
                 request_id: request_id.to_owned(),
                 ordinal,
@@ -121,7 +123,32 @@ impl ProviderAttempt {
         self
     }
 
-    fn finish(mut self, outcome: &str) {
+    fn start_trace(&mut self, key_label: &str, host: Option<&str>) {
+        let Some((_, gateway, combo)) = &self.live else {
+            return;
+        };
+        let key_label = crate::request_trace::key_label(key_label);
+        let target = crate::request_trace::Target {
+            request_id: Some(&self.record.request_id),
+            gateway: Some(gateway),
+            combo: Some(combo),
+            provider: Some(&self.record.provider),
+            model: Some(&self.record.model),
+            key_label: key_label.as_deref(),
+            host,
+        };
+        crate::request_trace::event("key_selected", target);
+        self.trace = crate::request_trace::Span::start(target);
+    }
+
+    fn finish_trace(&mut self, error: Option<&'static str>) {
+        if let Some(mut span) = self.trace.take() {
+            span.finish(error);
+        }
+    }
+
+    fn finish(mut self, outcome: &'static str) {
+        self.finish_trace((outcome != "success").then_some(outcome));
         self.record.outcome = outcome.to_owned();
     }
 }

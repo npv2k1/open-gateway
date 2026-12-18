@@ -112,7 +112,7 @@ impl LlmRouter {
     pub(in crate::llm) async fn send_upstream_with_oauth_retry(
         &self,
         collector: &mut CaptureCollector,
-        ordinal: u32,
+        attempt: &mut ProviderAttempt,
         provider_name: &str,
         provider_cfg: &LlmProviderConfig,
         key: &ResolvedProviderKey,
@@ -163,9 +163,9 @@ impl LlmRouter {
         let resp = self
             .execute_captured_upstream(
                 collector,
-                ordinal,
-                provider_name,
-                upstream_model,
+                attempt,
+                provider_cfg.host.as_deref(),
+                &key.label,
                 req_builder,
                 payload_bytes,
             )
@@ -174,6 +174,7 @@ impl LlmRouter {
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             if let (Some(ref cid), Some(ref oauth)) = (&key.oauth_connection_id, &self.oauth) {
+                attempt.finish_trace(Some("http_error"));
                 if let Ok(refreshed) = oauth
                     .force_refresh_connection(cid, Some("runtime_401"), key.secret.as_deref())
                     .await
@@ -193,9 +194,9 @@ impl LlmRouter {
                         let retry_resp = self
                             .execute_captured_upstream(
                                 collector,
-                                ordinal,
-                                provider_name,
-                                upstream_model,
+                                attempt,
+                                provider_cfg.host.as_deref(),
+                                &next_key.label,
                                 retry_req,
                                 payload_bytes,
                             )
@@ -226,30 +227,34 @@ impl LlmRouter {
     pub(in crate::llm) async fn execute_captured_upstream(
         &self,
         collector: &mut CaptureCollector,
-        attempt_no: u32,
-        provider: &str,
-        model: &str,
+        attempt: &mut ProviderAttempt,
+        host: Option<&str>,
+        key_label: &str,
         req_builder: reqwest::RequestBuilder,
         payload_bytes: &[u8],
     ) -> Result<reqwest::Response, reqwest::Error> {
+        let (client, built) = req_builder.build_split();
+        let built = built?;
         if collector.is_active() {
-            let (client, built) = req_builder.build_split();
-            let built = built?;
             let hdrs_json =
                 header_map_to_redacted_json(built.headers(), collector.redact_headers_config());
             let masked_url = clef::mask_cloudflare_url_account_id(built.url().as_str());
             collector.record_attempt_request(
-                attempt_no,
-                provider,
-                model,
+                attempt.record.ordinal,
+                &attempt.record.provider,
+                &attempt.record.model,
                 &masked_url,
                 hdrs_json,
                 payload_bytes,
                 "application/json",
             );
-            return client.execute(built).await;
         }
-        req_builder.send().await
+        attempt.start_trace(key_label, host);
+        let result = client.execute(built).await;
+        if let Some(span) = &mut attempt.trace {
+            span.received(&result);
+        }
+        result
     }
 
     /// Replay a previously captured upstream attempt payload directly against `(provider, model)`.

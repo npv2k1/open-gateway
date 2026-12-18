@@ -425,6 +425,8 @@ impl LiveGateway {
 
 /// Build the full inner Axum `Router` from `AppState` and `GatewayConfig`
 pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
+    let trace_writer =
+        crate::request_trace::Writer::start(state.storage.clone(), state.metrics.clone());
     let mut app = Router::new()
         .route(&config.health.path, get(health_handler))
         .route(&config.metrics.path, get(metrics_handler));
@@ -458,6 +460,10 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
             state.clone(),
             master_access_token_guard,
         ))
+        .layer(middleware::from_fn_with_state(
+            (trace_writer, Arc::new(config.clone())),
+            crate::request_trace::middleware,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -467,6 +473,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
                     axum::http::header::ETAG,
                     axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
                     axum::http::HeaderName::from_static("x-og-json-guard"),
+                    axum::http::HeaderName::from_static("x-open-gateway-trace-id"),
                 ]),
         )
         .layer(TraceLayer::new_for_http())

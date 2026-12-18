@@ -51,7 +51,7 @@ pub struct StreamLogContext {
 pub(super) fn spawn_sse_stream(
     upstream_resp: reqwest::Response,
     provider_fmt: ProviderFormat,
-    attempt: super::ProviderAttempt,
+    mut attempt: super::ProviderAttempt,
     reservation: Option<super::BudgetReservation>,
     hold: Option<super::shop::Hold>,
     mut ctx: StreamLogContext,
@@ -160,6 +160,17 @@ pub(super) fn spawn_sse_stream(
                 .err();
         }
 
+        if let Some(span) = &mut attempt.trace {
+            if state.provider_reported_error
+                || stream_err
+                    .as_deref()
+                    .is_some_and(|error| error != "Client disconnected")
+            {
+                span.stream_failed();
+            } else if tx.sender.is_closed() {
+                attempt.finish_trace(Some("client_disconnected"));
+            }
+        }
         attempt.finish(match stream_err.as_deref() {
             _ if state.provider_reported_error => "stream_error",
             None => "success",

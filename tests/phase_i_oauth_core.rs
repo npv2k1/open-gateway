@@ -29,6 +29,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -61,18 +62,21 @@ fn generate_ephemeral_pkcs8_pem() -> String {
     String::from_utf8(output.stdout).expect("PEM is UTF-8")
 }
 
-fn build_app(
-    toml: &str,
-    key_override: Option<[u8; 32]>,
-) -> (
+type TestApp = (
     Router,
     Arc<Storage>,
     Arc<OAuthManager>,
     Arc<GatewayMetrics>,
     Arc<LiveLogHub>,
-) {
+);
+
+fn build_app(toml: &str, key_override: Option<[u8; 32]>) -> TestApp {
+    build_app_with_storage(toml, key_override, Storage::open_in_memory().unwrap())
+}
+
+fn build_app_with_storage(toml: &str, key_override: Option<[u8; 32]>, storage: Storage) -> TestApp {
     let cfg = GatewayConfig::parse(toml).expect("test TOML should parse");
-    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let storage = Arc::new(storage);
     let metrics = Arc::new(GatewayMetrics::new());
     let live_logs = Arc::new(LiveLogHub::new());
     let mut oauth = OAuthManager::new(&cfg, storage.clone(), metrics.clone(), live_logs.clone());
@@ -1023,7 +1027,10 @@ targets = [{{ provider = "oa", model = "m" }}]
 "#
     );
 
-    let (app, _storage, oauth, _m, _l) = build_app(&toml, Some([0x88u8; 32]));
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("oauth-trace.sqlite");
+    let database = Storage::open(db.to_str().unwrap()).unwrap();
+    let (app, storage, oauth, _m, _l) = build_app_with_storage(&toml, Some([0x88u8; 32]), database);
     oauth
         .create_connection(
             "p",
@@ -1083,6 +1090,14 @@ targets = [{{ provider = "oa", model = "m" }}]
         .await
         .unwrap();
     assert_eq!(res1.status(), StatusCode::OK);
+    let trace_id = res1.headers()["x-open-gateway-trace-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let request_id = res1.headers()["x-open-gateway-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let b1: Value =
         serde_json::from_slice(&res1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b1["choices"][0]["message"]["content"], "Bearer tok_conn1_3");
@@ -1092,6 +1107,51 @@ targets = [{{ provider = "oa", model = "m" }}]
             "Bearer tok_conn1_1".to_string(),
             "Bearer tok_conn1_3".to_string()
         ]
+    );
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT span_id, parent_span_id, seq, http_status, error_type, request_id
+         FROM request_trace_steps WHERE trace_id = ?1 AND kind = 'send' ORDER BY seq",
+        )
+        .unwrap();
+    let spans = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = stmt
+                .query_map([&trace_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, u16>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            if rows.len() >= 2 {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("OAuth spans were persisted");
+    assert_eq!(spans.len(), 2);
+    assert_ne!(spans[0].0, spans[1].0);
+    assert!(spans[0].2 < spans[1].2);
+    assert_eq!((spans[0].3, spans[1].3), (401, 200));
+    assert_eq!(spans[0].4.as_deref(), Some("http_error"));
+    assert_eq!(spans[1].4, None);
+    assert!(spans
+        .iter()
+        .all(|row| row.1 == trace_id && row.5 == request_id));
+    assert_eq!(
+        storage.query_provider_attempts(&request_id).unwrap().len(),
+        1
     );
 
     // Case B: conn1 keeps 401ing even after refresh -> fails over to conn2 (tok_conn2_2)!

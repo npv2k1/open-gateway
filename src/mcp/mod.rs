@@ -747,11 +747,17 @@ impl McpGateway {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let mut resp = req
-            .json(rpc_body)
-            .send()
-            .await
-            .map_err(|e| (None, e.without_url().to_string(), true))?;
+        let key_label = crate::request_trace::key_label(&key.label);
+        let (result, mut span) = crate::request_trace::send(
+            req.json(rpc_body),
+            crate::request_trace::Target {
+                provider: Some(server_name),
+                key_label: key_label.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut resp = result.map_err(|e| (None, e.without_url().to_string(), true))?;
 
         let status = resp.status();
         let sc = status.as_u16();
@@ -769,6 +775,9 @@ impl McpGateway {
         const RPC_BODY_LIMIT: usize = 4 * 1024 * 1024;
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            if let Some(span) = &mut span {
+                span.finish(Some(crate::request_trace::transport_error(&e)));
+            }
             (
                 Some(sc),
                 format!("Failed reading MCP body: {}", e.without_url()),
@@ -776,6 +785,9 @@ impl McpGateway {
             )
         })? {
             if body.len().saturating_add(chunk.len()) > RPC_BODY_LIMIT {
+                if let Some(span) = &mut span {
+                    span.finish(Some("response_limit"));
+                }
                 return Err((
                     Some(sc),
                     "MCP response exceeded the transport limit".into(),
@@ -804,6 +816,9 @@ impl McpGateway {
         }
 
         if !status.is_success() {
+            if let Some(span) = &mut span {
+                span.finish(Some("http_error"));
+            }
             let retryable = is_retryable_status(sc);
             return Err((
                 Some(sc),
@@ -813,9 +828,15 @@ impl McpGateway {
         }
 
         if is_notification || body_text.trim().is_empty() {
+            if let Some(span) = &mut span {
+                span.finish(None);
+            }
             return Ok((json!({}), new_session_id));
         }
 
+        if let Some(span) = &mut span {
+            span.finish(Some("invalid_json"));
+        }
         let parsed = if content_type.contains("text/event-stream")
             || body_text.trim_start().starts_with("event:")
             || body_text.trim_start().starts_with("data:")
@@ -831,6 +852,9 @@ impl McpGateway {
             })?
         };
 
+        if let Some(span) = &mut span {
+            span.finish(parsed.get("error").is_some().then_some("rpc_error"));
+        }
         Ok((parsed, new_session_id))
     }
 
@@ -1851,6 +1875,11 @@ impl McpGateway {
         client: &AuthenticatedClient,
     ) -> Response {
         let request_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+        crate::request_trace::identify(
+            "mcp",
+            Some(&request_id),
+            client.virtual_key().map(|key| key.id.as_str()),
+        );
         let started_at = Instant::now();
         let combo = if body.is_array() {
             "batch".to_string()

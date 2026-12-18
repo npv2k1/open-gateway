@@ -35,6 +35,7 @@ impl LlmRouter {
     ) -> Result<Value, (StatusCode, &'static str, String, Option<HeaderMap>)> {
         let started_at = Instant::now();
         let request_id = request_id_override.unwrap_or_else(crate::arena::request_id);
+        crate::request_trace::identify(&self.gateway_id, Some(&request_id), None);
 
         let canonical = validate_decision_request(&req_body).map_err(|e| {
             let msg = e.to_string();
@@ -73,6 +74,7 @@ impl LlmRouter {
                 (StatusCode::NOT_FOUND, "invalid_request_error", msg, None)
             })?;
 
+        crate::request_trace::combo(&route.virtual_model_id);
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
@@ -257,6 +259,18 @@ impl LlmRouter {
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
+                        crate::request_trace::event(
+                            "quota_skipped",
+                            crate::request_trace::Target {
+                                request_id: Some(&request_id),
+                                gateway: Some(&self.gateway_id),
+                                combo: Some(&route.virtual_model_id),
+                                provider: Some(&target.provider),
+                                model: Some(&target.model),
+                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                host: provider_cfg.host.as_deref(),
+                            },
+                        );
                         last_status = StatusCode::TOO_MANY_REQUESTS;
                         last_error = message.into();
                         continue;
@@ -293,7 +307,7 @@ impl LlmRouter {
                 let (dec_resp, eff_key) = match self
                     .send_upstream_with_oauth_retry(
                         &mut collector,
-                        ordinal,
+                        &mut attempt,
                         &target.provider,
                         provider_cfg,
                         key,

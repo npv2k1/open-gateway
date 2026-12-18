@@ -60,6 +60,7 @@ impl LlmRouter {
                         }
                     }
                 }
+                crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
                 return Ok(AuthenticatedClient::VirtualKey(Box::new(vk)));
             }
         }

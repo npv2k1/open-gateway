@@ -275,6 +275,8 @@ impl Storage {
             ("llm_usage_logs", "tool_loop_json", "TEXT"),
             ("llm_provider_attempts", "key_label", "TEXT"),
             ("llm_provider_attempts", "timestamp", "TEXT"),
+            ("llm_provider_attempts", "trace_history", "TEXT"),
+            ("llm_provider_attempts", "trace_gateway", "TEXT"),
             ("captures", "traffic_type", "TEXT NOT NULL DEFAULT ''"),
             ("captures", "split_parent_id", "TEXT"),
         ] {
@@ -290,6 +292,7 @@ impl Storage {
                 )?;
             }
         }
+        request_trace::init(&migration)?;
         migration.commit()?;
 
         conn.execute_batch(
@@ -314,8 +317,9 @@ impl Storage {
         responses::init(&conn)?;
         mcp_tool_logs::init(&conn)?;
 
-        let reservation_lock = if let Some(path) = db_path {
-            let mut lock_path = std::fs::canonicalize(path)?.into_os_string();
+        let path = db_path.map(std::fs::canonicalize).transpose()?;
+        let reservation_lock = if let Some(path) = &path {
+            let mut lock_path = path.clone().into_os_string();
             lock_path.push(".reservations.lock");
             let lock = File::options()
                 .read(true)
@@ -344,6 +348,7 @@ impl Storage {
 
         Ok(Self {
             _reservation_lock: reservation_lock,
+            path,
             conn: Arc::new(Mutex::new(conn)),
         })
     }

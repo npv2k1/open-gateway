@@ -21,6 +21,7 @@ impl LlmRouter {
     ) -> Response {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        crate::request_trace::identify(&self.gateway_id, Some(&request_id), None);
         let client = match self.authenticate(headers, master) {
             Ok(c) => c,
             Err((status, err_type, msg)) => {
@@ -102,6 +103,7 @@ impl LlmRouter {
             }
         };
 
+        crate::request_trace::combo(&route.virtual_model_id);
         if let Err((status, err_type, msg)) =
             self.check_model_acl(&client, &requested_model, &route.virtual_model_id)
         {
@@ -273,6 +275,18 @@ impl LlmRouter {
                 let quota = match self.admit_upstream(key, target) {
                     Ok(quota) => quota,
                     Err(message) => {
+                        crate::request_trace::event(
+                            "quota_skipped",
+                            crate::request_trace::Target {
+                                request_id: Some(&request_id),
+                                gateway: Some(&self.gateway_id),
+                                combo: Some(&route.virtual_model_id),
+                                provider: Some(&target.provider),
+                                model: Some(&target.model),
+                                key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                                host: provider_cfg.host.as_deref(),
+                            },
+                        );
                         last_status = StatusCode::TOO_MANY_REQUESTS;
                         last_error = message.into();
                         continue;
@@ -307,7 +321,7 @@ impl LlmRouter {
                 let (emb_resp, eff_key) = match self
                     .send_upstream_with_oauth_retry(
                         &mut collector,
-                        ordinal,
+                        &mut attempt,
                         &target.provider,
                         provider_cfg,
                         key,
@@ -342,6 +356,7 @@ impl LlmRouter {
                     Ok(resp) if resp.status().is_success() => {
                         let status_code = resp.status().as_u16();
                         attempt.record.status_code = Some(status_code);
+                        let trace = attempt.trace.take();
                         attempt.finish("success");
                         self.selector
                             .record_success(&target.provider, &target.model);
@@ -357,7 +372,12 @@ impl LlmRouter {
                         } else {
                             "{}".to_string()
                         };
-                        let raw_resp_txt = resp.text().await.unwrap_or_default();
+                        let raw_response = resp.text().await;
+                        let body_error = raw_response
+                            .as_ref()
+                            .err()
+                            .map(crate::request_trace::transport_error);
+                        let raw_resp_txt = raw_response.unwrap_or_default();
                         if collector.is_active() {
                             collector.record_attempt_response(
                                 ordinal,
@@ -369,8 +389,13 @@ impl LlmRouter {
                                 "application/json",
                             );
                         }
-                        let parsed: Value =
-                            serde_json::from_str(&raw_resp_txt).unwrap_or_else(|_| json!({}));
+                        let parsed = serde_json::from_str(&raw_resp_txt);
+                        if let Some(mut span) = trace {
+                            span.finish(
+                                body_error.or_else(|| parsed.is_err().then_some("invalid_json")),
+                            );
+                        }
+                        let parsed: Value = parsed.unwrap_or_else(|_| json!({}));
                         let (out, usage): (Value, UsageInfo) = match provider_cfg.format {
                             ProviderFormat::Gemini => gemini_embedding_to_openai(
                                 &parsed,

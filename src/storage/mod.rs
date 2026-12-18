@@ -11,6 +11,7 @@ mod key_pool_stats;
 pub mod mcp_tool_logs;
 pub mod oauth;
 mod provider_models;
+pub(crate) mod request_trace;
 pub mod response_cache;
 pub(crate) mod responses;
 mod schema;
@@ -49,6 +50,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
+    path: Option<std::path::PathBuf>,
     // All live handles share this advisory lock, including handles retained during reload.
     _reservation_lock: Option<Arc<File>>,
 }

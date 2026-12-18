@@ -39,6 +39,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod plugins;
 pub mod proxy;
+mod request_trace;
 pub mod sandbox;
 pub mod server;
 pub mod static_files;

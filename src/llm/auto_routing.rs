@@ -321,15 +321,23 @@ impl LlmRouter {
             "questions": { "route": question }
         });
         let criteria = req_body["questions"]["route"]["criteria"].clone();
-        match decision_router
-            .execute_decision_internal(
-                AuthenticatedClient::Master,
-                req_body,
-                Some(timeout),
-                Some(decision_id),
-                None,
-            )
-            .await
+        let decision = decision_router.execute_decision_internal(
+            AuthenticatedClient::Master,
+            req_body,
+            Some(timeout),
+            Some(decision_id.clone()),
+            None,
+        );
+        match crate::request_trace::branch(
+            crate::request_trace::Target {
+                request_id: Some(&decision_id),
+                gateway: Some(&auto_cfg.decision_gateway),
+                combo: Some(&auto_cfg.decision_combo),
+                ..Default::default()
+            },
+            decision,
+        )
+        .await
         {
             Ok(res) => parse_decision(&res["body"], &criteria),
             Err((StatusCode::GATEWAY_TIMEOUT, _, _, _)) => Err("strong-decision-timeout"),
@@ -411,6 +419,18 @@ impl LlmRouter {
                 )
                 .map_err(|_| "strong-decision-unavailable")?;
             let Ok(quota) = self.admit_upstream(key, target) else {
+                crate::request_trace::event(
+                    "quota_skipped",
+                    crate::request_trace::Target {
+                        request_id: Some(decision_id),
+                        gateway: Some(&self.gateway_id),
+                        combo: Some(requested_model_label),
+                        provider: Some(&target.provider),
+                        model: Some(&target.model),
+                        key_label: crate::request_trace::key_label(&key.label).as_deref(),
+                        host: provider.host.as_deref(),
+                    },
+                );
                 continue;
             };
             let started_at = Instant::now();
@@ -422,7 +442,16 @@ impl LlmRouter {
                 Some(&key.label),
             )
             .with_live(&self.live_logs, &self.gateway_id, requested_model_label);
-            let response = match request.timeout(timeout).json(payload).send().await {
+            let (client, request) = request.timeout(timeout).json(payload).build_split();
+            let request = match request {
+                Ok(request) => request,
+                Err(_) => {
+                    attempt.finish("transport_error");
+                    return Err("strong-decision-error");
+                }
+            };
+            attempt.start_trace(&key.label, provider.host.as_deref());
+            let response = match client.execute(request).await {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => {
                     attempt.finish("timeout");
@@ -434,6 +463,9 @@ impl LlmRouter {
                 }
             };
             let status = response.status();
+            if let Some(span) = &mut attempt.trace {
+                span.status(status);
+            }
             attempt.record.status_code = Some(status.as_u16());
             if !status.is_success() {
                 attempt.finish("http_error");

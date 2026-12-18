@@ -318,6 +318,15 @@ impl LlmSelector {
 
         for c in candidates.drain(..) {
             if let Some(until) = cooldown_at(&c.provider, &c.model) {
+                crate::request_trace::event(
+                    "cooldown_deferred",
+                    crate::request_trace::Target {
+                        combo: Some(&model_cfg.id),
+                        provider: Some(&c.provider),
+                        model: Some(&c.model),
+                        ..Default::default()
+                    },
+                );
                 cooled.push((c, until));
             } else {
                 healthy.push(c);

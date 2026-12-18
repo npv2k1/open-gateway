@@ -776,6 +776,8 @@ struct InteractionCancelGuard {
     cancel_url: String,
     client: reqwest::Client,
     provider_cfg: LlmProviderConfig,
+    provider: String,
+    model: String,
     key: ResolvedProviderKey,
     api_revision: Option<String>,
     default_timeout_secs: u64,
@@ -790,6 +792,7 @@ impl InteractionCancelGuard {
         base_url: &str,
         client: reqwest::Client,
         provider_cfg: LlmProviderConfig,
+        target: &ResolvedTarget,
         key: ResolvedProviderKey,
         api_revision: Option<String>,
         default_timeout_secs: u64,
@@ -803,6 +806,8 @@ impl InteractionCancelGuard {
             cancel_url,
             client,
             provider_cfg,
+            provider: target.provider.clone(),
+            model: target.model.clone(),
             key,
             api_revision,
             default_timeout_secs,
@@ -826,8 +831,33 @@ impl InteractionCancelGuard {
             self.api_revision.as_deref(),
             self.default_timeout_secs,
         );
-        let parsed = match req.send().await {
-            Ok(resp) => resp.json::<Value>().await.ok(),
+        let key_label = crate::request_trace::key_label(&self.key.label);
+        let (result, mut span) = crate::request_trace::send(
+            req,
+            crate::request_trace::Target {
+                provider: Some(&self.provider),
+                model: Some(&self.model),
+                key_label: key_label.as_deref(),
+                host: self.provider_cfg.host.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let parsed = match result {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.json::<Value>().await;
+                if let Some(span) = &mut span {
+                    span.finish(if !status.is_success() {
+                        Some("http_error")
+                    } else if body.is_err() {
+                        Some("invalid_json")
+                    } else {
+                        None
+                    });
+                }
+                body.ok()
+            }
             Err(e) => {
                 warn!(
                     interaction_id = %self.interaction_id,
@@ -865,13 +895,15 @@ impl Drop for InteractionCancelGuard {
         let client = self.client.clone();
         let cancel_url = self.cancel_url.clone();
         let provider_cfg = self.provider_cfg.clone();
+        let provider = self.provider.clone();
+        let model = self.model.clone();
         let key = self.key.clone();
         let api_rev = self.api_revision.clone();
         let timeout = self.default_timeout_secs;
         let id = self.interaction_id.clone();
         let storage = self.storage.clone();
         let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
-        tokio::spawn(async move {
+        tokio::spawn(crate::request_trace::inherit(async move {
             let req = build_upstream_interaction_request(
                 &client,
                 reqwest::Method::POST,
@@ -881,7 +913,22 @@ impl Drop for InteractionCancelGuard {
                 api_rev.as_deref(),
                 timeout,
             );
-            let _ = req.send().await;
+            let key_label = crate::request_trace::key_label(&key.label);
+            let (result, mut span) = crate::request_trace::send(
+                req,
+                crate::request_trace::Target {
+                    provider: Some(&provider),
+                    model: Some(&model),
+                    key_label: key_label.as_deref(),
+                    host: provider_cfg.host.as_deref(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            if let (Some(span), Ok(response)) = (&mut span, result) {
+                span.finish((!response.status().is_success()).then_some("http_error"));
+            }
+            drop(span);
             let _ = storage.update_agent_interaction(
                 &id,
                 "cancelled",
@@ -897,7 +944,7 @@ impl Drop for InteractionCancelGuard {
                 None,
                 None,
             );
-        });
+        }));
     }
 }
 
@@ -1137,10 +1184,29 @@ async fn create_interaction_with_failover(
             )
             .json(payload);
 
-            match req.send().await {
+            let key_label = crate::request_trace::key_label(&key.label);
+            let (result, mut span) = crate::request_trace::send(
+                req,
+                crate::request_trace::Target {
+                    gateway: Some(&router.gateway_id),
+                    combo: Some(&route.virtual_model_id),
+                    provider: Some(&target.provider),
+                    model: Some(&target.model),
+                    key_label: key_label.as_deref(),
+                    host: provider_cfg.host.as_deref(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            match result {
                 Ok(resp) => {
                     let sc = resp.status();
-                    let body_bytes = resp.bytes().await.unwrap_or_default();
+                    let body = resp.bytes().await;
+                    let body_error = body
+                        .as_ref()
+                        .err()
+                        .map(crate::request_trace::transport_error);
+                    let body_bytes = body.unwrap_or_default();
                     if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
                         c.record_attempt_response(
                             attempt_ordinal,
@@ -1153,6 +1219,17 @@ async fn create_interaction_with_failover(
                         );
                     }
                     let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+                    if let Some(span) = &mut span {
+                        span.finish(body_error.or_else(|| {
+                            if !sc.is_success() {
+                                Some("http_error")
+                            } else if parsed.is_none() {
+                                Some("invalid_json")
+                            } else {
+                                None
+                            }
+                        }));
+                    }
 
                     // NEVER retry a create that returned an interaction ID (work may have started).
                     if sc.is_success() {
@@ -1355,7 +1432,7 @@ async fn send_poll_or_cancel(
         );
     }
 
-    let resp = build_upstream_interaction_request(
+    let req = build_upstream_interaction_request(
         &router.client,
         method,
         url,
@@ -1363,10 +1440,21 @@ async fn send_poll_or_cancel(
         &key,
         inbound_revision,
         router.config.default_timeout_seconds,
+    );
+    let key_label = crate::request_trace::key_label(&key.label);
+    let (result, mut span) = crate::request_trace::send(
+        req,
+        crate::request_trace::Target {
+            gateway: Some(&router.gateway_id),
+            provider: Some(&rec.provider),
+            model: Some(&rec.model),
+            key_label: key_label.as_deref(),
+            host: provider_cfg.host.as_deref(),
+            ..Default::default()
+        },
     )
-    .send()
-    .await
-    .map_err(|e| {
+    .await;
+    let resp = result.map_err(|e| {
         let msg = format!("Upstream interaction request failed: {}", e.without_url());
         if let Some(c) = collector.as_deref_mut().filter(|c| c.is_active()) {
             c.record_attempt_response(
@@ -1383,7 +1471,12 @@ async fn send_poll_or_cancel(
     })?;
 
     let sc = resp.status();
-    let bytes = resp.bytes().await.unwrap_or_default();
+    let body = resp.bytes().await;
+    let body_error = body
+        .as_ref()
+        .err()
+        .map(crate::request_trace::transport_error);
+    let bytes = body.unwrap_or_default();
     if let Some(c) = collector.filter(|c| c.is_active()) {
         c.record_attempt_response(
             1,
@@ -1396,9 +1489,16 @@ async fn send_poll_or_cancel(
         );
     }
     if !sc.is_success() {
+        if let Some(span) = &mut span {
+            span.finish(body_error.or(Some("http_error")));
+        }
         return Err((sc, String::from_utf8_lossy(&bytes).to_string()));
     }
-    let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+    let parsed = serde_json::from_slice(&bytes);
+    if let Some(span) = &mut span {
+        span.finish(body_error.or_else(|| parsed.is_err().then_some("invalid_json")));
+    }
+    let val: Value = parsed.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
             format!("Upstream returned invalid JSON: {e}"),
@@ -1886,6 +1986,7 @@ pub(crate) async fn execute_chat_wrapper(
         &base_url,
         router.client.clone(),
         chosen_pcfg.clone(),
+        &chosen_target,
         chosen_key.clone(),
         inbound_rev.clone(),
         router.config.default_timeout_seconds,
@@ -1902,7 +2003,7 @@ pub(crate) async fn execute_chat_wrapper(
         let key_label = chosen_key.label.clone();
         let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
 
-        tokio::spawn(async move {
+        tokio::spawn(crate::request_trace::inherit(async move {
             let mut latest = initial_clone;
             let mut emitted_steps = 0usize;
             let mut sent_role = false;
@@ -2169,7 +2270,7 @@ pub(crate) async fn execute_chat_wrapper(
                     }
                 }
             }
-        });
+        }));
 
         let body = Body::from_stream(ReceiverStream::new(rx));
         let mut resp = Response::new(body);

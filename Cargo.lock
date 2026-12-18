@@ -2244,6 +2244,7 @@ dependencies = [
  "crossterm 0.27.0",
  "futures",
  "hmac 0.12.1",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
