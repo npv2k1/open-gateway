@@ -404,6 +404,21 @@ impl LlmRouter {
         self.selector.active_cooldown_count()
     }
 
+    pub(crate) fn flow_node_cooling(&self, node: &crate::live_flow::Node) -> bool {
+        let Some(provider) = &node.provider else {
+            return false;
+        };
+        match node.kind {
+            crate::live_flow::NodeKind::Key => self.key_balancer.key_cooling(provider, &node.label),
+            crate::live_flow::NodeKind::Host => {
+                self.selector.health_snapshot().iter().any(|target| {
+                    &target.provider == provider && target.cooldown_remaining_secs > 0
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub fn health_snapshot(&self) -> Vec<TargetHealthSnapshot> {
         self.selector.health_snapshot()
     }

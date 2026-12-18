@@ -84,6 +84,7 @@ impl QuotaKey {
 struct KeyRuntimeState {
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
+    label: Option<String>,
     last_status: Option<u16>,
     last_error: Option<String>,
     total_requests: u64,
@@ -363,7 +364,14 @@ impl ProviderKeyBalancer {
         cooldown_secs: u64,
     ) {
         let scope = Self::key_scope(provider, key);
-        self.record_failure(&scope, key.health_index(), status, error, cooldown_secs);
+        self.record_failure_for(
+            &scope,
+            key.health_index(),
+            Some(&key.label),
+            status,
+            error,
+            cooldown_secs,
+        );
     }
 
     pub fn record_success(&self, provider: &str, key_index: Option<usize>) {
@@ -388,11 +396,26 @@ impl ProviderKeyBalancer {
         error: String,
         cooldown_secs: u64,
     ) {
+        self.record_failure_for(provider, key_index, None, status, error, cooldown_secs);
+    }
+
+    fn record_failure_for(
+        &self,
+        provider: &str,
+        key_index: Option<usize>,
+        label: Option<&str>,
+        status: Option<u16>,
+        error: String,
+        cooldown_secs: u64,
+    ) {
         let Some(idx) = key_index else {
             return;
         };
         if let Ok(mut states) = self.states.write() {
             let entry = states.entry((provider.to_string(), idx)).or_default();
+            if let Some(label) = label {
+                entry.label = Some(label.to_owned());
+            }
             entry.consecutive_failures += 1;
             entry.total_requests += 1;
             entry.total_failures += 1;
@@ -402,6 +425,21 @@ impl ProviderKeyBalancer {
                 entry.cooldown_until = Some(Instant::now() + Duration::from_secs(cooldown_secs));
             }
         }
+    }
+
+    pub(crate) fn key_cooling(&self, provider: &str, label: &str) -> bool {
+        let pool = self
+            .provider_pools
+            .get(provider)
+            .map(|name| format!("pool:{name}"));
+        let now = Instant::now();
+        self.states.read().is_ok_and(|states| {
+            states.iter().any(|((scope, _), state)| {
+                (scope == provider || pool.as_deref() == Some(scope.as_str()))
+                    && state.label.as_deref() == Some(label)
+                    && state.cooldown_until.is_some_and(|until| until > now)
+            })
+        })
     }
 
     pub fn reset_cooldown(&self, provider: Option<&str>) {

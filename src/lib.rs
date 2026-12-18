@@ -32,6 +32,7 @@ pub mod handlers;
 pub mod health;
 pub mod hosts;
 pub mod live;
+mod live_flow;
 pub mod live_logs;
 pub mod llm;
 pub mod mcp;

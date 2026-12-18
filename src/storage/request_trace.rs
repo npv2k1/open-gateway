@@ -283,3 +283,150 @@ mod tests {
         );
     }
 }
+
+#[derive(Deserialize)]
+pub(crate) struct FlowLogFilter {
+    pub from: i64,
+    pub to: i64,
+    pub offset: Option<u64>,
+    pub gateway: Option<String>,
+    pub combo: Option<String>,
+    pub errors_only: Option<bool>,
+    pub kind: Option<crate::live_flow::NodeKind>,
+    pub label: Option<String>,
+    pub depth: Option<u8>,
+    pub node_gateway: Option<String>,
+    pub node_provider: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FlowLogRow {
+    trace_id: String,
+    request_id: Option<String>,
+    started_at: String,
+    operation: String,
+    gateway: Option<String>,
+    combo: Option<String>,
+    http_status: Option<u16>,
+    upstream_error_status: Option<u16>,
+    outcome: String,
+    latency_ms: f64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FlowLogPage {
+    rows: Vec<FlowLogRow>,
+    more: bool,
+}
+
+impl Storage {
+    pub(crate) fn flow_logs(&self, filter: &FlowLogFilter) -> anyhow::Result<FlowLogPage> {
+        use crate::live_flow::NodeKind;
+        const FAILED_SPAN: &str =
+            "s.kind = 'send' AND s.error_type NOT IN ('cancelled', 'client_disconnected')";
+        const PAGE_SIZE: usize = 25;
+        let from =
+            chrono::DateTime::from_timestamp(filter.from, 0).context("invalid flow start")?;
+        let to = chrono::DateTime::from_timestamp(filter.to, 0).context("invalid flow end")?;
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![from.to_rfc3339().into(), to.to_rfc3339().into()];
+        let mut predicates = vec!["r.started_at >= ? AND r.started_at < ?".to_owned()];
+        for (column, value) in [("r.gateway", &filter.gateway), ("r.combo", &filter.combo)] {
+            if let Some(value) = value {
+                predicates.push(format!("{column} = ?"));
+                values.push(value.clone().into());
+            }
+        }
+
+        if let (Some(kind), Some(label)) = (filter.kind, &filter.label) {
+            match kind {
+                NodeKind::VirtualKey => predicates.push("r.virtual_key_id = ?".into()),
+                NodeKind::Application => {
+                    predicates.push("(r.virtual_key_id IS NULL AND r.operation = ?)".into())
+                }
+                NodeKind::Gateway => predicates.push(if filter.node_gateway.is_some() {
+                    "r.gateway = ?".into()
+                } else {
+                    "(r.gateway IS NULL AND ? = 'Unresolved gateway')".into()
+                }),
+                NodeKind::Combo => {
+                    if let Some(gateway) = &filter.node_gateway {
+                        predicates.push("r.gateway = ?".into());
+                        values.push(gateway.clone().into());
+                    }
+                    let depth = filter.depth.unwrap_or_default().min(7);
+                    let child = format!(
+                        "EXISTS (SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND s.kind = 'send' AND json_extract(s.combo_path, '$[{depth}]') = ?)"
+                    );
+                    if depth == 0 {
+                        predicates.push(format!("(r.combo = ? OR {child})"));
+                        values.push(label.clone().into());
+                    } else {
+                        predicates.push(child);
+                    }
+                }
+                NodeKind::Provider | NodeKind::Host | NodeKind::Key => {
+                    let mut clause = String::from("EXISTS (SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND s.kind = 'send'");
+                    for (column, value) in [
+                        ("s.gateway", &filter.node_gateway),
+                        ("s.provider", &filter.node_provider),
+                    ] {
+                        if let Some(value) = value {
+                            clause.push_str(&format!(" AND {column} = ?"));
+                            values.push(value.clone().into());
+                        }
+                    }
+                    clause.push_str(match kind {
+                        NodeKind::Provider => " AND s.host IS NULL AND s.provider = ?)",
+                        NodeKind::Host => " AND s.host = ?)",
+                        _ => " AND s.key_label = ?)",
+                    });
+                    predicates.push(clause);
+                }
+            }
+            values.push(label.clone().into());
+        }
+
+        if filter.errors_only.unwrap_or(false) {
+            predicates.push(format!(
+                "(r.http_status >= 400 OR r.outcome = 'stream_error' OR EXISTS (
+                    SELECT 1 FROM request_trace_steps s WHERE s.trace_id = r.trace_id AND {FAILED_SPAN}
+                ))"
+            ));
+        }
+        values.push((PAGE_SIZE as i64 + 1).into());
+        values.push((filter.offset.unwrap_or_default().min(i64::MAX as u64) as i64).into());
+        let query = format!(
+            "SELECT r.trace_id, r.request_id, r.started_at, r.operation, r.gateway, r.combo, r.http_status,
+                (SELECT s.http_status FROM request_trace_steps s
+                 WHERE s.trace_id = r.trace_id AND {FAILED_SPAN} ORDER BY s.seq DESC LIMIT 1),
+                r.outcome, r.latency_ms
+             FROM request_traces r WHERE {} ORDER BY r.started_at DESC, r.trace_id LIMIT ? OFFSET ?",
+            predicates.join(" AND ")
+        );
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DB lock error"))?;
+        let mut query = conn.prepare(&query)?;
+        let mut rows = query
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                Ok(FlowLogRow {
+                    trace_id: r.get(0)?,
+                    request_id: r.get(1)?,
+                    started_at: r.get(2)?,
+                    operation: r.get(3)?,
+                    gateway: r.get(4)?,
+                    combo: r.get(5)?,
+                    http_status: r.get(6)?,
+                    upstream_error_status: r.get(7)?,
+                    outcome: r.get(8)?,
+                    latency_ms: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = rows.len() > PAGE_SIZE;
+        rows.truncate(PAGE_SIZE);
+        Ok(FlowLogPage { rows, more })
+    }
+}

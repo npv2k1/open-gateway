@@ -300,6 +300,7 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
         &format!("{}/api/logs/stream", base),
         get(logs_stream_handler),
     )
+    .route(&format!("{}/api/logs/flow", base), get(flow_logs_handler))
     .route(
         &format!("{}/api/tasks/health", base),
         get(tasks_health_handler),

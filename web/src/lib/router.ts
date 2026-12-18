@@ -21,6 +21,7 @@ export type NavTab =
   | 'combo-slo'
   | 'forecast'
   | 'flow-graph'
+  | 'live-flow'
   | 'alerts'
   | 'mcp'
   | 'sandbox-providers'
@@ -47,6 +48,7 @@ export const TAB_PATHS: Record<NavTab, string> = {
   'combo-slo': '/observe/slo',
   forecast: '/observe/forecast',
   'flow-graph': '/observe/flow',
+  'live-flow': '/observe/live',
   alerts: '/observe/alerts',
   mcp: '/mcp',
   'sandbox-providers': '/sandbox/providers',

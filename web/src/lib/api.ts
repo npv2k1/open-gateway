@@ -584,7 +584,11 @@ export const api = {
       `${getBasePath()}/api/gateways/${encodeURIComponent(gw)}/providers/${encodeURIComponent(provider)}/models${refresh ? '?refresh=1' : ''}`,
       { signal },
     ),
+  getFlowLogs: (query: URLSearchParams, signal?: AbortSignal) =>
+    requestJson<import('./liveFlow').FlowLogPage>(`${getBasePath()}/api/logs/flow?${query}`, { signal }),
   buildLogsStreamUrl: (params: {
+    flow?: boolean;
+    window?: number;
     gateway?: string;
     combo?: string;
     provider?: string;

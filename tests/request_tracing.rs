@@ -115,6 +115,8 @@ async fn request_metadata_covers_early_errors_cache_and_disconnect_with_billing_
     let cfg = GatewayConfig::parse(&format!(r#"
 [llm]
 db_path = {:?}
+[ui]
+enabled = true
 [master_access_token]
 enabled = true
 tokens = ["Bearer local-test"]
@@ -239,7 +241,11 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
     assert_eq!(metadata, 0);
 
     let failure = PAYLOAD.replace("trace-private-prompt", "simulate rate limit");
-    let response = app.oneshot(request(CHAT, failure, true)).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(request(CHAT, failure, true))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let id = trace_id(&response);
     to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -273,5 +279,58 @@ targets = [{{ provider = "up", model = "m", input_cost_per_million = 2.0, output
             "trace error leaked fixture {forbidden}"
         );
     }
+    let sse = app
+        .clone()
+        .oneshot(
+            Request::get("/_gateway/api/logs/stream?flow=true&window=60")
+                .header("authorization", "Bearer local-test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut body = sse.into_body();
+    let snapshot = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut pending = String::new();
+        'snapshot: loop {
+            let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            pending.push_str(std::str::from_utf8(&bytes).unwrap());
+            while let Some(end) = pending.find("\n\n") {
+                let frame: String = pending.drain(..end + 2).collect();
+                if frame.lines().any(|line| line == "event: snapshot") {
+                    let raw = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap();
+                    let snapshot: Value = serde_json::from_str(raw).unwrap();
+                    if snapshot["requests"] == 7 {
+                        break 'snapshot snapshot;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot["errors"], 4);
+    let logs_path = format!(
+        "/_gateway/api/logs/flow?from={}&to={}&kind=key&label=default&node_provider=up&node_gateway=chat&errors_only=true",
+        snapshot["from"], snapshot["to"]
+    );
+    let logs = app
+        .oneshot(
+            Request::get(logs_path)
+                .header("authorization", "Bearer local-test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs.status(), StatusCode::OK);
+    let page: Value =
+        serde_json::from_slice(&to_bytes(logs.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["trace_id"], id);
     upstream.abort();
 }

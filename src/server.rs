@@ -57,6 +57,7 @@ pub struct LiveGateway {
     storage_slot: RwLock<(String, Arc<Storage>)>,
     responses_retention_days: AtomicU32,
     capture: Arc<crate::capture::CaptureService>,
+    live_logs: Arc<crate::live_logs::LiveLogHub>,
     oauth: Arc<crate::oauth::OAuthManager>,
     alerts: Arc<crate::alerts::AlertManager>,
     doctor: Arc<crate::doctor::DoctorService>,
@@ -96,7 +97,7 @@ impl LiveGateway {
             &initial_config,
             storage.clone(),
             metrics.clone(),
-            live_logs,
+            live_logs.clone(),
         );
         oauth.set_alerts(alerts.clone());
         oauth.start_background_refresh();
@@ -115,6 +116,7 @@ impl LiveGateway {
             storage_slot: RwLock::new((initial_config.llm.db_path.clone(), storage.clone())),
             responses_retention_days: AtomicU32::new(initial_config.responses.retention_days),
             capture,
+            live_logs,
             oauth,
             alerts,
             doctor: Arc::new(crate::doctor::DoctorService::new()),
@@ -297,7 +299,7 @@ impl LiveGateway {
         };
         self.capture.update_config(config.capture.clone());
         self.oauth.update_config(&config);
-        let live_logs = Arc::new(crate::live_logs::LiveLogHub::new());
+        let live_logs = self.live_logs.clone();
         let mcp = Arc::new(
             McpGateway::new(config.mcp.clone(), api_key_selectors.clone())
                 .with_oauth(self.oauth.clone())
@@ -461,7 +463,11 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
             master_access_token_guard,
         ))
         .layer(middleware::from_fn_with_state(
-            (trace_writer, Arc::new(config.clone())),
+            (
+                trace_writer,
+                Arc::new(config.clone()),
+                state.live_logs.flow.clone(),
+            ),
             crate::request_trace::middleware,
         ))
         .layer(

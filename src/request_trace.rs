@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     config::GatewayConfig,
+    live_flow::{FlowHub, FlowSpan, SendSpan},
     live_logs::now_iso,
     metrics::GatewayMetrics,
     storage::{request_trace::TraceConnection, Storage},
@@ -43,6 +44,7 @@ fn bounded(value: &str) -> String {
     value[..end].to_owned()
 }
 
+#[derive(Clone)]
 pub(crate) struct RequestRecord {
     pub trace_id: Uuid,
     pub started_at: String,
@@ -163,6 +165,24 @@ struct Trace {
     seq: AtomicU32,
     nodes: Mutex<RequestNodes>,
     stream_failed: AtomicBool,
+    flow: Option<FlowLifecycle>,
+}
+
+struct FlowLifecycle {
+    hub: Arc<FlowHub>,
+    spans: Mutex<Vec<SendSpan>>,
+    request: Mutex<Option<RequestRecord>>,
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if let Some(flow) = &mut self.flow {
+            if let Some(request) = flow.request.get_mut().unwrap().take() {
+                flow.hub
+                    .record(request, std::mem::take(flow.spans.get_mut().unwrap()));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -458,6 +478,11 @@ impl Drop for Span {
                 .to_owned()
             });
         }
+        if let Some(flow) = &self.trace.flow {
+            if let Some(span) = FlowSpan::from_step(&self.row) {
+                flow.spans.lock().unwrap().push(span);
+            }
+        }
         let row = std::mem::take(&mut self.row);
         self.trace.writer.emit(Record::Step(row));
     }
@@ -482,7 +507,7 @@ impl Drop for RequestGuard {
             } else {
                 self.outcome
             };
-        self.trace.writer.emit(Record::Request(RequestRecord {
+        let record = RequestRecord {
             trace_id: self.trace.id,
             started_at: std::mem::take(&mut self.started_at),
             operation: self.operation,
@@ -494,7 +519,11 @@ impl Drop for RequestGuard {
             outcome,
             cache_hit: self.cache_hit,
             latency_ms: self.started.elapsed().as_secs_f64() * 1000.0,
-        }));
+        };
+        if let Some(flow) = &self.trace.flow {
+            *flow.request.lock().unwrap() = Some(record.clone());
+        }
+        self.trace.writer.emit(Record::Request(record));
     }
 }
 
@@ -537,7 +566,7 @@ impl HttpBody for TracedBody {
 }
 
 pub(crate) async fn middleware(
-    State((writer, config)): State<(Writer, Arc<GatewayConfig>)>,
+    State((writer, config, flow)): State<(Writer, Arc<GatewayConfig>, Arc<FlowHub>)>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -566,6 +595,11 @@ pub(crate) async fn middleware(
             ..Default::default()
         }),
         stream_failed: AtomicBool::new(false),
+        flow: Some(FlowLifecycle {
+            hub: flow,
+            spans: Mutex::default(),
+            request: Mutex::default(),
+        }),
     });
     let mut guard = RequestGuard {
         trace: trace.clone(),
@@ -663,6 +697,7 @@ mod tests {
             seq: AtomicU32::new(1),
             nodes: Mutex::new(RequestNodes::default()),
             stream_failed: AtomicBool::new(false),
+            flow: None,
         });
         let scope = Scope {
             parent: trace.id,

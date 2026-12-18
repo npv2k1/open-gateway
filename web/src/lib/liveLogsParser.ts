@@ -240,19 +240,7 @@ export type ParsedSseMessage =
   | { kind: 'event'; event: LiveLogEvent };
 
 export function createSseFrameParser(onMessage: (msg: ParsedSseMessage) => void) {
-  let buffer = '';
-  let curEvent = '';
-  let curData: string[] = [];
-
-  const flushFrame = () => {
-    if (!curData.length) {
-      curEvent = '';
-      return;
-    }
-    const raw = curData.join('\n');
-    const evType = curEvent || 'message';
-    curEvent = '';
-    curData = [];
+  return createEventStreamParser((evType, raw) => {
     if (evType === 'lagged') {
       try {
         const parsed = JSON.parse(raw) as { dropped?: number };
@@ -270,6 +258,24 @@ export function createSseFrameParser(onMessage: (msg: ParsedSseMessage) => void)
     } catch {
       // Ignore heartbeat/malformed comments
     }
+  });
+}
+
+export function createEventStreamParser(onFrame: (event: string, raw: string) => void) {
+  let buffer = '';
+  let curEvent = '';
+  let curData: string[] = [];
+
+  const flushFrame = () => {
+    if (!curData.length) {
+      curEvent = '';
+      return;
+    }
+    const raw = curData.join('\n');
+    const evType = curEvent || 'message';
+    curEvent = '';
+    curData = [];
+    onFrame(evType, raw);
   };
 
   return {

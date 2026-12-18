@@ -37,6 +37,12 @@ const DoctorPage = lazy(() =>
 const CostForecastPage = lazy(() =>
   import('./pages/CostForecastPage').then((m) => ({ default: m.CostForecastPage })),
 );
+const LiveFlowChart = lazy(() =>
+  import('./components/LiveFlowChart').then((m) => ({ default: m.LiveFlowChart })),
+);
+const FlowLogsPage = lazy(() =>
+  import('./pages/FlowLogsPage').then((m) => ({ default: m.FlowLogsPage })),
+);
 const FlowGraphPage = lazy(() =>
   import('./pages/FlowGraphPage').then((m) => ({ default: m.FlowGraphPage })),
 );
@@ -331,8 +337,11 @@ function Dashboard({
             />
           )}
           {tab === 'usage' && (
-            <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
+            route.query.tab === 'flow'
+              ? <FlowLogsPage key={JSON.stringify(route.query)} query={route.query} onClear={() => navigate('usage')} />
+              : <UsageLogsPage query={route.query} onUpdateQuery={updateQuery} onToast={showToast} />
           )}
+          {tab === 'live-flow' && <LiveFlowChart onNavigate={navigate} />}
           {tab === 'captures' &&
             (route.captureId ? (
               <CaptureDetailPage
