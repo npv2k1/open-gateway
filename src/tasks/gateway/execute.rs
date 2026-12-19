@@ -137,6 +137,8 @@ impl TaskGateway {
     ) -> Result<TaskExecutionSuccess, (StatusCode, &'static str, String)> {
         let started_at = Instant::now();
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        // Claim the trace before decision-rerank sub-calls identify it with their `_dN` ids.
+        crate::request_trace::identify(&self.gateway_id, Some(&request_id), None);
 
         let Some(pipeline) = self.find_pipeline(task_id) else {
             let msg = self

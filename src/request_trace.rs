@@ -768,6 +768,7 @@ fn operation(config: &GatewayConfig, req: &Request) -> Option<&'static str> {
         ("/messages", "messages"),
         ("/models/:model_action", "gemini"),
         ("/embeddings", "embeddings"),
+        ("/rerank", "rerank"),
         ("/decisions", "decisions"),
         ("/jev/decide", "decisions"),
         ("/systemone", "decisions"),

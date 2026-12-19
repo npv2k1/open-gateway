@@ -661,3 +661,94 @@ strategy = "split"
         assert!(error.contains(expected), "{error}");
     }
 }
+
+#[tokio::test]
+async fn decision_rerank_trace_keeps_the_rerank_request_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().route(
+        "/accounts/:account/ai/run/@cf/cloudflare/:model",
+        post(|Json(_body): Json<Value>| async move {
+            Json(json!({
+                "result": {
+                    "answers": { "relevant": { "type": "noul", "noul": 0.7, "confidence": 0.7 } },
+                    "usage": { "input_tokens": 10, "output_tokens": 0 }
+                },
+                "success": true, "errors": [], "messages": []
+            }))
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("trace.sqlite");
+    let cfg = GatewayConfig::parse(&format!(
+        r#"
+[llm]
+db_path = {:?}
+[ui]
+enabled = true
+[master_access_token]
+enabled = true
+tokens = ["Bearer local-test"]
+[gateways.decision]
+kind = "decision"
+path = "/decision/v1"
+default = true
+[gateways.decision.providers.cf]
+format = "cloudflare_clef"
+base_url = "http://{address}"
+account_id = "acct"
+api_key = "cf-secret"
+[[gateways.decision.combos]]
+id = "clef"
+targets = [{{ provider = "cf", model = "clef-flash" }}]
+[gateways.rerank]
+kind = "rerank"
+path = "/rerank/v1"
+default = true
+[gateways.rerank.providers.decision]
+format = "decision"
+decision_gateway = "decision"
+[gateways.rerank.providers.decision.decision_rerank]
+isolation = "per_document"
+concurrency = 2
+[[gateways.rerank.combos]]
+id = "dec-rerank"
+targets = [{{ provider = "decision", model = "clef" }}]
+"#,
+        db_path.to_str().unwrap()
+    ))
+    .unwrap();
+    let (shutdown, _) = watch::channel(false);
+    let app = LiveGateway::new("trace-test.toml".into(), cfg, None, shutdown)
+        .unwrap()
+        .outer_router();
+    let conn = Connection::open(db_path).unwrap();
+
+    let body = json!({"model": "dec-rerank", "query": "q", "documents": ["a", "b", "c"]});
+    let response = app
+        .oneshot(request("/rerank/v1/rerank", body.to_string(), true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = trace_id(&response);
+    let request_id = response.headers()["x-open-gateway-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(traced_request(&conn, &id).await.0, 200);
+    let traced_id: String = conn
+        .query_row(
+            "SELECT request_id FROM request_traces WHERE trace_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The rerank request owns the trace; its sub-calls appear as `_dN` steps.
+    assert_eq!(traced_id, request_id);
+    assert!(!traced_id.ends_with("_d0"));
+    assert_eq!(sends(&conn, &id), 3);
+    upstream.abort();
+}
