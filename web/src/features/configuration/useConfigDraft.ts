@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, CONFIG_CHANGED_EVENT, ConfigConflictError } from '../../lib/api';
+import {
+  adoptRotatedMasterToken,
+  api,
+  CONFIG_CHANGED_EVENT,
+  ConfigConflictError,
+} from '../../lib/api';
 import type { GatewayConfig, CaptureConfig } from '../../types';
 import { editDraft, mergeCapture, sameConfig } from './draft';
 
@@ -87,6 +92,7 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
     setSaving(true);
     try {
       let base = revision;
+      let before = config;
       if (useLatest || !base) {
         const latest = await api.getConfig(path);
         if (!latest.revision)
@@ -95,11 +101,13 @@ export function useConfigDraft(path: string | undefined, showToast: (message: st
           throw new ConfigConflictError();
         }
         base = latest.revision;
+        before = latest.config;
         setConfig(latest.config);
         setRevision(base);
       }
       const preview = await api.previewConfig(path, saved, base);
       const res = await api.saveConfig(path, saved, preview.revision);
+      adoptRotatedMasterToken(before, saved);
       setRevision(null);
       setConfig(saved);
       const restarting = res.mode === 'listener_restart';

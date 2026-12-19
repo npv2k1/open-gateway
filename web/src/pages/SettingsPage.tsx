@@ -3,7 +3,7 @@ import { LogStoreSettings } from '../components/LogStoreSettings';
 import { HostSettings } from '../features/hosts/HostSettings';
 import { Plus, Trash2 } from 'lucide-react';
 import { Modal } from '../components/Drawer';
-import { api, getBasePath } from '../lib/api';
+import { api, generateAccessToken, getBasePath } from '../lib/api';
 import type { CaptureConfig, CaptureRuleConfig, GatewayConfig, UiStatus } from '../types';
 
 function PasswordSignIn({
@@ -64,6 +64,76 @@ function PasswordSignIn({
         )}
       </div>
       {error && <p className="text-xs text-red-600">{error}</p>}
+    </div>
+  );
+}
+
+function RotateAccessToken({
+  tokens,
+  onChange,
+}: {
+  tokens: string[];
+  onChange: (tokens: string[]) => void;
+}) {
+  const [fresh, setFresh] = useState('');
+  const [copied, setCopied] = useState(false);
+  const create = (replace: boolean) => {
+    const token = generateAccessToken();
+    setFresh(token);
+    setCopied(false);
+    onChange(replace ? [token] : [token, ...tokens.filter((t) => t !== token)]);
+  };
+  const copy = async () => {
+    await navigator.clipboard.writeText(fresh);
+    setCopied(true);
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            if (
+              tokens.length === 0 ||
+              window.confirm(
+                'Replace every accepted token with a new one? After you save, clients still using an old token (and every PIN session) stop working.',
+              )
+            )
+              create(true);
+          }}
+          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1155CB] text-white"
+        >
+          Rotate token
+        </button>
+        <button
+          type="button"
+          onClick={() => create(false)}
+          className="px-3 py-1.5 rounded-lg text-xs border border-slate-200 dark:border-slate-700"
+        >
+          Add new token
+        </button>
+        <span className="text-xs text-slate-500">
+          Rotate replaces all tokens; Add keeps the old ones so clients can move over first.
+        </span>
+      </div>
+      {fresh && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-2 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="flex-1 min-w-[12rem] break-all text-xs font-mono">{fresh}</code>
+            <button
+              type="button"
+              onClick={() => void copy()}
+              className="px-2 py-1 rounded text-xs border border-slate-300 dark:border-slate-700"
+            >
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <p className="text-xs text-amber-800 dark:text-amber-300">
+            Copy it now and update your clients. Takes effect after you save the configuration;
+            this browser switches to the new token automatically.
+          </p>
+        </div>
+      )}
     </div>
   );
 }
@@ -356,6 +426,14 @@ export function SettingsPage({
             />
           </label>
         </div>
+        <RotateAccessToken
+          tokens={draft.master_access_token.tokens || []}
+          onChange={(tokens) =>
+            onChangeDraft((d) => {
+              d.master_access_token.tokens = tokens;
+            })
+          }
+        />
         <PasswordSignIn
           hash={draft.master_access_token.password_hash}
           onChange={(hash) =>

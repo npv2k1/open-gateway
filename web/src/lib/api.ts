@@ -93,6 +93,29 @@ export function getAuthHeaders(): Record<string, string> {
   return { [header]: token };
 }
 
+/** A new random master access token: `og_` + 32 random bytes, base64url. */
+export function generateAccessToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const b64 = btoa(String.fromCharCode(...bytes));
+  return 'og_' + b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * After a save that changed the master tokens, keep this browser signed in: a raw
+ * token that was removed, or a PIN session (signed with the old tokens), no longer
+ * works, so switch to the first accepted token of the saved configuration.
+ */
+export function adoptRotatedMasterToken(before: GatewayConfig | null, saved: GatewayConfig) {
+  const next = saved.master_access_token;
+  const prev = before?.master_access_token.tokens || [];
+  const tokens = next.tokens || [];
+  const changed = prev.length !== tokens.length || prev.some((t, i) => t !== tokens[i]);
+  const current = localStorage.getItem(LS_TOKEN);
+  if (!next.enabled || !changed || !tokens.length || !current || tokens.includes(current)) return;
+  localStorage.setItem(LS_TOKEN, tokens[0]);
+  localStorage.setItem(LS_HEADER, next.header_name || 'Authorization');
+}
+
 export class ApiAuthError extends Error {
   constructor() {
     super('Unauthorized: valid access token required');
