@@ -54,8 +54,14 @@ fn insert_sql_casts_every_column_from_text_arrays() {
 #[test]
 fn row_encoders_match_table_specs() {
     let entry = usage("req_a", "gw", 200, 0.25);
-    let cells = usage_cells(&entry, "2026-12-22T10:00:00+00:00", Some(0.1), Some((1.0, 2.0)), None)
-        .unwrap();
+    let cells = usage_cells(
+        &entry,
+        "2026-12-22T10:00:00+00:00",
+        Some(0.1),
+        Some((1.0, 2.0)),
+        None,
+    )
+    .unwrap();
     assert_eq!(cells.len(), USAGE.columns.len());
     assert_eq!(cells[2].as_deref(), Some("2026-12-22T10:00:00.000000Z"));
     assert_eq!(cells[11].as_deref(), Some("false"));
@@ -70,7 +76,10 @@ fn row_encoders_match_table_specs() {
         status_code: Some(200),
         latency_ms: 1.0,
     };
-    assert_eq!(attempt_cells(&attempt, "garbage").len(), ATTEMPT.columns.len());
+    assert_eq!(
+        attempt_cells(&attempt, "garbage").len(),
+        ATTEMPT.columns.len()
+    );
 
     let call = McpToolCallLog {
         id: 0,
@@ -100,7 +109,10 @@ async fn batch_write_reads_back_through_every_read_method() {
     let request_id = random_id("req");
     let now = chrono::Utc::now().to_rfc3339();
 
-    for (i, (status, cost)) in [(200u16, 0.5f64), (200, 0.25), (500, 0.0)].into_iter().enumerate() {
+    for (i, (status, cost)) in [(200u16, 0.5f64), (200, 0.25), (500, 0.0)]
+        .into_iter()
+        .enumerate()
+    {
         let mut entry = usage(&format!("{request_id}_{i}"), &gateway, status, cost);
         if i == 0 {
             entry.request_id = request_id.clone();
@@ -253,11 +265,17 @@ async fn batch_write_reads_back_through_every_read_method() {
     // summary and key pool stats include the new rows
     let summary_all = logs.get_usage_summary(24).await.unwrap();
     assert!(summary_all.total_requests >= 3);
-    assert!(summary_all.by_account.iter().any(|a| a.account_name == "master/anon"));
+    assert!(summary_all
+        .by_account
+        .iter()
+        .any(|a| a.account_name == "master/anon"));
     let counts = logs.get_gateway_usage_counts(24).await.unwrap();
     assert_eq!(counts.get(&gateway), Some(&(3, 1)));
     let pool = logs.get_key_pool_stats(24).await.unwrap();
-    assert!(pool.keys.iter().any(|k| k.key_label == "pool:main/1" && k.requests >= 1));
+    assert!(pool
+        .keys
+        .iter()
+        .any(|k| k.key_label == "pool:main/1" && k.requests >= 1));
     let failing = logs.get_upstream_key_failure_stats(24).await.unwrap();
     assert!(failing.iter().any(|k| k.provider == "prov"));
 
@@ -298,10 +316,17 @@ async fn batch_write_reads_back_through_every_read_method() {
     assert_eq!(list.items.len(), 1);
     assert_eq!(list.items[0].id, capture_id);
     assert_eq!(list.items[0].attempt_count, 0);
-    let detail = logs.get_capture(&capture_id).await.unwrap().expect("capture");
+    let detail = logs
+        .get_capture(&capture_id)
+        .await
+        .unwrap()
+        .expect("capture");
     assert_eq!(detail.parts.len(), 1);
     assert!(detail.parts[0].body.contains("needle-body"));
-    assert_eq!(detail.parts[0].body_json.as_ref().unwrap()["hello"], "needle-body");
+    assert_eq!(
+        detail.parts[0].body_json.as_ref().unwrap()["hello"],
+        "needle-body"
+    );
     assert!(logs.capture_storage_stats().await.unwrap().0 >= 1);
     assert!(logs.delete_capture(&capture_id).await.unwrap());
     assert!(logs.get_capture(&capture_id).await.unwrap().is_none());
@@ -335,7 +360,11 @@ async fn usage_timeseries_buckets_by_hour_and_day() {
     let stamps = [
         (hour_start + Duration::minutes(10), 200u16, 0.5),
         (hour_start + Duration::minutes(20), 500, 0.25),
-        (hour_start - Duration::hours(2) + Duration::minutes(30), 200, 1.0),
+        (
+            hour_start - Duration::hours(2) + Duration::minutes(30),
+            200,
+            1.0,
+        ),
     ];
     for (i, (at, status, cost)) in stamps.iter().enumerate() {
         logs.log_usage(
@@ -358,7 +387,10 @@ async fn usage_timeseries_buckets_by_hour_and_day() {
         .unwrap();
     let label = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H").to_string();
     assert_eq!(hourly.buckets.len(), 2);
-    assert_eq!(hourly.buckets[0].bucket, label(hour_start - Duration::hours(2)));
+    assert_eq!(
+        hourly.buckets[0].bucket,
+        label(hour_start - Duration::hours(2))
+    );
     assert_eq!(hourly.buckets[0].requests, 1);
     assert_eq!(hourly.buckets[1].bucket, label(hour_start));
     assert_eq!(hourly.buckets[1].requests, 2);
@@ -378,7 +410,9 @@ async fn usage_timeseries_buckets_by_hour_and_day() {
         .unwrap();
     let mut expected: std::collections::BTreeMap<String, u64> = Default::default();
     for (at, _, _) in &stamps {
-        *expected.entry(at.format("%Y-%m-%d").to_string()).or_default() += 1;
+        *expected
+            .entry(at.format("%Y-%m-%d").to_string())
+            .or_default() += 1;
     }
     let actual: std::collections::BTreeMap<String, u64> = daily
         .buckets

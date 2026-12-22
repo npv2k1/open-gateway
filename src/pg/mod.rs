@@ -85,9 +85,10 @@ impl PgDb {
             if applied {
                 continue;
             }
-            sqlx::raw_sql(sql).execute(&mut *tx).await.map_err(|e| {
-                anyhow::anyhow!("pg migration {version} ({name}) failed: {e}")
-            })?;
+            sqlx::raw_sql(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| anyhow::anyhow!("pg migration {version} ({name}) failed: {e}"))?;
             sqlx::query("INSERT INTO public.og_schema_migrations (version, name) VALUES ($1, $2)")
                 .bind(version)
                 .bind(name)

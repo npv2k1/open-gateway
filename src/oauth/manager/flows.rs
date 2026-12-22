@@ -15,8 +15,11 @@ impl OAuthManager {
         if pool.grant == OAuthGrantType::McpDiscovery {
             let mcp_url = eff.resource.clone().or_else(|| {
                 let cipher = self.cipher().ok()?;
-                let row = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).get_oauth_connection_row(&tok.connection_id))
-                    .ok()??;
+                let row = crate::pg::ops_a::block(
+                    crate::pg::ops_a::ops_a(&self.storage)
+                        .get_oauth_connection_row(&tok.connection_id),
+                )
+                .ok()??;
                 let plain = cipher
                     .decrypt(
                         &row.secret_ciphertext,
@@ -486,16 +489,20 @@ impl OAuthManager {
             updated_at: ts.clone(),
         };
 
-        crate::pg::ops_a::ops_a(&self.storage).upsert_oauth_connection(&row).await?;
+        crate::pg::ops_a::ops_a(&self.storage)
+            .upsert_oauth_connection(&row)
+            .await?;
         let detail_str = json!({ "scopes": row.scopes, "resource": pending.resource }).to_string();
-        let _ = crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
-            &ts,
-            &pending.actor,
-            "connect",
-            &pending.pool_id,
-            Some(&conn_id),
-            Some(&detail_str),
-        ).await;
+        let _ = crate::pg::ops_a::ops_a(&self.storage)
+            .insert_oauth_audit(
+                &ts,
+                &pending.actor,
+                "connect",
+                &pending.pool_id,
+                Some(&conn_id),
+                Some(&detail_str),
+            )
+            .await;
         self.sync_metrics();
         info!(
             "Connected OAuth account '{}' into pool '{}'",

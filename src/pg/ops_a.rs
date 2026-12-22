@@ -19,8 +19,8 @@ use crate::config::UpstreamKeyLimits;
 use crate::pg::PgDb;
 use crate::storage::oauth::{OAuthAuditEntry, OAuthConnectionRow, OAuthConnectionSummary};
 use crate::storage::{
-    CreateVirtualKeyRequest, CreatedVirtualKey, Storage, UpdateVirtualKeyRequest,
-    UpstreamCounter, UpstreamQuotaCounter, UpstreamQuotaTicket, VirtualKeyRecord,
+    CreateVirtualKeyRequest, CreatedVirtualKey, Storage, UpdateVirtualKeyRequest, UpstreamCounter,
+    UpstreamQuotaCounter, UpstreamQuotaTicket, VirtualKeyRecord,
 };
 
 /// Environment variable selecting the operational storage backend.
@@ -88,10 +88,7 @@ pub struct OpsA<'a> {
 
 /// Dispatcher for the given SQLite storage (used when Postgres is not selected).
 pub fn ops_a(storage: &Storage) -> OpsA<'_> {
-    OpsA {
-        storage,
-        pg: pg(),
-    }
+    OpsA { storage, pg: pg() }
 }
 
 /// Admission ticket of either backend.
@@ -261,7 +258,12 @@ impl<'a> OpsA<'a> {
             ),
             QuotaTicket::Pg(ticket) => {
                 if let Some(pg) = &self.pg {
-                    pg.settle_upstream_key_with_audio(ticket, total_tokens, audio_seconds, cost_usd);
+                    pg.settle_upstream_key_with_audio(
+                        ticket,
+                        total_tokens,
+                        audio_seconds,
+                        cost_usd,
+                    );
                 }
                 Ok(())
             }
@@ -279,7 +281,11 @@ impl<'a> OpsA<'a> {
         }
     }
 
-    pub fn reset_upstream_quota(&self, key_id: &str, counter: UpstreamCounter) -> anyhow::Result<()> {
+    pub fn reset_upstream_quota(
+        &self,
+        key_id: &str,
+        counter: UpstreamCounter,
+    ) -> anyhow::Result<()> {
         match &self.pg {
             Some(pg) => block_on_pg(pg.reset_upstream_quota(key_id, counter)),
             None => self.storage.reset_upstream_quota(key_id, counter),
@@ -361,7 +367,10 @@ impl<'a> OpsA<'a> {
         updated_at: &str,
     ) -> anyhow::Result<bool> {
         match &self.pg {
-            Some(pg) => pg.set_oauth_connection_enabled(id, enabled, updated_at).await,
+            Some(pg) => {
+                pg.set_oauth_connection_enabled(id, enabled, updated_at)
+                    .await
+            }
             None => self
                 .storage
                 .set_oauth_connection_enabled(id, enabled, updated_at),
@@ -644,7 +653,7 @@ impl PgOpsA {
                 if let Err(error) = ops.flush().await {
                     warn!(%error, "ops_a flush failed");
                 }
-                if n % 30 == 0 {
+                if n.is_multiple_of(30) {
                     if let Err(error) = ops.reap_stale_reservations().await {
                         warn!(%error, "ops_a stale reservation reaper failed");
                     }
@@ -679,7 +688,10 @@ impl PgOpsA {
         let raw_key = format!("sk-og-{}", uuid::Uuid::new_v4().simple());
         let key_prefix = format!("{}…{}", &raw_key[..10], &raw_key[raw_key.len() - 4..]);
         let key_hash = Storage::hash_virtual_key(&raw_key);
-        let metadata_val = req.metadata.clone().unwrap_or_else(|| serde_json::json!({}));
+        let metadata_val = req
+            .metadata
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
         let created_at = chrono::Utc::now().to_rfc3339();
         let capture = normalize_capture_policy(req.capture.as_deref())?;
 
@@ -757,7 +769,10 @@ impl PgOpsA {
     }
 
     pub async fn get_virtual_key(&self, id: &str) -> anyhow::Result<Option<VirtualKeyRecord>> {
-        let sql = format!("SELECT {} FROM ops.virtual_keys WHERE id = $1", vk_columns());
+        let sql = format!(
+            "SELECT {} FROM ops.virtual_keys WHERE id = $1",
+            vk_columns()
+        );
         let row = sqlx::query(&sql)
             .bind(id)
             .fetch_optional(&self.db.pool)
@@ -1113,7 +1128,11 @@ impl PgOpsA {
         Ok(self.counters_loaded(key_id, limits))
     }
 
-    fn counters_loaded(&self, key_id: &str, limits: UpstreamKeyLimits) -> Vec<UpstreamQuotaCounter> {
+    fn counters_loaded(
+        &self,
+        key_id: &str,
+        limits: UpstreamKeyLimits,
+    ) -> Vec<UpstreamQuotaCounter> {
         let now = chrono::Utc::now().timestamp();
         let slots = lock(&self.slots);
         limits
@@ -1434,7 +1453,11 @@ impl PgOpsA {
         let mut out: Vec<(String, String, usize)> = Vec::with_capacity(rows.len());
         for row in &rows {
             let n: i64 = row.try_get("n")?;
-            out.push((row.try_get("pool_id")?, row.try_get("state")?, n.max(0) as usize));
+            out.push((
+                row.try_get("pool_id")?,
+                row.try_get("state")?,
+                n.max(0) as usize,
+            ));
         }
         Ok(out)
     }
@@ -1557,10 +1580,17 @@ mod tests {
         ops.record_virtual_key_spend(&created.record.id, 1.25)
             .await
             .unwrap();
-        let spent = ops.get_virtual_key(&created.record.id).await.unwrap().unwrap();
+        let spent = ops
+            .get_virtual_key(&created.record.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!((spent.spend_usd - 1.25).abs() < 1e-9);
         assert!(spent.last_used_at.is_some());
-        assert!(ops.reset_virtual_key_spend(&created.record.id).await.unwrap());
+        assert!(ops
+            .reset_virtual_key_spend(&created.record.id)
+            .await
+            .unwrap());
         assert!(ops.delete_virtual_key(&created.record.id).await.unwrap());
         assert!(ops
             .get_virtual_key(&created.record.id)
@@ -1637,17 +1667,26 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let before = ops.upstream_quota_counters_async(&key, limits).await.unwrap();
+        let before = ops
+            .upstream_quota_counters_async(&key, limits)
+            .await
+            .unwrap();
         ops.flush().await.unwrap();
         ops.flush().await.unwrap(); // second flush has nothing new and must not double count
-        let after = ops.upstream_quota_counters_async(&key, limits).await.unwrap();
+        let after = ops
+            .upstream_quota_counters_async(&key, limits)
+            .await
+            .unwrap();
         for (b, a) in before.iter().zip(after.iter()) {
             assert!((b.used - a.used).abs() < 1e-9);
         }
 
         // A fresh instance (another replica) sees the flushed totals.
         let other = PgOpsA::new(db);
-        let seen = other.upstream_quota_counters_async(&key, limits).await.unwrap();
+        let seen = other
+            .upstream_quota_counters_async(&key, limits)
+            .await
+            .unwrap();
         let tokens = seen
             .iter()
             .find(|c| c.counter == UpstreamCounter::MaxTokens)
@@ -1664,7 +1703,10 @@ mod tests {
             .reset_upstream_quota(&key, UpstreamCounter::MaxTokens)
             .await
             .unwrap();
-        let seen = other.upstream_quota_counters_async(&key, limits).await.unwrap();
+        let seen = other
+            .upstream_quota_counters_async(&key, limits)
+            .await
+            .unwrap();
         let tokens = seen
             .iter()
             .find(|c| c.counter == UpstreamCounter::MaxTokens)
@@ -1708,7 +1750,13 @@ mod tests {
         assert_eq!(got.secret_ciphertext, vec![1, 2, 3, 4, 255]);
         assert_eq!(got.scopes, vec!["read".to_string(), "write".to_string()]);
         assert_eq!(got.metadata, serde_json::json!({"k": "v"}));
-        assert_eq!(ops.list_oauth_connections(Some(pool.as_str())).await.unwrap().len(), 1);
+        assert_eq!(
+            ops.list_oauth_connections(Some(pool.as_str()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         ops.update_oauth_connection_state(&id, "needs_reauth", Some("boom"), &now)
             .await
@@ -1718,7 +1766,10 @@ mod tests {
         assert_eq!(got.last_error.as_deref(), Some("boom"));
         assert!(ops.count_oauth_needs_reauth().await.unwrap() >= 1);
 
-        assert!(ops.set_oauth_connection_enabled(&id, false, &now).await.unwrap());
+        assert!(ops
+            .set_oauth_connection_enabled(&id, false, &now)
+            .await
+            .unwrap());
         ops.record_oauth_connection_used(&id, 777);
         ops.record_oauth_connection_used(&id, 778);
         ops.flush().await.unwrap();
@@ -1727,9 +1778,16 @@ mod tests {
         assert_eq!(got.use_count, 2);
         assert_eq!(got.last_used_at, Some(778));
 
-        ops.insert_oauth_audit(&now, "tester", "create", &pool, Some(id.as_str()), Some("d"))
-            .await
-            .unwrap();
+        ops.insert_oauth_audit(
+            &now,
+            "tester",
+            "create",
+            &pool,
+            Some(id.as_str()),
+            Some("d"),
+        )
+        .await
+        .unwrap();
         let audit = ops.list_oauth_audit(Some(pool.as_str()), 10).await.unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].actor, "tester");

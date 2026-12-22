@@ -217,7 +217,21 @@ impl Storage {
     ) -> anyhow::Result<()> {
         if let Some(pg) = crate::pg::ops_b::global() {
             // TODO(pg-sync)
-            return crate::pg::ops_b::block_on(pg.update_agent_interaction(id, status, environment_id, updated_at, duration_ms, input_tokens, output_tokens, total_tokens, cost_usd, output_text, error_message, usage_json, last_response_json));
+            return crate::pg::ops_b::block_on(pg.update_agent_interaction(
+                id,
+                status,
+                environment_id,
+                updated_at,
+                duration_ms,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cost_usd,
+                output_text,
+                error_message,
+                usage_json,
+                last_response_json,
+            ));
         }
         let conn = self
             .conn

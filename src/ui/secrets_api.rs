@@ -34,7 +34,11 @@ fn require_postgres(state: &AppState) -> Result<Arc<PgSecrets>, Response> {
 }
 
 fn internal(message: &str) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": message}))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": message})),
+    )
+        .into_response()
 }
 
 async fn list_secrets(State(state): State<AppState>) -> Response {

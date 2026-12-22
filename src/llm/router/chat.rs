@@ -1053,15 +1053,16 @@ impl LlmRouter {
                 }
             };
 
-            let reservation = match self.reserve_chat_budget(
-                ingress,
-                &client,
-                &request_id,
-                &req_body,
-                &upstream_payload,
-                target,
-            )
-            .await
+            let reservation = match self
+                .reserve_chat_budget(
+                    ingress,
+                    &client,
+                    &request_id,
+                    &req_body,
+                    &upstream_payload,
+                    target,
+                )
+                .await
             {
                 Ok(hold) => hold,
                 Err((status, kind, message)) => {

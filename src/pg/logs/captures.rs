@@ -70,7 +70,10 @@ fn part_detail(record: CapturePartRecord) -> CapturePartDetail {
 }
 
 /// Conditions (without `WHERE`) over alias `c`; `None` when the filter is empty.
-pub(crate) fn capture_where(filter: &CaptureFilter, include_cursor: bool) -> (Option<String>, Binds) {
+pub(crate) fn capture_where(
+    filter: &CaptureFilter,
+    include_cursor: bool,
+) -> (Option<String>, Binds) {
     let mut clauses: Vec<String> = Vec::new();
     let mut binds = Binds::default();
     let trimmed = |value: &Option<String>| -> Option<String> {
@@ -176,9 +179,7 @@ impl PgLogs {
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
         let (conditions, binds) = capture_where(filter, true);
-        let where_sql = conditions
-            .map(|c| format!("WHERE {c}"))
-            .unwrap_or_default();
+        let where_sql = conditions.map(|c| format!("WHERE {c}")).unwrap_or_default();
         let fetch_limit = if needle.is_some() { 500 } else { limit + 1 };
         let sql = format!(
             "{} {where_sql} ORDER BY c.created_at DESC, c.id DESC LIMIT {fetch_limit}",
@@ -264,7 +265,10 @@ impl PgLogs {
                 return Ok(true);
             }
             if let Ok(raw) = decompress_body(&body) {
-                if String::from_utf8_lossy(&raw).to_lowercase().contains(needle) {
+                if String::from_utf8_lossy(&raw)
+                    .to_lowercase()
+                    .contains(needle)
+                {
                     return Ok(true);
                 }
             }
@@ -273,8 +277,15 @@ impl PgLogs {
     }
 
     pub async fn get_capture(&self, id: &str) -> anyhow::Result<Option<CaptureDetail>> {
-        let sql = format!("{} WHERE c.id = $1 ORDER BY c.created_at DESC LIMIT 1", summary_select());
-        let Some(row) = sqlx::query(&sql).bind(id).fetch_optional(self.pool()).await? else {
+        let sql = format!(
+            "{} WHERE c.id = $1 ORDER BY c.created_at DESC LIMIT 1",
+            summary_select()
+        );
+        let Some(row) = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?
+        else {
             return Ok(None);
         };
         let summary = summary_row(&row)?;

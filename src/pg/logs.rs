@@ -161,9 +161,7 @@ pub(crate) fn bound<'q>(sql: &'q str, binds: &'q [Bind]) -> PgQuery<'q> {
 
 /// SQL expression formatting a `timestamptz` like the SQLite RFC 3339 text.
 pub(crate) fn ts_out(column: &str) -> String {
-    format!(
-        "to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')"
-    )
+    format!("to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')")
 }
 
 /// UTC bucket label (`YYYY-MM-DDTHH` or `YYYY-MM-DD`) grouped with `time_bucket` when
@@ -524,11 +522,13 @@ fn trace_row(record: &crate::request_trace::Record) -> LogRow {
             Some(norm_ts(&row.started_at)),
             text_opt(&row.request_id),
             text_opt(&row.gateway),
-            Some(if serde_json::from_str::<serde_json::Value>(&row.combo_path).is_ok() {
-                clean(&row.combo_path)
-            } else {
-                "[]".to_owned()
-            }),
+            Some(
+                if serde_json::from_str::<serde_json::Value>(&row.combo_path).is_ok() {
+                    clean(&row.combo_path)
+                } else {
+                    "[]".to_owned()
+                },
+            ),
             text_opt(&row.provider),
             text_opt(&row.model),
             text_opt(&row.key_label),
@@ -585,9 +585,7 @@ impl PgLogs {
         }
         tokio::spawn(writer_task(Arc::downgrade(&logs), rx));
         tokio::spawn(retention_task(Arc::downgrade(&logs), retention_rx));
-        let _ = logs
-            .retention_tx
-            .send(RetentionCmd::Days(retention_days));
+        let _ = logs.retention_tx.send(RetentionCmd::Days(retention_days));
         Ok(logs)
     }
 
@@ -878,7 +876,12 @@ async fn flush_rows(logs: &PgLogs, rows: Vec<LogRow>) -> Vec<LogRow> {
     let mut failed = Vec::new();
     for (spec, tail, rows, wrap) in [
         (&USAGE, "", usage, LogRow::Usage as fn(Cells) -> LogRow),
-        (&ATTEMPT, "", attempts, LogRow::Attempt as fn(Cells) -> LogRow),
+        (
+            &ATTEMPT,
+            "",
+            attempts,
+            LogRow::Attempt as fn(Cells) -> LogRow,
+        ),
         (
             &TRACE_REQUEST,
             "ON CONFLICT DO NOTHING",
@@ -985,7 +988,10 @@ async fn insert_captures(pool: &PgPool, captures: &[Box<CaptureWrite>]) -> Resul
     tx.commit().await
 }
 
-async fn retention_task(logs: std::sync::Weak<PgLogs>, mut rx: mpsc::UnboundedReceiver<RetentionCmd>) {
+async fn retention_task(
+    logs: std::sync::Weak<PgLogs>,
+    mut rx: mpsc::UnboundedReceiver<RetentionCmd>,
+) {
     let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;

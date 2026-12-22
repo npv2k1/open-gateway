@@ -372,12 +372,9 @@ impl PgSecrets {
 
     /// Ask every replica (and this one) to reload config.
     pub async fn notify_config_changed(&self) -> anyhow::Result<()> {
-        sqlx::query(
-            "SELECT pg_notify('og_config_changed', \
-             (SELECT coalesce(max(rev), 0) FROM cfg.revisions)::text)",
-        )
-        .execute(&self.db.pool)
-        .await?;
+        sqlx::query("SELECT pg_notify('og_config_changed', 'secrets')")
+            .execute(&self.db.pool)
+            .await?;
         Ok(())
     }
 }
@@ -448,9 +445,18 @@ fn is_candidate(value: &str) -> bool {
 
 fn is_sensitive_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["authorization", "api-key", "api_key", "apikey", "token", "secret", "password", "cookie"]
-        .iter()
-        .any(|p| n.contains(p))
+    [
+        "authorization",
+        "api-key",
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "cookie",
+    ]
+    .iter()
+    .any(|p| n.contains(p))
 }
 
 struct Slots<'a>(Vec<Slot<'a>>);
@@ -468,7 +474,7 @@ impl<'a> Slots<'a> {
         }
     }
 
-    fn keys(&mut self, prefix: &str, keys: &'a mut Vec<ProviderApiKeyConfig>) {
+    fn keys(&mut self, prefix: &str, keys: &'a mut [ProviderApiKeyConfig]) {
         for (i, k) in keys.iter_mut().enumerate() {
             self.add(format!("{prefix}.api_keys[{i}].key"), &mut k.key);
         }
@@ -513,7 +519,10 @@ pub fn secret_slots(cfg: &mut GatewayConfig) -> Vec<(String, &mut String)> {
         }
         for (ci, combo) in group.combos.iter_mut().enumerate() {
             for (ti, t) in combo.targets.iter_mut().enumerate() {
-                s.headers(&format!("gateways.{gid}.combos[{ci}].targets[{ti}]"), &mut t.headers);
+                s.headers(
+                    &format!("gateways.{gid}.combos[{ci}].targets[{ti}]"),
+                    &mut t.headers,
+                );
             }
         }
     }
@@ -544,12 +553,18 @@ pub fn secret_slots(cfg: &mut GatewayConfig) -> Vec<(String, &mut String)> {
         s.headers(&prefix, &mut srv.headers);
     }
     for (i, client) in cfg.mcp.oauth.clients.iter_mut().enumerate() {
-        s.opt(format!("mcp.oauth.clients[{i}].client_secret"), &mut client.client_secret);
+        s.opt(
+            format!("mcp.oauth.clients[{i}].client_secret"),
+            &mut client.client_secret,
+        );
     }
 
     // OAuth credential pools.
     for (id, pool) in cfg.oauth_pools.iter_mut() {
-        s.opt(format!("oauth_pools.{id}.client_secret"), &mut pool.client_secret);
+        s.opt(
+            format!("oauth_pools.{id}.client_secret"),
+            &mut pool.client_secret,
+        );
         for (name, value) in pool.extra_headers.iter_mut() {
             if is_sensitive_header(name) {
                 s.add(format!("oauth_pools.{id}.extra_headers.{name}"), value);
@@ -776,6 +791,17 @@ fn write_private(path: &str, text: &str, private: bool) -> anyhow::Result<()> {
 // Tests
 // ---------------------------------------------------------------------------
 
+static GLOBAL: std::sync::OnceLock<std::sync::Arc<PgSecrets>> = std::sync::OnceLock::new();
+
+/// The process-wide secret store, set when `OG_CONFIG_SOURCE=postgres`.
+pub fn global() -> Option<std::sync::Arc<PgSecrets>> {
+    GLOBAL.get().cloned()
+}
+
+pub fn set_global(secrets: std::sync::Arc<PgSecrets>) {
+    let _ = GLOBAL.set(secrets);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,7 +830,10 @@ mod tests {
         }
         async fn put(&self, _label: &str, plaintext: &str, _actor: &str) -> anyhow::Result<String> {
             let id = uuid::Uuid::new_v4().to_string();
-            self.map.lock().unwrap().insert(id.clone(), plaintext.to_string());
+            self.map
+                .lock()
+                .unwrap()
+                .insert(id.clone(), plaintext.to_string());
             Ok(id)
         }
     }
@@ -945,9 +974,10 @@ url = "https://hooks.example.invalid/PT-ALERT-WEBHOOK-URL"
     #[tokio::test]
     async fn resolve_fails_for_unknown_ref_without_leaking() {
         let mut cfg = sample_config();
-        cfg.master_access_token.tokens[0] =
-            make_secret_ref("00000000-0000-0000-0000-000000000001");
-        let err = resolve_secrets(&mut cfg, &FakeResolver::new()).await.unwrap_err();
+        cfg.master_access_token.tokens[0] = make_secret_ref("00000000-0000-0000-0000-000000000001");
+        let err = resolve_secrets(&mut cfg, &FakeResolver::new())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("master_access_token.tokens[0]"));
     }
 
@@ -964,7 +994,10 @@ url = "https://hooks.example.invalid/PT-ALERT-WEBHOOK-URL"
         assert_eq!(
             paths,
             vec![
-                ("gateways.chat.providers.x.api_key".to_string(), "secret://abc".to_string()),
+                (
+                    "gateways.chat.providers.x.api_key".to_string(),
+                    "secret://abc".to_string()
+                ),
                 (
                     "gateways.chat.providers.x.api_keys[0].key".to_string(),
                     "secret://def".to_string()
@@ -1048,15 +1081,4 @@ url = "https://hooks.example.invalid/PT-ALERT-WEBHOOK-URL"
             .await
             .is_err());
     }
-}
-
-static GLOBAL: std::sync::OnceLock<std::sync::Arc<PgSecrets>> = std::sync::OnceLock::new();
-
-/// The process-wide secret store, set when `OG_CONFIG_SOURCE=postgres`.
-pub fn global() -> Option<std::sync::Arc<PgSecrets>> {
-    GLOBAL.get().cloned()
-}
-
-pub fn set_global(secrets: std::sync::Arc<PgSecrets>) {
-    let _ = GLOBAL.set(secrets);
 }

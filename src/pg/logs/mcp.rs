@@ -149,7 +149,10 @@ mod unit {
             before_id: Some(10),
             ..Default::default()
         });
-        assert_eq!(sql, "TRUE AND m.tool = $1::text AND NOT m.ok AND m.id < $2::bigint");
+        assert_eq!(
+            sql,
+            "TRUE AND m.tool = $1::text AND NOT m.ok AND m.id < $2::bigint"
+        );
         assert_eq!(binds.0, vec![Bind::Text("t".into()), Bind::Int(10)]);
     }
 }

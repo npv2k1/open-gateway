@@ -91,7 +91,10 @@ pub async fn get_config_handler(State(state): State<AppState>) -> Response {
             Ok(Some((rev, snapshot))) => (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    ),
                     (
                         header::ETAG,
                         HeaderValue::from_str(&crate::pg::config_store::rev_etag(rev)).unwrap(),
@@ -100,7 +103,10 @@ pub async fn get_config_handler(State(state): State<AppState>) -> Response {
                 snapshot,
             )
                 .into_response(),
-            Ok(None) => (StatusCode::SERVICE_UNAVAILABLE, "No configuration revision stored")
+            Ok(None) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No configuration revision stored",
+            )
                 .into_response(),
             Err(e) => {
                 tracing::error!("Unable to read configuration snapshot: {e:#}");
@@ -148,7 +154,10 @@ pub async fn preview_config_handler(
         let (rev, snapshot) = match store.latest_snapshot_text().await {
             Ok(Some(latest)) => latest,
             _ => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "Unable to read configuration")
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to read configuration",
+                )
                     .into_response()
             }
         };
@@ -162,7 +171,10 @@ pub async fn preview_config_handler(
             }
         }
         let Ok(current) = serde_json::from_str::<GatewayConfig>(&snapshot) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Stored configuration is invalid")
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Stored configuration is invalid",
+            )
                 .into_response();
         };
         let mut result = preview::compare(&current, &candidate);

@@ -144,18 +144,23 @@ impl OAuthManager {
     }
 
     pub fn sync_metrics(&self) {
-        if let Ok(counts) = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).count_oauth_connections_by_state()) {
+        if let Ok(counts) = crate::pg::ops_a::block(
+            crate::pg::ops_a::ops_a(&self.storage).count_oauth_connections_by_state(),
+        ) {
             self.metrics.sync_oauth_connection_counts(&counts);
         }
     }
 
     pub fn count_needs_reauth(&self) -> usize {
-        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).count_oauth_needs_reauth()).unwrap_or(0)
+        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).count_oauth_needs_reauth())
+            .unwrap_or(0)
     }
 
     pub fn list_pools_summary(&self, config: &GatewayConfig) -> Vec<OAuthPoolSummary> {
-        let conns = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).list_oauth_connections(None))
-            .unwrap_or_default();
+        let conns = crate::pg::ops_a::block(
+            crate::pg::ops_a::ops_a(&self.storage).list_oauth_connections(None),
+        )
+        .unwrap_or_default();
         config
             .oauth_pools
             .iter()

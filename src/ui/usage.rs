@@ -268,7 +268,10 @@ pub(super) async fn llm_attempts_handler(
 }
 
 pub(super) async fn list_virtual_keys_handler(State(state): State<AppState>) -> Response {
-    match crate::pg::ops_a::ops_a(&state.storage).list_virtual_keys().await {
+    match crate::pg::ops_a::ops_a(&state.storage)
+        .list_virtual_keys()
+        .await
+    {
         Ok(keys) => Json(keys).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -278,7 +281,10 @@ pub(super) async fn create_virtual_key_handler(
     State(state): State<AppState>,
     Json(req): Json<CreateVirtualKeyRequest>,
 ) -> Response {
-    match crate::pg::ops_a::ops_a(&state.storage).create_virtual_key(req).await {
+    match crate::pg::ops_a::ops_a(&state.storage)
+        .create_virtual_key(req)
+        .await
+    {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -289,7 +295,10 @@ pub(super) async fn update_virtual_key_handler(
     Path(id): Path<String>,
     Json(req): Json<UpdateVirtualKeyRequest>,
 ) -> Response {
-    match crate::pg::ops_a::ops_a(&state.storage).update_virtual_key(&id, req).await {
+    match crate::pg::ops_a::ops_a(&state.storage)
+        .update_virtual_key(&id, req)
+        .await
+    {
         Ok(Some(updated)) => Json(updated).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -300,7 +309,10 @@ pub(super) async fn reset_virtual_key_spend_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match crate::pg::ops_a::ops_a(&state.storage).reset_virtual_key_spend(&id).await {
+    match crate::pg::ops_a::ops_a(&state.storage)
+        .reset_virtual_key_spend(&id)
+        .await
+    {
         Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -311,7 +323,10 @@ pub(super) async fn delete_virtual_key_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match crate::pg::ops_a::ops_a(&state.storage).delete_virtual_key(&id).await {
+    match crate::pg::ops_a::ops_a(&state.storage)
+        .delete_virtual_key(&id)
+        .await
+    {
         Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

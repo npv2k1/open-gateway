@@ -34,8 +34,10 @@ fn reported_total() -> String {
 }
 
 const EMBEDDING_COND: &str = "u.ingress_format IN ('openai_embeddings', 'task_embedding')";
-const CACHE_READ_SUM: &str = "SUM((u.prompt_cache_json->>'cache_read_input_tokens')::numeric)::bigint";
-const CACHE_WRITE_SUM: &str = "SUM((u.prompt_cache_json->>'cache_write_input_tokens')::numeric)::bigint";
+const CACHE_READ_SUM: &str =
+    "SUM((u.prompt_cache_json->>'cache_read_input_tokens')::numeric)::bigint";
+const CACHE_WRITE_SUM: &str =
+    "SUM((u.prompt_cache_json->>'cache_write_input_tokens')::numeric)::bigint";
 
 fn db_err(error: sqlx::Error) -> UsageQueryError {
     UsageQueryError::Storage(error.into())
@@ -50,9 +52,7 @@ fn unsigned(value: i64) -> u64 {
 }
 
 /// WHERE clause for list/export; placeholders are numbered in `Binds`.
-pub(crate) fn usage_where(
-    filter: &UsageLogFilter,
-) -> Result<(String, Binds), UsageQueryError> {
+pub(crate) fn usage_where(filter: &UsageLogFilter) -> Result<(String, Binds), UsageQueryError> {
     let mut clauses: Vec<String> = Vec::new();
     let mut binds = Binds::default();
 
@@ -642,9 +642,7 @@ impl PgLogs {
         .fetch_all(pool)
         .await?;
         for row in &attempts {
-            let entry = map
-                .entry((row.try_get(0)?, row.try_get(1)?))
-                .or_default();
+            let entry = map.entry((row.try_get(0)?, row.try_get(1)?)).or_default();
             entry.attempts = unsigned(row.try_get(2)?);
             entry.attempt_errors = unsigned(row.try_get(3)?);
             entry.rate_limit_errors = unsigned(row.try_get(4)?);
@@ -692,9 +690,7 @@ impl PgLogs {
         .fetch_all(pool)
         .await?;
         for row in &requests {
-            let entry = map
-                .entry((row.try_get(0)?, row.try_get(1)?))
-                .or_default();
+            let entry = map.entry((row.try_get(0)?, row.try_get(1)?)).or_default();
             entry.requests = unsigned(row.try_get(2)?);
             entry.request_errors = unsigned(row.try_get(3)?);
             entry.prompt_tokens = unsigned(row.try_get(4)?);
@@ -848,7 +844,8 @@ impl PgLogs {
             let mut binds = Binds::default();
             let mut clauses = vec![format!("u.\"timestamp\" >= {}", binds.time(since))];
             if key_label == "(untracked)" {
-                clauses.push("(u.upstream_key_label IS NULL OR u.upstream_key_label = '')".to_owned());
+                clauses
+                    .push("(u.upstream_key_label IS NULL OR u.upstream_key_label = '')".to_owned());
             } else {
                 clauses.push(format!("u.upstream_key_label = {}", binds.text(key_label)));
             }

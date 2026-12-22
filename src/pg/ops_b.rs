@@ -51,7 +51,7 @@ pub fn global() -> Option<Arc<PgOpsB>> {
 
 /// Whether this replica may run background jobs. Always true in SQLite mode.
 pub fn is_leader() -> bool {
-    LEADER.get().map_or(true, |lock| lock.is_leader())
+    LEADER.get().is_none_or(|lock| lock.is_leader())
 }
 
 /// Connect, migrate and publish the Postgres handle and leader lock when
@@ -64,7 +64,10 @@ pub async fn init_from_env() -> anyhow::Result<Option<Arc<PgOpsB>>> {
         return Ok(Some(existing.clone()));
     }
     let db = PgDb::from_env().ok_or_else(|| {
-        anyhow::anyhow!("{STORAGE_BACKEND_ENV}=postgres requires {} to be a postgres URL", crate::pg::DATABASE_URL_ENV)
+        anyhow::anyhow!(
+            "{STORAGE_BACKEND_ENV}=postgres requires {} to be a postgres URL",
+            crate::pg::DATABASE_URL_ENV
+        )
     })??;
     db.migrate().await?;
     let ops = Arc::new(PgOpsB::new(&db));
@@ -419,10 +422,12 @@ impl PgOpsB {
                         .await?;
                     RefreshLookup::Reused
                 } else {
-                    sqlx::query("UPDATE ops.mcp_oauth_tokens SET revoked = true WHERE token_hash = $1")
-                        .bind(&hash)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE ops.mcp_oauth_tokens SET revoked = true WHERE token_hash = $1",
+                    )
+                    .bind(&hash)
+                    .execute(&mut *tx)
+                    .await?;
                     // The access token issued with it is superseded too.
                     sqlx::query(
                         "UPDATE ops.mcp_oauth_tokens SET revoked = true WHERE family = $1 AND kind = 'access'",
@@ -502,12 +507,12 @@ impl PgOpsB {
     }
 
     pub async fn host_secret_blob(&self, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(
-            sqlx::query_scalar::<_, Vec<u8>>("SELECT ciphertext FROM ops.host_secrets WHERE name = $1")
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?,
+        Ok(sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT ciphertext FROM ops.host_secrets WHERE name = $1",
         )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn delete_host_secret(&self, name: &str) -> anyhow::Result<()> {
@@ -552,7 +557,11 @@ impl PgOpsB {
     }
 
     /// Raw sample JSON documents of one identity since `since_ms`, oldest first.
-    pub async fn host_history(&self, identity: &[u8], since_ms: i64) -> anyhow::Result<Vec<String>> {
+    pub async fn host_history(
+        &self,
+        identity: &[u8],
+        since_ms: i64,
+    ) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar::<_, String>(
             r#"SELECT sample::text FROM ops.host_metrics WHERE identity = $1 AND "at" >= $2 ORDER BY "at""#,
         )
@@ -828,12 +837,14 @@ impl PgOpsB {
     }
 
     pub async fn delete_combo_slo_threshold(&self, combo: &str) -> anyhow::Result<bool> {
-        Ok(sqlx::query("DELETE FROM ops.llm_combo_slo_thresholds WHERE combo = $1")
-            .bind(combo)
-            .execute(&self.pool)
-            .await?
-            .rows_affected()
-            > 0)
+        Ok(
+            sqlx::query("DELETE FROM ops.llm_combo_slo_thresholds WHERE combo = $1")
+                .bind(combo)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
     }
 
     // ----- Alert events -----
@@ -1108,30 +1119,118 @@ struct CopySpec {
 /// Parents come before children (arena_runs before arena_items).
 const COPY_TABLES: &[CopySpec] = &[
     // agent 3 (ops_a)
-    CopySpec { sqlite: "virtual_keys", schema: "ops", pg: &["virtual_keys"] },
-    CopySpec { sqlite: "llm_budget_reservations", schema: "ops", pg: &["llm_budget_reservations"] },
-    CopySpec { sqlite: "llm_upstream_key_counters", schema: "ops", pg: &["llm_upstream_key_counters"] },
-    CopySpec { sqlite: "oauth_connections", schema: "ops", pg: &["oauth_connections"] },
-    CopySpec { sqlite: "oauth_audit", schema: "ops", pg: &["oauth_audit"] },
+    CopySpec {
+        sqlite: "virtual_keys",
+        schema: "ops",
+        pg: &["virtual_keys"],
+    },
+    CopySpec {
+        sqlite: "llm_budget_reservations",
+        schema: "ops",
+        pg: &["llm_budget_reservations"],
+    },
+    CopySpec {
+        sqlite: "llm_upstream_key_counters",
+        schema: "ops",
+        pg: &["llm_upstream_key_counters"],
+    },
+    CopySpec {
+        sqlite: "oauth_connections",
+        schema: "ops",
+        pg: &["oauth_connections"],
+    },
+    CopySpec {
+        sqlite: "oauth_audit",
+        schema: "ops",
+        pg: &["oauth_audit"],
+    },
     // agent 4 (ops_b)
-    CopySpec { sqlite: "mcp_oauth_clients", schema: "ops", pg: &["mcp_oauth_clients"] },
-    CopySpec { sqlite: "mcp_oauth_codes", schema: "ops", pg: &["mcp_oauth_codes"] },
-    CopySpec { sqlite: "mcp_oauth_tokens", schema: "ops", pg: &["mcp_oauth_tokens"] },
-    CopySpec { sqlite: "host_secrets", schema: "ops", pg: &["host_secrets"] },
-    CopySpec { sqlite: "host_metrics", schema: "ops", pg: &["host_metrics"] },
-    CopySpec { sqlite: "arena_runs", schema: "ops", pg: &["arena_runs"] },
-    CopySpec { sqlite: "arena_items", schema: "ops", pg: &["arena_items"] },
-    CopySpec { sqlite: "llm_combo_slo_thresholds", schema: "ops", pg: &["llm_combo_slo_thresholds"] },
-    CopySpec { sqlite: "alert_events", schema: "ops", pg: &["alert_events"] },
-    CopySpec { sqlite: "agent_interactions", schema: "ops", pg: &["agent_interactions"] },
+    CopySpec {
+        sqlite: "mcp_oauth_clients",
+        schema: "ops",
+        pg: &["mcp_oauth_clients"],
+    },
+    CopySpec {
+        sqlite: "mcp_oauth_codes",
+        schema: "ops",
+        pg: &["mcp_oauth_codes"],
+    },
+    CopySpec {
+        sqlite: "mcp_oauth_tokens",
+        schema: "ops",
+        pg: &["mcp_oauth_tokens"],
+    },
+    CopySpec {
+        sqlite: "host_secrets",
+        schema: "ops",
+        pg: &["host_secrets"],
+    },
+    CopySpec {
+        sqlite: "host_metrics",
+        schema: "ops",
+        pg: &["host_metrics"],
+    },
+    CopySpec {
+        sqlite: "arena_runs",
+        schema: "ops",
+        pg: &["arena_runs"],
+    },
+    CopySpec {
+        sqlite: "arena_items",
+        schema: "ops",
+        pg: &["arena_items"],
+    },
+    CopySpec {
+        sqlite: "llm_combo_slo_thresholds",
+        schema: "ops",
+        pg: &["llm_combo_slo_thresholds"],
+    },
+    CopySpec {
+        sqlite: "alert_events",
+        schema: "ops",
+        pg: &["alert_events"],
+    },
+    CopySpec {
+        sqlite: "agent_interactions",
+        schema: "ops",
+        pg: &["agent_interactions"],
+    },
     // agent 6 (logs); the SQLite table is llm_usage_logs
-    CopySpec { sqlite: "llm_usage_logs", schema: "logs", pg: &["usage_logs", "llm_usage_logs"] },
-    CopySpec { sqlite: "request_traces", schema: "logs", pg: &["request_traces"] },
-    CopySpec { sqlite: "request_trace_steps", schema: "logs", pg: &["request_trace_steps"] },
-    CopySpec { sqlite: "llm_provider_attempts", schema: "logs", pg: &["llm_provider_attempts"] },
-    CopySpec { sqlite: "captures", schema: "logs", pg: &["captures"] },
-    CopySpec { sqlite: "capture_parts", schema: "logs", pg: &["capture_parts"] },
-    CopySpec { sqlite: "mcp_tool_calls", schema: "logs", pg: &["mcp_tool_calls"] },
+    CopySpec {
+        sqlite: "llm_usage_logs",
+        schema: "logs",
+        pg: &["usage_logs", "llm_usage_logs"],
+    },
+    CopySpec {
+        sqlite: "request_traces",
+        schema: "logs",
+        pg: &["request_traces"],
+    },
+    CopySpec {
+        sqlite: "request_trace_steps",
+        schema: "logs",
+        pg: &["request_trace_steps"],
+    },
+    CopySpec {
+        sqlite: "llm_provider_attempts",
+        schema: "logs",
+        pg: &["llm_provider_attempts"],
+    },
+    CopySpec {
+        sqlite: "captures",
+        schema: "logs",
+        pg: &["captures"],
+    },
+    CopySpec {
+        sqlite: "capture_parts",
+        schema: "logs",
+        pg: &["capture_parts"],
+    },
+    CopySpec {
+        sqlite: "mcp_tool_calls",
+        schema: "logs",
+        pg: &["mcp_tool_calls"],
+    },
 ];
 
 const COPY_BATCH: usize = 1000;
@@ -1212,7 +1311,9 @@ fn safe_sql_error(e: &sqlx::Error) -> String {
     match e {
         sqlx::Error::Database(db) => format!(
             "sqlstate {}",
-            db.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+            db.code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into())
         ),
         other => other.to_string(),
     }
@@ -1273,7 +1374,10 @@ async fn pg_row_count(pool: &PgPool, schema: &str, table: &str) -> anyhow::Resul
 /// Entry point of `open-gateway pg copy-sqlite`: connects with `OG_DATABASE_URL`.
 pub async fn copy_sqlite(path: &str, only: &[String], dry_run: bool) -> anyhow::Result<()> {
     let db = PgDb::from_env().ok_or_else(|| {
-        anyhow::anyhow!("{} must be set to a postgres URL", crate::pg::DATABASE_URL_ENV)
+        anyhow::anyhow!(
+            "{} must be set to a postgres URL",
+            crate::pg::DATABASE_URL_ENV
+        )
     })??;
     copy_sqlite_into(&db, path, only, dry_run).await
 }
@@ -1289,11 +1393,9 @@ pub async fn copy_sqlite_into(
     only: &[String],
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let sqlite = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| anyhow::anyhow!("cannot open SQLite database '{path}' read-only: {e}"))?;
+    let sqlite =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| anyhow::anyhow!("cannot open SQLite database '{path}' read-only: {e}"))?;
 
     let mut selected: Vec<&CopySpec> = Vec::new();
     for name in only {
@@ -1329,7 +1431,10 @@ pub async fn copy_sqlite_into(
             |r| r.get(0),
         )?;
         if in_sqlite == 0 {
-            eprintln!("warning: table {} does not exist in SQLite, skipped", spec.sqlite);
+            eprintln!(
+                "warning: table {} does not exist in SQLite, skipped",
+                spec.sqlite
+            );
             reports.push(CopyReport {
                 table: label,
                 sqlite_count: None,
@@ -1384,10 +1489,8 @@ pub async fn copy_sqlite_into(
         }
         let mut columns: Vec<CopyColumn> = Vec::new();
         {
-            let mut info = sqlite.prepare(&format!(
-                "PRAGMA table_info({})",
-                quote_ident(spec.sqlite)
-            ))?;
+            let mut info =
+                sqlite.prepare(&format!("PRAGMA table_info({})", quote_ident(spec.sqlite)))?;
             let names = info.query_map([], |r| r.get::<_, String>(1))?;
             for name in names {
                 let name = name?;
@@ -1401,7 +1504,10 @@ pub async fn copy_sqlite_into(
             }
         }
         if columns.is_empty() {
-            eprintln!("warning: table {} has no matching columns, skipped", spec.sqlite);
+            eprintln!(
+                "warning: table {} has no matching columns, skipped",
+                spec.sqlite
+            );
             reports.push(CopyReport {
                 table: label,
                 sqlite_count: Some(sqlite_count),
@@ -1472,11 +1578,16 @@ pub async fn copy_sqlite_into(
 
         // Identity/serial columns must continue after the copied ids.
         for column in &columns {
-            let sequence: Option<String> = sqlx::query_scalar("SELECT pg_get_serial_sequence($1, $2)")
-                .bind(format!("{}.{}", quote_ident(spec.schema), quote_ident(pg_table)))
-                .bind(&column.name)
-                .fetch_one(&db.pool)
-                .await?;
+            let sequence: Option<String> =
+                sqlx::query_scalar("SELECT pg_get_serial_sequence($1, $2)")
+                    .bind(format!(
+                        "{}.{}",
+                        quote_ident(spec.schema),
+                        quote_ident(pg_table)
+                    ))
+                    .bind(&column.name)
+                    .fetch_one(&db.pool)
+                    .await?;
             if let Some(sequence) = sequence {
                 let col = quote_ident(&column.name);
                 let table = format!("{}.{}", quote_ident(spec.schema), quote_ident(pg_table));
@@ -1505,7 +1616,12 @@ pub async fn copy_sqlite_into(
         });
     }
 
-    let width = reports.iter().map(|r| r.table.len()).max().unwrap_or(5).max(5);
+    let width = reports
+        .iter()
+        .map(|r| r.table.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
     println!(
         "{:<width$}  {:>12}  {:>12}  status",
         "table", "sqlite_count", "pg_count"
@@ -1566,7 +1682,10 @@ mod tests {
         .unwrap();
         let stored = ops.mcp_oauth_client(&client_id).await.unwrap().unwrap();
         assert_eq!(stored.client_name, "Test client");
-        assert_eq!(stored.redirect_uris, vec!["https://example.com/cb".to_string()]);
+        assert_eq!(
+            stored.redirect_uris,
+            vec!["https://example.com/cb".to_string()]
+        );
         assert_eq!(stored.secret_hash, Some(hash_secret("s3cret")));
         assert!(ops.mcp_oauth_client("nope").await.unwrap().is_none());
 
@@ -1579,15 +1698,23 @@ mod tests {
             scope: "mcp".into(),
             subject: "alice".into(),
         };
-        ops.mcp_oauth_save_code(&code, &grant, now + 60).await.unwrap();
+        ops.mcp_oauth_save_code(&code, &grant, now + 60)
+            .await
+            .unwrap();
         let taken = ops.mcp_oauth_take_code(&code, now).await.unwrap().unwrap();
         assert_eq!(taken.subject, "alice");
         assert!(ops.mcp_oauth_take_code(&code, now).await.unwrap().is_none());
 
         // An expired code is consumed but not returned.
         let stale = uniq("code");
-        ops.mcp_oauth_save_code(&stale, &grant, now + 5).await.unwrap();
-        assert!(ops.mcp_oauth_take_code(&stale, now + 10).await.unwrap().is_none());
+        ops.mcp_oauth_save_code(&stale, &grant, now + 5)
+            .await
+            .unwrap();
+        assert!(ops
+            .mcp_oauth_take_code(&stale, now + 10)
+            .await
+            .unwrap()
+            .is_none());
 
         // Tokens and refresh rotation.
         let (access, refresh) = (uniq("at"), uniq("rt"));
@@ -1600,24 +1727,48 @@ mod tests {
         ops.mcp_oauth_save_tokens(&access, now + 60, &refresh, now + 600, &token, now)
             .await
             .unwrap();
-        let live = ops.mcp_oauth_access_token(&access, now + 1).await.unwrap().unwrap();
+        let live = ops
+            .mcp_oauth_access_token(&access, now + 1)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(live.family, token.family);
-        assert!(ops.mcp_oauth_access_token(&access, now + 61).await.unwrap().is_none());
-        assert!(ops.mcp_oauth_access_token(&refresh, now + 1).await.unwrap().is_none());
+        assert!(ops
+            .mcp_oauth_access_token(&access, now + 61)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ops
+            .mcp_oauth_access_token(&refresh, now + 1)
+            .await
+            .unwrap()
+            .is_none());
 
-        match ops.mcp_oauth_use_refresh_token(&refresh, &client_id, now + 2).await.unwrap() {
+        match ops
+            .mcp_oauth_use_refresh_token(&refresh, &client_id, now + 2)
+            .await
+            .unwrap()
+        {
             RefreshLookup::Live(t) => assert_eq!(t.subject, "alice"),
             other => panic!("expected a live refresh token, got {other:?}"),
         }
         // The access token of the superseded grant is dead.
-        assert!(ops.mcp_oauth_access_token(&access, now + 3).await.unwrap().is_none());
+        assert!(ops
+            .mcp_oauth_access_token(&access, now + 3)
+            .await
+            .unwrap()
+            .is_none());
         // Presenting the rotated token again is reuse.
         assert!(matches!(
-            ops.mcp_oauth_use_refresh_token(&refresh, &client_id, now + 4).await.unwrap(),
+            ops.mcp_oauth_use_refresh_token(&refresh, &client_id, now + 4)
+                .await
+                .unwrap(),
             RefreshLookup::Reused
         ));
         assert!(matches!(
-            ops.mcp_oauth_use_refresh_token("unknown", &client_id, now + 4).await.unwrap(),
+            ops.mcp_oauth_use_refresh_token("unknown", &client_id, now + 4)
+                .await
+                .unwrap(),
             RefreshLookup::Invalid
         ));
 
@@ -1630,22 +1781,33 @@ mod tests {
         ops.mcp_oauth_save_tokens(&access2, now + 60, &refresh2, now + 600, &token2, now)
             .await
             .unwrap();
-        ops.mcp_oauth_revoke(&access2, "someone-else").await.unwrap();
-        assert!(ops.mcp_oauth_access_token(&access2, now + 1).await.unwrap().is_some());
+        ops.mcp_oauth_revoke(&access2, "someone-else")
+            .await
+            .unwrap();
+        assert!(ops
+            .mcp_oauth_access_token(&access2, now + 1)
+            .await
+            .unwrap()
+            .is_some());
         ops.mcp_oauth_revoke(&access2, &client_id).await.unwrap();
-        assert!(ops.mcp_oauth_access_token(&access2, now + 1).await.unwrap().is_none());
+        assert!(ops
+            .mcp_oauth_access_token(&access2, now + 1)
+            .await
+            .unwrap()
+            .is_none());
 
         // Expiry cleanup removes our expired rows (other tests may add more).
         let expired = uniq("code");
-        ops.mcp_oauth_save_code(&expired, &grant, now + 5).await.unwrap();
+        ops.mcp_oauth_save_code(&expired, &grant, now + 5)
+            .await
+            .unwrap();
         ops.cleanup_expired_mcp_oauth(now + 100).await.unwrap();
-        let left: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM ops.mcp_oauth_codes WHERE code_hash = $1",
-        )
-        .bind(hash_secret(&expired))
-        .fetch_one(ops.pool())
-        .await
-        .unwrap();
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ops.mcp_oauth_codes WHERE code_hash = $1")
+                .bind(hash_secret(&expired))
+                .fetch_one(ops.pool())
+                .await
+                .unwrap();
         assert_eq!(left, 0);
     }
 
@@ -1661,7 +1823,10 @@ mod tests {
         ops.put_host_secret_blob(&name, &blob).await.unwrap();
         assert_eq!(ops.host_secret_blob(&name).await.unwrap().unwrap(), blob);
         ops.put_host_secret_blob(&name, &[1, 2, 3]).await.unwrap();
-        assert_eq!(ops.host_secret_blob(&name).await.unwrap().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            ops.host_secret_blob(&name).await.unwrap().unwrap(),
+            vec![1, 2, 3]
+        );
 
         // A failed config write keeps the credential; a good one removes it.
         let changed = vec![name.clone()];
@@ -1682,7 +1847,10 @@ mod tests {
         let key = uuid::Uuid::new_v4().as_u128() as i64;
         let retry = Duration::from_millis(100);
         let first = LeaderLock::start_with(db.pool.clone(), key, retry);
-        assert!(wait_for(|| first.is_leader(), 10).await, "first never became leader");
+        assert!(
+            wait_for(|| first.is_leader(), 10).await,
+            "first never became leader"
+        );
         let second = LeaderLock::start_with(db.pool.clone(), key, retry);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(first.is_leader());
@@ -1748,23 +1916,27 @@ mod tests {
         copy_sqlite_into(&db, &path, &only, false).await.unwrap();
         let copied = ops.mcp_oauth_client(&client_id).await.unwrap().unwrap();
         assert_eq!(copied.client_name, "Copied");
-        assert_eq!(copied.redirect_uris, vec!["https://example.com/cb".to_string()]);
+        assert_eq!(
+            copied.redirect_uris,
+            vec!["https://example.com/cb".to_string()]
+        );
         assert_eq!(
             ops.host_secret_blob(&host).await.unwrap().unwrap(),
             vec![0x00, 0xff, 0x10]
         );
         // Second run: nothing changes and it still succeeds.
         copy_sqlite_into(&db, &path, &only, false).await.unwrap();
-        let clients: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM ops.mcp_oauth_clients WHERE client_id = $1",
-        )
-        .bind(&client_id)
-        .fetch_one(ops.pool())
-        .await
-        .unwrap();
+        let clients: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ops.mcp_oauth_clients WHERE client_id = $1")
+                .bind(&client_id)
+                .fetch_one(ops.pool())
+                .await
+                .unwrap();
         assert_eq!(clients, 1);
-        assert!(copy_sqlite_into(&db, &path, &["no_such_table".to_string()], true)
-            .await
-            .is_err());
+        assert!(
+            copy_sqlite_into(&db, &path, &["no_such_table".to_string()], true)
+                .await
+                .is_err()
+        );
     }
 }

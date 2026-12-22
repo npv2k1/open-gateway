@@ -118,10 +118,11 @@ impl LlmRouter {
             AuthenticatedClient::Master
         } else if let Some(id) = subject.strip_prefix("vk:") {
             // TODO(pg-sync): authenticate_oauth_subject is synchronous.
-            let vk = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).get_virtual_key(id))
-                .ok()
-                .flatten()
-                .ok_or_else(|| denied("The virtual API key of this grant no longer exists"))?;
+            let vk =
+                crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).get_virtual_key(id))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| denied("The virtual API key of this grant no longer exists"))?;
             usable_virtual_key(&vk)?;
             crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
             crate::request_trace::authenticated_body(credential, vk.capture != "never");

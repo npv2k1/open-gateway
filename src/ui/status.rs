@@ -167,10 +167,9 @@ pub fn build_status(state: &AppState) -> UiStatus {
     api_key_pools.sort_by(|a, b| a.name.cmp(&b.name));
 
     // TODO(pg-sync): build_status is synchronous.
-    let virtual_keys_count = crate::pg::ops_a::block(
-        crate::pg::ops_a::ops_a(&state.storage).count_virtual_keys(),
-    )
-    .unwrap_or(0);
+    let virtual_keys_count =
+        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&state.storage).count_virtual_keys())
+            .unwrap_or(0);
     let usage_24h = state.storage.get_usage_summary(24).ok();
     let gw_usage_24h = state
         .storage

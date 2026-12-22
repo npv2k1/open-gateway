@@ -13,9 +13,7 @@ use open_gateway::cli::{
     generate_sample_config_with_providers, start_monitor, validate_config, Cli, Commands,
     ConfigCommand,
 };
-use open_gateway::server::{
-    run_servers, watch_config_file, watch_config_store, SharedLiveGateway,
-};
+use open_gateway::server::{run_servers, watch_config_file, watch_config_store, SharedLiveGateway};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::{error, info, warn, Level};
@@ -43,9 +41,11 @@ async fn main() -> anyhow::Result<()> {
             ConfigCommand::Import { path, actor } => {
                 open_gateway::pg::secrets::run_config_import(&path, &actor).await?
             }
-            ConfigCommand::Export { out, reveal_secrets } => {
-                open_gateway::pg::secrets::run_config_export(out.as_deref(), reveal_secrets)
-                    .await?
+            ConfigCommand::Export {
+                out,
+                reveal_secrets,
+            } => {
+                open_gateway::pg::secrets::run_config_export(out.as_deref(), reveal_secrets).await?
             }
         },
         Commands::Pg { action } => match action {

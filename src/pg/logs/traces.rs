@@ -21,7 +21,12 @@ fn conditions(items: &[String]) -> String {
     }
 }
 
-fn optional_equal(binds: &mut Binds, conditions: &mut Vec<String>, column: &str, value: Option<&str>) {
+fn optional_equal(
+    binds: &mut Binds,
+    conditions: &mut Vec<String>,
+    column: &str,
+    value: Option<&str>,
+) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         conditions.push(format!("{column} = {}", binds.text(value)));
     }
@@ -184,7 +189,10 @@ pub(crate) fn log_query(filter: &TraceLogFilter) -> (String, Binds) {
         ("r.blocked", filter.blocked),
     ] {
         if let Some(value) = value {
-            pick.push(format!("{column} = {}", if value { "TRUE" } else { "FALSE" }));
+            pick.push(format!(
+                "{column} = {}",
+                if value { "TRUE" } else { "FALSE" }
+            ));
         }
     }
 
@@ -387,7 +395,10 @@ impl PgLogs {
              FROM logs.request_traces r WHERE {identity} ORDER BY r.started_at DESC LIMIT 1",
             started = ts_out("r.started_at"),
         );
-        let request = sqlx::query(&request_sql).bind(id).fetch_optional(pool).await?;
+        let request = sqlx::query(&request_sql)
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
         if let Some(request) = request {
             let request_value = flow_row(&request)?;
             let trace_id: Option<String> = request.try_get("trace_id")?;
@@ -454,7 +465,11 @@ impl PgLogs {
              FROM ({LEGACY_ROOT}) r",
             started = ts_out("r.started_at"),
         );
-        let Some(request) = sqlx::query(&legacy_sql).bind(id).fetch_optional(pool).await? else {
+        let Some(request) = sqlx::query(&legacy_sql)
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+        else {
             return Ok(None);
         };
         let request_value = flow_row(&request)?;

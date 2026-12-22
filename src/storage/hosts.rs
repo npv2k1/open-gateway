@@ -138,7 +138,11 @@ impl Storage {
         let key = aad(name, host)?;
         if let Some(pg) = crate::pg::ops_b::global() {
             // TODO(pg-sync)
-            return crate::pg::ops_b::block_on(pg.record_host_sample(&key, sample.at, &serde_json::to_string(sample)?));
+            return crate::pg::ops_b::block_on(pg.record_host_sample(
+                &key,
+                sample.at,
+                &serde_json::to_string(sample)?,
+            ));
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;

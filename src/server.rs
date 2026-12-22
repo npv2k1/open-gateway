@@ -604,7 +604,11 @@ pub async fn run_servers(
             "Loaded configuration revision {} from {:?}{}",
             loaded.revision,
             store.kind(),
-            if loaded.from_lkg { " (last-known-good)" } else { "" }
+            if loaded.from_lkg {
+                " (last-known-good)"
+            } else {
+                ""
+            }
         );
         (loaded.config, None)
     } else {
@@ -698,7 +702,8 @@ pub async fn watch_config_store(
     info!("Following config store for new revisions");
     while rx.changed().await.is_ok() {
         let announced = *rx.borrow_and_update();
-        if announced <= APPLIED_STORE_REV.load(Ordering::SeqCst) {
+        // Equal revisions are reloaded on purpose: a rotated secret keeps the revision.
+        if announced < APPLIED_STORE_REV.load(Ordering::SeqCst) {
             continue;
         }
         let loaded = match store.load().await {
@@ -708,7 +713,7 @@ pub async fn watch_config_store(
                 continue;
             }
         };
-        if loaded.revision <= APPLIED_STORE_REV.load(Ordering::SeqCst) {
+        if loaded.revision < APPLIED_STORE_REV.load(Ordering::SeqCst) {
             continue;
         }
         let live_opt = live_slot.read().ok().and_then(|g| g.clone());

@@ -43,8 +43,7 @@ mod shop;
 use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::metrics::GatewayMetrics;
 use crate::storage::{
-    NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter,
-    VirtualKeyRecord,
+    NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter, VirtualKeyRecord,
 };
 use crate::AppState;
 use axum::body::Body;

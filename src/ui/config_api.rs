@@ -24,7 +24,10 @@ use tracing::{error, info};
 pub(super) fn routes(app: Router<AppState>, base: &str) -> Router<AppState> {
     app.route(&format!("{base}/api/config/source"), get(source))
         .route(&format!("{base}/api/config/revisions"), get(list_revisions))
-        .route(&format!("{base}/api/config/revisions/:rev"), get(get_revision))
+        .route(
+            &format!("{base}/api/config/revisions/:rev"),
+            get(get_revision),
+        )
         .route(
             &format!("{base}/api/config/revisions/:rev/rollback"),
             post(rollback),
@@ -46,9 +49,10 @@ fn store_error(context: &str, e: ConfigStoreError) -> Response {
             StatusCode::CONFLICT,
             "Configuration changed. Reload and review your edits.",
         ),
-        ConfigStoreError::Invalid(message) => {
-            error_response(StatusCode::BAD_REQUEST, &format!("Invalid configuration: {message}"))
-        }
+        ConfigStoreError::Invalid(message) => error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid configuration: {message}"),
+        ),
         ConfigStoreError::Unsupported => error_response(
             StatusCode::CONFLICT,
             "Not supported: configuration is loaded from a file",

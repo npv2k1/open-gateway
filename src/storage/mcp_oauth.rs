@@ -233,7 +233,14 @@ impl Storage {
     ) -> anyhow::Result<()> {
         if let Some(pg) = crate::pg::ops_b::global() {
             // TODO(pg-sync)
-            return crate::pg::ops_b::block_on(pg.mcp_oauth_save_tokens(access, access_expires, refresh, refresh_expires, token, now));
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_save_tokens(
+                access,
+                access_expires,
+                refresh,
+                refresh_expires,
+                token,
+                now,
+            ));
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -303,7 +310,9 @@ impl Storage {
     ) -> anyhow::Result<RefreshLookup> {
         if let Some(pg) = crate::pg::ops_b::global() {
             // TODO(pg-sync)
-            return crate::pg::ops_b::block_on(pg.mcp_oauth_use_refresh_token(token, client_id, now));
+            return crate::pg::ops_b::block_on(
+                pg.mcp_oauth_use_refresh_token(token, client_id, now),
+            );
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;

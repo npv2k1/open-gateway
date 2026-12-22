@@ -144,8 +144,7 @@ pub async fn init_from_env(config_path: &str) -> anyhow::Result<Arc<dyn ConfigSt
                 .unwrap_or_default()
                 .join("config.lkg.json")
         });
-    let store: Arc<dyn ConfigStore> =
-        Arc::new(PgConfigStore::new(db, secrets, lkg_path));
+    let store: Arc<dyn ConfigStore> = Arc::new(PgConfigStore::new(db, secrets, lkg_path));
     set_global(store.clone());
     Ok(store)
 }
@@ -209,7 +208,13 @@ pub fn decompose(config: &GatewayConfig) -> Vec<Resource> {
             obj.remove("providers");
             obj.remove("combos");
         }
-        out.push(Resource::new(KIND_GATEWAY_GROUP, gid.clone(), None, spec, gi));
+        out.push(Resource::new(
+            KIND_GATEWAY_GROUP,
+            gid.clone(),
+            None,
+            spec,
+            gi,
+        ));
         for (pi, (pid, provider)) in group.providers.iter().enumerate() {
             out.push(Resource::new(
                 KIND_PROVIDER,
@@ -245,10 +250,22 @@ pub fn decompose(config: &GatewayConfig) -> Vec<Resource> {
     }
 
     for (i, (name, pool)) in config.oauth_pools.iter().enumerate() {
-        out.push(Resource::new(KIND_OAUTH_POOL, name.clone(), None, to_value(pool), i));
+        out.push(Resource::new(
+            KIND_OAUTH_POOL,
+            name.clone(),
+            None,
+            to_value(pool),
+            i,
+        ));
     }
     for (i, (name, host)) in config.hosts.iter().enumerate() {
-        out.push(Resource::new(KIND_HOST, name.clone(), None, to_value(host), i));
+        out.push(Resource::new(
+            KIND_HOST,
+            name.clone(),
+            None,
+            to_value(host),
+            i,
+        ));
     }
 
     let mut seen = HashSet::new();
@@ -265,7 +282,13 @@ pub fn decompose(config: &GatewayConfig) -> Vec<Resource> {
     let mut pools: Vec<_> = config.api_key_pools.iter().collect();
     pools.sort_by(|a, b| a.0.cmp(b.0));
     for (i, (name, pool)) in pools.into_iter().enumerate() {
-        out.push(Resource::new(KIND_API_KEY_POOL, name.clone(), None, to_value(pool), i));
+        out.push(Resource::new(
+            KIND_API_KEY_POOL,
+            name.clone(),
+            None,
+            to_value(pool),
+            i,
+        ));
     }
 
     if let Value::Object(root) = to_value(config) {
@@ -538,7 +561,12 @@ async fn listen_task(inner: Arc<Inner>) {
                 Ok(()) => loop {
                     match listener.recv().await {
                         Ok(notification) => {
-                            if let Ok(rev) = notification.payload().trim().parse::<u64>() {
+                            let payload = notification.payload().trim();
+                            if payload == "secrets" {
+                                // A secret changed value but the revision did not: wake
+                                // followers so they re-resolve the same revision.
+                                inner.tx.send_modify(|_| {});
+                            } else if let Ok(rev) = payload.parse::<u64>() {
                                 inner.bump(rev);
                             }
                         }
@@ -731,13 +759,14 @@ impl Inner {
             version: i64,
             deleted: bool,
         }
-        let rows = sqlx::query_as::<_, (String, String, Option<String>, String, bool, i32, i64, bool)>(
-            "SELECT kind, name, parent, spec::text, enabled, position, version, \
+        let rows =
+            sqlx::query_as::<_, (String, String, Option<String>, String, bool, i32, i64, bool)>(
+                "SELECT kind, name, parent, spec::text, enabled, position, version, \
              deleted_at IS NOT NULL FROM cfg.resources WHERE tenant_id = $1::text::uuid",
-        )
-        .bind(DEFAULT_TENANT)
-        .fetch_all(&mut *tx)
-        .await?;
+            )
+            .bind(DEFAULT_TENANT)
+            .fetch_all(&mut *tx)
+            .await?;
         let mut existing: HashMap<(String, String), Existing> = HashMap::new();
         for (kind, name, parent, spec, enabled, position, version, deleted) in rows {
             existing.insert(
@@ -848,7 +877,10 @@ impl Inner {
             .await?;
         tx.commit().await?;
 
-        info!("config revision {rev} applied by {actor} ({} change(s))", changes.len());
+        info!(
+            "config revision {rev} applied by {actor} ({} change(s))",
+            changes.len()
+        );
         self.bump(rev as u64);
         Ok(rev as u64)
     }
@@ -913,7 +945,9 @@ impl ConfigStore for PgConfigStore {
                     }
                     Err(e) => {
                         error!("config revision {rev} could not be loaded: {e:#}");
-                        inner.fallback(format!("revision {rev} unusable: {e:#}")).await
+                        inner
+                            .fallback(format!("revision {rev} unusable: {e:#}"))
+                            .await
                     }
                 }
             }
@@ -1036,7 +1070,9 @@ impl ConfigStore for PgConfigStore {
                 .fetch_optional(&self.inner.db.pool)
                 .await?;
         let Some(text) = text else {
-            return Err(ConfigStoreError::Invalid(format!("revision {rev} not found")));
+            return Err(ConfigStoreError::Invalid(format!(
+                "revision {rev} not found"
+            )));
         };
         // The snapshot only holds secret refs, which `extract_secrets` leaves untouched.
         let config: GatewayConfig = serde_json::from_str(&text)?;
@@ -1171,7 +1207,11 @@ retention_days = 7
         let composed = compose(&resources).expect("compose");
         assert_eq!(to_value(&composed), to_value(&config));
         assert_eq!(
-            composed.gateways["llm"].providers.keys().next().map(String::as_str),
+            composed.gateways["llm"]
+                .providers
+                .keys()
+                .next()
+                .map(String::as_str),
             Some("zeta")
         );
     }
@@ -1199,7 +1239,8 @@ retention_days = 7
     #[test]
     fn reuse_refs_restores_unchanged_secrets_only() {
         let resolved = json!({"a": {"api_key": "plain"}, "b": ["x", "y"], "c": "same"});
-        let snapshot = json!({"a": {"api_key": "secret://1"}, "b": ["secret://2", "y"], "c": "same"});
+        let snapshot =
+            json!({"a": {"api_key": "secret://1"}, "b": ["secret://2", "y"], "c": "same"});
         let mut new = json!({"a": {"api_key": "plain"}, "b": ["changed", "y"], "c": "same"});
         reuse_refs(&mut new, &resolved, &snapshot);
         assert_eq!(new["a"]["api_key"], "secret://1");
@@ -1226,7 +1267,10 @@ retention_days = 7
         }
         async fn put(&self, _label: &str, plaintext: &str, _actor: &str) -> anyhow::Result<String> {
             let id = uuid::Uuid::new_v4().to_string();
-            self.0.lock().unwrap().insert(id.clone(), plaintext.to_string());
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.clone(), plaintext.to_string());
             Ok(id)
         }
     }
@@ -1289,7 +1333,12 @@ retention_days = 7
         let _guard = DB_LOCK.lock().await;
         let store = test_store(db);
         let rev = store
-            .apply(marked_config(&format!("a-{}", uuid::Uuid::new_v4())), "test", None, None)
+            .apply(
+                marked_config(&format!("a-{}", uuid::Uuid::new_v4())),
+                "test",
+                None,
+                None,
+            )
             .await
             .unwrap();
         let ok = store
@@ -1322,14 +1371,23 @@ retention_days = 7
         let store = test_store(db);
         let first = format!("first-{}", uuid::Uuid::new_v4());
         let second = format!("second-{}", uuid::Uuid::new_v4());
-        let r1 = store.apply(marked_config(&first), "test", None, None).await.unwrap();
-        let r2 = store.apply(marked_config(&second), "test", None, None).await.unwrap();
+        let r1 = store
+            .apply(marked_config(&first), "test", None, None)
+            .await
+            .unwrap();
+        let r2 = store
+            .apply(marked_config(&second), "test", None, None)
+            .await
+            .unwrap();
         assert!(r2 > r1);
 
         let r3 = store.rollback(r1, "tester").await.unwrap();
         assert!(r3 > r2);
         let detail = store.get_revision(r3).await.unwrap().unwrap();
-        assert_eq!(detail.summary.reason.as_deref(), Some(format!("rollback to {r1}").as_str()));
+        assert_eq!(
+            detail.summary.reason.as_deref(),
+            Some(format!("rollback to {r1}").as_str())
+        );
         let loaded = store.load().await.unwrap();
         assert_eq!(loaded.revision, r3);
         assert_eq!(loaded.config.server.name.as_deref(), Some(first.as_str()));

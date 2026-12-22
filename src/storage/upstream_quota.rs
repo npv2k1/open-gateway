@@ -164,6 +164,7 @@ impl Storage {
         Ok(Some(ticket))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn settle_upstream_key(
         &self,
         ticket: UpstreamQuotaTicket,
