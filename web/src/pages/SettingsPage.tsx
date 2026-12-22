@@ -3,7 +3,9 @@ import { LogStoreSettings } from '../components/LogStoreSettings';
 import { HostSettings } from '../features/hosts/HostSettings';
 import { Plus, Trash2 } from 'lucide-react';
 import { Modal } from '../components/Drawer';
-import { api, generateAccessToken, getBasePath } from '../lib/api';
+import { api, generateAccessToken, getBasePath, getConfigSource, type ConfigSourceStatus } from '../lib/api';
+import { SourceBadge } from '../features/config-history/SourceBadge';
+import { buildHref, isModifiedEvent, type NavTab } from '../lib/router';
 import type { CaptureConfig, CaptureRuleConfig, GatewayConfig, UiStatus } from '../types';
 
 function PasswordSignIn({
@@ -183,16 +185,45 @@ const DEFAULT_CAPTURE: CaptureConfig = {
   rules: [],
 };
 
+function ConfigSourceCard({ onNavigate }: { onNavigate?: (tab: NavTab) => void }) {
+  const [source, setSource] = useState<ConfigSourceStatus | null>(null);
+  useEffect(() => {
+    getConfigSource().then(setSource).catch(() => setSource(null));
+  }, []);
+  if (!source) return null;
+  return (
+    <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-semibold">Config source</h2>
+        <SourceBadge status={source} />
+      </div>
+      <a
+        href={buildHref('config-history')}
+        onClick={(e) => {
+          if (!onNavigate || isModifiedEvent(e)) return;
+          e.preventDefault();
+          onNavigate('config-history');
+        }}
+        className="text-xs text-[#1155CB] hover:underline"
+      >
+        Config History
+      </a>
+    </div>
+  );
+}
+
 export function SettingsPage({
   draft,
   status,
   onChangeDraft,
   onToast,
+  onNavigate,
 }: {
   draft: GatewayConfig | null;
   status?: UiStatus | null;
   onChangeDraft: (updater: (d: GatewayConfig) => void) => void;
   onToast?: (msg: string) => void;
+  onNavigate?: (tab: NavTab) => void;
 }) {
   const [captureBytes, setCaptureBytes] = useState<number>(0);
   const [captureCount, setCaptureCount] = useState<number>(0);
@@ -223,6 +254,7 @@ export function SettingsPage({
 
   return (
     <div className="space-y-4">
+      <ConfigSourceCard onNavigate={onNavigate} />
       <HostSettings draft={draft} update={onChangeDraft} />
       {/* LLM Router Settings */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">

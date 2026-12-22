@@ -85,6 +85,12 @@ const PluginsPage = lazy(() =>
 const RoutesPage = lazy(() =>
   import('./pages/RoutesPage').then((m) => ({ default: m.RoutesPage })),
 );
+const ConfigHistoryPage = lazy(() =>
+  import('./pages/ConfigHistoryPage').then((m) => ({ default: m.ConfigHistoryPage })),
+);
+const SecretsPage = lazy(() =>
+  import('./pages/SecretsPage').then((m) => ({ default: m.SecretsPage })),
+);
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 );
@@ -421,8 +427,11 @@ function Dashboard({
               status={status}
               onChangeDraft={updateDraft}
               onToast={showToast}
+              onNavigate={(t) => navigate(t)}
             />
           )}
+          {tab === 'config-history' && <ConfigHistoryPage onToast={showToast} />}
+          {tab === 'secrets' && <SecretsPage onToast={showToast} />}
           {tab === 'raw' && (
             <RawConfigPage
               draft={draft}
