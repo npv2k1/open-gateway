@@ -111,6 +111,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
 
     let mut app = Router::new();
@@ -1389,6 +1390,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
 
     let mut app = Router::new();

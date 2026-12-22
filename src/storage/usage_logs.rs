@@ -23,6 +23,10 @@ impl Storage {
                 timestamp,
             ],
         )?;
+        // SQLite keeps the synchronous billing reads; the logs backend gets a copy.
+        if let Some(logs) = crate::pg::logs::global() {
+            logs.log_attempt(attempt, &timestamp);
+        }
         Ok(())
     }
 
@@ -118,6 +122,9 @@ impl Storage {
             ],
         )?;
 
+        if let Some(logs) = crate::pg::logs::global() {
+            logs.log_usage(entry, &timestamp, saved_cost_usd, audio_seconds, tool_loop);
+        }
         Ok(conn.last_insert_rowid())
     }
 

@@ -136,6 +136,7 @@ fn build_test_router_with_config(
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
 
     let mut app = Router::new();

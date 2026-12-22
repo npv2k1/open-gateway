@@ -98,6 +98,7 @@ fn build_app_from_toml(toml: &str) -> Router {
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
     build_inner_router(state, &cfg)
 }

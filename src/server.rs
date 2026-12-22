@@ -375,6 +375,7 @@ impl LiveGateway {
             hosts.clone()
         };
         self.capture.update_config(config.capture.clone());
+        crate::pg::logs::set_retention_days(config.tracing.retention_days);
         self.oauth.update_config(&config);
         let live_logs = self.live_logs.clone();
         let mcp = Arc::new(
@@ -499,6 +500,7 @@ impl LiveGateway {
             secrets: crate::pg::secrets::global(),
             config_store: crate::pg::config_store::global(),
             ops_b: crate::pg::ops_b::global(),
+            pg_logs: crate::pg::logs::global(),
         };
 
         build_inner_router(state, &config)
@@ -627,6 +629,17 @@ pub async fn run_servers(
 
     // Postgres mode: connect, migrate and start the leader election before any job runs.
     crate::pg::ops_b::init_from_env().await?;
+    // OG_LOGS_BACKEND=timescale moves usage/trace/capture/MCP logs to TimescaleDB; on
+    // failure the gateway keeps logging to SQLite.
+    match crate::pg::logs::init_from_env(config.tracing.retention_days).await {
+        Ok(Some(logs)) => info!(
+            "Logs backend: TimescaleDB (timescale extension: {})",
+            logs.timescale()
+        ),
+        Ok(None) => {}
+        Err(e) => warn!("OG_LOGS_BACKEND=timescale unavailable, logging to SQLite: {e}"),
+    }
+
     let live = LiveGateway::new(
         config_path.to_string(),
         config.clone(),

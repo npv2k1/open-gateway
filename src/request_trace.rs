@@ -133,7 +133,9 @@ impl Writer {
                         };
                         batch.push(record);
                     }
-                    if conn.write(&batch).is_err() {
+                    if let Some(logs) = crate::pg::logs::global() {
+                        logs.log_trace_records(&batch);
+                    } else if conn.write(&batch).is_err() {
                         writer_metrics.record_trace_dropped(batch.len() as u64);
                     }
                     batch.clear();

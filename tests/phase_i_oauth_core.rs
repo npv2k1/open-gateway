@@ -156,6 +156,7 @@ fn build_app_with_storage(toml: &str, key_override: Option<[u8; 32]>, storage: S
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
     (
         build_inner_router(state, &cfg),

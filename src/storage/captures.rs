@@ -171,6 +171,14 @@ impl Storage {
             prepared.push((item, total_compressed_bytes, compressed_parts));
         }
 
+        // Timescale logs backend: captures are written there only (batched, async).
+        if let Some(logs) = crate::pg::logs::global() {
+            for (item, compressed_bytes, parts) in prepared {
+                logs.log_capture(&item.summary, compressed_bytes, parts);
+            }
+            return Ok(logs.capture_bytes_hint());
+        }
+
         let mut conn = self
             .conn
             .lock()
@@ -616,6 +624,11 @@ impl Storage {
         retention_days: u32,
         max_storage_mb: u64,
     ) -> anyhow::Result<(usize, u64)> {
+        if let Some(logs) = crate::pg::logs::global() {
+            // The logs backend prunes in its background task; report the last known size.
+            logs.request_capture_cleanup(retention_days, max_storage_mb);
+            return Ok((0, logs.capture_bytes_hint()));
+        }
         let mut conn = self
             .conn
             .lock()

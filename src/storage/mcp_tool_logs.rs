@@ -136,6 +136,9 @@ impl Storage {
                 log.result_preview,
             ],
         )?;
+        if let Some(logs) = crate::pg::logs::global() {
+            logs.log_mcp_call(log);
+        }
         let id = conn.last_insert_rowid();
         let keep = i64::from(retention.max(100));
         if id > keep {

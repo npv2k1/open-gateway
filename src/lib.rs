@@ -84,6 +84,8 @@ pub struct AppState {
     pub config_store: Option<Arc<dyn config::store::ConfigStore>>,
     /// Postgres operational state (part B); `None` unless `OG_STORAGE_BACKEND=postgres`.
     pub ops_b: Option<Arc<pg::ops_b::PgOpsB>>,
+    /// TimescaleDB logs backend (`OG_LOGS_BACKEND=timescale`); `None` keeps SQLite.
+    pub pg_logs: Option<Arc<pg::logs::PgLogs>>,
 }
 
 /// Application result type

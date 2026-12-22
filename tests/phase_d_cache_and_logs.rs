@@ -111,6 +111,7 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         secrets: None,
         config_store: None,
         ops_b: None,
+        pg_logs: None,
     };
     (build_inner_router(state, &cfg), storage)
 }
