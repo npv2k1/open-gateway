@@ -735,7 +735,23 @@ impl PgLogs {
                 let sql = format!(
                     "SELECT drop_chunks('logs.{table}'::regclass, older_than => now() - make_interval(days => $1))::text"
                 );
-                let dropped = sqlx::query(&sql).bind(days).fetch_all(self.pool()).await?;
+                // drop_chunks can deadlock with concurrent inserts into the same
+                // hypertable; the loser is safe to retry.
+                let mut attempt = 0;
+                let dropped = loop {
+                    match sqlx::query(&sql).bind(days).fetch_all(self.pool()).await {
+                        Err(sqlx::Error::Database(e))
+                            if e.code().as_deref() == Some("40P01") && attempt < 4 =>
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                100 * attempt as u64,
+                            ))
+                            .await;
+                        }
+                        other => break other?,
+                    }
+                };
                 removed += dropped.len() as u64;
             } else {
                 let sql = format!(
