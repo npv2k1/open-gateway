@@ -494,7 +494,7 @@ impl TaskGateway {
                 ordinal += 1;
                 let attempt_started = Instant::now();
                 let quota_ticket = if let Some(quota) = &key.quota {
-                    match self.storage.admit_upstream_key(
+                    match crate::pg::ops_a::ops_a(&self.storage).admit_upstream_key(
                         &quota.id,
                         quota.limits,
                         chrono::Utc::now().timestamp(),
@@ -633,7 +633,7 @@ impl TaskGateway {
                                 }
                             };
                         if let Some(ticket) = quota_ticket {
-                            let _ = self.storage.settle_upstream_key_with_audio(
+                            let _ = crate::pg::ops_a::ops_a(&self.storage).settle_upstream_key_with_audio(
                                 ticket,
                                 total_tokens,
                                 audio_seconds,
@@ -1130,7 +1130,7 @@ impl TaskGateway {
         });
         if let Some(vk) = client.virtual_key() {
             if cost_usd > 0.0 {
-                let _ = self.storage.record_virtual_key_spend(&vk.id, cost_usd);
+                crate::pg::ops_a::ops_a(&self.storage).record_virtual_key_spend_detached(&vk.id, cost_usd);
             }
         }
         let _ = self.storage.insert_usage_log(&NewUsageLog {

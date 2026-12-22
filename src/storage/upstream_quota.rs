@@ -19,7 +19,7 @@ pub enum UpstreamCounter {
 }
 
 impl UpstreamCounter {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Rpm => "rpm",
             Self::Rpd => "rpd",
@@ -32,7 +32,7 @@ impl UpstreamCounter {
         }
     }
 
-    fn window(self, now: i64) -> i64 {
+    pub(crate) fn window(self, now: i64) -> i64 {
         match self {
             Self::Rpm | Self::Tpm => now.div_euclid(60),
             Self::Ash => now.div_euclid(3600),
@@ -41,13 +41,13 @@ impl UpstreamCounter {
         }
     }
 
-    fn counts_requests(self) -> bool {
+    pub(crate) fn counts_requests(self) -> bool {
         matches!(self, Self::Rpm | Self::Rpd)
     }
 }
 
 impl UpstreamKeyLimits {
-    fn counters(self) -> impl Iterator<Item = (UpstreamCounter, f64)> {
+    pub(crate) fn counters(self) -> impl Iterator<Item = (UpstreamCounter, f64)> {
         [
             (UpstreamCounter::Rpm, self.rpm.map(|limit| limit as f64)),
             (UpstreamCounter::Rpd, self.rpd.map(|limit| limit as f64)),

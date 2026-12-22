@@ -676,7 +676,7 @@ fn quota_snapshot(
     else {
         return (None, Vec::new());
     };
-    let counters = storage
+    let counters = crate::pg::ops_a::ops_a(storage)
         .upstream_quota_counters(&quota.id, limits)
         .unwrap_or_default();
     (Some(quota.id), counters)

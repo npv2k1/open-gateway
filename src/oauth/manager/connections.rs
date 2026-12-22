@@ -5,7 +5,7 @@ impl OAuthManager {
         &self,
         pool_id: Option<&str>,
     ) -> anyhow::Result<Vec<OAuthConnectionSummary>> {
-        self.storage.list_oauth_connections(pool_id)
+        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).list_oauth_connections(pool_id))
     }
 
     pub fn list_audit(
@@ -13,7 +13,7 @@ impl OAuthManager {
         pool_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<OAuthAuditEntry>> {
-        self.storage.list_oauth_audit(pool_id, limit)
+        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).list_oauth_audit(pool_id, limit))
     }
 
     pub async fn create_connection(
@@ -217,15 +217,15 @@ impl OAuthManager {
             created_at: ts.clone(),
             updated_at: ts.clone(),
         };
-        self.storage.upsert_oauth_connection(&row)?;
-        let _ = self.storage.insert_oauth_audit(
+        crate::pg::ops_a::ops_a(&self.storage).upsert_oauth_connection(&row).await?;
+        let _ = crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
             &ts,
             actor,
             "connect",
             pool_id,
             Some(&conn_id),
             Some(&format!("grant={}", pool.grant.as_str())),
-        );
+        ).await;
         self.sync_metrics();
         Ok(OAuthConnectionSummary::from(&row))
     }
@@ -240,14 +240,12 @@ impl OAuthManager {
         if !pool.enabled {
             anyhow::bail!("OAuth pool '{}' is disabled", pool_id);
         }
-        let mut rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
+        let mut rows = crate::pg::ops_a::ops_a(&self.storage).list_oauth_connection_rows(Some(pool_id)).await?;
         if rows.is_empty() && has_configured_client_credentials(&pool) {
             // Single-flight so concurrent first requests create one connection.
             let lock = self.connection_lock(&format!("auto:{pool_id}"));
             let _guard = lock.lock().await;
-            if self
-                .storage
-                .list_oauth_connection_rows(Some(pool_id))?
+            if crate::pg::ops_a::ops_a(&self.storage).list_oauth_connection_rows(Some(pool_id)).await?
                 .is_empty()
             {
                 self.create_connection(pool_id, CreateOAuthConnectionRequest::default(), "auto")
@@ -256,7 +254,7 @@ impl OAuthManager {
                         anyhow::anyhow!("OAuth pool '{}' could not connect: {}", pool_id, e)
                     })?;
             }
-            rows = self.storage.list_oauth_connection_rows(Some(pool_id))?;
+            rows = crate::pg::ops_a::ops_a(&self.storage).list_oauth_connection_rows(Some(pool_id)).await?;
         }
         let now = now_unix();
 
@@ -294,12 +292,12 @@ impl OAuthManager {
                     }
                 }
             } else if expired && pool.grant == OAuthGrantType::StaticToken {
-                let _ = self.storage.update_oauth_connection_state(
+                let _ = crate::pg::ops_a::ops_a(&self.storage).update_oauth_connection_state(
                     &row.id,
                     OAUTH_STATE_ERROR,
                     Some("Static token expired"),
                     &now_iso(),
-                );
+                ).await;
                 self.sync_metrics();
                 continue;
             }
@@ -356,9 +354,7 @@ impl OAuthManager {
     }
 
     pub fn mark_connection_used(&self, connection_id: &str) {
-        let _ = self
-            .storage
-            .record_oauth_connection_used(connection_id, now_unix());
+        let _ = crate::pg::ops_a::ops_a(&self.storage).record_oauth_connection_used(connection_id, now_unix());
     }
 
     pub async fn force_refresh_connection(
@@ -395,9 +391,7 @@ impl OAuthManager {
         let lock = self.connection_lock(connection_id);
         let _guard = lock.lock().await;
 
-        let mut row = self
-            .storage
-            .get_oauth_connection_row(connection_id)?
+        let mut row = crate::pg::ops_a::ops_a(&self.storage).get_oauth_connection_row(connection_id).await?
             .ok_or_else(|| anyhow::anyhow!("OAuth connection '{}' not found", connection_id))?;
         let pool = self
             .get_pool(&row.pool_id)
@@ -431,12 +425,12 @@ impl OAuthManager {
                     ))
                 } else {
                     if row.expires_at.is_some_and(|e| e - now <= 300) {
-                        let _ = self.storage.update_oauth_connection_state(
+                        let _ = crate::pg::ops_a::ops_a(&self.storage).update_oauth_connection_state(
                             &row.id,
                             OAUTH_STATE_EXPIRING,
                             None,
                             &now_iso(),
-                        );
+                        ).await;
                         self.sync_metrics();
                     }
                     return Ok((row, secret));
@@ -525,12 +519,12 @@ impl OAuthManager {
                 let Some(access) = tok.access_token.filter(|s| !s.trim().is_empty()) else {
                     self.metrics.record_oauth_refresh(&row.pool_id, "error");
                     let msg = "Token endpoint succeeded without access_token".to_string();
-                    let _ = self.storage.update_oauth_connection_state(
+                    let _ = crate::pg::ops_a::ops_a(&self.storage).update_oauth_connection_state(
                         &row.id,
                         OAUTH_STATE_ERROR,
                         Some(&msg),
                         &ts,
-                    );
+                    ).await;
                     self.sync_metrics();
                     self.emit_refresh_alert(&row, crate::alerts::AlertStatus::Firing, msg.clone());
                     anyhow::bail!(msg);
@@ -561,7 +555,7 @@ impl OAuthManager {
                     row.scopes = parse_scope_response(Some(sc), &row.scopes);
                 }
 
-                self.storage.upsert_oauth_connection(&row)?;
+                crate::pg::ops_a::ops_a(&self.storage).upsert_oauth_connection(&row).await?;
                 self.metrics.record_oauth_refresh(&row.pool_id, "ok");
                 self.sync_metrics();
                 self.live_logs.emit(LiveLogEvent::OAuthRefreshed {
@@ -570,14 +564,14 @@ impl OAuthManager {
                     connection_id: row.id.clone(),
                     expires_in: tok.expires_in,
                 });
-                let _ = self.storage.insert_oauth_audit(
+                let _ = crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
                     &ts,
                     actor.unwrap_or("scheduler"),
                     "refresh",
                     &row.pool_id,
                     Some(&row.id),
                     None,
-                );
+                ).await;
                 self.emit_refresh_alert(
                     &row,
                     crate::alerts::AlertStatus::Resolved,
@@ -598,12 +592,12 @@ impl OAuthManager {
                 } else {
                     OAUTH_STATE_ERROR
                 };
-                let _ = self.storage.update_oauth_connection_state(
+                let _ = crate::pg::ops_a::ops_a(&self.storage).update_oauth_connection_state(
                     &row.id,
                     next_state,
                     Some(&err),
                     &ts,
-                );
+                ).await;
                 self.metrics.record_oauth_refresh(&row.pool_id, "error");
                 self.sync_metrics();
                 self.live_logs.emit(LiveLogEvent::OAuthRefreshFailed {
@@ -620,14 +614,14 @@ impl OAuthManager {
                         row.pool_id, err
                     ),
                 );
-                let _ = self.storage.insert_oauth_audit(
+                let _ = crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
                     &ts,
                     actor.unwrap_or("scheduler"),
                     "refresh_failed",
                     &row.pool_id,
                     Some(&row.id),
                     Some(&err),
-                );
+                ).await;
                 anyhow::bail!("OAuth refresh failed for {}: {}", row.id, err)
             }
         }
@@ -640,12 +634,12 @@ impl OAuthManager {
         actor: Option<&str>,
     ) -> anyhow::Result<(OAuthConnectionRow, OAuthConnectionSecret)> {
         let ts = now_iso();
-        let _ = self.storage.update_oauth_connection_state(
+        let _ = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).update_oauth_connection_state(
             &row.id,
             OAUTH_STATE_NEEDS_REAUTH,
             Some(reason),
             &ts,
-        );
+        ));
         self.metrics
             .record_oauth_refresh(&row.pool_id, "invalid_grant");
         self.sync_metrics();
@@ -663,14 +657,14 @@ impl OAuthManager {
                 row.pool_id, reason
             ),
         );
-        let _ = self.storage.insert_oauth_audit(
+        let _ = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
             &ts,
             actor.unwrap_or("scheduler"),
             "needs_reauth",
             &row.pool_id,
             Some(&row.id),
             Some(reason),
-        );
+        ));
         anyhow::bail!(
             "OAuth connection {} requires re-authorization: {}",
             row.id,
@@ -684,21 +678,19 @@ impl OAuthManager {
         enabled: bool,
         actor: &str,
     ) -> anyhow::Result<bool> {
-        let row = self.storage.get_oauth_connection_row(connection_id)?;
+        let row = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).get_oauth_connection_row(connection_id))?;
         let ts = now_iso();
-        let updated = self
-            .storage
-            .set_oauth_connection_enabled(connection_id, enabled, &ts)?;
+        let updated = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).set_oauth_connection_enabled(connection_id, enabled, &ts))?;
         if updated {
             if let Some(r) = row {
-                let _ = self.storage.insert_oauth_audit(
+                let _ = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
                     &ts,
                     actor,
                     if enabled { "enable" } else { "disable" },
                     &r.pool_id,
                     Some(connection_id),
                     None,
-                );
+                ));
             }
             self.sync_metrics();
         }
@@ -710,7 +702,7 @@ impl OAuthManager {
         connection_id: &str,
         actor: &str,
     ) -> anyhow::Result<bool> {
-        let row = self.storage.get_oauth_connection_row(connection_id)?;
+        let row = crate::pg::ops_a::ops_a(&self.storage).get_oauth_connection_row(connection_id).await?;
         let ts = now_iso();
         if let Some(ref r) = row {
             // Best-effort RFC 7009 revoke if revoke_url is configured and cipher is available
@@ -742,17 +734,17 @@ impl OAuthManager {
                 }
             }
         }
-        let deleted = self.storage.delete_oauth_connection(connection_id)?;
+        let deleted = crate::pg::ops_a::ops_a(&self.storage).delete_oauth_connection(connection_id).await?;
         if deleted {
             if let Some(r) = row {
-                let _ = self.storage.insert_oauth_audit(
+                let _ = crate::pg::ops_a::ops_a(&self.storage).insert_oauth_audit(
                     &ts,
                     actor,
                     "revoke",
                     &r.pool_id,
                     Some(connection_id),
                     None,
-                );
+                ).await;
             }
             self.sync_metrics();
         }

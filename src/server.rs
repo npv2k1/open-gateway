@@ -603,6 +603,12 @@ pub async fn run_servers(
         .clone()
         .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
 
+    // OG_STORAGE_BACKEND=postgres: virtual keys, budgets, upstream counters and OAuth
+    // connections live in Postgres (schema ops). Default sqlite is a no-op.
+    if crate::pg::ops_a::init_from_env().await?.is_some() {
+        info!("Operational state (part A) backend: postgres");
+    }
+
     let live = LiveGateway::new(
         config_path.to_string(),
         config.clone(),

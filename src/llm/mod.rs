@@ -44,7 +44,7 @@ use crate::live_logs::{mask_key_label, now_iso, LiveLogEvent, LiveLogHub};
 use crate::metrics::GatewayMetrics;
 use crate::storage::{
     NewProviderAttempt, NewUsageLog, ProviderModelMeta, Storage, UpstreamCounter,
-    UpstreamQuotaTicket, VirtualKeyRecord,
+    VirtualKeyRecord,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -201,6 +201,19 @@ struct BudgetReservation {
 
 impl Drop for BudgetReservation {
     fn drop(&mut self) {
+        if let Some(pg) = crate::pg::ops_a::pg() {
+            // Postgres mode: settle asynchronously, Drop cannot await.
+            let request_id = std::mem::take(&mut self.request_id);
+            let cost = self.actual_cost;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(error) = pg.settle_budget(&request_id, cost).await {
+                        warn!(%request_id, %error, "Failed to settle budget reservation");
+                    }
+                });
+            }
+            return;
+        }
         if let Err(error) = self
             .storage
             .settle_budget(&self.request_id, self.actual_cost)
@@ -219,12 +232,12 @@ fn record_spend(
     if let Some(mut hold) = reservation {
         hold.actual_cost = cost;
     } else if cost > 0.0 {
-        let _ = storage.record_virtual_key_spend(key_id, cost);
+        crate::pg::ops_a::ops_a(storage).record_virtual_key_spend_detached(key_id, cost);
     }
 }
 
 pub(crate) struct UpstreamQuotaCharge {
-    ticket: UpstreamQuotaTicket,
+    ticket: crate::pg::ops_a::QuotaTicket,
     pricing: Option<PromptCachePricing>,
     input_price: f64,
     output_price: f64,
@@ -258,7 +271,7 @@ impl UpstreamQuotaCharge {
                 .unwrap_or((self.input_price, self.output_price));
             Some((input as f64 * input_price + output as f64 * output_price) / 1_000_000.0)
         });
-        if storage
+        if crate::pg::ops_a::ops_a(storage)
             .settle_upstream_key(self.ticket, tokens, cost)
             .is_err()
         {

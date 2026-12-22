@@ -109,7 +109,7 @@ impl LlmRouter {
         Ok(parsed)
     }
 
-    pub(in crate::llm) fn reserve_chat_budget(
+    pub(in crate::llm) async fn reserve_chat_budget(
         &self,
         ingress: IngressFormat,
         client: &AuthenticatedClient,
@@ -167,7 +167,10 @@ impl LlmRouter {
             target.input_cost_per_million,
             target.output_cost_per_million,
         );
-        match self.storage.reserve_budget(request_id, &key.id, estimate) {
+        match crate::pg::ops_a::ops_a(&self.storage)
+            .reserve_budget(request_id, &key.id, estimate)
+            .await
+        {
             Ok(true) => Ok(Some(BudgetReservation {
                 storage: self.storage.clone(),
                 request_id: request_id.to_owned(),
@@ -1057,7 +1060,9 @@ impl LlmRouter {
                 &req_body,
                 &upstream_payload,
                 target,
-            ) {
+            )
+            .await
+            {
                 Ok(hold) => hold,
                 Err((status, kind, message)) => {
                     return with_miss(format_error_response(ingress, status, kind, message));

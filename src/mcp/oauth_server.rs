@@ -815,7 +815,10 @@ fn consent_page(
         }
     }
     let mut options = String::from("<option value=\"master\">Full MCP access (master)</option>");
-    if let Ok(keys) = state.storage.list_virtual_keys() {
+    // TODO(pg-sync): consent_page is synchronous.
+    if let Ok(keys) =
+        crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&state.storage).list_virtual_keys())
+    {
         for k in keys.iter().filter(|k| k.enabled) {
             options.push_str(&format!(
                 "<option value=\"vk:{}\">Virtual key: {} ({}…)</option>",
@@ -871,7 +874,12 @@ fn subject_allowed(state: &AppState, subject: &str) -> bool {
     }
     subject
         .strip_prefix("vk:")
-        .and_then(|id| state.storage.get_virtual_key(id).ok().flatten())
+        .and_then(|id| {
+            // TODO(pg-sync): subject_allowed is synchronous.
+            crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&state.storage).get_virtual_key(id))
+                .ok()
+                .flatten()
+        })
         .is_some_and(|k| k.enabled)
 }
 

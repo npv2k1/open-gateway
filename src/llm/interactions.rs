@@ -1026,7 +1026,8 @@ fn record_interaction_state_and_usage(
         {
             if let Some(vk) = client_opt.and_then(|c| c.virtual_key()) {
                 if cost_usd > 0.0 {
-                    let _ = router.storage.record_virtual_key_spend(&vk.id, cost_usd);
+                    crate::pg::ops_a::ops_a(&router.storage)
+                        .record_virtual_key_spend_detached(&vk.id, cost_usd);
                 }
             }
             let _ = router.storage.insert_usage_log(&NewUsageLog {
