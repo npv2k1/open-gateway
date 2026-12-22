@@ -1319,12 +1319,17 @@ fn safe_sql_error(e: &sqlx::Error) -> String {
     }
 }
 
-fn column_for(name: String, data_type: &str, udt_name: &str) -> CopyColumn {
+fn column_for(name: String, data_type: &str, udt_name: &str, not_null: bool) -> CopyColumn {
     // Placeholder index is substituted by `insert_sql`.
     let (kind, cast) = match data_type {
         "text" | "character varying" | "character" | "name" => (Kind::Text, "$#::text".to_string()),
         "boolean" => (Kind::Bool, "$#::text::boolean".to_string()),
         "bytea" => (Kind::Bytea, "decode($#::text, 'hex')".to_string()),
+        // SQLite rows may lack a time the hypertable requires: fall back to now().
+        "timestamp with time zone" | "timestamp without time zone" if not_null => (
+            Kind::Timestamp,
+            format!("coalesce($#::text::{data_type}, now())"),
+        ),
         "timestamp with time zone" | "timestamp without time zone" => {
             (Kind::Timestamp, format!("$#::text::{data_type}"))
         }
@@ -1472,20 +1477,21 @@ pub async fn copy_sqlite_into(
 
         // Columns present on both sides, in SQLite order.
         let pg_cols = sqlx::query(
-            "SELECT column_name::text AS column_name, data_type::text AS data_type, udt_name::text AS udt_name
+            "SELECT column_name::text AS column_name, data_type::text AS data_type, udt_name::text AS udt_name, (is_nullable = 'NO') AS not_null
              FROM information_schema.columns WHERE table_schema::text = $1 AND table_name::text = $2",
         )
         .bind(spec.schema)
         .bind(pg_table)
         .fetch_all(&db.pool)
         .await?;
-        let mut pg_types: std::collections::HashMap<String, (String, String)> =
+        let mut pg_types: std::collections::HashMap<String, (String, String, bool)> =
             std::collections::HashMap::new();
         for row in &pg_cols {
             let name: String = row.try_get("column_name")?;
             let data_type: String = row.try_get("data_type")?;
             let udt: String = row.try_get("udt_name")?;
-            pg_types.insert(name, (data_type, udt));
+            let not_null: bool = row.try_get("not_null")?;
+            pg_types.insert(name, (data_type, udt, not_null));
         }
         let mut columns: Vec<CopyColumn> = Vec::new();
         {
@@ -1495,7 +1501,9 @@ pub async fn copy_sqlite_into(
             for name in names {
                 let name = name?;
                 match pg_types.get(&name) {
-                    Some((data_type, udt)) => columns.push(column_for(name, data_type, udt)),
+                    Some((data_type, udt, not_null)) => {
+                        columns.push(column_for(name, data_type, udt, *not_null))
+                    }
                     None => eprintln!(
                         "warning: column {}.{} has no Postgres counterpart, not copied",
                         spec.sqlite, name
