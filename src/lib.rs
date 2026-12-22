@@ -78,6 +78,8 @@ pub struct AppState {
     pub alerts: Arc<alerts::AlertManager>,
     pub doctor: Arc<doctor::DoctorService>,
     pub live: Option<Arc<server::LiveGateway>>,
+    /// Set when config lives in a store such as PostgreSQL; `None` in file mode.
+    pub config_store: Option<Arc<dyn config::store::ConfigStore>>,
 }
 
 /// Application result type

@@ -88,4 +88,79 @@ pub trait ConfigStore: Send + Sync {
     async fn rollback(&self, rev: u64, actor: &str) -> Result<u64, ConfigStoreError>;
     /// Notifies the latest revision number whenever the config changes elsewhere.
     fn subscribe(&self) -> tokio::sync::watch::Receiver<u64>;
+    /// Latest stored snapshot as raw JSON text (secret refs, key order preserved)
+    /// together with its revision. `None` when the source keeps no snapshots.
+    async fn latest_snapshot_text(&self) -> anyhow::Result<Option<(u64, String)>> {
+        Ok(None)
+    }
+}
+
+/// Today's behaviour: the config is a TOML file. Persisting still goes through the
+/// existing file path in `handlers.rs` (validate, backup, atomic write), so `apply`
+/// and `rollback` are unsupported here.
+pub struct FileConfigStore {
+    path: std::path::PathBuf,
+    tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl FileConfigStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        let (tx, _) = tokio::sync::watch::channel(0);
+        Self {
+            path: path.into(),
+            tx,
+        }
+    }
+}
+
+#[async_trait]
+impl ConfigStore for FileConfigStore {
+    fn kind(&self) -> ConfigSourceKind {
+        ConfigSourceKind::File
+    }
+
+    async fn load(&self) -> anyhow::Result<LoadedConfig> {
+        let config = GatewayConfig::from_file(&self.path)?;
+        Ok(LoadedConfig {
+            config,
+            revision: 0,
+            from_lkg: false,
+        })
+    }
+
+    async fn apply(
+        &self,
+        _new_config: GatewayConfig,
+        _actor: &str,
+        _reason: Option<&str>,
+        _if_match: Option<&str>,
+    ) -> Result<u64, ConfigStoreError> {
+        Err(ConfigStoreError::Unsupported)
+    }
+
+    async fn status(&self) -> ConfigSourceStatus {
+        ConfigSourceStatus {
+            source: ConfigSourceKind::File,
+            revision: 0,
+            healthy: true,
+            from_lkg: false,
+            detail: None,
+        }
+    }
+
+    async fn list_revisions(&self, _limit: u32) -> Result<Vec<RevisionSummary>, ConfigStoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_revision(&self, _rev: u64) -> Result<Option<RevisionDetail>, ConfigStoreError> {
+        Ok(None)
+    }
+
+    async fn rollback(&self, _rev: u64, _actor: &str) -> Result<u64, ConfigStoreError> {
+        Err(ConfigStoreError::Unsupported)
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
 }
