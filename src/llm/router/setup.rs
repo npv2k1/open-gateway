@@ -472,7 +472,7 @@ impl LlmRouter {
                     .any(|entry| entry.counter == counter)
         });
         if exists {
-            self.storage.reset_upstream_quota(quota_id, counter)?;
+            crate::pg::ops_a::ops_a(&self.storage).reset_upstream_quota(quota_id, counter)?;
         }
         Ok(exists)
     }
@@ -517,8 +517,7 @@ impl LlmRouter {
             input_price = configured.input_cost_per_million;
             output_price = configured.output_cost_per_million;
         }
-        let ticket = self
-            .storage
+        let ticket = crate::pg::ops_a::ops_a(&self.storage)
             .admit_upstream_key(&quota.id, quota.limits, chrono::Utc::now().timestamp())
             .map_err(|_| "Upstream API key quota could not be checked")?
             .ok_or("Upstream API key quota exhausted")?;

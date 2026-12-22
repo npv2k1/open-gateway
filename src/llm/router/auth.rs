@@ -41,7 +41,10 @@ impl LlmRouter {
 
         // 1. Check Virtual API Key in SQLite
         if !raw_token.is_empty() {
-            if let Ok(Some(vk)) = self.storage.get_virtual_key_by_raw(raw_token) {
+            // TODO(pg-sync): authenticate_identity is synchronous.
+            if let Ok(Some(vk)) = crate::pg::ops_a::block(
+                crate::pg::ops_a::ops_a(&self.storage).get_virtual_key_by_raw(raw_token),
+            ) {
                 usable_virtual_key(&vk)?;
                 crate::request_trace::identify(&self.gateway_id, None, Some(&vk.id));
                 crate::request_trace::authenticated_body(raw_token, vk.capture != "never");
@@ -114,9 +117,8 @@ impl LlmRouter {
             crate::request_trace::authenticated_body(credential, true);
             AuthenticatedClient::Master
         } else if let Some(id) = subject.strip_prefix("vk:") {
-            let vk = self
-                .storage
-                .get_virtual_key(id)
+            // TODO(pg-sync): authenticate_oauth_subject is synchronous.
+            let vk = crate::pg::ops_a::block(crate::pg::ops_a::ops_a(&self.storage).get_virtual_key(id))
                 .ok()
                 .flatten()
                 .ok_or_else(|| denied("The virtual API key of this grant no longer exists"))?;

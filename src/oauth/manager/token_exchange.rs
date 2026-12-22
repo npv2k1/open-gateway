@@ -23,7 +23,7 @@ impl OAuthManager {
     }
 
     pub async fn run_refresh_tick(&self) -> anyhow::Result<()> {
-        let rows = self.storage.list_oauth_connection_rows(None)?;
+        let rows = crate::pg::ops_a::ops_a(&self.storage).list_oauth_connection_rows(None).await?;
         let now = now_unix();
         for row in rows {
             if !row.enabled {

@@ -540,7 +540,7 @@ async fn try_native_bridge(
 
     for key in &keys {
         let quota_ticket = if let Some(quota) = &key.quota {
-            match state.storage.admit_upstream_key(
+            match crate::pg::ops_a::ops_a(&state.storage).admit_upstream_key(
                 &quota.id,
                 quota.limits,
                 chrono::Utc::now().timestamp(),
@@ -927,8 +927,7 @@ async fn try_native_bridge(
         let _ = up_tx.close().await;
         let duration_sec = audio_bytes_sent as f64 / (opts.sample_rate as f64 * 2.0);
         if let Some(ticket) = quota_ticket {
-            let _ = state
-                .storage
+            let _ = crate::pg::ops_a::ops_a(&state.storage)
                 .settle_upstream_key_with_audio(ticket, 0, duration_sec, None);
         }
         let cost_usd = compute_task_unit_cost(
