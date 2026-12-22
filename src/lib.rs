@@ -80,6 +80,8 @@ pub struct AppState {
     pub live: Option<Arc<server::LiveGateway>>,
     /// Envelope-encrypted secret store; `Some` only when `OG_CONFIG_SOURCE=postgres`.
     pub secrets: Option<Arc<pg::secrets::PgSecrets>>,
+    /// Set when config lives in a store such as PostgreSQL; `None` in file mode.
+    pub config_store: Option<Arc<dyn config::store::ConfigStore>>,
 }
 
 /// Application result type

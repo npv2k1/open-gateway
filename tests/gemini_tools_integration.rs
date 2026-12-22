@@ -133,6 +133,7 @@ model = "{upstream_model}"
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
     (build_inner_router(state, &cfg), storage)
 }

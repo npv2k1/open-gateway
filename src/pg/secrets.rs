@@ -1049,3 +1049,14 @@ url = "https://hooks.example.invalid/PT-ALERT-WEBHOOK-URL"
             .is_err());
     }
 }
+
+static GLOBAL: std::sync::OnceLock<std::sync::Arc<PgSecrets>> = std::sync::OnceLock::new();
+
+/// The process-wide secret store, set when `OG_CONFIG_SOURCE=postgres`.
+pub fn global() -> Option<std::sync::Arc<PgSecrets>> {
+    GLOBAL.get().cloned()
+}
+
+pub fn set_global(secrets: std::sync::Arc<PgSecrets>) {
+    let _ = GLOBAL.set(secrets);
+}

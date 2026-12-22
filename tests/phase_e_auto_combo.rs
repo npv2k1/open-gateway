@@ -111,6 +111,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<LiveLogHub>) {
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
     let app = build_inner_router(state, &cfg);
     (app, live_logs)

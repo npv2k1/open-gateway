@@ -57,7 +57,21 @@ fn revision_matches(expected: &[u8], current: &str) -> bool {
     expected == current.as_bytes()
 }
 
+/// The config store when configuration lives in PostgreSQL, `None` in file mode.
+fn pg_store(state: &AppState) -> Option<std::sync::Arc<dyn crate::config::store::ConfigStore>> {
+    state
+        .config_store
+        .clone()
+        .filter(|store| store.kind() == crate::config::store::ConfigSourceKind::Postgres)
+}
+
 pub(crate) fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Result<(), Response> {
+    // In postgres mode the revision is a number checked atomically by `ConfigStore::apply`.
+    if crate::pg::config_store::global()
+        .is_some_and(|store| store.kind() == crate::config::store::ConfigSourceKind::Postgres)
+    {
+        return Ok(());
+    }
     if let Some(expected) = headers.get(header::IF_MATCH) {
         if !revision_matches(expected.as_bytes(), &preview::revision(current)) {
             return Err((
@@ -71,6 +85,33 @@ pub(crate) fn check_revision(headers: &HeaderMap, current: &GatewayConfig) -> Re
 }
 
 pub async fn get_config_handler(State(state): State<AppState>) -> Response {
+    if let Some(store) = pg_store(&state) {
+        // Serve the stored snapshot (secret refs, key order preserved), never plaintext.
+        return match store.latest_snapshot_text().await {
+            Ok(Some((rev, snapshot))) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&crate::pg::config_store::rev_etag(rev)).unwrap(),
+                    ),
+                ],
+                snapshot,
+            )
+                .into_response(),
+            Ok(None) => (StatusCode::SERVICE_UNAVAILABLE, "No configuration revision stored")
+                .into_response(),
+            Err(e) => {
+                tracing::error!("Unable to read configuration snapshot: {e:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to read configuration",
+                )
+                    .into_response()
+            }
+        };
+    }
     let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     match current_config(&state) {
         Ok(config) => {
@@ -102,6 +143,31 @@ pub async fn preview_config_handler(
             .next()
             .unwrap_or("Invalid configuration");
         return (StatusCode::BAD_REQUEST, safe.to_owned()).into_response();
+    }
+    if let Some(store) = pg_store(&state) {
+        let (rev, snapshot) = match store.latest_snapshot_text().await {
+            Ok(Some(latest)) => latest,
+            _ => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "Unable to read configuration")
+                    .into_response()
+            }
+        };
+        if let Some(expected) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+            if !crate::pg::config_store::rev_matches(expected, rev) {
+                return (
+                    StatusCode::CONFLICT,
+                    "Configuration changed. Reload and review your edits.",
+                )
+                    .into_response();
+            }
+        }
+        let Ok(current) = serde_json::from_str::<GatewayConfig>(&snapshot) else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Stored configuration is invalid")
+                .into_response();
+        };
+        let mut result = preview::compare(&current, &candidate);
+        result.revision = crate::pg::config_store::rev_etag(rev);
+        return Json(result).into_response();
     }
     let _guard = CONFIG_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let current = match current_config(&state) {
@@ -290,6 +356,44 @@ pub(crate) async fn persist_and_apply_config(
     headers: &HeaderMap,
     mut new_config: GatewayConfig,
 ) -> Response {
+    if let Some(store) = pg_store(state) {
+        let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
+        return match store.apply(new_config, "ui", None, if_match).await {
+            Ok(revision) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "mode": "postgres",
+                    "revision": revision,
+                    "message": "Configuration saved; nodes reload from the new revision"
+                })),
+            )
+                .into_response(),
+            Err(crate::config::store::ConfigStoreError::Conflict { .. }) => (
+                StatusCode::CONFLICT,
+                "Configuration changed. Reload and review your edits.",
+            )
+                .into_response(),
+            Err(crate::config::store::ConfigStoreError::Invalid(message)) => (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid configuration: {message}"),
+            )
+                .into_response(),
+            Err(crate::config::store::ConfigStoreError::Unsupported) => (
+                StatusCode::CONFLICT,
+                "This configuration source does not support saving",
+            )
+                .into_response(),
+            Err(crate::config::store::ConfigStoreError::Other(e)) => {
+                tracing::error!("Failed to save configuration: {e:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save configuration",
+                )
+                    .into_response()
+            }
+        };
+    }
     new_config.normalize_gateways();
     if let Err(e) = new_config.validate() {
         return (

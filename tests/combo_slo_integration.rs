@@ -152,6 +152,7 @@ async fn build_app() -> (Router, Arc<Storage>) {
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)
         .layer(middleware::from_fn_with_state(

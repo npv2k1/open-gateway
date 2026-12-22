@@ -134,6 +134,7 @@ fn build_test_router_with_config(
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
 
     let mut app = Router::new();

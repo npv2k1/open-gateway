@@ -109,6 +109,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
 
     let mut app = Router::new();
@@ -1385,6 +1386,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
 
     let mut app = Router::new();

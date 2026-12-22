@@ -13,7 +13,9 @@ use open_gateway::cli::{
     generate_sample_config_with_providers, start_monitor, validate_config, Cli, Commands,
     ConfigCommand,
 };
-use open_gateway::server::{run_servers, watch_config_file, SharedLiveGateway};
+use open_gateway::server::{
+    run_servers, watch_config_file, watch_config_store, SharedLiveGateway,
+};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::{error, info, warn, Level};
@@ -62,6 +64,18 @@ async fn start_server(config_path: &str, watch_config: bool) -> anyhow::Result<(
     // Create a channel for shutdown signaling and a shared slot for zero-downtime hot-swap
     let (shutdown_tx, _) = watch::channel(false);
     let live_slot: SharedLiveGateway = Arc::new(RwLock::new(None));
+
+    // OG_CONFIG_SOURCE=postgres: config comes from PostgreSQL, not the TOML file.
+    let pg_config = open_gateway::pg::config_store::postgres_source_requested();
+    if pg_config {
+        let store = open_gateway::pg::config_store::init_from_env(config_path).await?;
+        info!("Config source: postgres (file watcher disabled)");
+        let live_slot_for_store = live_slot.clone();
+        tokio::spawn(async move {
+            watch_config_store(store, live_slot_for_store).await;
+        });
+    }
+    let watch_config = watch_config && !pg_config;
 
     // Start config file watcher if enabled
     let config_path_owned = config_path.to_string();

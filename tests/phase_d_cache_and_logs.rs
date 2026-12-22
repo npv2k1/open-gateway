@@ -109,6 +109,7 @@ fn build_app(toml: &str, hub: Arc<LiveLogHub>) -> (Router, Arc<Storage>) {
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
         secrets: None,
+        config_store: None,
     };
     (build_inner_router(state, &cfg), storage)
 }

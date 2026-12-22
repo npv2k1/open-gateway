@@ -9,7 +9,7 @@ use notify::{RecursiveMode, Watcher};
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
     Arc, RwLock,
 };
 use std::time::{Duration, Instant};
@@ -481,7 +481,8 @@ impl LiveGateway {
             alerts: self.alerts.clone(),
             doctor: self.doctor.clone(),
             live: Some(self.clone()),
-            secrets: None,
+            secrets: crate::pg::secrets::global(),
+            config_store: crate::pg::config_store::global(),
         };
 
         build_inner_router(state, &config)
@@ -578,9 +579,22 @@ pub async fn run_servers(
     shutdown_rx: watch::Receiver<bool>,
     live_slot: SharedLiveGateway,
 ) -> anyhow::Result<()> {
-    let raw_toml = std::fs::read_to_string(config_path)?;
-    let config = GatewayConfig::parse(&raw_toml)?;
-    info!("Loaded configuration from {}", config_path);
+    let (config, raw_toml) = if let Some(store) = crate::pg::config_store::global() {
+        let loaded = store.load().await?;
+        APPLIED_STORE_REV.store(loaded.revision, Ordering::SeqCst);
+        info!(
+            "Loaded configuration revision {} from {:?}{}",
+            loaded.revision,
+            store.kind(),
+            if loaded.from_lkg { " (last-known-good)" } else { "" }
+        );
+        (loaded.config, None)
+    } else {
+        let raw_toml = std::fs::read_to_string(config_path)?;
+        let config = GatewayConfig::parse(&raw_toml)?;
+        info!("Loaded configuration from {}", config_path);
+        (config, Some(raw_toml))
+    };
 
     let server = config.get_server().clone();
     let addr: SocketAddr = GatewayConfig::server_addr_for(&server).parse()?;
@@ -592,7 +606,7 @@ pub async fn run_servers(
     let live = LiveGateway::new(
         config_path.to_string(),
         config.clone(),
-        Some(raw_toml),
+        raw_toml,
         shutdown_tx.clone(),
     )?;
 
@@ -631,6 +645,56 @@ pub async fn run_servers(
         .await?;
 
     Ok(())
+}
+
+/// Revision of the config store snapshot currently running (0 when unused).
+static APPLIED_STORE_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Follow a config store (PostgreSQL): whenever it announces a newer revision, load it
+/// and hot-swap it into the running gateway. A revision that fails to load or validate
+/// is logged and the running configuration stays in place.
+pub async fn watch_config_store(
+    store: Arc<dyn crate::config::store::ConfigStore>,
+    live_slot: SharedLiveGateway,
+) {
+    let mut rx = store.subscribe();
+    info!("Following config store for new revisions");
+    while rx.changed().await.is_ok() {
+        let announced = *rx.borrow_and_update();
+        if announced <= APPLIED_STORE_REV.load(Ordering::SeqCst) {
+            continue;
+        }
+        let loaded = match store.load().await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                error!("Config revision {announced} could not be loaded: {e:#}");
+                continue;
+            }
+        };
+        if loaded.revision <= APPLIED_STORE_REV.load(Ordering::SeqCst) {
+            continue;
+        }
+        let live_opt = live_slot.read().ok().and_then(|g| g.clone());
+        let Some(live) = live_opt else {
+            // Server is (re)starting and will load the latest revision itself.
+            continue;
+        };
+        match live.apply_config(loaded.config, None) {
+            Ok(outcome) => {
+                APPLIED_STORE_REV.store(loaded.revision, Ordering::SeqCst);
+                info!(
+                    "Config revision {} applied ({:?})",
+                    loaded.revision, outcome
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Config revision {} rejected: {e:#}. Keeping current configuration",
+                    loaded.revision
+                );
+            }
+        }
+    }
 }
 
 /// Watch config file for changes and trigger zero-downtime hot-swap (or restart if host/port changed)
