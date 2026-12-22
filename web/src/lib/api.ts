@@ -916,3 +916,78 @@ export const api = {
     );
   },
 };
+
+// ---- Config source, revision history and secrets (Postgres config store) ----
+
+export interface ConfigSourceStatus {
+  source: 'file' | 'postgres';
+  /** Current revision number (0 for file mode). */
+  revision: number;
+  /** False means the store is unreachable and the gateway runs on last-known-good. */
+  healthy: boolean;
+  from_lkg: boolean;
+  detail: string | null;
+}
+
+export interface RevisionChange {
+  kind: string;
+  name: string;
+  op: 'create' | 'update' | 'delete' | string;
+}
+
+export interface RevisionSummary {
+  rev: number;
+  created_at: string;
+  actor: string;
+  reason: string | null;
+  changes: RevisionChange[] | null;
+  checksum: string;
+}
+
+export interface RevisionDetail extends RevisionSummary {
+  /** Canonical config with secrets as `secret://` refs. Never plaintext. */
+  snapshot: unknown;
+}
+
+export interface SecretInfo {
+  id: string;
+  secret_ref: string;
+  label: string;
+  /** Last 4 hex chars of sha256(plaintext). */
+  fingerprint: string;
+  created_at: string;
+  rotated_at: string | null;
+  used_by: string[];
+}
+
+export const getConfigSource = (signal?: AbortSignal) =>
+  requestJson<ConfigSourceStatus>(`${getBasePath()}/api/config/source`, { signal });
+
+export const listConfigRevisions = (limit = 50, signal?: AbortSignal) =>
+  requestJson<RevisionSummary[]>(`${getBasePath()}/api/config/revisions?limit=${limit}`, {
+    signal,
+  });
+
+export const getConfigRevision = (rev: number, signal?: AbortSignal) =>
+  requestJson<RevisionDetail>(`${getBasePath()}/api/config/revisions/${rev}`, { signal });
+
+/** Creates a new revision equal to `rev`. File mode answers 409 (ConfigConflictError). */
+export const rollbackConfigRevision = (rev: number) =>
+  requestJson<{ ok: boolean; revision: number }>(
+    `${getBasePath()}/api/config/revisions/${rev}/rollback`,
+    { method: 'POST' },
+  );
+
+/** Secrets need the Postgres config store; otherwise the server answers 409 (ConfigConflictError). */
+export const listSecrets = (signal?: AbortSignal) =>
+  requestJson<SecretInfo[]>(`${getBasePath()}/api/secrets`, { signal });
+
+export const rotateSecret = (id: string, value: string) =>
+  requestJson<{ ok: boolean; fingerprint: string }>(
+    `${getBasePath()}/api/secrets/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+    },
+  );

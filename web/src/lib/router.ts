@@ -30,6 +30,8 @@ export type NavTab =
   | 'routes'
   | 'plugins'
   | 'settings'
+  | 'config-history'
+  | 'secrets'
   | 'raw';
 
 export const TAB_PATHS: Record<NavTab, string> = {
@@ -57,6 +59,8 @@ export const TAB_PATHS: Record<NavTab, string> = {
   routes: '/api/routes',
   plugins: '/api/plugins',
   settings: '/config/settings',
+  'config-history': '/config/history',
+  secrets: '/config/secrets',
   raw: '/config/raw',
 };
 

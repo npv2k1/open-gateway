@@ -24,6 +24,7 @@ import {
   Puzzle,
   Route,
   RotateCcw,
+  History,
   Save,
   Search,
   Server,
@@ -127,6 +128,8 @@ const NAV_GROUPS_BOTTOM: NavGroup[] = [
     label: 'CONFIG',
     items: [
       { id: 'settings', label: 'Gateway Settings', icon: Settings },
+      { id: 'config-history', label: 'Config History', icon: History, keywords: ['revisions', 'rollback', 'diff', 'postgres'] },
+      { id: 'secrets', label: 'Secrets', icon: KeyRound, keywords: ['rotate', 'credentials', 'api key'] },
       { id: 'raw', label: 'Declarative Config', icon: Code2 },
     ],
   },
