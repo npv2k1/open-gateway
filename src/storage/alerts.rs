@@ -37,6 +37,10 @@ pub struct GatewayErrorRateStat {
 
 impl Storage {
     pub fn insert_alert_event(&self, event: &NewAlertEvent) -> anyhow::Result<i64> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.insert_alert_event(event));
+        }
         let conn = self
             .conn
             .lock()
@@ -59,6 +63,10 @@ impl Storage {
     }
 
     pub fn list_alert_events(&self, limit: u32) -> anyhow::Result<Vec<AlertEventRow>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.list_alert_events(limit));
+        }
         let capped = limit.clamp(1, 500) as i64;
         let conn = self
             .conn

@@ -86,6 +86,10 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<ArenaRun> {
 
 impl Storage {
     pub(crate) fn create_arena_run(&self, run: &ArenaRun) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.create_arena_run(run));
+        }
         let conn = self
             .conn
             .lock()
@@ -101,6 +105,10 @@ impl Storage {
     }
 
     pub(crate) fn list_arena_runs(&self, limit: u32, offset: u32) -> anyhow::Result<Vec<ArenaRun>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.list_arena_runs(limit, offset));
+        }
         let conn = self
             .conn
             .lock()
@@ -111,6 +119,10 @@ impl Storage {
     }
 
     pub(crate) fn arena_detail(&self, id: &str) -> anyhow::Result<Option<ArenaDetail>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.arena_detail(id));
+        }
         let conn = self
             .conn
             .lock()
@@ -160,6 +172,10 @@ impl Storage {
     }
 
     pub(crate) fn arena_is_running(&self, id: &str) -> anyhow::Result<bool> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.arena_is_running(id));
+        }
         let conn = self
             .conn
             .lock()
@@ -180,6 +196,10 @@ impl Storage {
         item: &ArenaItem,
         summary: &ArenaSummary,
     ) -> anyhow::Result<bool> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.append_arena_item(id, item, summary));
+        }
         let mut conn = self
             .conn
             .lock()
@@ -213,6 +233,10 @@ impl Storage {
         completed: bool,
         summary: &ArenaSummary,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.finish_arena(id, completed, summary));
+        }
         let conn = self
             .conn
             .lock()
@@ -225,6 +249,10 @@ impl Storage {
     }
 
     pub(crate) fn change_arena_run(&self, id: &str, cancel: bool) -> anyhow::Result<RunChange> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.change_arena_run(id, cancel));
+        }
         let mut conn = self
             .conn
             .lock()

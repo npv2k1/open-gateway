@@ -53,6 +53,11 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         providers: Vec<String>,
     },
+    /// PostgreSQL maintenance commands (needs OG_DATABASE_URL)
+    Pg {
+        #[command(subcommand)]
+        action: PgCommands,
+    },
     /// Import or export the configuration stored in PostgreSQL (needs OG_DATABASE_URL and OPEN_GATEWAY_SECRET_KEY)
     Config {
         #[command(subcommand)]
@@ -78,6 +83,22 @@ pub enum ConfigCommand {
         /// Write plaintext credentials instead of secret:// references
         #[arg(long, default_value = "false")]
         reveal_secrets: bool,
+    },
+}
+
+/// Subcommands of `open-gateway pg`
+#[derive(Subcommand)]
+pub enum PgCommands {
+    /// Copy operational and log tables from a SQLite database into PostgreSQL
+    CopySqlite {
+        /// Path to the SQLite database (opened read-only)
+        path: String,
+        /// Only copy these tables (comma-separated); default is every known table
+        #[arg(long, value_delimiter = ',')]
+        tables: Vec<String>,
+        /// Show what would be copied without writing anything
+        #[arg(long, default_value = "false")]
+        dry_run: bool,
     },
 }
 

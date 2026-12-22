@@ -319,7 +319,11 @@ impl Storage {
         mcp_tool_logs::init(&conn)?;
 
         let path = db_path.map(std::fs::canonicalize).transpose()?;
-        let reservation_lock = if let Some(path) = &path {
+        // Postgres mode coordinates replicas with the advisory leader lock instead.
+        let reservation_lock = if let Some(path) = path
+            .as_ref()
+            .filter(|_| !crate::pg::ops_b::postgres_backend_requested())
+        {
             let mut lock_path = path.clone().into_os_string();
             lock_path.push(".reservations.lock");
             let lock = File::options()

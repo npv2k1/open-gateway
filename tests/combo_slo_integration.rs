@@ -153,6 +153,7 @@ async fn build_app() -> (Router, Arc<Storage>) {
         live: None,
         secrets: None,
         config_store: None,
+        ops_b: None,
     };
     let app = add_ui_routes(add_llm_routes(Router::new(), &cfg), &cfg)
         .layer(middleware::from_fn_with_state(

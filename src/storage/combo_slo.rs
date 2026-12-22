@@ -383,6 +383,10 @@ impl Storage {
     }
 
     pub fn list_combo_slo_thresholds(&self) -> anyhow::Result<Vec<ComboSloThreshold>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.list_combo_slo_thresholds());
+        }
         let conn = self
             .conn
             .lock()
@@ -408,6 +412,10 @@ impl Storage {
         &self,
         threshold: &ComboSloThreshold,
     ) -> anyhow::Result<ComboSloThreshold> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.upsert_combo_slo_threshold(threshold));
+        }
         let stored = ComboSloThreshold {
             combo: threshold.combo.trim().to_string(),
             updated_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -439,6 +447,10 @@ impl Storage {
 
     /// Remove a threshold row so the combo falls back to the default. Returns whether it existed.
     pub fn delete_combo_slo_threshold(&self, combo: &str) -> anyhow::Result<bool> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.delete_combo_slo_threshold(combo));
+        }
         let conn = self
             .conn
             .lock()

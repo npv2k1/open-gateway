@@ -48,6 +48,13 @@ async fn main() -> anyhow::Result<()> {
                     .await?
             }
         },
+        Commands::Pg { action } => match action {
+            open_gateway::cli::PgCommands::CopySqlite {
+                path,
+                tables,
+                dry_run,
+            } => open_gateway::pg::ops_b::copy_sqlite(&path, &tables, dry_run).await?,
+        },
     }
 
     Ok(())

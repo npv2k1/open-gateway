@@ -248,6 +248,9 @@ impl AlertManager {
                     .map(|r| r.alerts.check_interval_secs.max(1))
                     .unwrap_or(60);
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                if !crate::pg::ops_b::is_leader() {
+                    continue;
+                }
                 eval_mgr.evaluate_once().await;
             }
         });

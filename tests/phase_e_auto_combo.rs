@@ -112,6 +112,7 @@ fn build_app_from_toml(toml: &str) -> (Router, Arc<LiveLogHub>) {
         live: None,
         secrets: None,
         config_store: None,
+        ops_b: None,
     };
     let app = build_inner_router(state, &cfg);
     (app, live_logs)

@@ -126,6 +126,10 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<AgentInteractionRecord> {
 
 impl Storage {
     pub fn upsert_agent_interaction(&self, rec: &AgentInteractionRecord) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.upsert_agent_interaction(rec));
+        }
         let conn = self
             .conn
             .lock()
@@ -211,6 +215,10 @@ impl Storage {
         usage_json: Option<&Value>,
         last_response_json: Option<&Value>,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.update_agent_interaction(id, status, environment_id, updated_at, duration_ms, input_tokens, output_tokens, total_tokens, cost_usd, output_text, error_message, usage_json, last_response_json));
+        }
         let conn = self
             .conn
             .lock()
@@ -253,6 +261,10 @@ impl Storage {
 
     /// Atomically claim usage-log settlement for a terminal interaction so spend is logged once.
     pub fn mark_agent_interaction_usage_logged(&self, id: &str) -> anyhow::Result<bool> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mark_agent_interaction_usage_logged(id));
+        }
         let conn = self
             .conn
             .lock()
@@ -268,6 +280,10 @@ impl Storage {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<AgentInteractionRecord>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.get_agent_interaction(id));
+        }
         let conn = self
             .conn
             .lock()
@@ -283,6 +299,10 @@ impl Storage {
         status: Option<&str>,
         gateway: Option<&str>,
     ) -> anyhow::Result<Vec<AgentInteractionRecord>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.list_agent_interactions(limit, status, gateway));
+        }
         let conn = self
             .conn
             .lock()

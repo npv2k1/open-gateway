@@ -82,6 +82,8 @@ pub struct AppState {
     pub secrets: Option<Arc<pg::secrets::PgSecrets>>,
     /// Set when config lives in a store such as PostgreSQL; `None` in file mode.
     pub config_store: Option<Arc<dyn config::store::ConfigStore>>,
+    /// Postgres operational state (part B); `None` unless `OG_STORAGE_BACKEND=postgres`.
+    pub ops_b: Option<Arc<pg::ops_b::PgOpsB>>,
 }
 
 /// Application result type

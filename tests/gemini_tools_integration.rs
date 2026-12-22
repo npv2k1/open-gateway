@@ -134,6 +134,7 @@ model = "{upstream_model}"
         live: None,
         secrets: None,
         config_store: None,
+        ops_b: None,
     };
     (build_inner_router(state, &cfg), storage)
 }
