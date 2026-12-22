@@ -7,6 +7,7 @@ mod agents;
 mod arena;
 mod auth_api;
 mod captures;
+mod config_api;
 mod hosts_api;
 mod llm_api;
 mod log_store;
@@ -16,6 +17,7 @@ mod oauth_api;
 mod ollama_api;
 mod ops;
 mod response_cache;
+mod secrets_api;
 mod status;
 mod tasks_api;
 mod usage;
@@ -93,6 +95,8 @@ pub fn add_ui_routes(app: Router<AppState>, config: &GatewayConfig) -> Router<Ap
     let redirect_target = format!("{}/", base);
     let app = hosts_api::routes(app, config, &base);
     let app = auth_api::routes(app, &base);
+    let app = config_api::routes(app, &base);
+    let app = secrets_api::routes(app, &base);
     app.route(
         &base,
         get(move || async move { Redirect::permanent(&redirect_target) }),

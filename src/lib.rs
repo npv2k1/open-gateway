@@ -39,6 +39,7 @@ mod log_store;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod pg;
 pub mod plugins;
 pub mod proxy;
 mod request_trace;

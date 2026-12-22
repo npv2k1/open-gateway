@@ -17,6 +17,8 @@ mod live;
 mod llm;
 mod mcp;
 mod oauth;
+pub mod secret_ref;
+pub mod store;
 mod task;
 mod validation;
 pub use capture::*;
