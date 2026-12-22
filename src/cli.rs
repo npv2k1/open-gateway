@@ -53,6 +53,32 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         providers: Vec<String>,
     },
+    /// Import or export the configuration stored in PostgreSQL (needs OG_DATABASE_URL and OPEN_GATEWAY_SECRET_KEY)
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ConfigCommand {
+    /// Load a TOML file into PostgreSQL as a new revision; credentials move to cfg.secrets
+    Import {
+        /// TOML configuration file to import
+        path: String,
+        /// Actor recorded on the revision
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
+    /// Write the latest stored revision as TOML
+    Export {
+        /// Output file (default: stdout)
+        #[arg(long)]
+        out: Option<String>,
+        /// Write plaintext credentials instead of secret:// references
+        #[arg(long, default_value = "false")]
+        reveal_secrets: bool,
+    },
 }
 
 /// Start the TUI monitor
