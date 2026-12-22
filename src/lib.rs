@@ -78,6 +78,8 @@ pub struct AppState {
     pub alerts: Arc<alerts::AlertManager>,
     pub doctor: Arc<doctor::DoctorService>,
     pub live: Option<Arc<server::LiveGateway>>,
+    /// Envelope-encrypted secret store; `Some` only when `OG_CONFIG_SOURCE=postgres`.
+    pub secrets: Option<Arc<pg::secrets::PgSecrets>>,
 }
 
 /// Application result type

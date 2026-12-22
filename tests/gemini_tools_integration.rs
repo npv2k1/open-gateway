@@ -132,6 +132,7 @@ model = "{upstream_model}"
         alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
+        secrets: None,
     };
     (build_inner_router(state, &cfg), storage)
 }

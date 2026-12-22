@@ -481,6 +481,7 @@ impl LiveGateway {
             alerts: self.alerts.clone(),
             doctor: self.doctor.clone(),
             live: Some(self.clone()),
+            secrets: None,
         };
 
         build_inner_router(state, &config)

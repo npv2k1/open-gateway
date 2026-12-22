@@ -11,6 +11,7 @@
 use clap::Parser;
 use open_gateway::cli::{
     generate_sample_config_with_providers, start_monitor, validate_config, Cli, Commands,
+    ConfigCommand,
 };
 use open_gateway::server::{run_servers, watch_config_file, SharedLiveGateway};
 use std::sync::{Arc, RwLock};
@@ -36,6 +37,15 @@ async fn main() -> anyhow::Result<()> {
         Commands::Init { output, providers } => {
             generate_sample_config_with_providers(&output, &providers)?
         }
+        Commands::Config { action } => match action {
+            ConfigCommand::Import { path, actor } => {
+                open_gateway::pg::secrets::run_config_import(&path, &actor).await?
+            }
+            ConfigCommand::Export { out, reveal_secrets } => {
+                open_gateway::pg::secrets::run_config_export(out.as_deref(), reveal_secrets)
+                    .await?
+            }
+        },
     }
 
     Ok(())
