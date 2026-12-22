@@ -95,6 +95,7 @@ fn build_app_from_toml(toml: &str) -> Router {
         doctor,
         alerts,
         live: None,
+        ops_b: None,
     };
     build_inner_router(state, &cfg)
 }

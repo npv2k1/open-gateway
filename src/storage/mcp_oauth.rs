@@ -94,6 +94,10 @@ impl Storage {
         row: &McpOAuthClientRow,
         now: i64,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_register_client(row, now));
+        }
         let conn = self.conn.lock().unwrap();
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM mcp_oauth_clients", [], |r| r.get(0))?;
@@ -124,6 +128,10 @@ impl Storage {
     }
 
     pub fn mcp_oauth_client(&self, client_id: &str) -> anyhow::Result<Option<McpOAuthClientRow>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_client(client_id));
+        }
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT client_id, secret_hash, client_name, redirect_uris
@@ -149,6 +157,10 @@ impl Storage {
         row: &McpOAuthCode,
         expires_at: i64,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_save_code(code, row, expires_at));
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM mcp_oauth_codes WHERE expires_at <= ?1",
@@ -177,6 +189,10 @@ impl Storage {
         code: &str,
         now: i64,
     ) -> anyhow::Result<Option<McpOAuthCode>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_take_code(code, now));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let hash = hash_secret(code);
@@ -215,6 +231,10 @@ impl Storage {
         token: &McpOAuthToken,
         now: i64,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_save_tokens(access, access_expires, refresh, refresh_expires, token, now));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         // Keep rotated-out refresh tokens until they expire (reuse detection).
@@ -251,6 +271,10 @@ impl Storage {
         token: &str,
         now: i64,
     ) -> anyhow::Result<Option<McpOAuthToken>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_access_token(token, now));
+        }
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT client_id, subject, scope, family FROM mcp_oauth_tokens
@@ -277,6 +301,10 @@ impl Storage {
         client_id: &str,
         now: i64,
     ) -> anyhow::Result<RefreshLookup> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_use_refresh_token(token, client_id, now));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let hash = hash_secret(token);
@@ -329,6 +357,10 @@ impl Storage {
     /// Revoke the grant a token belongs to (RFC 7009). Only the client the
     /// token was issued to may revoke it. Unknown tokens are ignored.
     pub fn mcp_oauth_revoke(&self, token: &str, client_id: &str) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.mcp_oauth_revoke(token, client_id));
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE mcp_oauth_tokens SET revoked=1 WHERE family IN (

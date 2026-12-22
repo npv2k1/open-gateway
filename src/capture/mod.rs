@@ -529,6 +529,9 @@ impl CaptureService {
             interval.tick().await;
             loop {
                 interval.tick().await;
+                if !crate::pg::ops_b::is_leader() {
+                    continue;
+                }
                 let Some(service) = weak.upgrade() else {
                     break;
                 };

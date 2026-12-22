@@ -24,6 +24,10 @@ impl Storage {
         changed: &[String],
         save: impl FnOnce() -> std::io::Result<()>,
     ) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.save_host_changes(changed, save));
+        }
         if changed.is_empty() {
             return Ok(save()?);
         }
@@ -49,6 +53,10 @@ impl Storage {
         );
         let blob =
             OAuthCipher::from_env()?.encrypt(&serde_json::to_vec(secret)?, &aad(name, host)?)?;
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.put_host_secret_blob(name, &blob));
+        }
         self.conn.lock().unwrap().execute(
             "INSERT INTO host_secrets(name, ciphertext) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext",
@@ -62,22 +70,30 @@ impl Storage {
         name: &str,
         host: &ComputeHost,
     ) -> anyhow::Result<Option<HostSecret>> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT ciphertext FROM host_secrets WHERE name=?1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let blob: Option<Vec<u8>> = match crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            Some(pg) => crate::pg::ops_b::block_on(pg.host_secret_blob(name))?,
+            None => self
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT ciphertext FROM host_secrets WHERE name=?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
         let Some(blob) = blob else { return Ok(None) };
         let plaintext = OAuthCipher::from_env()?.decrypt(&blob, &aad(name, host)?)?;
         Ok(Some(serde_json::from_slice(&plaintext)?))
     }
 
     pub(crate) fn delete_host_secret(&self, name: &str) -> anyhow::Result<()> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.delete_host_secret(name));
+        }
         self.conn
             .lock()
             .unwrap()
@@ -120,6 +136,10 @@ impl Storage {
         sample: &Sample,
     ) -> anyhow::Result<()> {
         let key = aad(name, host)?;
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            return crate::pg::ops_b::block_on(pg.record_host_sample(&key, sample.at, &serde_json::to_string(sample)?));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
@@ -144,6 +164,15 @@ impl Storage {
         name: &str,
         host: &ComputeHost,
     ) -> anyhow::Result<Vec<Sample>> {
+        if let Some(pg) = crate::pg::ops_b::global() {
+            // TODO(pg-sync)
+            let since = chrono::Utc::now().timestamp_millis() - 3600000;
+            let rows = crate::pg::ops_b::block_on(pg.host_history(&aad(name, host)?, since))?;
+            return rows
+                .iter()
+                .map(|s| -> anyhow::Result<Sample> { Ok(serde_json::from_str(s)?) })
+                .collect();
+        }
         let conn = self.conn.lock().unwrap();
         let mut query = conn
             .prepare("SELECT sample FROM host_metrics WHERE identity=?1 AND at>=?2 ORDER BY at")?;

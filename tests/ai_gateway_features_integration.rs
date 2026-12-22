@@ -108,6 +108,7 @@ fn build_gateway_router(cfg: GatewayConfig) -> Router {
         alerts,
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
+        ops_b: None,
     };
 
     let mut app = Router::new();
@@ -1383,6 +1384,7 @@ fn build_gateway_router_with_state(cfg: GatewayConfig) -> (Router, Arc<Storage>)
         alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
+        ops_b: None,
     };
 
     let mut app = Router::new();

@@ -15,6 +15,9 @@ impl OAuthManager {
                     .map(|r| r.global.refresh_interval_seconds.max(5))
                     .unwrap_or(30);
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                if !crate::pg::ops_b::is_leader() {
+                    continue;
+                }
                 if let Err(e) = mgr.run_refresh_tick().await {
                     debug!("OAuth refresh tick error: {}", e);
                 }

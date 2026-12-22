@@ -78,6 +78,8 @@ pub struct AppState {
     pub alerts: Arc<alerts::AlertManager>,
     pub doctor: Arc<doctor::DoctorService>,
     pub live: Option<Arc<server::LiveGateway>>,
+    /// Postgres operational state (part B); `None` unless `OG_STORAGE_BACKEND=postgres`.
+    pub ops_b: Option<Arc<pg::ops_b::PgOpsB>>,
 }
 
 /// Application result type

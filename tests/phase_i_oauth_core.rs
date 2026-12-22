@@ -153,6 +153,7 @@ fn build_app_with_storage(toml: &str, key_override: Option<[u8; 32]>, storage: S
         alerts: open_gateway::alerts::AlertManager::new(&cfg, storage.clone()),
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
+        ops_b: None,
     };
     (
         build_inner_router(state, &cfg),

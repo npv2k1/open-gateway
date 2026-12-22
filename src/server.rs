@@ -155,6 +155,9 @@ impl LiveGateway {
                         _ = timer.tick() => {}
                         _ = shutdown.wait_for(|restart| *restart) => break,
                     }
+                    if !crate::pg::ops_b::is_leader() {
+                        continue;
+                    }
                     let Some(gateway) = gateway.upgrade() else {
                         break;
                     };
@@ -163,6 +166,15 @@ impl LiveGateway {
                         let retention = gateway.responses_retention_days.load(Ordering::Relaxed);
                         if storage.cleanup_responses(retention).is_err() {
                             warn!("Responses retention cleanup failed");
+                        }
+                    }
+                    if let Some(pg) = crate::pg::ops_b::global() {
+                        if pg
+                            .cleanup_expired_mcp_oauth(chrono::Utc::now().timestamp())
+                            .await
+                            .is_err()
+                        {
+                            warn!("MCP OAuth expiry cleanup failed");
                         }
                     }
                 }
@@ -185,6 +197,9 @@ impl LiveGateway {
                     _ = shutdown.wait_for(|restart| *restart) => break,
                     _ = timer.tick() => {}
                     _ = wakeup.notified() => {}
+                }
+                if !crate::pg::ops_b::is_leader() {
+                    continue;
                 }
                 let Some(live) = gateway.upgrade() else { break };
                 let storage = live.storage_slot.read().unwrap().1.clone();
@@ -481,6 +496,7 @@ impl LiveGateway {
             alerts: self.alerts.clone(),
             doctor: self.doctor.clone(),
             live: Some(self.clone()),
+            ops_b: crate::pg::ops_b::global(),
         };
 
         build_inner_router(state, &config)
@@ -588,6 +604,8 @@ pub async fn run_servers(
         .clone()
         .unwrap_or_else(|| format!("{}:{}", server.host, server.port));
 
+    // Postgres mode: connect, migrate and start the leader election before any job runs.
+    crate::pg::ops_b::init_from_env().await?;
     let live = LiveGateway::new(
         config_path.to_string(),
         config.clone(),

@@ -325,7 +325,8 @@ impl Monitor {
             let db = storage.clone();
             let host = host.clone();
             let key = name.to_owned();
-            if !matches!(
+            if crate::pg::ops_b::is_leader()
+                && !matches!(
                 tokio::task::spawn_blocking(move || db.record_host_sample(&key, &host, &sample))
                     .await,
                 Ok(Ok(()))

@@ -36,6 +36,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Init { output, providers } => {
             generate_sample_config_with_providers(&output, &providers)?
         }
+        Commands::Pg { action } => match action {
+            open_gateway::cli::PgCommands::CopySqlite {
+                path,
+                tables,
+                dry_run,
+            } => open_gateway::pg::ops_b::copy_sqlite(&path, &tables, dry_run).await?,
+        },
     }
 
     Ok(())
