@@ -1,5 +1,33 @@
 use super::*;
 
+// Captures live in the TimescaleDB logs backend when `OG_LOGS_BACKEND=timescale`.
+async fn capture_get(
+    state: &AppState,
+    id: &str,
+) -> anyhow::Result<Option<crate::storage::captures::CaptureDetail>> {
+    match &state.pg_logs {
+        Some(logs) => logs.get_capture(id).await,
+        None => state.storage.get_capture(id),
+    }
+}
+
+async fn capture_list(
+    state: &AppState,
+    filter: &CaptureFilter,
+) -> anyhow::Result<crate::storage::captures::CaptureListPage> {
+    match &state.pg_logs {
+        Some(logs) => logs.list_captures(filter).await,
+        None => state.storage.list_captures(filter),
+    }
+}
+
+async fn capture_bytes(state: &AppState) -> anyhow::Result<u64> {
+    match &state.pg_logs {
+        Some(logs) => logs.capture_storage_bytes().await,
+        None => state.storage.capture_storage_bytes(),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct CaptureExportQuery {
     format: Option<String>,
@@ -31,7 +59,11 @@ pub(super) fn infer_base_url(headers: &HeaderMap, fallback_port: u16) -> String 
 
 pub(super) async fn capture_stats_handler(State(state): State<AppState>) -> Response {
     let cfg = state.capture.config();
-    let (total_count, storage_bytes) = state.storage.capture_storage_stats().unwrap_or((0, 0));
+    let (total_count, storage_bytes) = match &state.pg_logs {
+        Some(logs) => logs.capture_storage_stats().await,
+        None => state.storage.capture_storage_stats(),
+    }
+    .unwrap_or((0, 0));
     Json(serde_json::json!({
         "enabled": cfg.enabled,
         "include_stream_chunks": cfg.include_stream_chunks,
@@ -52,7 +84,7 @@ pub(super) async fn list_captures_handler(
     State(state): State<AppState>,
     Query(filter): Query<CaptureFilter>,
 ) -> Response {
-    match state.storage.list_captures(&filter) {
+    match capture_list(&state, &filter).await {
         Ok(page) => Json(page).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -66,9 +98,13 @@ pub(super) async fn delete_captures_handler(
     State(state): State<AppState>,
     Query(filter): Query<CaptureFilter>,
 ) -> Response {
-    match state.storage.delete_captures_filtered(&filter) {
+    let deleted = match &state.pg_logs {
+        Some(logs) => logs.delete_captures_filtered(&filter).await,
+        None => state.storage.delete_captures_filtered(&filter),
+    };
+    match deleted {
         Ok(deleted) => {
-            if let Ok(bytes) = state.storage.capture_storage_bytes() {
+            if let Ok(bytes) = capture_bytes(&state).await {
                 state.metrics.set_capture_storage_bytes(bytes);
             }
             Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
@@ -87,7 +123,7 @@ pub(super) async fn export_captures_jsonl_handler(
 ) -> Response {
     let limit = filter.limit.unwrap_or(100).clamp(1, 200);
     filter.limit = Some(limit);
-    let page = match state.storage.list_captures(&filter) {
+    let page = match capture_list(&state, &filter).await {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -99,7 +135,7 @@ pub(super) async fn export_captures_jsonl_handler(
     };
     let mut details = Vec::with_capacity(page.items.len());
     for item in page.items {
-        if let Ok(Some(d)) = state.storage.get_capture(&item.id) {
+        if let Ok(Some(d)) = capture_get(&state, &item.id).await {
             details.push(d);
         }
     }
@@ -149,7 +185,7 @@ pub(super) async fn get_capture_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.storage.get_capture(&id) {
+    match capture_get(&state, &id).await {
         Ok(Some(detail)) => Json(detail).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -168,9 +204,13 @@ pub(super) async fn delete_capture_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.storage.delete_capture(&id) {
+    let deleted = match &state.pg_logs {
+        Some(logs) => logs.delete_capture(&id).await,
+        None => state.storage.delete_capture(&id),
+    };
+    match deleted {
         Ok(true) => {
-            if let Ok(bytes) = state.storage.capture_storage_bytes() {
+            if let Ok(bytes) = capture_bytes(&state).await {
                 state.metrics.set_capture_storage_bytes(bytes);
             }
             Json(serde_json::json!({ "ok": true })).into_response()
@@ -194,7 +234,7 @@ pub(super) async fn export_capture_handler(
     Query(q): Query<CaptureExportQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let detail = match state.storage.get_capture(&id) {
+    let detail = match capture_get(&state, &id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
             return (
@@ -254,7 +294,7 @@ pub(super) async fn replay_capture_handler(
     Query(q): Query<CaptureReplayQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let detail = match state.storage.get_capture(&id) {
+    let detail = match capture_get(&state, &id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
             return (

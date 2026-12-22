@@ -114,7 +114,11 @@ pub(super) async fn mcp_logs_handler(
     State(state): State<AppState>,
     Query(q): Query<crate::storage::McpToolLogQuery>,
 ) -> Response {
-    match state.storage.list_mcp_tool_calls(&q) {
+    let result = match &state.pg_logs {
+        Some(logs) => logs.list_mcp_tool_calls(&q).await,
+        None => state.storage.list_mcp_tool_calls(&q),
+    };
+    match result {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -125,7 +129,11 @@ pub(super) async fn mcp_logs_handler(
 }
 
 pub(super) async fn mcp_logs_stats_handler(State(state): State<AppState>) -> Response {
-    match state.storage.mcp_tool_call_stats() {
+    let result = match &state.pg_logs {
+        Some(logs) => logs.mcp_tool_call_stats().await,
+        None => state.storage.mcp_tool_call_stats(),
+    };
+    match result {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -136,7 +144,15 @@ pub(super) async fn mcp_logs_stats_handler(State(state): State<AppState>) -> Res
 }
 
 pub(super) async fn mcp_logs_clear_handler(State(state): State<AppState>) -> Response {
-    match state.storage.clear_mcp_tool_calls() {
+    let result = match &state.pg_logs {
+        Some(logs) => {
+            // SQLite keeps a copy of the call log, so clear both.
+            let _ = state.storage.clear_mcp_tool_calls();
+            logs.clear_mcp_tool_calls().await
+        }
+        None => state.storage.clear_mcp_tool_calls(),
+    };
+    match result {
         Ok(n) => Json(serde_json::json!({ "ok": true, "deleted": n })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -211,10 +227,16 @@ pub(super) async fn mcp_workflow_suggestions_handler(
     State(state): State<AppState>,
     Query(q): Query<McpSuggestQuery>,
 ) -> Response {
-    match state
-        .storage
-        .recent_mcp_tool_calls_ascending(q.scan.unwrap_or(2000))
-    {
+    let result = match &state.pg_logs {
+        Some(logs) => {
+            logs.recent_mcp_tool_calls_ascending(q.scan.unwrap_or(2000))
+                .await
+        }
+        None => state
+            .storage
+            .recent_mcp_tool_calls_ascending(q.scan.unwrap_or(2000)),
+    };
+    match result {
         Ok(rows) => Json(crate::mcp::codemode::suggest_sequences(
             &rows,
             q.max_gap_secs.unwrap_or(120),

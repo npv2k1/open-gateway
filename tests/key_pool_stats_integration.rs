@@ -106,6 +106,7 @@ fn build_app(toml: &str) -> (Router, Arc<Storage>) {
         alerts,
         doctor: Arc::new(open_gateway::doctor::DoctorService::new()),
         live: None,
+        pg_logs: None,
     };
     (build_inner_router(state, &cfg), storage)
 }

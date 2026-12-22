@@ -78,6 +78,8 @@ pub struct AppState {
     pub alerts: Arc<alerts::AlertManager>,
     pub doctor: Arc<doctor::DoctorService>,
     pub live: Option<Arc<server::LiveGateway>>,
+    /// TimescaleDB logs backend (`OG_LOGS_BACKEND=timescale`); `None` keeps SQLite.
+    pub pg_logs: Option<Arc<pg::logs::PgLogs>>,
 }
 
 /// Application result type

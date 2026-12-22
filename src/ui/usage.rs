@@ -9,6 +9,12 @@ pub(super) async fn llm_usage_summary_handler(
     State(state): State<AppState>,
     Query(q): Query<SummaryQuery>,
 ) -> Response {
+    if let Some(logs) = &state.pg_logs {
+        return match logs.get_usage_summary(q.hours.unwrap_or(24)).await {
+            Ok(summary) => Json(summary).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
     match state.storage.get_usage_summary(q.hours.unwrap_or(24)) {
         Ok(summary) => Json(summary).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -19,6 +25,12 @@ pub(super) async fn key_pool_stats_handler(
     State(state): State<AppState>,
     Query(q): Query<SummaryQuery>,
 ) -> Response {
+    if let Some(logs) = &state.pg_logs {
+        return match logs.get_key_pool_stats(q.hours.unwrap_or(24)).await {
+            Ok(stats) => Json(stats).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
     match state.storage.get_key_pool_stats(q.hours.unwrap_or(24)) {
         Ok(stats) => Json(stats).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -29,6 +41,12 @@ pub(super) async fn llm_usage_timeseries_handler(
     State(state): State<AppState>,
     Query(filter): Query<UsageTimeSeriesFilter>,
 ) -> Response {
+    if let Some(logs) = &state.pg_logs {
+        return match logs.get_usage_timeseries(&filter).await {
+            Ok(series) => Json(series).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
     match state.storage.get_usage_timeseries(&filter) {
         Ok(series) => Json(series).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -39,6 +57,12 @@ pub(super) async fn llm_logs_handler(
     State(state): State<AppState>,
     Query(filter): Query<UsageLogFilter>,
 ) -> Response {
+    if let Some(logs) = &state.pg_logs {
+        return match logs.query_usage_logs(&filter).await {
+            Ok(page) => Json(page).into_response(),
+            Err(e) => usage_query_error_response(e),
+        };
+    }
     match state.storage.query_usage_logs(&filter) {
         Ok(page) => Json(page).into_response(),
         Err(e) => usage_query_error_response(e),
@@ -194,11 +218,18 @@ pub(super) async fn llm_logs_export_handler(
     State(state): State<AppState>,
     Query(filter): Query<UsageLogFilter>,
 ) -> Response {
-    let storage = state.storage.clone();
-    let rows = match tokio::task::spawn_blocking(move || storage.export_usage_logs(&filter)).await {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(e)) => return usage_query_error_response(e),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let rows = if let Some(logs) = &state.pg_logs {
+        match logs.export_usage_logs(&filter).await {
+            Ok(rows) => rows,
+            Err(e) => return usage_query_error_response(e),
+        }
+    } else {
+        let storage = state.storage.clone();
+        match tokio::task::spawn_blocking(move || storage.export_usage_logs(&filter)).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(e)) => return usage_query_error_response(e),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     };
     // UTF-8 BOM so spreadsheet apps detect the encoding of non-ASCII model names.
     let body = format!("\u{feff}{}", usage_logs_to_csv(&rows));
@@ -224,6 +255,12 @@ pub(super) async fn llm_attempts_handler(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
 ) -> Response {
+    if let Some(logs) = &state.pg_logs {
+        return match logs.query_provider_attempts(&request_id).await {
+            Ok(attempts) => Json(serde_json::json!({ "attempts": attempts })).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
     match state.storage.query_provider_attempts(&request_id) {
         Ok(attempts) => Json(serde_json::json!({ "attempts": attempts })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

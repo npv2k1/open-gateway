@@ -80,6 +80,16 @@ pub(super) async fn flow_logs_handler(
     if !filter.valid_range() {
         return (StatusCode::BAD_REQUEST, "Invalid request log time range").into_response();
     }
+    if let Some(logs) = &state.pg_logs {
+        return match logs.flow_logs(&filter).await {
+            Ok(page) => Json(page).into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read request logs",
+            )
+                .into_response(),
+        };
+    }
     match tokio::task::spawn_blocking(move || state.storage.flow_logs(&filter)).await {
         Ok(Ok(page)) => Json(page).into_response(),
         _ => (
@@ -110,6 +120,24 @@ pub(super) async fn trace_timeline_handler(
 ) -> Response {
     let allowed = state.master_access_token.enabled && state.config.log_store.enabled;
     let gateways = state.config.log_store.gateways.clone();
+    if let Some(logs) = &state.pg_logs {
+        return match logs.trace_timeline(&id, query.by_request_id).await {
+            Ok(Some(mut timeline)) => {
+                let body_store_enabled = allowed
+                    && timeline["request"]["gateway"]
+                        .as_str()
+                        .is_some_and(|gateway| gateways.iter().any(|g| g == gateway));
+                timeline["body_store_enabled"] = serde_json::Value::Bool(body_store_enabled);
+                Json(timeline).into_response()
+            }
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read request timeline",
+            )
+                .into_response(),
+        };
+    }
     match tokio::task::spawn_blocking(move || {
         state.storage.trace_timeline(&id, query.by_request_id)
     })
