@@ -1,4 +1,10 @@
-import type { McpComboConfig, McpWorkflowConfig, McpWorkflowStep } from '../types';
+import type {
+  McpCodeMode,
+  McpCodemodeConfig,
+  McpComboConfig,
+  McpWorkflowConfig,
+  McpWorkflowStep,
+} from '../types';
 
 /** Exact match, or prefix match when the pattern ends with `*` (same rule as the backend). */
 export function toolMatches(pattern: string, name: string): boolean {
@@ -159,4 +165,48 @@ export function comboClientSnippet(
     null,
     2,
   );
+}
+
+export const DEFAULT_CODEMODE: McpCodemodeConfig = {
+  enabled: true,
+  workflow_prefix: 'wf',
+  expose_runner: false,
+  runner_tool: 'codemode__run',
+  max_calls: 50,
+  mode: 'off',
+  allow_non_master: false,
+  direct_tools: [],
+  timeout_seconds: 60,
+  cpu_ms: 1000,
+  memory_mb: 32,
+  max_concurrent_calls: 8,
+  max_output_chars: 24000,
+};
+
+/** Endpoint URL that turns code mode on. Only `opt_in` needs the query parameter. */
+export function codeModeUrl(endpointUrl: string, mode: McpCodeMode): string {
+  return mode === 'opt_in' ? `${endpointUrl}?codemode=search_and_execute` : endpointUrl;
+}
+
+/** Non-empty trimmed lines. */
+export function splitPatterns(text: string): string[] {
+  return text.split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
+/** Text and error flag of an MCP `CallToolResult`. */
+export function toolResultText(result: unknown): { text: string; failed: boolean } {
+  const r = result as { isError?: boolean; content?: { type: string; text?: string }[] } | null | undefined;
+  const text = (r?.content || []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
+  return { text, failed: r?.isError === true };
+}
+
+/** Code of a logged `codemode__execute` call, or null when the row holds something else. */
+export function loggedCode(tool: string, args: string | null): string | null {
+  if (tool !== 'codemode__execute' || !args) return null;
+  try {
+    const code = (JSON.parse(args) as { code?: unknown }).code;
+    return typeof code === 'string' ? code : null;
+  } catch {
+    return null;
+  }
 }

@@ -3,6 +3,7 @@ import { Fragment, useState } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
 import { Badge } from '../Badges';
 import { api } from '../../lib/api';
+import { loggedCode } from '../../lib/mcpCombos';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ErrorState } from '../../shared/ui';
 
@@ -116,7 +117,7 @@ export function McpLogsPanel({
           </Select>
           {parentId && (
             <button onClick={() => setParentId('')} className="text-xs text-[#1155CB] hover:underline">
-              Showing steps of one workflow call · show all
+              Showing the calls of one run · show all
             </button>
           )}
           <div className="ml-auto flex items-center gap-2">
@@ -191,7 +192,7 @@ export function McpLogsPanel({
                         <td className="px-2 py-1.5 font-mono">{r.server || '—'}</td>
                         <td className="px-2 py-1.5">{r.combo || '—'}</td>
                         <td className="px-2 py-1.5">
-                          <Badge tone={r.source === 'workflow' ? 'purple' : r.source === 'dashboard' ? 'cyan' : 'blue'}>
+                          <Badge tone={r.source === 'workflow' || r.source === 'codemode' ? 'purple' : r.source === 'dashboard' ? 'cyan' : 'blue'}>
                             {r.source}
                           </Badge>
                         </td>
@@ -214,7 +215,7 @@ export function McpLogsPanel({
                                   className="text-[#1155CB] hover:underline"
                                   onClick={() => setParentId(r.call_id)}
                                 >
-                                  Show workflow steps
+                                  Show tool calls
                                 </button>
                               )}
                             </div>
@@ -222,7 +223,7 @@ export function McpLogsPanel({
                               <div>
                                 <div className="text-[11px] text-slate-500 mb-1">Arguments</div>
                                 <pre className="p-2 rounded bg-slate-50 dark:bg-slate-900 overflow-auto max-h-60 font-mono text-[11px]">
-                                  {pretty(r.arguments)}
+                                  {loggedCode(r.tool, r.arguments) ?? pretty(r.arguments)}
                                 </pre>
                               </div>
                               <div>

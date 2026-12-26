@@ -225,6 +225,34 @@ impl Default for McpComboConfig {
     }
 }
 
+/// When the MCP endpoint replaces the upstream tools with `codemode__search` and
+/// `codemode__execute`. Clients choose with the `codemode` query parameter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCodeMode {
+    /// Never
+    #[default]
+    Off,
+    /// Only with `?codemode=search_and_execute`
+    OptIn,
+    /// Unless `?codemode=off`
+    DefaultOn,
+    /// Always; the query parameter is ignored
+    Enforced,
+}
+
+impl McpCodeMode {
+    /// Whether code mode is on for a request with this `codemode` query value
+    pub fn active(self, param: Option<&str>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::OptIn => param == Some("search_and_execute"),
+            Self::DefaultOn => param != Some("off"),
+            Self::Enforced => true,
+        }
+    }
+}
+
 /// Codemode: turn repeated MCP call sequences into one tool
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct McpCodemodeConfig {
@@ -243,6 +271,32 @@ pub struct McpCodemodeConfig {
     /// Maximum upstream tool calls in one workflow run, `foreach` items included (default: 50)
     #[serde(default = "default_mcp_workflow_max_calls")]
     pub max_calls: u32,
+    /// Code mode: agents write JavaScript that calls the tools (default: off)
+    #[serde(default)]
+    pub mode: McpCodeMode,
+    /// Let virtual keys and anonymous callers use code mode. Default: false, only the
+    /// master token can. The code runs in a child process of the gateway.
+    #[serde(default)]
+    pub allow_non_master: bool,
+    /// Namespaced tools (`*` matches anything) that stay listed one by one and cannot be
+    /// called from code, so the client keeps asking before each call
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_tools: Vec<String>,
+    /// Total seconds for one execution, waiting for tools included (default: 60)
+    #[serde(default = "default_mcp_codemode_timeout")]
+    pub timeout_seconds: u64,
+    /// JavaScript run time in milliseconds, waiting for tools excluded (default: 1000)
+    #[serde(default = "default_mcp_codemode_cpu_ms")]
+    pub cpu_ms: u64,
+    /// JavaScript heap limit in MB (default: 32)
+    #[serde(default = "default_mcp_codemode_memory_mb")]
+    pub memory_mb: usize,
+    /// Tool calls in flight at once within one execution (default: 8)
+    #[serde(default = "default_mcp_codemode_concurrency")]
+    pub max_concurrent_calls: usize,
+    /// Longest result returned to the model, in characters (default: 24000)
+    #[serde(default = "default_mcp_codemode_output")]
+    pub max_output_chars: usize,
 }
 
 impl Default for McpCodemodeConfig {
@@ -253,6 +307,14 @@ impl Default for McpCodemodeConfig {
             expose_runner: false,
             runner_tool: default_mcp_runner_tool(),
             max_calls: default_mcp_workflow_max_calls(),
+            mode: McpCodeMode::Off,
+            allow_non_master: false,
+            direct_tools: Vec::new(),
+            timeout_seconds: default_mcp_codemode_timeout(),
+            cpu_ms: default_mcp_codemode_cpu_ms(),
+            memory_mb: default_mcp_codemode_memory_mb(),
+            max_concurrent_calls: default_mcp_codemode_concurrency(),
+            max_output_chars: default_mcp_codemode_output(),
         }
     }
 }
@@ -350,6 +412,26 @@ fn default_mcp_runner_tool() -> String {
 
 fn default_mcp_workflow_max_calls() -> u32 {
     50
+}
+
+fn default_mcp_codemode_timeout() -> u64 {
+    60
+}
+
+fn default_mcp_codemode_cpu_ms() -> u64 {
+    1000
+}
+
+fn default_mcp_codemode_memory_mb() -> usize {
+    32
+}
+
+fn default_mcp_codemode_concurrency() -> usize {
+    8
+}
+
+fn default_mcp_codemode_output() -> usize {
+    24_000
 }
 
 impl McpGatewayConfig {
@@ -476,6 +558,39 @@ impl McpGatewayConfig {
             .split_once("__")
             .map(|(p, _)| p)
             .unwrap_or("");
+        let cm = &self.codemode;
+        let code_mode = cm.mode != McpCodeMode::Off;
+        if code_mode {
+            for (field, value, min, max) in [
+                ("timeout_seconds", cm.timeout_seconds, 1, 300),
+                ("cpu_ms", cm.cpu_ms, 10, 30_000),
+                ("memory_mb", cm.memory_mb as u64, 4, 256),
+                (
+                    "max_concurrent_calls",
+                    cm.max_concurrent_calls as u64,
+                    1,
+                    64,
+                ),
+                (
+                    "max_output_chars",
+                    cm.max_output_chars as u64,
+                    500,
+                    1_000_000,
+                ),
+            ] {
+                if !(min..=max).contains(&value) {
+                    anyhow::bail!("mcp.codemode.{field} must be between {min} and {max}");
+                }
+            }
+            if [
+                crate::mcp::code_mode::SEARCH_TOOL,
+                crate::mcp::code_mode::EXECUTE_TOOL,
+            ]
+            .contains(&cm.runner_tool.as_str())
+            {
+                anyhow::bail!("mcp.codemode.runner_tool uses a name reserved for code mode");
+            }
+        }
         for (s_name, srv) in &self.servers {
             let prefix = srv
                 .tool_prefix
@@ -488,6 +603,9 @@ impl McpGatewayConfig {
                     s_name,
                     prefix
                 );
+            }
+            if code_mode && prefix == "codemode" {
+                anyhow::bail!("MCP server '{s_name}' tool prefix 'codemode' is reserved");
             }
             if self.codemode.expose_runner && !runner_prefix.is_empty() && prefix == runner_prefix {
                 anyhow::bail!(

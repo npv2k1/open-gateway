@@ -76,7 +76,10 @@ fn dashboard_ctx(
             Some((name.to_string(), cfg.clone()))
         }
     };
-    Ok(crate::mcp::McpCallContext::dashboard(combo))
+    let mut ctx = crate::mcp::McpCallContext::dashboard(combo);
+    // Admins can try code before turning code mode on for clients.
+    ctx.code_mode = true;
+    Ok(ctx)
 }
 
 pub(super) async fn mcp_call_handler(

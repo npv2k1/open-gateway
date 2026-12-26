@@ -668,7 +668,11 @@ fn redirect_with(
 }
 
 fn resource_matches(resource: &str, expected: &str, iss: &str) -> bool {
-    let r = resource.trim_end_matches('/');
+    // The endpoint URL may carry options such as `?codemode=search_and_execute`.
+    let r = resource
+        .split_once('?')
+        .map_or(resource, |(base, _)| base)
+        .trim_end_matches('/');
     r == expected.trim_end_matches('/') || r == iss
 }
 

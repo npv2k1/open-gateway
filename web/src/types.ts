@@ -483,12 +483,24 @@ export interface McpComboConfig {
   workflows: string[];
 }
 
+export type McpCodeMode = 'off' | 'opt_in' | 'default_on' | 'enforced';
+
 export interface McpCodemodeConfig {
   enabled: boolean;
   workflow_prefix: string;
   expose_runner: boolean;
   runner_tool: string;
   max_calls: number;
+  /** When clients get codemode__search and codemode__execute in place of the tools */
+  mode: McpCodeMode;
+  allow_non_master: boolean;
+  /** Tools (`*` wildcard) listed one by one and not callable from code */
+  direct_tools: string[];
+  timeout_seconds: number;
+  cpu_ms: number;
+  memory_mb: number;
+  max_concurrent_calls: number;
+  max_output_chars: number;
 }
 
 export interface McpWorkflowStep {
@@ -517,7 +529,7 @@ export interface McpToolCallLog {
   server: string;
   original_tool: string;
   combo: string | null;
-  source: 'rpc' | 'dashboard' | 'workflow' | string;
+  source: 'rpc' | 'dashboard' | 'workflow' | 'codemode' | string;
   key_label: string | null;
   ok: boolean;
   latency_ms: number;

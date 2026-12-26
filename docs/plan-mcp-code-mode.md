@@ -1,6 +1,14 @@
 # Plan khảo sát: MCP Code Mode thật (kiểu Cloudflare)
 
-Ngày 26/12/2026. Trạng thái: đề xuất, chưa triển khai, chờ chốt mục 7.
+Ngày 26/12/2026. Trạng thái: đã triển khai, hướng dẫn dùng ở
+[mcp-codemode.md](mcp-codemode.md).
+
+Khác với plan:
+
+- JS chạy trong tiến trình con, không chạy trong tiến trình gateway. Khi làm mới thấy vài hàm có
+  sẵn của QuickJS (`[].join.call({ length: 2 ** 53 - 1 })`, `reverse`, `concat`, `unshift`,
+  `copyWithin`) lặp mà không kiểm tra ngắt. Giới hạn CPU không dừng được chúng, chỉ kill được.
+- Mặc định chỉ master token được chạy code. Bật cho virtual key bằng `allow_non_master = true`.
 
 **Kết luận:** làm được, chạy ngay trong binary Rust, không cần thêm dịch vụ ngoài. Client chỉ thấy 2 tool `codemode__search` và `codemode__execute`. Agent viết một đoạn JavaScript gọi nhiều MCP tool, code chạy trong QuickJS nhúng qua crate `rquickjs`. Phải vá lỗ hổng quyền ở mục 3 trước.
 

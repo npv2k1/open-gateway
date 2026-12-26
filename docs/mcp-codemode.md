@@ -1,13 +1,19 @@
-# MCP gateway: tool call log, combos and codemode workflows
+# MCP gateway: tool call log, combos, codemode workflows and code mode
 
-This page covers three features of the unified MCP gateway (`[mcp]`):
+This page covers four features of the unified MCP gateway (`[mcp]`):
 
 1. **Tool call log**: every `tools/call` is stored and shown in the web UI.
 2. **Combos**: a named slice of the gateway that a client selects with a request header.
 3. **Codemode workflows**: a repeated sequence of tool calls packed into one MCP tool.
+4. **Code mode**: two tools, search and execute, in place of every upstream tool. The agent
+   writes JavaScript that calls the tools.
 
-All three are edited in the web UI under **MCP Gateway** (tabs *Combos*, *Workflows*,
-*Tool call log*) or in `config.toml`.
+A virtual key reaches only the servers in its *Allowed MCP servers* list. This holds for
+`tools/list`, `tools/call`, resources, prompts, workflows and code mode. A key with an empty list
+sees no tools. The master token sees everything.
+
+All four are edited in the web UI under **MCP Gateway** (tabs *Combos*, *Workflows*,
+*Code mode*, *Tool call log*) or in `config.toml`.
 
 ## 1. Tool call log
 
@@ -17,10 +23,10 @@ Every tool call that goes through the gateway gets one row in the SQLite table
 | Field | Meaning |
 |---|---|
 | `call_id` | Id of this call |
-| `parent_id` | `call_id` of the workflow run, for calls made by a workflow step |
-| `tool` / `server` / `original_tool` | Namespaced tool, upstream server, upstream tool name (`server` is empty for a workflow) |
+| `parent_id` | `call_id` of the workflow or code run that made this call |
+| `tool` / `server` / `original_tool` | Namespaced tool, upstream server, upstream tool name (`server` is empty for a workflow or a code mode tool) |
 | `combo` | Combo the client selected, if any |
-| `source` | `rpc` (MCP endpoint), `dashboard` (web tester) or `workflow` (a step) |
+| `source` | `rpc` (MCP endpoint), `dashboard` (web tester), `workflow` (a step) or `codemode` (called from code) |
 | `ok`, `error`, `latency_ms` | Outcome. A result with `isError: true` counts as an error |
 | `arguments`, `result_preview` | JSON, cut to 4000 and 2000 characters |
 
@@ -167,11 +173,104 @@ wiring the arguments between steps is up to you.
 `POST /api/mcp/workflows/test` with `{ name, workflow, arguments, combo? }` runs a workflow from
 the editor without saving it. It calls the real upstream tools.
 
-## Phase 2 ideas (not built)
+## 4. Code mode
 
-- **Real code mode**: let the agent send a short JavaScript or TypeScript snippet that runs in
-  the existing sandbox module, with each upstream tool bound as an async function. This covers
-  loops and branches the declarative DSL cannot express.
+### Why
+
+Every tool definition a client loads costs tokens on each request. With code mode the client loads
+two tools, whatever the number of upstream tools. The agent also filters and joins data in code, so
+large intermediate results never enter the model's context.
+
+### Turn it on
+
+```toml
+[mcp.codemode]
+mode = "opt_in"                       # off (default) | opt_in | default_on | enforced
+allow_non_master = false              # true = virtual keys may run code too
+direct_tools = ["*__delete_*"]        # stay normal tools, cannot be called from code
+timeout_seconds = 60                  # whole run, waiting for tools included (1-300)
+cpu_ms = 1000                         # JavaScript time only (10-30000)
+memory_mb = 32                        # JavaScript heap (4-256)
+max_calls = 50                        # tool calls per run, shared with workflows
+max_concurrent_calls = 8              # tool calls in flight (1-64)
+max_output_chars = 24000              # longest result (500-1000000)
+```
+
+| `mode` | Code mode is on for |
+|---|---|
+| `off` | Nobody |
+| `opt_in` | Clients that connect to `/mcp?codemode=search_and_execute` |
+| `default_on` | Everyone except clients that connect to `/mcp?codemode=off` |
+| `enforced` | Everyone |
+
+A caller that may not run code gets the normal tool list in every mode. With `allow_non_master =
+false`, that is every caller without the master token, including anonymous callers of a gateway
+that has the master token turned off.
+
+```json
+{
+  "mcpServers": {
+    "open-gateway": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp?codemode=search_and_execute",
+      "headers": { "Authorization": "Bearer <master token>" }
+    }
+  }
+}
+```
+
+### What the client sees
+
+- `codemode__search { query?, server?, limit? }` returns matching tools as TypeScript signatures.
+- `codemode__execute { code }` runs an async arrow function and returns its value.
+- Workflows (`wf__*`) and tools that match `direct_tools`.
+
+```js
+async () => {
+  const { items } = await codemode.gh__search({ q: "is:open label:bug" });
+  const issues = await Promise.all(items.map(i => codemode.gh__get_issue({ number: i.number })));
+  return issues.filter(i => i.comments > 5).map(i => i.title);
+}
+```
+
+- A call returns `structuredContent`, else the text parsed as JSON, else the text. A result with
+  images or other content comes back whole.
+- A failed tool throws an `Error`, which the code can catch.
+- `console.log` output is added to the result.
+- Await every call. A call that is not awaited may not run.
+- The code is JavaScript, not TypeScript. It has no `fetch`, timers, imports or files.
+- When a run fails, the result lists the tool calls it already made. They are not undone.
+
+### Rules
+
+- Calls from code pass the same combo, key and server checks as a direct `tools/call`.
+- Code cannot call workflows, the ad-hoc runner, code mode itself or `direct_tools`.
+- Hidden upstream tools still answer a direct `tools/call`. Code mode shortens the tool list; it
+  is not an access control. Use combos and key grants for that.
+- A client that asks before each tool call only asks once per run. List tools that should always
+  ask in `direct_tools`.
+- At most 8 runs at once per gateway. More get an error that asks to retry.
+- The log stores the run with its code (first 4000 characters), and each call with `source =
+  codemode` and `parent_id` set to the run.
+
+### Sandbox
+
+Each run starts the `open-gateway` program again as a child process that holds a QuickJS engine.
+The child does not receive the gateway's environment variables or configuration, and the code only
+has the `codemode` and `console` objects on top of the language. A child that passes its CPU or
+time limit is killed.
+
+This is not a virtual machine: the child runs as the same operating system user as the gateway, so
+a bug in the engine could expose what that user can read. Keep `allow_non_master = false` when
+people you do not trust hold keys.
+
+The *Code mode* tab has a box to search tools and run code as an admin, even while `mode` is
+`off`.
+
+## Ideas (not built)
+
+- Approve single calls in the middle of a run.
+- Save code as a named tool.
 - Record a session from the log and turn it into a workflow with arguments already wired.
 - Per-combo budgets and rate limits.
 - Log retention by age as well as row count.
