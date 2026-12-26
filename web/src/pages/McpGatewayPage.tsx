@@ -34,6 +34,7 @@ import { Badge, StrategyBadge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
 import { McpCombosPanel } from '../components/mcp/McpCombosPanel';
 import { McpLogsPanel } from '../components/mcp/McpLogsPanel';
+import { McpCodeModePanel } from '../components/mcp/McpCodeModePanel';
 import { McpWorkflowsPanel } from '../components/mcp/McpWorkflowsPanel';
 import { api } from '../lib/api';
 import { parseBulkKeys } from '../lib/parseBulkKeys';
@@ -129,7 +130,7 @@ export function McpGatewayPage({
   const [inspectServerName, setInspectServerName] = useState<string | null>(null);
   // Tool Caller Drawer state
   const [selectedTool, setSelectedTool] = useState<AggregatedToolInfo | null>(null);
-  const [tab, setTab] = useState<'servers' | 'combos' | 'workflows' | 'logs'>('servers');
+  const [tab, setTab] = useState<'servers' | 'combos' | 'workflows' | 'codemode' | 'logs'>('servers');
 
   const refreshData = () => {
     void toolsQuery.refetch();
@@ -560,6 +561,7 @@ export function McpGatewayPage({
             ['servers', 'Servers & Tools'],
             ['combos', `Combos (${Object.keys(mcp.combos || {}).length})`],
             ['workflows', `Workflows (${Object.keys(mcp.workflows || {}).length})`],
+            ['codemode', 'Code mode'],
             ['logs', 'Tool call log'],
           ] as const
         ).map(([id, label]) => (
@@ -589,6 +591,14 @@ export function McpGatewayPage({
       {tab === 'workflows' && (
         <McpWorkflowsPanel
           mcp={mcp}
+          updateMcp={(fn) => onChangeDraft((d) => fn(ensureMcp(d)))}
+          onToast={onToast}
+        />
+      )}
+      {tab === 'codemode' && (
+        <McpCodeModePanel
+          mcp={mcp}
+          endpointUrl={`${window.location.origin}${mcp.path}`}
           updateMcp={(fn) => onChangeDraft((d) => fn(ensureMcp(d)))}
           onToast={onToast}
         />

@@ -13,14 +13,23 @@ use open_gateway::cli::{
     generate_sample_config_with_providers, start_monitor, validate_config, Cli, Commands,
     ConfigCommand,
 };
+use open_gateway::mcp::sandbox_js::{worker_main, WORKER_ARG};
 use open_gateway::server::{run_servers, watch_config_file, watch_config_store, SharedLiveGateway};
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
+fn main() -> anyhow::Result<()> {
+    // MCP code mode starts this program again as its JavaScript sandbox.
+    if std::env::args_os().nth(1).as_deref() == Some(WORKER_ARG.as_ref()) {
+        worker_main();
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {

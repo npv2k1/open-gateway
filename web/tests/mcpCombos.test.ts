@@ -1,13 +1,17 @@
 import { expect, test } from 'bun:test';
 import {
+  codeModeUrl,
   comboClientSnippet,
   isToolInCombo,
   isWorkflowInCombo,
+  loggedCode,
   newCombo,
   parseStepsJson,
+  splitPatterns,
   toggleComboServer,
   toggleComboTool,
   toggleComboWorkflow,
+  toolResultText,
   workflowToolName,
 } from '../src/lib/mcpCombos';
 
@@ -57,4 +61,15 @@ test('steps JSON is checked and helper strings are built', () => {
   expect(JSON.parse(comboClientSnippet('http://h/mcp', 'x-mcp-combo', 'dev'))).toEqual({
     mcpServers: { 'open-gateway-dev': { type: 'http', url: 'http://h/mcp', headers: { 'x-mcp-combo': 'dev' } } },
   });
+});
+
+test('code mode helpers build the URL and read tool results', () => {
+  expect(codeModeUrl('http://x/mcp', 'opt_in')).toBe('http://x/mcp?codemode=search_and_execute');
+  expect(codeModeUrl('http://x/mcp', 'enforced')).toBe('http://x/mcp');
+  expect(splitPatterns(' *__delete_* \n\ngh__x')).toEqual(['*__delete_*', 'gh__x']);
+  expect(toolResultText({ isError: true, content: [{ type: 'text', text: 'no' }] })).toEqual({ text: 'no', failed: true });
+  expect(toolResultText(null)).toEqual({ text: '', failed: false });
+  expect(loggedCode('codemode__execute', '{"code":"1\\n2"}')).toBe('1\n2');
+  expect(loggedCode('codemode__execute', '{"code":"cut of')).toBeNull();
+  expect(loggedCode('gh__search', '{"code":"1"}')).toBeNull();
 });

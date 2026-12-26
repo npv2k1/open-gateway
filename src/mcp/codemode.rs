@@ -144,7 +144,7 @@ pub fn to_tool_result(value: &Value) -> Value {
     out
 }
 
-fn error_tool_result(msg: &str) -> Value {
+pub(super) fn error_tool_result(msg: &str) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": msg }] })
 }
 

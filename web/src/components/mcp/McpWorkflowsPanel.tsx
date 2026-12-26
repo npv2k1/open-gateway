@@ -10,18 +10,10 @@ import type {
   McpWorkflowRunResult,
   McpWorkflowSuggestion,
 } from '../../types';
-import { isValidName, newWorkflow, parseStepsJson, workflowToolName } from '../../lib/mcpCombos';
+import { DEFAULT_CODEMODE, isValidName, newWorkflow, parseStepsJson, workflowToolName } from '../../lib/mcpCombos';
 
 const inputCls =
   'w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900';
-
-const DEFAULT_CODEMODE: McpCodemodeConfig = {
-  enabled: true,
-  workflow_prefix: 'wf',
-  expose_runner: false,
-  runner_tool: 'codemode__run',
-  max_calls: 50,
-};
 
 function parseOptionalJson(text: string): { value?: unknown; error?: string } {
   if (!text.trim()) return { value: null };

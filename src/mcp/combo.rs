@@ -1,6 +1,7 @@
 //! MCP combos: named bundles of upstream servers and tools, selected per request by header.
 
 use crate::config::{McpComboConfig, McpGatewayConfig};
+use crate::llm::types::AuthenticatedClient;
 use axum::http::HeaderMap;
 
 /// Who is calling a tool and under which combo. Carried through logging and workflow steps.
@@ -8,10 +9,14 @@ use axum::http::HeaderMap;
 pub struct McpCallContext {
     /// Selected combo (name, config); `None` exposes every enabled server and tool
     pub combo: Option<(String, McpComboConfig)>,
-    /// `rpc` (MCP client), `dashboard` or `workflow`
+    /// `rpc` (MCP client), `dashboard`, `workflow` or `codemode`
     pub source: &'static str,
     /// Workflow call id when this call is a workflow step
     pub parent_id: Option<String>,
+    /// Upstream servers the caller's key may use; `None` means every server
+    pub servers: Option<Vec<String>>,
+    /// The upstream tools are replaced by `codemode__search` and `codemode__execute`
+    pub code_mode: bool,
 }
 
 impl McpCallContext {
@@ -20,6 +25,8 @@ impl McpCallContext {
             combo,
             source: "rpc",
             parent_id: None,
+            servers: None,
+            code_mode: false,
         }
     }
 
@@ -28,6 +35,8 @@ impl McpCallContext {
             combo,
             source: "dashboard",
             parent_id: None,
+            servers: None,
+            code_mode: false,
         }
     }
 
@@ -37,7 +46,39 @@ impl McpCallContext {
             combo: self.combo.clone(),
             source: "workflow",
             parent_id: Some(parent_id.to_string()),
+            servers: self.servers.clone(),
+            code_mode: false,
         }
+    }
+
+    /// Context for tool calls made by a code mode execution
+    pub fn code_step(&self, parent_id: &str) -> Self {
+        Self {
+            source: "codemode",
+            ..self.workflow_step(parent_id)
+        }
+    }
+
+    /// Limit the context to the servers `client` was granted
+    pub fn for_client(mut self, client: &AuthenticatedClient) -> Self {
+        self.servers = match client {
+            AuthenticatedClient::Master | AuthenticatedClient::Anonymous => None,
+            AuthenticatedClient::VirtualKey(key) => Some(key.allowed_mcp_servers.clone()),
+            AuthenticatedClient::Retail => Some(Vec::new()),
+        };
+        self
+    }
+
+    /// Whether the caller's key was granted `server`
+    pub fn key_allows_server(&self, server: &str) -> bool {
+        self.servers
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|s| s == server))
+    }
+
+    /// Whether the caller's key was granted any server at all
+    pub fn key_allows_any(&self) -> bool {
+        self.servers.as_ref().is_none_or(|list| !list.is_empty())
     }
 
     pub fn combo_name(&self) -> Option<String> {
@@ -49,15 +90,15 @@ impl McpCallContext {
     }
 
     pub fn allows_server(&self, server: &str) -> bool {
-        combo_allows_server(self.combo_cfg(), server)
+        self.key_allows_server(server) && combo_allows_server(self.combo_cfg(), server)
     }
 
     pub fn allows_tool(&self, server: &str, namespaced: &str) -> bool {
-        combo_allows_tool(self.combo_cfg(), server, namespaced)
+        self.key_allows_server(server) && combo_allows_tool(self.combo_cfg(), server, namespaced)
     }
 
     pub fn allows_workflow(&self, name: &str) -> bool {
-        combo_allows_workflow(self.combo_cfg(), name)
+        self.key_allows_any() && combo_allows_workflow(self.combo_cfg(), name)
     }
 }
 
@@ -71,6 +112,26 @@ pub fn pattern_matches(pat: &str, name: &str) -> bool {
         Some(stem) => name.starts_with(stem),
         None => name == p,
     }
+}
+
+/// Like [`pattern_matches`], with `*` allowed anywhere (`*__delete_*`)
+pub fn glob_matches(pat: &str, name: &str) -> bool {
+    let mut parts = pat.trim().split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty() && !first.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 pub fn combo_allows_server(combo: Option<&McpComboConfig>, server: &str) -> bool {
@@ -142,6 +203,32 @@ mod tests {
             workflows: vec!["triage".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn glob_matches_stars_anywhere() {
+        assert!(glob_matches("*__delete_*", "gh__delete_repo"));
+        assert!(glob_matches("gh__*", "gh__x"));
+        assert!(glob_matches("*_repo", "gh__delete_repo"));
+        assert!(glob_matches("gh__x", "gh__x"));
+        assert!(!glob_matches("gh__x", "gh__xy"));
+        assert!(!glob_matches("*__delete_*", "gh__list_repos"));
+        assert!(!glob_matches("ab*ab", "ab"));
+        assert!(!glob_matches("", "gh__x"));
+    }
+
+    #[test]
+    fn key_servers_limit_the_combo() {
+        let mut ctx = McpCallContext::rpc(None);
+        assert!(ctx.allows_server("github") && ctx.allows_workflow("triage"));
+        ctx.servers = Some(vec!["pg".into()]);
+        assert!(ctx.allows_tool("pg", "pg__query"));
+        assert!(!ctx.allows_tool("github", "gh__search"));
+        ctx.combo = Some(("dev".into(), combo()));
+        assert!(!ctx.allows_server("pg") && !ctx.allows_server("github"));
+        assert!(!ctx.workflow_step("p").allows_server("github"));
+        ctx.servers = Some(vec![]);
+        assert!(!ctx.allows_workflow("triage"));
     }
 
     #[test]

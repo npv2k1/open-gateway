@@ -7,9 +7,12 @@
 //! - Prefix namespacing & allow/deny tool filtering
 //! - Session initialization & SSE/JSON upstream transport handling
 
+pub mod code_mode;
 pub mod codemode;
 pub mod combo;
 pub mod oauth_server;
+pub mod sandbox_js;
+mod ts_types;
 
 pub use combo::McpCallContext;
 
@@ -25,7 +28,7 @@ use crate::llm::types::{openai_error_response, AuthenticatedClient};
 use crate::storage::{McpToolCallLog, Storage};
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -395,6 +398,8 @@ pub struct AggregatedToolInfo {
     pub description: Option<String>,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// Snapshot returned by `/_gateway/api/mcp/tools`
@@ -451,6 +456,10 @@ pub struct McpGateway {
     capture: Option<Arc<CaptureService>>,
     /// Tool call log sink (`None` disables logging)
     storage: Option<Arc<Storage>>,
+    /// Limits code mode executions running at once
+    code_mode_runs: tokio::sync::Semaphore,
+    /// Program started as the code mode sandbox
+    sandbox_program: std::path::PathBuf,
 }
 
 struct CachedTools {
@@ -491,12 +500,20 @@ impl McpGateway {
             oauth: None,
             capture: None,
             storage: None,
+            code_mode_runs: tokio::sync::Semaphore::new(code_mode::MAX_EXECUTIONS),
+            sandbox_program: sandbox_js::default_program(),
         }
     }
 
     /// Record tool calls in `storage` (when `log_tool_calls` is on)
     pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Use another program as the code mode sandbox; for callers that are not `open-gateway`
+    pub fn with_sandbox_program(mut self, program: impl Into<std::path::PathBuf>) -> Self {
+        self.sandbox_program = program.into();
         self
     }
 
@@ -521,9 +538,11 @@ impl McpGateway {
             && tool_name == self.config.codemode.runner_tool
     }
 
-    /// Whether `tool_name` is a workflow tool or the ad-hoc runner
+    /// Whether `tool_name` is a workflow tool, the ad-hoc runner or a code mode tool
     pub fn is_codemode_tool(&self, tool_name: &str) -> bool {
-        self.workflow_name(tool_name).is_some() || self.is_runner_tool(tool_name)
+        self.workflow_name(tool_name).is_some()
+            || self.is_runner_tool(tool_name)
+            || code_mode::is_code_mode_tool(tool_name)
     }
 
     fn record_call(
@@ -1286,6 +1305,7 @@ impl McpGateway {
                         .get("inputSchema")
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    output_schema: t.get("outputSchema").filter(|s| s.is_object()).cloned(),
                 })
             })
             .collect()
@@ -1570,6 +1590,9 @@ impl McpGateway {
         ctx: &McpCallContext,
         collector: Option<&mut CaptureCollector>,
     ) -> Result<McpToolCallResult, String> {
+        if ctx.code_mode && code_mode::is_code_mode_tool(tool_name) {
+            return self.call_code_mode_logged(tool_name, arguments, ctx).await;
+        }
         if let Some(wf_name) = self.workflow_name(tool_name) {
             if !ctx.allows_workflow(wf_name) {
                 let out = Err(format!(
@@ -1612,6 +1635,37 @@ impl McpGateway {
         }
         self.call_upstream_tool_logged(tool_name, arguments, ctx, collector)
             .await
+    }
+
+    /// Run `codemode__search` or `codemode__execute` and log the call itself
+    async fn call_code_mode_logged(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        ctx: &McpCallContext,
+    ) -> Result<McpToolCallResult, String> {
+        let started = Instant::now();
+        let call_id = new_call_id();
+        let result = if tool_name == code_mode::SEARCH_TOOL {
+            self.code_mode_search(&arguments, ctx).await
+        } else {
+            let code = arguments["code"]
+                .as_str()
+                .ok_or("Missing required argument 'code'")?;
+            self.code_mode_execute(code, ctx, &call_id).await
+        };
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let out = Ok(McpToolCallResult {
+            ok: true,
+            server: String::new(),
+            original_tool: tool_name.to_string(),
+            key_label: None,
+            latency_ms,
+            result: Some(result),
+            error: None,
+        });
+        self.record_call(ctx, &call_id, tool_name, &arguments, &out, latency_ms);
+        out
     }
 
     /// Run a saved or draft workflow and log the workflow call itself
@@ -1690,6 +1744,12 @@ impl McpGateway {
     ) -> Result<McpToolCallResult, String> {
         let started = Instant::now();
         let (server_name, original_tool) = self.resolve_tool_target(tool_name).await?;
+        if !ctx.key_allows_server(&server_name) {
+            return Err(format!(
+                "Tool '{}' is not allowed for this API key",
+                tool_name
+            ));
+        }
         if !ctx.allows_tool(&server_name, tool_name) {
             return Err(format!(
                 "Tool '{}' is not available in combo '{}'",
@@ -1809,11 +1869,16 @@ impl McpGateway {
 
     /// Tools visible under `ctx`: upstream tools, workflow tools and the runner tool
     pub async fn list_tools_json(&self, ctx: &McpCallContext) -> Vec<Value> {
-        let snap = self.aggregated_tools_snapshot().await;
-        let mut tools: Vec<Value> = snap
-            .tools
+        // Code mode without direct tools needs nothing from the upstream servers.
+        let upstream = if ctx.code_mode && self.config.codemode.direct_tools.is_empty() {
+            Vec::new()
+        } else {
+            self.aggregated_tools_snapshot().await.tools
+        };
+        let mut tools: Vec<Value> = upstream
             .into_iter()
             .filter(|t| t.enabled && ctx.allows_tool(&t.server, &t.name))
+            .filter(|t| !ctx.code_mode || self.is_direct_tool(&t.name))
             .map(|t| {
                 let mut obj = json!({
                     "name": t.name,
@@ -1825,6 +1890,9 @@ impl McpGateway {
                 obj
             })
             .collect();
+        if ctx.code_mode {
+            tools.extend(self.code_mode_tools(ctx));
+        }
         if self.config.codemode.enabled {
             let prefix = self.config.codemode.workflow_prefix.trim();
             let mut names: Vec<&String> = self.config.workflows.keys().collect();
@@ -1843,7 +1911,7 @@ impl McpGateway {
                     "inputSchema": wf.input_schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 }));
             }
-            if self.config.codemode.expose_runner {
+            if self.config.codemode.expose_runner && ctx.key_allows_any() {
                 tools.push(json!({
                     "name": self.config.codemode.runner_tool,
                     "description": codemode::RUNNER_DESCRIPTION,
@@ -2366,13 +2434,23 @@ async fn mcp_info_handler(State(state): State<AppState>, headers: HeaderMap) -> 
         "servers": servers,
         "combo_header": state.config.mcp.combo_header_name(),
         "combos": combos,
-        "workflows": workflows
+        "workflows": workflows,
+        "codemode": state.config.mcp.codemode.mode
     }))
     .into_response()
 }
 
+/// Whether this request uses code mode: the configured mode, the `codemode` query parameter,
+/// and whether the caller may run code
+fn code_mode_active(config: &McpGatewayConfig, query: &str, client: &AuthenticatedClient) -> bool {
+    let cm = &config.codemode;
+    let param = query.split('&').find_map(|p| p.strip_prefix("codemode="));
+    cm.mode.active(param) && (cm.allow_non_master || matches!(client, AuthenticatedClient::Master))
+}
+
 async fn mcp_rpc_handler(
     State(state): State<AppState>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2420,11 +2498,17 @@ async fn mcp_rpc_handler(
         }
     };
     let combo_name = combo.as_ref().map(|(n, _)| n.clone());
+    let mut ctx = McpCallContext::rpc(combo).for_client(&client);
+    ctx.code_mode = code_mode_active(
+        &state.config.mcp,
+        query.as_deref().unwrap_or_default(),
+        &client,
+    );
     let mut resp = state
         .mcp
         .handle_rpc_request_with_context(
             parsed,
-            &McpCallContext::rpc(combo),
+            &ctx,
             &headers,
             &state.config.mcp.base_path(),
             &client,
