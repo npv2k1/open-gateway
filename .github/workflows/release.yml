@@ -5,69 +5,104 @@ on:
     tags:
       - 'v*.*.*'
 
+permissions:
+  contents: read
+
 jobs:
   build-and-release:
-    name: Build and Release
+    name: Build release binary
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: template-rust
-            asset_name: template-rust-linux-x86_64
+            binary_name: open-gateway
+            asset_name: open-gateway-linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: template-rust.exe
-            asset_name: template-rust-windows-x86_64.exe
-          - os: macos-latest
+            binary_name: open-gateway.exe
+            asset_name: open-gateway-windows-x86_64.exe
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact_name: template-rust
-            asset_name: template-rust-macos-x86_64
+            binary_name: open-gateway
+            asset_name: open-gateway-macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary_name: open-gateway
+            asset_name: open-gateway-macos-arm64
 
     steps:
     - uses: actions/checkout@v4
-    
+
+    - name: Install Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: '1.4.4'
+
+    - name: Build embedded dashboard
+      working-directory: web
+      run: |
+        bun install --frozen-lockfile
+        bun run build
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: ${{ matrix.target }}
-    
+
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
           target
         key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-    
+
     - name: Build release binary
-      run: cargo build --release --target ${{ matrix.target }}
-    
+      run: cargo build --locked --release --bin open-gateway --target ${{ matrix.target }}
+
+    - name: Stage platform-specific release asset
+      shell: bash
+      env:
+        RUST_TARGET: ${{ matrix.target }}
+        BINARY_NAME: ${{ matrix.binary_name }}
+        ASSET_NAME: ${{ matrix.asset_name }}
+      run: |
+        mkdir -p release-assets
+        test -s "target/$RUST_TARGET/release/$BINARY_NAME"
+        cp "target/$RUST_TARGET/release/$BINARY_NAME" "release-assets/$ASSET_NAME"
+
     - name: Upload release binary
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.asset_name }}
-        path: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
+        path: release-assets/${{ matrix.asset_name }}
+        if-no-files-found: error
 
   release:
     name: Create Release
     needs: build-and-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Download all artifacts
-      uses: actions/download-artifact@v3
-    
+      uses: actions/download-artifact@v8
+      with:
+        path: release-artifacts
+        merge-multiple: true
+
     - name: Create Release
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       with:
         files: |
-          template-rust-linux-x86_64/template-rust
-          template-rust-windows-x86_64.exe/template-rust.exe
-          template-rust-macos-x86_64/template-rust
+          release-artifacts/open-gateway-linux-x86_64
+          release-artifacts/open-gateway-windows-x86_64.exe
+          release-artifacts/open-gateway-macos-x86_64
+          release-artifacts/open-gateway-macos-arm64
+        fail_on_unmatched_files: true
         generate_release_notes: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
