@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import type { GatewayConfig } from '../src/types';
-import { adoptRotatedMasterToken, generateAccessToken, LS_HEADER, LS_TOKEN } from '../src/lib/api';
+import { adoptRotatedMasterToken, generateAccessToken, getAuthHeaders, LS_HEADER, LS_TOKEN } from '../src/lib/api';
 
 const store = new Map<string, string>();
 (globalThis as unknown as { localStorage: Storage }).localStorage = {
@@ -12,8 +12,8 @@ const store = new Map<string, string>();
   length: 0,
 };
 
-const cfg = (tokens: string[], enabled = true) =>
-  ({ master_access_token: { enabled, header_name: 'Authorization', tokens } }) as unknown as GatewayConfig;
+const cfg = (tokens: string[], enabled = true, header_name = 'Authorization') =>
+  ({ master_access_token: { enabled, header_name, tokens } }) as unknown as GatewayConfig;
 
 describe('master access token rotation', () => {
   beforeEach(() => store.clear());
@@ -35,6 +35,27 @@ describe('master access token rotation', () => {
     store.set(LS_TOKEN, 'ogs1.123.sig');
     adoptRotatedMasterToken(cfg(['old']), cfg(['new', 'old']));
     expect(store.get(LS_TOKEN)).toBe('new');
+  });
+
+  test('uses the new auth header when the existing master token still works', () => {
+    store.set(LS_TOKEN, 'old');
+    store.set(LS_HEADER, 'Authorization');
+    adoptRotatedMasterToken(cfg(['old']), cfg(['old'], true, 'X-Gateway-Key'));
+    expect(getAuthHeaders()).toEqual({ 'X-Gateway-Key': 'old' });
+  });
+
+  test('uses the new auth header for an unchanged PIN session', () => {
+    store.set(LS_TOKEN, 'ogs1.123.sig');
+    store.set(LS_HEADER, 'X-Old-Key');
+    adoptRotatedMasterToken(cfg([], true, 'X-Old-Key'), cfg([], true, 'Authorization'));
+    expect(getAuthHeaders()).toEqual({ Authorization: 'ogs1.123.sig' });
+  });
+
+  test('updates the header even if a token was added without removing the current one', () => {
+    store.set(LS_TOKEN, 'old');
+    store.set(LS_HEADER, 'Authorization');
+    adoptRotatedMasterToken(cfg(['old']), cfg(['new', 'old'], true, 'X-Gateway-Key'));
+    expect(getAuthHeaders()).toEqual({ 'X-Gateway-Key': 'old' });
   });
 
   test('keeps the current credential when it still works', () => {

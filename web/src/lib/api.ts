@@ -101,9 +101,9 @@ export function generateAccessToken(): string {
 }
 
 /**
- * After a save that changed the master tokens, keep this browser signed in: a raw
- * token that was removed, or a PIN session (signed with the old tokens), no longer
- * works, so switch to the first accepted token of the saved configuration.
+ * Keep this browser signed in after an auth configuration save. The header
+ * name can change even when the current credential still works. A raw token
+ * that was removed, or a PIN session signed with old tokens, needs a replacement.
  */
 export function adoptRotatedMasterToken(before: GatewayConfig | null, saved: GatewayConfig) {
   const next = saved.master_access_token;
@@ -111,9 +111,11 @@ export function adoptRotatedMasterToken(before: GatewayConfig | null, saved: Gat
   const tokens = next.tokens || [];
   const changed = prev.length !== tokens.length || prev.some((t, i) => t !== tokens[i]);
   const current = localStorage.getItem(LS_TOKEN);
-  if (!next.enabled || !changed || !tokens.length || !current || tokens.includes(current)) return;
-  localStorage.setItem(LS_TOKEN, tokens[0]);
+  if (!next.enabled || !current) return;
   localStorage.setItem(LS_HEADER, next.header_name || 'Authorization');
+  if (changed && tokens.length && !tokens.includes(current)) {
+    localStorage.setItem(LS_TOKEN, tokens[0]);
+  }
 }
 
 export class ApiAuthError extends Error {

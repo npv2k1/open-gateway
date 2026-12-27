@@ -51,8 +51,13 @@ For priced chat requests with an explicit `max_tokens` or `max_completion_tokens
 ```bash
 git clone https://github.com/npv2k1/open-gateway.git
 cd open-gateway
+# Build the embedded dashboard before compiling the binary (Bun 1.4.4+).
+(cd web && bun install --frozen-lockfile && bun run build)
 cargo build --release
 ```
+
+To check the dashboard independently, run `cd web && bun run test && bun run typecheck`.
+The test script isolates each test file so Happy DOM/React portals cannot leak between suites.
 
 ### From Releases
 
