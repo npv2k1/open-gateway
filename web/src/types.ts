@@ -1146,7 +1146,6 @@ export interface VirtualKeyRecord {
   key_prefix: string;
   allowed_models: string[];
   allowed_gateways: string[];
-  allowed_mcp_servers?: string[];
   capture?: CapturePolicy;
   max_budget_usd: number | null;
   spend_usd: number;

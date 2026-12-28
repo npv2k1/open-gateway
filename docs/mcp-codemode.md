@@ -8,9 +8,8 @@ This page covers four features of the unified MCP gateway (`[mcp]`):
 4. **Code mode**: two tools, search and execute, in place of every upstream tool. The agent
    writes JavaScript that calls the tools.
 
-A virtual key reaches only the servers in its *Allowed MCP servers* list. This holds for
-`tools/list`, `tools/call`, resources, prompts, workflows and code mode. A key with an empty list
-sees no tools. The master token sees everything.
+Virtual keys and the master token reach every enabled server. Use a server's allowed and denied
+tools to hide tools from everyone.
 
 All four are edited in the web UI under **MCP Gateway** (tabs *Combos*, *Workflows*,
 *Code mode*, *Tool call log*) or in `config.toml`.

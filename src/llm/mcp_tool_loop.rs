@@ -132,15 +132,10 @@ impl LlmRouter {
         if route.strategy == LlmRoutingStrategy::Split {
             return Err(invalid("MCP tools do not run on Split combos"));
         }
-        let permitted = match client {
-            AuthenticatedClient::Master => true,
-            AuthenticatedClient::VirtualKey(key) => config
-                .servers
-                .iter()
-                .all(|server| key.allowed_mcp_servers.contains(server)),
-            _ => false,
-        };
-        if !permitted {
+        if !matches!(
+            client,
+            AuthenticatedClient::Master | AuthenticatedClient::VirtualKey(_)
+        ) {
             return Err((
                 StatusCode::FORBIDDEN,
                 "permission_error",

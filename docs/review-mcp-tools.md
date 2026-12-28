@@ -31,7 +31,7 @@ targets = [{ provider = "openai", model = "gpt-4.1-mini", supports_tools = true 
 mcp_tools = { servers = ["inventory"], tools = ["inventory__lookup"], max_steps = 8, step_timeout_seconds = 60, parallel_tool_calls = true, expose_trace = false }
 ```
 
-Set the Virtual Key's `allowed_mcp_servers` to `["inventory"]` in the UI or through the existing create and update key APIs. The migration gives existing keys an empty list, which denies gateway-side MCP execution until an operator grants access. A master token can select any enabled registered server. Registered server allow and deny rules always apply, including for a master token. Combo tool names refer to the names shown on the MCP Gateway page.
+A virtual key or master token can select any enabled registered server. Registered server allow and deny rules always apply, including for a master token. Combo tool names refer to the names shown on the MCP Gateway page.
 
 ## API examples
 

@@ -380,7 +380,6 @@ priority = 1
             name: "vk-rerank".into(),
             allowed_models: vec![],
             allowed_gateways: vec![],
-            allowed_mcp_servers: Vec::new(),
             capture: None,
             max_budget_usd: Some(5.0),
             rpm_limit: None,

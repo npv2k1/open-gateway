@@ -453,8 +453,7 @@ fn vk_columns() -> String {
         "id, name, key_prefix, allowed_models::text AS allowed_models, max_budget_usd, \
          spend_usd, rpm_limit, tpm_limit, enabled, {exp} AS expires_at, \
          metadata::text AS metadata, {created} AS created_at, {used} AS last_used_at, \
-         allowed_gateways::text AS allowed_gateways, capture_policy, \
-         allowed_mcp_servers::text AS allowed_mcp_servers",
+         allowed_gateways::text AS allowed_gateways, capture_policy",
         exp = ts("expires_at"),
         created = ts("created_at"),
         used = ts("last_used_at"),
@@ -477,7 +476,6 @@ fn vk_from_row(row: &PgRow) -> anyhow::Result<VirtualKeyRecord> {
         key_prefix: row.try_get("key_prefix")?,
         allowed_models: list("allowed_models")?,
         allowed_gateways: list("allowed_gateways")?,
-        allowed_mcp_servers: list("allowed_mcp_servers")?,
         capture: row.try_get("capture_policy")?,
         max_budget_usd: row.try_get("max_budget_usd")?,
         spend_usd: row.try_get("spend_usd")?,
@@ -699,10 +697,9 @@ impl PgOpsA {
             "INSERT INTO ops.virtual_keys (
                 id, name, key_prefix, key_hash, allowed_models, allowed_gateways,
                 capture_policy, max_budget_usd, spend_usd, rpm_limit, tpm_limit,
-                enabled, expires_at, metadata, created_at, allowed_mcp_servers
+                enabled, expires_at, metadata, created_at
             ) VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7, $8, 0, $9, $10,
-                      $11, $12::text::timestamptz, $13::text::jsonb, $14::text::timestamptz,
-                      $15::text::jsonb)",
+                      $11, $12::text::timestamptz, $13::text::jsonb, $14::text::timestamptz)",
         )
         .bind(id.as_str())
         .bind(name.as_str())
@@ -718,7 +715,6 @@ impl PgOpsA {
         .bind(req.expires_at.clone())
         .bind(serde_json::to_string(&metadata_val)?)
         .bind(created_at.as_str())
-        .bind(serde_json::to_string(&req.allowed_mcp_servers)?)
         .execute(&self.db.pool)
         .await?;
 
@@ -728,7 +724,6 @@ impl PgOpsA {
             key_prefix,
             allowed_models: req.allowed_models,
             allowed_gateways: req.allowed_gateways,
-            allowed_mcp_servers: req.allowed_mcp_servers,
             capture,
             max_budget_usd: req.max_budget_usd,
             spend_usd: 0.0,
@@ -796,9 +791,6 @@ impl PgOpsA {
             .unwrap_or(existing.name);
         let allowed_models = req.allowed_models.unwrap_or(existing.allowed_models);
         let allowed_gateways = req.allowed_gateways.unwrap_or(existing.allowed_gateways);
-        let allowed_mcp_servers = req
-            .allowed_mcp_servers
-            .unwrap_or(existing.allowed_mcp_servers);
         let capture = match req.capture.as_deref() {
             Some(c) => normalize_capture_policy(Some(c))?,
             None => existing.capture,
@@ -814,9 +806,8 @@ impl PgOpsA {
             "UPDATE ops.virtual_keys
              SET name = $1, allowed_models = $2::text::jsonb, allowed_gateways = $3::text::jsonb,
                  capture_policy = $4, max_budget_usd = $5, rpm_limit = $6, tpm_limit = $7,
-                 enabled = $8, expires_at = $9::text::timestamptz, metadata = $10::text::jsonb,
-                 allowed_mcp_servers = $11::text::jsonb
-             WHERE id = $12",
+                 enabled = $8, expires_at = $9::text::timestamptz, metadata = $10::text::jsonb
+             WHERE id = $11",
         )
         .bind(name.as_str())
         .bind(serde_json::to_string(&allowed_models)?)
@@ -828,7 +819,6 @@ impl PgOpsA {
         .bind(enabled)
         .bind(expires_at)
         .bind(serde_json::to_string(&metadata)?)
-        .bind(serde_json::to_string(&allowed_mcp_servers)?)
         .bind(id)
         .execute(&self.db.pool)
         .await?;

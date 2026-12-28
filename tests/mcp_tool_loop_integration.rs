@@ -3,9 +3,7 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
 use open_gateway::server::LiveGateway;
-use open_gateway::storage::{
-    CreateVirtualKeyRequest, Storage, UpdateVirtualKeyRequest, UsageLogFilter,
-};
+use open_gateway::storage::{CreateVirtualKeyRequest, Storage, UsageLogFilter};
 use open_gateway::GatewayConfig;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -18,7 +16,6 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct Mock {
     listings: AtomicUsize,
-    forbidden_contact: AtomicUsize,
     calls: Mutex<Vec<String>>,
     requests: Mutex<Vec<Value>>,
     barrier: Mutex<Option<Arc<Barrier>>>,
@@ -67,10 +64,6 @@ async fn spawn_mock(mock: Arc<Mock>) -> String {
                     Json(event).into_response()
                 }
             }
-        }))
-        .route("/private",post({
-            let mock = mock.clone();
-            move || async move { mock.forbidden_contact.fetch_add(1,SeqCst); StatusCode::FORBIDDEN }
         }))
         .route("/chat/completions",post({
             move |Json(req): Json<Value>| async move {
@@ -141,8 +134,6 @@ enabled = true
 url = "{host}/tools"
 denied_tools = ["blocked"]
 headers = {{ x-mcp-test = "configured" }}
-[mcp.servers.private]
-url = "{host}/private"
 [gateways.chat]
 kind = "llm"
 path = "/chat/v1"
@@ -170,17 +161,12 @@ targets = [{{ provider = "mock", model = "mock-chat", supports_tools = true }}]
     )
 }
 
-fn virtual_key(
-    storage: &Storage,
-    name: &str,
-    servers: Vec<String>,
-) -> open_gateway::storage::CreatedVirtualKey {
+fn virtual_key(storage: &Storage, name: &str) -> open_gateway::storage::CreatedVirtualKey {
     storage
         .create_virtual_key(CreateVirtualKeyRequest {
             name: name.into(),
             allowed_models: vec![],
             allowed_gateways: vec!["chat".into()],
-            allowed_mcp_servers: servers,
             capture: None,
             max_budget_usd: None,
             rpm_limit: None,
@@ -218,23 +204,13 @@ fn chat(model: &str, prompt: &str) -> Value {
 }
 
 #[tokio::test]
-async fn mcp_loop_executes_only_authorized_tools_and_records_parent_and_children() {
+async fn mcp_loop_executes_tools_for_virtual_keys_and_records_parent_and_children() {
     let mock = Arc::new(Mock::default());
     let host = spawn_mock(mock.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let (app, storage) = fixture(&dir, &host);
-    let owner = virtual_key(&storage, "catalog caller", vec!["catalog".into()]);
-    let other = virtual_key(&storage, "without catalog", vec![]);
+    let owner = virtual_key(&storage, "catalog caller");
     let path = "/chat/v1/chat/completions";
-
-    let rejected = send(&app, path, &other.raw_key, chat("assistant", "forbidden")).await;
-    json_response(rejected, StatusCode::FORBIDDEN).await;
-    let mut foreign = chat("assistant", "forbidden override");
-    foreign["mcp"] = json!({"servers":["private"]});
-    let rejected = send(&app, path, &owner.raw_key, foreign).await;
-    json_response(rejected, StatusCode::FORBIDDEN).await;
-    assert_eq!(mock.forbidden_contact.load(SeqCst), 0);
-    assert_eq!(mock.listings.load(SeqCst), 0);
 
     let response = send(&app, path, &owner.raw_key, chat("voice", "single")).await;
     assert_eq!(response.headers()["x-og-cache"], "bypass");
@@ -323,7 +299,7 @@ async fn mcp_loop_executes_only_authorized_tools_and_records_parent_and_children
     let mut bypass = chat("assistant", "disabled for request");
     bypass["mcp"] = json!({"servers":[]});
     let bypass = json_response(
-        send(&app, path, &other.raw_key, bypass).await,
+        send(&app, path, &owner.raw_key, bypass).await,
         StatusCode::OK,
     )
     .await;
@@ -339,20 +315,6 @@ async fn mcp_loop_executes_only_authorized_tools_and_records_parent_and_children
     assert_eq!(opt_in["choices"][0]["message"]["content"], "final override");
     assert!(opt_in.get("og_trace").is_none());
     assert_eq!(mock.listings.load(SeqCst), 1);
-    storage
-        .update_virtual_key(
-            &owner.record.id,
-            UpdateVirtualKeyRequest {
-                allowed_mcp_servers: Some(vec![]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    json_response(
-        send(&app, path, &owner.raw_key, chat("assistant", "revoked")).await,
-        StatusCode::FORBIDDEN,
-    )
-    .await;
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

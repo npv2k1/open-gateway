@@ -66,8 +66,6 @@ pub struct VirtualKeyRecord {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
-    #[serde(default)]
-    pub allowed_mcp_servers: Vec<String>,
     #[serde(default = "default_capture_policy")]
     pub capture: String,
     pub max_budget_usd: Option<f64>,
@@ -97,8 +95,6 @@ pub struct CreateVirtualKeyRequest {
     #[serde(default)]
     pub allowed_gateways: Vec<String>,
     #[serde(default)]
-    pub allowed_mcp_servers: Vec<String>,
-    #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
@@ -123,8 +119,6 @@ pub struct UpdateVirtualKeyRequest {
     pub allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_gateways: Option<Vec<String>>,
-    #[serde(default)]
-    pub allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub capture: Option<String>,
     #[serde(default)]

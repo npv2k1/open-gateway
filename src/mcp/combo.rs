@@ -59,11 +59,12 @@ impl McpCallContext {
         }
     }
 
-    /// Limit the context to the servers `client` was granted
+    /// Limit the context to the servers `client` may use: retail keys none, the others all
     pub fn for_client(mut self, client: &AuthenticatedClient) -> Self {
         self.servers = match client {
-            AuthenticatedClient::Master | AuthenticatedClient::Anonymous => None,
-            AuthenticatedClient::VirtualKey(key) => Some(key.allowed_mcp_servers.clone()),
+            AuthenticatedClient::Master
+            | AuthenticatedClient::Anonymous
+            | AuthenticatedClient::VirtualKey(_) => None,
             AuthenticatedClient::Retail => Some(Vec::new()),
         };
         self

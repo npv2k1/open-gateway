@@ -220,47 +220,24 @@ impl Gateway {
         )
     }
 
-    fn key(&self, servers: &[&str]) -> String {
-        let req: CreateVirtualKeyRequest =
-            serde_json::from_value(json!({ "name": "k", "allowed_mcp_servers": servers })).unwrap();
+    fn key(&self) -> String {
+        let req: CreateVirtualKeyRequest = serde_json::from_value(json!({ "name": "k" })).unwrap();
         self.storage.create_virtual_key(req).unwrap().raw_key
     }
 }
 
 #[tokio::test]
-async fn virtual_keys_reach_only_their_granted_servers() {
+async fn virtual_keys_reach_every_server() {
     let gw = gateway("").await;
-    let none = gw.key(&[]);
-    let gh = gw.key(&["gh"]);
+    let key = gw.key();
 
-    assert!(gw.tools("/mcp", &none).await.is_empty());
-    for tool in ["gh__search", "wf__w"] {
-        let r = gw.call("/mcp", &none, tool, json!({})).await;
-        assert!(r["error"].is_object(), "{tool}: {r}");
+    let tools = gw.tools("/mcp", &key).await;
+    assert_eq!(tools.len(), 9);
+    assert_eq!(tools, gw.tools("/mcp", "master").await);
+    for tool in ["gh__search", "pg__search"] {
+        let r = gw.call("/mcp", &key, tool, json!({})).await;
+        assert!(r["result"].is_object(), "{tool}: {r}");
     }
-    assert_eq!(gw.calls.load(Ordering::SeqCst), 0);
-
-    let tools = gw.tools("/mcp", &gh).await;
-    assert!(tools.contains(&"gh__search".into()) && tools.contains(&"wf__w".into()));
-    assert!(!tools.iter().any(|t| t.starts_with("pg__")));
-    assert!(gw.call("/mcp", &gh, "gh__search", json!({})).await["result"].is_object());
-    let refused = gw.call("/mcp", &gh, "pg__search", json!({})).await;
-    assert!(refused["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("not allowed for this API key"));
-    let read = gw
-        .rpc(
-            "/mcp",
-            &gh,
-            "resources/read",
-            json!({ "uri": "mcp://pg/x" }),
-        )
-        .await;
-    assert!(read["error"].is_object());
-
-    let master = gw.tools("/mcp", "master").await;
-    assert_eq!(master.len(), 9);
 }
 
 #[tokio::test]
@@ -278,7 +255,7 @@ async fn mode_and_caller_decide_whether_code_mode_is_on() {
         assert_eq!(on(gw.tools(ON, "master").await), opt_in, "{mode}");
         assert_eq!(on(gw.tools(OFF, "master").await), opt_out, "{mode}");
         // Virtual keys keep the normal tool list until an admin allows code
-        let key = gw.key(&["gh"]);
+        let key = gw.key();
         assert!(!on(gw.tools(ON, &key).await), "{mode}");
         let r = gw
             .call(ON, &key, "codemode__execute", json!({ "code": "1" }))
@@ -337,7 +314,7 @@ async fn search_then_execute_with_linked_logs() {
 }
 
 #[tokio::test]
-async fn code_obeys_direct_tools_key_grants_and_call_limits() {
+async fn code_obeys_direct_tools_and_call_limits() {
     let gw = gateway(
         "mode = \"opt_in\"\nallow_non_master = true\nmax_calls = 3\ndirect_tools = [\"*__delete_*\"]",
     )
@@ -357,8 +334,8 @@ async fn code_obeys_direct_tools_key_grants_and_call_limits() {
         assert!(failed, "{tool}");
     }
 
-    // A virtual key runs code with its own grants
-    let key = gw.key(&["gh"]);
+    // A virtual key runs code with every server
+    let key = gw.key();
     let r = gw
         .call(
             ON,
@@ -367,9 +344,10 @@ async fn code_obeys_direct_tools_key_grants_and_call_limits() {
             json!({ "code": "async () => { await codemode.gh__search({ q: 'x' }); return codemode.pg__search({ q: 'x' }) }" }),
         )
         .await;
-    let text = r["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("not allowed for this API key"), "{text}");
-    assert!(text.contains("- gh__search: ok") && text.contains("- pg__search: failed"));
+    assert!(
+        r["result"].is_object() && r["result"]["isError"] != true,
+        "{r}"
+    );
 
     // The call limit holds even when the code swallows the error
     let before = gw.calls.load(Ordering::SeqCst);
