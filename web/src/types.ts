@@ -732,6 +732,7 @@ export interface GatewayConfig {
     host: string;
     port: number;
     timeout: number;
+    max_body_mb: number;
     routes: string[];
   };
   metrics: { enabled: boolean; path: string };

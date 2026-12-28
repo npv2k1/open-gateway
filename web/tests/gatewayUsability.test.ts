@@ -18,7 +18,7 @@ import type { GatewayConfig } from '../src/types';
 
 function emptyConfig(): GatewayConfig {
   return {
-    server: { name: null, host: '0.0.0.0', port: 8080, timeout: 30, routes: [] },
+    server: { name: null, host: '0.0.0.0', port: 8080, timeout: 30, max_body_mb: 32, routes: [] },
     metrics: { enabled: true, path: '/metrics' },
     health: { enabled: true, path: '/health' },
     admin: { enabled: true, path: '/admin/config' },

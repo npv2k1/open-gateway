@@ -10,7 +10,7 @@ use crate::storage::responses::{cutoff, History, ResponseScope};
 use crate::storage::Storage;
 use crate::AppState;
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -81,8 +81,7 @@ pub(crate) fn mount(
                 move |State(state): State<AppState>, uri: Uri, headers: HeaderMap, body: Bytes| {
                     create(state, group.clone(), uri, headers, body)
                 },
-            )
-            .layer(DefaultBodyLimit::max(MAX_BODY)),
+            ),
         );
     }
     for (suffix, op) in [
@@ -308,8 +307,9 @@ async fn create_response(
         Ok(value) => value,
         Err(error) => return invalid(error),
     };
-    if serde_json::to_vec(&chat).map_or(true, |body| body.len() > MAX_BODY) {
-        return invalid("The expanded Responses request exceeds 16 MiB");
+    let max_body = state.config.server.max_body_bytes();
+    if serde_json::to_vec(&chat).map_or(true, |body| body.len() > max_body) {
+        return invalid("The expanded Responses request exceeds server.max_body_mb");
     }
     if let Err(err) = llm.enforce_client_limits(&client) {
         return access_error(err);

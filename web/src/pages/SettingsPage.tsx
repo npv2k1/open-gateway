@@ -354,7 +354,7 @@ export function SettingsPage({
       {/* Server Settings */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <h2 className="text-sm font-semibold">Server Listener</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
           <label className="block">
             <span className="text-xs text-slate-500">Name</span>
             <input
@@ -403,6 +403,21 @@ export function SettingsPage({
               onChange={(e) =>
                 onChangeDraft((d) => {
                   d.server.timeout = Math.max(1, Number(e.target.value) || 30);
+                })
+              }
+              className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs text-slate-500">Max Request Body (MB)</span>
+            <input
+              type="number"
+              min={1}
+              max={1024}
+              value={draft.server.max_body_mb}
+              onChange={(e) =>
+                onChangeDraft((d) => {
+                  d.server.max_body_mb = Math.min(1024, Math.max(1, Math.floor(Number(e.target.value)) || 32));
                 })
               }
               className="mt-1 w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"

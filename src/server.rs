@@ -1,5 +1,6 @@
 use axum::{
     body::Body,
+    extract::DefaultBodyLimit,
     http::Request,
     middleware,
     routing::{get, post},
@@ -560,6 +561,7 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     app = add_static_file_routes(app, &config.static_files);
 
     app.fallback(proxy_handler)
+        .layer(DefaultBodyLimit::max(config.server.max_body_bytes()))
         .layer(Extension(store))
         .layer(middleware::from_fn_with_state(
             state.clone(),

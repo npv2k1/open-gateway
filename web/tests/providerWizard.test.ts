@@ -154,7 +154,7 @@ function sampleCatalog(): CatalogProvider[] {
 
 function emptyDraft(): GatewayConfig {
   return {
-    server: { name: null, host: '127.0.0.1', port: 18800, timeout: 30, routes: [] },
+    server: { name: null, host: '127.0.0.1', port: 18800, timeout: 30, max_body_mb: 32, routes: [] },
     metrics: { enabled: true, path: '/metrics' },
     health: { enabled: true, path: '/health' },
     admin: { enabled: true, path: '/control' },

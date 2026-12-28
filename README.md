@@ -321,6 +321,7 @@ Open Gateway uses TOML configuration files. Here's an example:
 host = "0.0.0.0"
 port = 8080
 timeout = 30
+max_body_mb = 32  # Largest request body in MB (1-1024); larger requests get HTTP 413
 
 # Option 2: Multiple servers (each with optional route references)
 [[servers]]

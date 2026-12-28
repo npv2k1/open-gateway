@@ -38,6 +38,9 @@ impl GatewayConfig {
         for (name, host) in &self.hosts {
             host.validate(name)?;
         }
+        if !(1..=1024).contains(&self.server.max_body_mb) {
+            anyhow::bail!("server.max_body_mb must be between 1 and 1024");
+        }
         if self.responses.retention_days == 0 {
             anyhow::bail!("responses.retention_days must be greater than zero");
         }

@@ -202,6 +202,10 @@ pub struct ServerConfig {
     /// Request timeout in seconds
     #[serde(default = "default_timeout")]
     pub timeout: u64,
+    /// Largest request body in MB for the LLM, task, MCP, admin and dashboard endpoints
+    /// (default: 32). Sandbox endpoints keep their own limits and proxy routes have none.
+    #[serde(default = "default_max_body_mb")]
+    pub max_body_mb: usize,
     /// Routes associated with this server (optional, if not set uses global routes)
     #[serde(default)]
     pub routes: Vec<String>,
@@ -219,6 +223,17 @@ fn default_timeout() -> u64 {
     30
 }
 
+fn default_max_body_mb() -> usize {
+    32
+}
+
+impl ServerConfig {
+    /// Request body limit in bytes
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_mb.saturating_mul(1024 * 1024)
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -226,6 +241,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             timeout: default_timeout(),
+            max_body_mb: default_max_body_mb(),
             routes: vec![],
         }
     }
