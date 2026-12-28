@@ -30,10 +30,40 @@ pub(super) struct McpInspectPayload {
     config: Option<crate::config::McpServerConfig>,
 }
 
+/// With config in PostgreSQL the dashboard holds saved keys as `secret://` refs, while a draft is
+/// sent upstream as it is: put the keys back first.
+async fn resolve_draft(
+    state: &AppState,
+    draft: Option<&mut crate::config::McpServerConfig>,
+) -> Result<(), Response> {
+    let (Some(draft), Some(secrets), Some(store)) = (draft, &state.secrets, &state.config_store)
+    else {
+        return Ok(());
+    };
+    let resolved = async {
+        let saved: crate::config::GatewayConfig = match store.latest_snapshot_text().await? {
+            Some((_, text)) => serde_json::from_str(&text)?,
+            None => return Ok(()),
+        };
+        crate::pg::secrets::resolve_mcp_draft_secrets(draft, &saved.mcp.servers, secrets.as_ref())
+            .await
+    };
+    resolved.await.map_err(|e: anyhow::Error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response()
+    })
+}
+
 pub(super) async fn mcp_server_inspect_handler(
     State(state): State<AppState>,
-    Json(payload): Json<McpInspectPayload>,
+    Json(mut payload): Json<McpInspectPayload>,
 ) -> Response {
+    if let Err(resp) = resolve_draft(&state, payload.config.as_mut()).await {
+        return resp;
+    }
     Json(
         state
             .mcp
@@ -84,8 +114,11 @@ fn dashboard_ctx(
 
 pub(super) async fn mcp_call_handler(
     State(state): State<AppState>,
-    Json(payload): Json<McpCallPayload>,
+    Json(mut payload): Json<McpCallPayload>,
 ) -> Response {
+    if let Err(resp) = resolve_draft(&state, payload.config.as_mut()).await {
+        return resp;
+    }
     let args = if payload.arguments.is_null() {
         serde_json::json!({})
     } else {

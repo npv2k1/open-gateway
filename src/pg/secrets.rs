@@ -10,13 +10,13 @@
 //! Rotating the KEK only re-wraps DEKs.
 
 use crate::config::secret_ref::{make_secret_ref, parse_secret_ref, SecretResolver};
-use crate::config::{AlertChannelKind, GatewayConfig, ProviderApiKeyConfig};
+use crate::config::{AlertChannelKind, GatewayConfig, McpServerConfig, ProviderApiKeyConfig};
 use crate::pg::PgDb;
 use async_trait::async_trait;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -480,6 +480,12 @@ impl<'a> Slots<'a> {
         }
     }
 
+    fn mcp_server(&mut self, prefix: &str, srv: &'a mut McpServerConfig) {
+        self.opt(format!("{prefix}.api_key"), &mut srv.api_key);
+        self.keys(prefix, &mut srv.api_keys);
+        self.headers(prefix, &mut srv.headers);
+    }
+
     fn headers(&mut self, prefix: &str, headers: &'a mut HashMap<String, String>) {
         for (name, value) in headers.iter_mut() {
             if is_sensitive_header(name) {
@@ -547,10 +553,7 @@ pub fn secret_slots(cfg: &mut GatewayConfig) -> Vec<(String, &mut String)> {
 
     // MCP gateway upstream servers and pre-registered OAuth clients.
     for (name, srv) in cfg.mcp.servers.iter_mut() {
-        let prefix = format!("mcp.servers.{name}");
-        s.opt(format!("{prefix}.api_key"), &mut srv.api_key);
-        s.keys(&prefix, &mut srv.api_keys);
-        s.headers(&prefix, &mut srv.headers);
+        s.mcp_server(&format!("mcp.servers.{name}"), srv);
     }
     for (i, client) in cfg.mcp.oauth.clients.iter_mut().enumerate() {
         s.opt(
@@ -676,6 +679,38 @@ pub async fn resolve_secrets(
             .map_err(|e| anyhow::anyhow!("resolving secret for {path}: {e}"))?;
         cache.insert(id, plain.clone());
         *slot = plain;
+    }
+    Ok(())
+}
+
+/// Replace the `secret://<id>` refs of a dashboard draft of an MCP server with their plaintext.
+///
+/// The draft is sent to the URL it names, so a ref is only resolved when a server already saved
+/// with that same URL holds it. Otherwise a draft could send any stored secret to any host.
+pub async fn resolve_mcp_draft_secrets(
+    draft: &mut McpServerConfig,
+    saved: &HashMap<String, McpServerConfig>,
+    store: &dyn SecretResolver,
+) -> anyhow::Result<()> {
+    let url = draft.url.trim().to_string();
+    let mut allowed = HashSet::new();
+    for srv in saved.values().filter(|srv| srv.url.trim() == url) {
+        let mut srv = srv.clone();
+        let mut slots = Slots(Vec::new());
+        slots.mcp_server("saved", &mut srv);
+        allowed.extend(slots.0.into_iter().map(|(_, value)| value.clone()));
+    }
+    let mut slots = Slots(Vec::new());
+    slots.mcp_server("server", draft);
+    for (path, value) in slots.0 {
+        let Some(id) = parse_secret_ref(value.as_str()) else {
+            continue;
+        };
+        if !allowed.contains(value.as_str()) {
+            anyhow::bail!("{path} is a saved key of another server or URL: enter the key again");
+        }
+        let plain = store.resolve(id).await?;
+        *value = plain;
     }
     Ok(())
 }
@@ -960,6 +995,62 @@ url = "https://hooks.example.invalid/PT-ALERT-WEBHOOK-URL"
             serde_json::to_value(&cfg).unwrap(),
             serde_json::to_value(&original).unwrap()
         );
+    }
+
+    fn mcp_server(url: &str, key: &str) -> McpServerConfig {
+        serde_json::from_value(serde_json::json!({
+            "url": url,
+            "auth_header": "X-API-Key",
+            "auth_prefix": "",
+            "api_key": key,
+            "api_keys": [{"key": key}],
+            "headers": {"X-Token": key, "X-Plain": "visible"},
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_draft_gets_the_plaintext_of_its_saved_keys() {
+        let store = FakeResolver::new();
+        let key = make_secret_ref(&store.put("k", "PT-MCP", "test").await.unwrap());
+        let saved = HashMap::from([("memory".into(), mcp_server("https://a.example/mcp", &key))]);
+
+        let mut draft = mcp_server(" https://a.example/mcp ", &key);
+        resolve_mcp_draft_secrets(&mut draft, &saved, &store)
+            .await
+            .unwrap();
+        assert_eq!(draft.api_key.as_deref(), Some("PT-MCP"));
+        assert_eq!(draft.api_keys[0].key, "PT-MCP");
+        assert_eq!(draft.headers["X-Token"], "PT-MCP");
+        assert_eq!(draft.headers["X-Plain"], "visible");
+
+        // A key typed into the form needs no saved server.
+        let mut typed = mcp_server("https://new.example/mcp", "typed-key");
+        resolve_mcp_draft_secrets(&mut typed, &saved, &store)
+            .await
+            .unwrap();
+        assert_eq!(typed.api_key.as_deref(), Some("typed-key"));
+    }
+
+    #[tokio::test]
+    async fn mcp_draft_cannot_send_a_saved_key_to_another_url() {
+        let store = FakeResolver::new();
+        let key = make_secret_ref(&store.put("k", "PT-MCP", "test").await.unwrap());
+        let other = make_secret_ref(&store.put("o", "PT-OTHER", "test").await.unwrap());
+        let saved = HashMap::from([("memory".into(), mcp_server("https://a.example/mcp", &key))]);
+
+        for (url, secret) in [
+            ("https://evil.example/mcp", &key),
+            ("https://a.example/mcp", &other), // held by something else than this server
+        ] {
+            let mut draft = mcp_server(url, secret);
+            let err = resolve_mcp_draft_secrets(&mut draft, &saved, &store)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("enter the key again"), "{err}");
+            assert!(!serde_json::to_string(&draft).unwrap().contains("PT-"));
+        }
     }
 
     #[tokio::test]
