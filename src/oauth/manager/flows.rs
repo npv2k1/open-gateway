@@ -199,7 +199,10 @@ impl OAuthManager {
                 let mut res_val = Some(mcp_url.clone());
                 let mut scopes = eff.scopes.clone();
 
-                if auth_u.is_none() || tok_u.is_none() {
+                let static_cid = resolve_opt_env(eff.client_id);
+
+                // Without a client ID, discovery is also needed for the registration endpoint.
+                if auth_u.is_none() || tok_u.is_none() || static_cid.is_none() {
                     let probe = discovery::probe_mcp_oauth(&self.client, &mcp_url).await;
                     if let Some(err) = probe.error.clone() {
                         if probe.authorization_endpoint.is_none() || probe.token_endpoint.is_none()
@@ -228,7 +231,6 @@ impl OAuthManager {
                     anyhow::anyhow!("MCP discovery did not yield a token_endpoint")
                 })?;
 
-                let static_cid = resolve_opt_env(eff.client_id);
                 let static_csec = resolve_opt_env(eff.client_secret);
                 let (cid, csec, dcr_cid, dcr_csec) = if let Some(cid) = static_cid {
                     (cid, static_csec, None, None)

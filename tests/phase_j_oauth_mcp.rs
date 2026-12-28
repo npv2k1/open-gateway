@@ -739,3 +739,77 @@ oauth_pool = "static_mcp"
     assert_eq!(snap.tools.len(), 1);
     assert_eq!(snap.tools[0].name, "demo__ping");
 }
+
+/// The dashboard saves the discovered endpoints into the pool, so a pool without a
+/// client ID still has to discover the registration endpoint.
+#[tokio::test]
+async fn mcp_discovery_registers_client_when_endpoints_are_already_saved() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let prm = json!({ "resource": format!("{base}/mcp"), "authorization_servers": [&base] });
+    let metadata = json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "registration_endpoint": format!("{base}/register")
+    });
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let calls = registrations.clone();
+    let upstream = Router::new()
+        .route("/mcp", post(|| async { StatusCode::UNAUTHORIZED }))
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || async move { Json(prm) }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || async move { Json(metadata) }),
+        )
+        .route(
+            "/register",
+            post(move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "client_id": "dcr-client-1" }))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let toml = format!(
+        r#"
+[oauth]
+public_base_url = "http://gateway.local:28080"
+
+[oauth_pools.saved]
+grant = "mcp_discovery"
+resource = "{base}/mcp"
+authorize_url = "{base}/saved-authorize"
+token_url = "{base}/token"
+
+[oauth_pools.static_client]
+grant = "mcp_discovery"
+resource = "{base}/mcp"
+authorize_url = "{base}/saved-authorize"
+token_url = "{base}/token"
+client_id = "my-client"
+"#
+    );
+    let (_app, _storage, oauth, _mcp) = build_app(&toml, [0x11u8; 32]);
+
+    let flow = oauth
+        .start_connect_flow("saved", "test", None)
+        .await
+        .unwrap();
+    assert!(flow
+        .authorize_url
+        .starts_with(&format!("{base}/saved-authorize?")));
+    assert!(flow.authorize_url.contains("client_id=dcr-client-1"));
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+
+    // A configured client ID is used as is
+    let flow = oauth
+        .start_connect_flow("static_client", "test", None)
+        .await
+        .unwrap();
+    assert!(flow.authorize_url.contains("client_id=my-client"));
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+}
