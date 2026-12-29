@@ -4,7 +4,7 @@ import { Edit2, Plus, Send, Trash2 } from 'lucide-react';
 import { Badge } from '../components/Badges';
 import { Drawer } from '../components/Drawer';
 import { getAuthHeaders } from '../lib/api';
-import type { GatewayConfig, ProtocolType, RouteConfig, UiStatus } from '../types';
+import type { GatewayConfig, ProtocolType, RouteAuth, RouteConfig, UiStatus } from '../types';
 
 const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
@@ -181,7 +181,8 @@ export function RoutesPage({
                       <td className="px-4 py-3 font-mono">
                         {r.path}{' '}
                         {r.strip_prefix && <Badge tone="neutral">strip</Badge>}{' '}
-                        {r.protocol === 'mcp' && <Badge tone="purple">mcp</Badge>}
+                        {r.protocol === 'mcp' && <Badge tone="purple">mcp</Badge>}{' '}
+                        {r.auth === 'virtual_key' && <Badge tone="emerald">virtual key</Badge>}
                       </td>
                       <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">
                         {r.target}
@@ -415,6 +416,19 @@ export function RoutesPage({
             />
           </label>
         </div>
+        <label className="block">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Authentication
+          </span>
+          <Select
+            value={form.auth ?? 'none'}
+            onValueChange={(nextValue) => setForm({ ...form, auth: nextValue as RouteAuth })}
+            className="mt-1 w-full text-xs"
+          >
+            <SelectItem value="none">None (handled by the upstream)</SelectItem>
+            <SelectItem value="virtual_key">Virtual key or master token</SelectItem>
+          </Select>
+        </label>
         <label className="block">
           <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
             Extra Headers

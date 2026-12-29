@@ -631,8 +631,11 @@ export interface RouteConfig {
   description: string | null;
   enabled: boolean;
   protocol: ProtocolType;
+  auth?: RouteAuth;
   timeout_seconds: number | null;
 }
+
+export type RouteAuth = 'none' | 'virtual_key';
 
 export interface ApiKeyConfig {
   limits?: UpstreamKeyLimits;

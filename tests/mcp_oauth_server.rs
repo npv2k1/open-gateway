@@ -106,6 +106,10 @@ fn build_app(
 }
 
 const CONFIG: &str = r#"
+[admin]
+enabled = true
+path = "/admin/config"
+
 [master_access_token]
 enabled = true
 tokens = ["master-secret"]

@@ -560,36 +560,38 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
     app = add_ui_routes(app, config);
     app = add_static_file_routes(app, &config.static_files);
 
-    app.fallback(proxy_handler)
-        .layer(DefaultBodyLimit::max(config.server.max_body_bytes()))
-        .layer(Extension(store))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            master_access_token_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            (
-                trace_writer,
-                Arc::new(config.clone()),
-                state.live_logs.flow.clone(),
-                body_capture,
-            ),
-            crate::request_trace::middleware,
-        ))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any)
-                .expose_headers([
-                    axum::http::header::ETAG,
-                    axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
-                    axum::http::HeaderName::from_static("x-og-json-guard"),
-                    axum::http::HeaderName::from_static("x-open-gateway-trace-id"),
-                ]),
-        )
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+    // `route_layer` leaves out the fallback, so the guard never covers reverse proxy routes and a
+    // request it rejects never reaches them
+    app.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        master_access_token_guard,
+    ))
+    .fallback(proxy_handler)
+    .layer(DefaultBodyLimit::max(config.server.max_body_bytes()))
+    .layer(Extension(store))
+    .layer(middleware::from_fn_with_state(
+        (
+            trace_writer,
+            Arc::new(config.clone()),
+            state.live_logs.flow.clone(),
+            body_capture,
+        ),
+        crate::request_trace::middleware,
+    ))
+    .layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers([
+                axum::http::header::ETAG,
+                axum::http::HeaderName::from_static("x-og-native-tools-skipped"),
+                axum::http::HeaderName::from_static("x-og-json-guard"),
+                axum::http::HeaderName::from_static("x-open-gateway-trace-id"),
+            ]),
+    )
+    .layer(TraceLayer::new_for_http())
+    .with_state(state)
 }
 
 /// Run the gateway server with persistent TCP listener & zero-downtime router hot-swapping

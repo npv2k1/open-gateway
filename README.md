@@ -440,10 +440,13 @@ browser's localStorage and sent on every API call. Metrics shown are in-memory a
 | `methods` | HTTP methods to match (empty = all) | No |
 | `api_key_pool` | API key pool name to use | No |
 | `headers` | Additional headers to add | No |
+| `auth` | `none` forwards every request, `virtual_key` requires a virtual API key or the master access token | No (default: `none`) |
 | `description` | Route description | No |
 | `enabled` | Whether route is enabled | No (default: true) |
 
 **Note:** The `target` field supports both `http://` and `https://` URLs for proxying to HTTP or HTTPS backends.
+
+**Authentication:** routes are public by default and pass the client's `Authorization` header on, so the upstream authenticates its own clients. The master access token guard covers only the gateway's own endpoints (admin, dashboard API, metrics). To authenticate at the gateway, set `auth = "virtual_key"` or add the `key-auth` plugin. With `virtual_key`, any active key works, its RPM limit and budget apply, and the key is removed before forwarding. Protect routes that use `api_key_pool` or `oauth_pool`: without authentication, anyone who can reach the gateway can use those credentials.
 
 #### API Key Pools
 
