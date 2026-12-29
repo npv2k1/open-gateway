@@ -753,9 +753,15 @@ impl McpGateway {
             }
         }
 
-        if let Ok(sess_guard) = self.session_ids.read() {
-            if let Some(sid) = sess_guard.get(&(server_name.to_string(), key.label.clone())) {
-                req = req.header("mcp-session-id", sid.as_str());
+        // `initialize` opens a new session, so it must not carry the cached one: upstreams
+        // answer 404 to an expired id, which would make the session impossible to replace.
+        let is_initialize = rpc_body["method"] == "initialize";
+        let session_key = (server_name.to_string(), key.label.clone());
+        if !is_initialize {
+            if let Ok(sess_guard) = self.session_ids.read() {
+                if let Some(sid) = sess_guard.get(&session_key) {
+                    req = req.header("mcp-session-id", sid.as_str());
+                }
             }
         }
 
@@ -831,7 +837,12 @@ impl McpGateway {
 
         if let Some(ref sid) = new_session_id {
             if let Ok(mut guard) = self.session_ids.write() {
-                guard.insert((server_name.to_string(), key.label.clone()), sid.clone());
+                guard.insert(session_key, sid.clone());
+            }
+        } else if is_initialize && status.is_success() {
+            // The upstream issues no session, so a cached id is stale
+            if let Ok(mut guard) = self.session_ids.write() {
+                guard.remove(&session_key);
             }
         }
 
@@ -2625,5 +2636,97 @@ mod tests {
         bal.record_failure("docs", Some(0), Some(429), "rate limited".into(), 60);
         let k3 = bal.candidate_keys("docs", &cfg.servers["docs"], &pools);
         assert_eq!(k3[0].label, "m2");
+    }
+
+    /// Upstream that, like the Swift MCP SDK, answers 404 to every request carrying an
+    /// unknown session id, `initialize` included. `session` holds the only live session;
+    /// `initialize` sets it to `next_session` (`None`: the upstream issues no session).
+    #[derive(Default)]
+    struct SessionUpstream {
+        session: Option<String>,
+        next_session: Option<String>,
+    }
+
+    async fn session_upstream_handler(
+        State(state): State<Arc<std::sync::Mutex<SessionUpstream>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let mut up = state.lock().unwrap();
+        let sent = headers
+            .get("mcp-session-id")
+            .map(|v| v.to_str().unwrap().to_string());
+        if sent.is_some() && sent != up.session {
+            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+        }
+        let result = json!({ "jsonrpc": "2.0", "id": body["id"], "result": {} });
+        if body["method"] == "initialize" {
+            up.session = up.next_session.clone();
+            return match &up.session {
+                Some(sid) => ([("mcp-session-id", sid.clone())], Json(result)).into_response(),
+                None => Json(result).into_response(),
+            };
+        }
+        if sent != up.session {
+            return (StatusCode::BAD_REQUEST, "Session required").into_response();
+        }
+        Json(result).into_response()
+    }
+
+    /// Open session `s1`, make the upstream forget it, then call again.
+    async fn call_after_session_loss(
+        next_session: Option<&str>,
+    ) -> (McpGateway, Result<(), String>) {
+        let state = Arc::new(std::sync::Mutex::new(SessionUpstream {
+            session: Some("unopened".into()),
+            next_session: Some("s1".into()),
+        }));
+        let app = Router::new()
+            .route("/mcp", axum::routing::post(session_upstream_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let server: McpServerConfig = serde_json::from_value(json!({ "url": url })).unwrap();
+        let gw = McpGateway::new(
+            McpGatewayConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            HashMap::new(),
+        );
+        gw.call_upstream_rpc("up", &server, "tools/list", None)
+            .await
+            .expect("first call opens a session");
+
+        {
+            let mut up = state.lock().unwrap();
+            up.session = None;
+            up.next_session = next_session.map(str::to_string);
+        }
+        let res = gw
+            .call_upstream_rpc("up", &server, "tools/list", None)
+            .await
+            .map(|_| ());
+        (gw, res)
+    }
+
+    fn cached_sessions(gw: &McpGateway) -> Vec<String> {
+        gw.session_ids.read().unwrap().values().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn opens_a_new_session_when_the_upstream_forgot_the_cached_one() {
+        let (gw, res) = call_after_session_loss(Some("s2")).await;
+        assert_eq!(res, Ok(()));
+        assert_eq!(cached_sessions(&gw), ["s2"]);
+    }
+
+    #[tokio::test]
+    async fn drops_the_cached_session_when_the_upstream_no_longer_issues_one() {
+        let (gw, res) = call_after_session_loss(None).await;
+        assert_eq!(res, Ok(()));
+        assert!(cached_sessions(&gw).is_empty());
     }
 }
