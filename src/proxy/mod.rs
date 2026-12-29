@@ -7,7 +7,7 @@
 //! - Support for both HTTP and HTTPS targets
 
 use crate::api_key::SharedApiKeySelector;
-use crate::config::{ProtocolType, RouteConfig};
+use crate::config::{ProtocolType, RouteAuth, RouteConfig};
 use crate::metrics::GatewayMetrics;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
@@ -57,6 +57,8 @@ pub struct ProxyRoute {
     pub description: Option<String>,
     /// Protocol type (HTTP, MCP, etc.)
     pub protocol: ProtocolType,
+    /// Client authentication at the gateway
+    pub auth: RouteAuth,
     /// Route-specific timeout
     pub timeout: Option<Duration>,
 }
@@ -199,10 +201,16 @@ impl ProxyService {
                     headers: route.headers.clone(),
                     description: route.description.clone(),
                     protocol: route.protocol,
+                    auth: route.auth,
                     timeout: route.timeout_seconds.map(Duration::from_secs),
                 }
             })
             .collect()
+    }
+
+    /// Route that serves this path and method
+    pub fn find_route(&self, path: &str, method: &str) -> Option<&ProxyRoute> {
+        self.routes.iter().find(|r| r.matches(path, method))
     }
 
     /// Forward a request to the appropriate target
@@ -215,15 +223,11 @@ impl ProxyService {
         let path = req.uri().path().to_string();
 
         // Find matching route
-        let route = self
-            .routes
-            .iter()
-            .find(|r| r.matches(&path, &method))
-            .ok_or_else(|| {
-                self.metrics
-                    .record_request(&method, &path, 404, start.elapsed());
-                (StatusCode::NOT_FOUND, "No matching route found".to_string())
-            })?;
+        let route = self.find_route(&path, &method).ok_or_else(|| {
+            self.metrics
+                .record_request(&method, &path, 404, start.elapsed());
+            (StatusCode::NOT_FOUND, "No matching route found".to_string())
+        })?;
 
         for plugin in &route.plugins {
             if let Err((status, message)) = plugin.access(req.headers_mut()) {
@@ -607,6 +611,7 @@ mod tests {
             headers: HashMap::new(),
             description: Some("Test route".to_string()),
             protocol: ProtocolType::Http,
+            auth: RouteAuth::None,
             timeout: None,
         }
     }

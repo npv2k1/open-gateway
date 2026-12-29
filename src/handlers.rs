@@ -1,4 +1,5 @@
-use crate::config::{preview, GatewayConfig, GatewayKind, LlmConfig};
+use crate::config::{preview, GatewayConfig, GatewayKind, LlmConfig, RouteAuth};
+use crate::llm::types::AuthenticatedClient;
 use crate::server::ReloadOutcome;
 use crate::AppState;
 use axum::{
@@ -512,15 +513,75 @@ pub async fn update_config_handler(
     persist_and_apply_config(&state, &headers, new_config).await
 }
 
+/// Check the client credential of an `auth = "virtual_key"` route and remove it, so the upstream
+/// never receives it.
+fn authenticate_route(
+    state: &AppState,
+    headers: &mut HeaderMap,
+) -> Result<(), (StatusCode, String)> {
+    let master = &state.master_access_token;
+    let client = state
+        .llm
+        .authenticate(headers, master)
+        .map_err(|(status, _, message)| (status, message))?;
+    let master_header = headers
+        .get(&master.header_name)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| master.enabled && master.validate_token(v));
+    if master_header {
+        headers.remove(&master.header_name);
+    }
+    let in_client_header = match client {
+        AuthenticatedClient::VirtualKey(_) => true,
+        AuthenticatedClient::Master => !master_header,
+        // Anonymous: the master token guard is off, but this route asked for a key
+        AuthenticatedClient::Anonymous | AuthenticatedClient::Retail => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing API key".to_string(),
+            ))
+        }
+    };
+    if in_client_header {
+        // Same precedence as `LlmRouter::authenticate`
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        headers.remove(if bearer { "authorization" } else { "x-api-key" });
+    }
+    Ok(())
+}
+
 /// Proxy handler - forwards requests to target services
-pub async fn proxy_handler(State(state): State<AppState>, req: Request<Body>) -> impl IntoResponse {
+pub async fn proxy_handler(
+    State(state): State<AppState>,
+    mut req: Request<Body>,
+) -> impl IntoResponse {
+    let start = std::time::Instant::now();
+    let auth = state
+        .proxy
+        .find_route(req.uri().path(), req.method().as_str())
+        .map(|route| route.auth);
+    if auth == Some(RouteAuth::VirtualKey) {
+        if let Err((status, message)) = authenticate_route(&state, req.headers_mut()) {
+            state.metrics.record_request(
+                req.method().as_str(),
+                req.uri().path(),
+                status.as_u16(),
+                start.elapsed(),
+            );
+            return (status, message).into_response();
+        }
+    }
     match state.proxy.forward(req).await {
         Ok(response) => response.into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
 }
 
-/// Master access token guard middleware
+/// Master access token guard for the gateway's own endpoints. Reverse proxy routes are not
+/// behind it: they authenticate as their `auth` setting and plugins say.
 pub async fn master_access_token_guard(
     State(state): State<AppState>,
     req: Request<Body>,

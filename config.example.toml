@@ -67,6 +67,7 @@ target = "http://localhost:3001"           # HTTP target
 strip_prefix = true
 methods = ["GET", "POST", "PUT", "DELETE"]
 api_key_pool = "default"
+auth = "virtual_key"                       # Omit to forward every request without a key
 description = "API v1 routes"
 enabled = true
 

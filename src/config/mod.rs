@@ -147,6 +147,23 @@ pub enum ProtocolType {
     Mcp,
 }
 
+/// Client authentication the gateway performs before proxying a route
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAuth {
+    /// Forward every request; the upstream authenticates its clients
+    #[default]
+    None,
+    /// Require a virtual API key or the master access token
+    VirtualKey,
+}
+
+impl RouteAuth {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 /// Route configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -182,6 +199,9 @@ pub struct RouteConfig {
     /// Protocol type for this route
     #[serde(default)]
     pub protocol: ProtocolType,
+    /// Client authentication at the gateway (default: none)
+    #[serde(default, skip_serializing_if = "RouteAuth::is_none")]
+    pub auth: RouteAuth,
     /// Route-specific timeout in seconds (overrides server timeout if set)
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
