@@ -116,29 +116,16 @@ git push origin v0.1.0
 
 ### 4. Docker Workflow (`docker.yml`)
 
+Calls the shared [`docker-build.yml`](https://github.com/vdailyapp/actions/blob/v1/.github/workflows/docker-build.yml) workflow from `vdailyapp/actions`.
+
 **Triggers:**
-- Push to `main` branch
-- Pull requests to `main` branch
+- Push to `main`, `develop`, `feature/**` and `hotfix/**`
+- Push of tags matching `v*.*.*`
+- Pull requests to `main` and `develop` (build only, nothing is pushed)
 
-**Jobs:**
+**Result:** `ghcr.io/vdailyapp/open-gateway`, one multi-arch image for amd64 and arm64. Tags are `sha-<7 characters>`, the branch name, `latest` on `main`, `dev` on `develop`, and `1.2.3` plus `1.2` for a version tag.
 
-#### Docker Build Test
-- Runs on: Ubuntu Latest
-- Steps:
-  1. Checkout code
-  2. Set up Docker Buildx
-  3. Build Docker image with cache
-  4. Test Docker image (run help command)
-
-**Purpose:** Ensures Docker image builds successfully and can run basic commands.
-
-#### Docker Compose Validation
-- Runs on: Ubuntu Latest
-- Steps:
-  1. Checkout code
-  2. Validate `docker-compose.yml` syntax
-
-**Purpose:** Ensures docker-compose configuration is valid.
+The separate `-arm64` tags are gone. Use the same tag on both architectures.
 
 ## Caching Strategy
 
