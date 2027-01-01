@@ -56,12 +56,19 @@ impl Storage {
         &self,
         req: CreateVirtualKeyRequest,
     ) -> anyhow::Result<CreatedVirtualKey> {
+        self.create_virtual_key_with_id(uuid::Uuid::new_v4().to_string(), req)
+    }
+
+    pub(crate) fn create_virtual_key_with_id(
+        &self,
+        id: String,
+        req: CreateVirtualKeyRequest,
+    ) -> anyhow::Result<CreatedVirtualKey> {
         let name = req.name.trim().to_string();
         if name.is_empty() {
             anyhow::bail!("Virtual key name cannot be empty");
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
         let (raw_key, key_prefix) = Self::generate_raw_key();
         let key_hash = Self::hash_virtual_key(&raw_key);
         let allowed_models_json = serde_json::to_string(&req.allowed_models)?;

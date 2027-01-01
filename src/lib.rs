@@ -43,6 +43,7 @@ pub mod pg;
 pub mod plugins;
 pub mod proxy;
 mod request_trace;
+mod rooms;
 pub mod sandbox;
 pub mod server;
 pub mod static_files;
