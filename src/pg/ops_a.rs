@@ -119,7 +119,9 @@ impl<'a> OpsA<'a> {
     ) -> anyhow::Result<()> {
         match &self.pg {
             Some(pg) => pg.create_virtual_key_with_id(id.to_owned(), req).await?,
-            None => self.storage.create_virtual_key_with_id(id.to_owned(), req)?,
+            None => self
+                .storage
+                .create_virtual_key_with_id(id.to_owned(), req)?,
         };
         Ok(())
     }
@@ -694,7 +696,8 @@ impl PgOpsA {
         &self,
         req: CreateVirtualKeyRequest,
     ) -> anyhow::Result<CreatedVirtualKey> {
-        self.create_virtual_key_with_id(uuid::Uuid::new_v4().to_string(), req).await
+        self.create_virtual_key_with_id(uuid::Uuid::new_v4().to_string(), req)
+            .await
     }
 
     pub(crate) async fn create_virtual_key_with_id(

@@ -227,12 +227,15 @@ pub(super) async fn handle_openai_chat(
             );
         };
         let client_tools = parsed.get("tools").is_none_or(|tools| {
-            purpose == "agent" && tools.as_array().is_some_and(|items| {
-                items.iter().all(|tool| tool["type"] == "function")
-            })
+            purpose == "agent"
+                && tools
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|tool| tool["type"] == "function"))
         });
-        if path != "/v1/chat/completions" || !client_tools
-            || ["mcp", "previous_response_id", "functions", "function_call"].iter()
+        if path != "/v1/chat/completions"
+            || !client_tools
+            || ["mcp", "previous_response_id", "functions", "function_call"]
+                .iter()
                 .any(|field| parsed.get(*field).is_some())
         {
             return openai_error_response(
@@ -253,7 +256,11 @@ pub(super) async fn handle_openai_chat(
         if !client.virtual_key().is_some_and(|key| {
             key.max_budget_usd.is_some() && crate::rooms::policy_model(key) == Some(model)
         }) {
-            return openai_error_response(StatusCode::FORBIDDEN, "permission_error", "Room policy unavailable");
+            return openai_error_response(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "Room policy unavailable",
+            );
         }
         let mut request = parsed;
         if !request["max_tokens"].is_u64() && !request["max_completion_tokens"].is_u64() {

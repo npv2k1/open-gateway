@@ -107,7 +107,11 @@ async fn ensure_policy(
     // An insert conflict means another request won; re-read the authoritative
     // record in either case, failing closed on backend errors.
     let _ = store.create_room_policy(&id, request).await;
-    store.get_virtual_key(&id).await.map_err(|_| unavailable)?.ok_or(unavailable)
+    store
+        .get_virtual_key(&id)
+        .await
+        .map_err(|_| unavailable)?
+        .ok_or(unavailable)
 }
 
 async fn provision(
@@ -132,10 +136,13 @@ async fn revoke(
     let key = ensure_policy(&state, room, false).await?;
     if key.enabled {
         ops_a(&state.storage)
-            .update_virtual_key(&key.id, UpdateVirtualKeyRequest {
-                enabled: Some(false),
-                ..Default::default()
-            })
+            .update_virtual_key(
+                &key.id,
+                UpdateVirtualKeyRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -207,8 +214,12 @@ async fn issue(
 /// Only OpenAI chat and MCP recognize their own purpose-specific grants. Other routes see an
 /// unknown sk-og- key and cannot consume a grant as a normal API credential.
 pub(crate) fn room_token(headers: &HeaderMap) -> Option<&str> {
-    headers.get(header::AUTHORIZATION)?.to_str().ok()?
-        .strip_prefix("Bearer ").filter(|t| t.starts_with(PREFIX))
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .filter(|t| t.starts_with(PREFIX))
 }
 
 pub(crate) fn verify(token: &str) -> Option<(&str, String)> {
