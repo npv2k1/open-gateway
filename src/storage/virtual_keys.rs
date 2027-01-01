@@ -56,12 +56,19 @@ impl Storage {
         &self,
         req: CreateVirtualKeyRequest,
     ) -> anyhow::Result<CreatedVirtualKey> {
+        self.create_virtual_key_with_id(uuid::Uuid::new_v4().to_string(), req)
+    }
+
+    pub(crate) fn create_virtual_key_with_id(
+        &self,
+        id: String,
+        req: CreateVirtualKeyRequest,
+    ) -> anyhow::Result<CreatedVirtualKey> {
         let name = req.name.trim().to_string();
         if name.is_empty() {
             anyhow::bail!("Virtual key name cannot be empty");
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
         let (raw_key, key_prefix) = Self::generate_raw_key();
         let key_hash = Self::hash_virtual_key(&raw_key);
         let allowed_models_json = serde_json::to_string(&req.allowed_models)?;
@@ -235,7 +242,7 @@ impl Storage {
              SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, capture_policy = ?4,
                  max_budget_usd = ?5, rpm_limit = ?6, tpm_limit = ?7, enabled = ?8,
                  expires_at = ?9, metadata = ?10, allowed_mcp_servers = ?11
-             WHERE id = ?12",
+             WHERE id = ?12 AND (enabled = 1 OR id NOT LIKE 'vdaily-room-%')",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,

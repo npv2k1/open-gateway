@@ -272,7 +272,12 @@ pub(super) async fn list_virtual_keys_handler(State(state): State<AppState>) -> 
         .list_virtual_keys()
         .await
     {
-        Ok(keys) => Json(keys).into_response(),
+        Ok(mut keys) => {
+            if !state.master_access_token.enabled {
+                keys.retain(|key| !crate::rooms::is_policy(&key.id));
+            }
+            Json(keys).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -295,10 +300,36 @@ pub(super) async fn update_virtual_key_handler(
     Path(id): Path<String>,
     Json(req): Json<UpdateVirtualKeyRequest>,
 ) -> Response {
+    let room = crate::rooms::is_policy(&id);
+    let revoking = req.enabled == Some(false);
+    if room {
+        if !state.master_access_token.enabled {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        // Only live limits, model, agent servers and irreversible revocation
+        // are editable. Room identity and capture policy are immutable.
+        if req.enabled == Some(true) || req.name.is_some() || req.metadata.is_some()
+            || req.capture.is_some() || req.allowed_gateways.is_some() || req.expires_at.is_some()
+            || req.allowed_models.as_deref().is_some_and(|models| {
+                !matches!(models, [m] if !m.trim().is_empty() && m == m.trim() && !m.contains('*'))
+            })
+            || req.allowed_mcp_servers.as_ref().is_some_and(|servers| {
+                servers.iter().any(|id| !state.config.mcp.servers.contains_key(id))
+            })
+            || req.max_budget_usd.is_some_and(|v| !v.is_some_and(|v| v.is_finite() && v > 0.0))
+            || req.rpm_limit.is_some_and(|v| !v.is_some_and(|v| v > 0))
+            || req.tpm_limit.is_some_and(|v| !v.is_some_and(|v| v > 0 && v <= i64::MAX as u64))
+        {
+            return (StatusCode::BAD_REQUEST, "Invalid room policy settings").into_response();
+        }
+    }
     match crate::pg::ops_a::ops_a(&state.storage)
         .update_virtual_key(&id, req)
         .await
     {
+        Ok(Some(updated)) if room && !revoking && !updated.enabled => {
+            (StatusCode::GONE, "Room policy revoked").into_response()
+        }
         Ok(Some(updated)) => Json(updated).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "Virtual key not found").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -309,6 +340,9 @@ pub(super) async fn reset_virtual_key_spend_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    if crate::rooms::is_policy(&id) {
+        return (StatusCode::CONFLICT, "Room policy history must be retained").into_response();
+    }
     match crate::pg::ops_a::ops_a(&state.storage)
         .reset_virtual_key_spend(&id)
         .await
@@ -323,6 +357,9 @@ pub(super) async fn delete_virtual_key_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    if crate::rooms::is_policy(&id) {
+        return (StatusCode::CONFLICT, "Room policy history must be retained").into_response();
+    }
     match crate::pg::ops_a::ops_a(&state.storage)
         .delete_virtual_key(&id)
         .await

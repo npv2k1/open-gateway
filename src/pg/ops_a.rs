@@ -110,6 +110,22 @@ impl<'a> OpsA<'a> {
         }
     }
 
+    /// The primary key, rather than a check-then-insert, serializes competing
+    /// provision requests. The generated long-lived secret is never handed out.
+    pub(crate) async fn create_room_policy(
+        &self,
+        id: &str,
+        req: CreateVirtualKeyRequest,
+    ) -> anyhow::Result<()> {
+        match &self.pg {
+            Some(pg) => pg.create_virtual_key_with_id(id.to_owned(), req).await?,
+            None => self
+                .storage
+                .create_virtual_key_with_id(id.to_owned(), req)?,
+        };
+        Ok(())
+    }
+
     pub async fn list_virtual_keys(&self) -> anyhow::Result<Vec<VirtualKeyRecord>> {
         match &self.pg {
             Some(pg) => pg.list_virtual_keys().await,
@@ -680,11 +696,19 @@ impl PgOpsA {
         &self,
         req: CreateVirtualKeyRequest,
     ) -> anyhow::Result<CreatedVirtualKey> {
+        self.create_virtual_key_with_id(uuid::Uuid::new_v4().to_string(), req)
+            .await
+    }
+
+    pub(crate) async fn create_virtual_key_with_id(
+        &self,
+        id: String,
+        req: CreateVirtualKeyRequest,
+    ) -> anyhow::Result<CreatedVirtualKey> {
         let name = req.name.trim().to_string();
         if name.is_empty() {
             anyhow::bail!("Virtual key name cannot be empty");
         }
-        let id = uuid::Uuid::new_v4().to_string();
         let raw_key = format!("sk-og-{}", uuid::Uuid::new_v4().simple());
         let key_prefix = format!("{}…{}", &raw_key[..10], &raw_key[raw_key.len() - 4..]);
         let key_hash = Storage::hash_virtual_key(&raw_key);
@@ -816,7 +840,7 @@ impl PgOpsA {
                  capture_policy = $4, max_budget_usd = $5, rpm_limit = $6, tpm_limit = $7,
                  enabled = $8, expires_at = $9::text::timestamptz, metadata = $10::text::jsonb,
                  allowed_mcp_servers = $11::text::jsonb
-             WHERE id = $12",
+             WHERE id = $12 AND (enabled OR id NOT LIKE 'vdaily-room-%')",
         )
         .bind(name.as_str())
         .bind(serde_json::to_string(&allowed_models)?)

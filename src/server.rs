@@ -591,6 +591,9 @@ pub fn build_inner_router(state: AppState, config: &GatewayConfig) -> Router {
             ]),
     )
     .layer(TraceLayer::new_for_http())
+    // Room provisioning has a separate workload identity and issues credentials.
+    // Keep it outside master/admin auth, the reverse proxy and request body capture.
+    .merge(crate::rooms::routes())
     .with_state(state)
 }
 

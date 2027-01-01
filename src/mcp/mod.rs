@@ -1601,6 +1601,11 @@ impl McpGateway {
         ctx: &McpCallContext,
         collector: Option<&mut CaptureCollector>,
     ) -> Result<McpToolCallResult, String> {
+        if ctx.source == "room" {
+            return self
+                .call_upstream_tool_logged(tool_name, arguments, ctx, collector)
+                .await;
+        }
         if ctx.code_mode && code_mode::is_code_mode_tool(tool_name) {
             return self.call_code_mode_logged(tool_name, arguments, ctx).await;
         }
@@ -1901,6 +1906,9 @@ impl McpGateway {
                 obj
             })
             .collect();
+        if ctx.source == "room" {
+            return tools;
+        }
         if ctx.code_mode {
             tools.extend(self.code_mode_tools(ctx));
         }
@@ -2465,7 +2473,30 @@ async fn mcp_rpc_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let client = match oauth_server::authenticate(&state, &headers) {
+    let room_token = crate::rooms::room_token(&headers);
+    let identity = if let Some(token) = room_token {
+        let Some(("mcp", id)) = crate::rooms::verify(token) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        match state.llm.authenticate_oauth_subject(
+            &format!("vk:{id}"),
+            token,
+            &state.master_access_token,
+        ) {
+            Ok(client)
+                if client
+                    .virtual_key()
+                    .is_some_and(|k| !k.allowed_mcp_servers.is_empty()) =>
+            {
+                Some(Ok(client))
+            }
+            Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+            Err((status, kind, msg)) => return openai_error_response(status, kind, &msg),
+        }
+    } else {
+        oauth_server::authenticate(&state, &headers)
+    };
+    let client = match identity {
         Some(Ok(c)) => c,
         Some(Err(resp)) => {
             warn!("MCP: OAuth access token rejected ({})", resp.status());
@@ -2510,11 +2541,26 @@ async fn mcp_rpc_handler(
     };
     let combo_name = combo.as_ref().map(|(n, _)| n.clone());
     let mut ctx = McpCallContext::rpc(combo).for_client(&client);
-    ctx.code_mode = code_mode_active(
-        &state.config.mcp,
-        query.as_deref().unwrap_or_default(),
-        &client,
-    );
+    if room_token.is_some() {
+        // No batch, resources, prompts, code mode, local workflows or runner.
+        match parsed["method"].as_str() {
+            Some(
+                "initialize"
+                | "ping"
+                | "notifications/initialized"
+                | "notifications/cancelled"
+                | "tools/list"
+                | "tools/call",
+            ) => ctx.source = "room",
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        }
+    } else {
+        ctx.code_mode = code_mode_active(
+            &state.config.mcp,
+            query.as_deref().unwrap_or_default(),
+            &client,
+        );
+    }
     let mut resp = state
         .mcp
         .handle_rpc_request_with_context(
