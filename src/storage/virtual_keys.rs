@@ -242,7 +242,7 @@ impl Storage {
              SET name = ?1, allowed_models = ?2, allowed_gateways = ?3, capture_policy = ?4,
                  max_budget_usd = ?5, rpm_limit = ?6, tpm_limit = ?7, enabled = ?8,
                  expires_at = ?9, metadata = ?10, allowed_mcp_servers = ?11
-             WHERE id = ?12",
+             WHERE id = ?12 AND (enabled = 1 OR id NOT LIKE 'vdaily-room-%')",
             params![
                 name,
                 serde_json::to_string(&allowed_models)?,

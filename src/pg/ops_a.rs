@@ -837,7 +837,7 @@ impl PgOpsA {
                  capture_policy = $4, max_budget_usd = $5, rpm_limit = $6, tpm_limit = $7,
                  enabled = $8, expires_at = $9::text::timestamptz, metadata = $10::text::jsonb,
                  allowed_mcp_servers = $11::text::jsonb
-             WHERE id = $12",
+             WHERE id = $12 AND (enabled OR id NOT LIKE 'vdaily-room-%')",
         )
         .bind(name.as_str())
         .bind(serde_json::to_string(&allowed_models)?)

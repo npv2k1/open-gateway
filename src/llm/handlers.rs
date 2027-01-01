@@ -219,25 +219,31 @@ pub(super) async fn handle_openai_chat(
     if let Some(token) = crate::rooms::room_token(&headers) {
         let path = ingress_path.unwrap_or("/v1/chat/completions");
         let model = parsed["model"].as_str().unwrap_or_default();
-        let Some(id) = crate::rooms::verify_chat(token, model) else {
+        let Some((purpose @ ("pdf" | "agent"), id)) = crate::rooms::verify(token) else {
             return openai_error_response(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "Invalid or expired room chat grant",
             );
         };
-        if path != "/v1/chat/completions" || parsed.get("tools").is_some()
-            || parsed.get("mcp").is_some() || parsed.get("previous_response_id").is_some()
+        let client_tools = parsed.get("tools").is_none_or(|tools| {
+            purpose == "agent" && tools.as_array().is_some_and(|items| {
+                items.iter().all(|tool| tool["type"] == "function")
+            })
+        });
+        if path != "/v1/chat/completions" || !client_tools
+            || ["mcp", "previous_response_id", "functions", "function_call"].iter()
+                .any(|field| parsed.get(*field).is_some())
         {
             return openai_error_response(
                 StatusCode::FORBIDDEN,
                 "permission_error",
-                "Room grants are limited to chat without tools",
+                "This room grant does not allow the requested operation",
             );
         }
         // Resolve the same persistent key on each chat so revocation, rate
         // limits, model ACLs and accumulated spend survive token rotation.
-        let client = match llm.authenticate_oauth_subject(&format!("vk:{id}"), token, master) {
+        let mut client = match llm.authenticate_oauth_subject(&format!("vk:{id}"), token, master) {
             Ok(client) => client,
             Err((status, kind, message)) => return openai_error_response(status, kind, &message),
         };
@@ -245,9 +251,7 @@ pub(super) async fn handle_openai_chat(
             return openai_error_response(status, kind, &message);
         }
         if !client.virtual_key().is_some_and(|key| {
-            key.max_budget_usd.is_some()
-                && key.allowed_mcp_servers.is_empty()
-                && key.allowed_models.iter().any(|allowed| allowed == model)
+            key.max_budget_usd.is_some() && crate::rooms::policy_model(key) == Some(model)
         }) {
             return openai_error_response(StatusCode::FORBIDDEN, "permission_error", "Room policy unavailable");
         }
@@ -255,7 +259,13 @@ pub(super) async fn handle_openai_chat(
         if !request["max_tokens"].is_u64() && !request["max_completion_tokens"].is_u64() {
             request["max_tokens"] = json!(1024);
         }
-        request["tool_choice"] = json!("none");
+        // Web owns the agent loop; neither chat grant authorizes gateway MCP.
+        if let AuthenticatedClient::VirtualKey(key) = &mut client {
+            key.allowed_mcp_servers.clear();
+        }
+        if purpose == "pdf" {
+            request["tool_choice"] = json!("none");
+        }
         return llm
             .execute_chat_inner(
                 IngressFormat::OpenAi,

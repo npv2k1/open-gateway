@@ -5,6 +5,7 @@ import type { VirtualKeyRecord } from '../../types';
 
 export function VirtualKeysTable({
   keys,
+  roomPolicies = false,
   loading,
   loadError,
   load,
@@ -13,6 +14,7 @@ export function VirtualKeysTable({
   openEdit,
 }: {
   keys: VirtualKeyRecord[];
+  roomPolicies?: boolean;
   loading: boolean;
   loadError: Error | null;
   load: () => void;
@@ -23,20 +25,20 @@ export function VirtualKeysTable({
   return (
     <DataTable
       compact
-      label="Virtual keys"
+      label={roomPolicies ? 'Room policies' : 'Virtual keys'}
       data={keys}
       rowId={(k) => k.id}
       loading={loading}
       error={loadError ? 'Unable to load virtual keys.' : undefined}
       retry={() => void load()}
-      empty="No virtual keys yet. Select Generate Virtual Key(s) to create one."
+      empty={roomPolicies ? 'No matching rooms.' : 'No virtual keys yet. Select Generate Virtual Key(s) to create one.'}
       columns={[
         {
-          header: 'Consumer / Name',
+          header: roomPolicies ? 'Room UUID' : 'Consumer / Name',
           sortValue: (k) => k.name,
           render: (k) => (
             <>
-              <div className="font-semibold text-slate-900 dark:text-white">{k.name}</div>
+              <div className="font-semibold text-slate-900 dark:text-white">{roomPolicies ? k.id.slice('vdaily-room-'.length) : k.name}</div>
               <div className="text-[11px] text-slate-400">
                 {k.last_used_at
                   ? `Last used ${new Date(k.last_used_at).toLocaleString()}`
@@ -46,14 +48,14 @@ export function VirtualKeysTable({
           ),
         },
         {
-          header: 'Key Prefix',
+          header: roomPolicies ? 'Grants' : 'Key Prefix',
           sortValue: (k) => k.key_prefix,
           className: 'whitespace-nowrap font-mono text-slate-600 dark:text-slate-300',
-          render: (k) => k.key_prefix,
+          render: (k) => roomPolicies ? 'Short-lived' : k.key_prefix,
         },
         {
-          header: 'Allowed Gateways',
-          render: (k) => (
+          header: roomPolicies ? 'Agent MCP servers' : 'Allowed Gateways',
+          render: (k) => roomPolicies ? (k.allowed_mcp_servers?.join(', ') || 'None') : (
             <>
               {k.allowed_gateways?.length ? (
                 <div className="flex flex-wrap gap-1">
@@ -82,7 +84,7 @@ export function VirtualKeysTable({
                   ))}
                 </div>
               ) : (
-                <span className="text-slate-400">All models (*)</span>
+                <span className="text-slate-400">{roomPolicies ? 'None' : 'All models (*)'}</span>
               )}
             </>
           ),
@@ -148,16 +150,16 @@ export function VirtualKeysTable({
             k.enabled ? (
               <Badge tone="emerald">active</Badge>
             ) : (
-              <Badge tone="neutral">disabled</Badge>
+              <Badge tone="neutral">{roomPolicies ? 'revoked' : 'disabled'}</Badge>
             ),
         },
         {
           header: 'Actions',
           align: 'right',
           className: 'whitespace-nowrap space-x-1',
-          render: (k) => (
+          render: (k) => roomPolicies && !k.enabled ? null : (
             <>
-              <button
+              {!roomPolicies && <button
                 type="button"
                 aria-label={'Reset spend for ' + k.name}
                 disabled={!!actionId}
@@ -166,12 +168,12 @@ export function VirtualKeysTable({
                 className="inline-flex rounded border border-slate-300 p-2 dark:border-slate-700"
               >
                 <RotateCcw className="size-3" />
-              </button>
+              </button>}
               <button
                 type="button"
                 aria-label={'Edit ' + k.name}
                 disabled={!!actionId}
-                title="Edit key"
+                title={roomPolicies ? 'Edit room policy' : 'Edit key'}
                 onClick={() => openEdit(k)}
                 className="inline-flex rounded border border-slate-300 p-2 dark:border-slate-700"
               >
@@ -179,13 +181,13 @@ export function VirtualKeysTable({
               </button>
               <button
                 type="button"
-                aria-label={'Delete ' + k.name}
-                title="Delete key"
+                aria-label={(roomPolicies ? 'Revoke ' : 'Delete ') + k.name}
+                title={roomPolicies ? 'Revoke permanently' : 'Delete key'}
                 disabled={!!actionId}
                 onClick={() => void performAction(k, 'delete')}
                 className="inline-flex rounded border border-slate-300 p-2 text-red-600 dark:border-slate-700 dark:text-red-400"
               >
-                <Trash2 className="size-3" />
+                {roomPolicies ? 'Revoke' : <Trash2 className="size-3" />}
               </button>
             </>
           ),

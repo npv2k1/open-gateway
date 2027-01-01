@@ -12,6 +12,8 @@ import { api } from '../lib/api';
 import { parseBulkNames } from '../lib/parseBulkKeys';
 import type { CapturePolicy, GatewayConfig, VirtualKeyRecord } from '../types';
 
+const roomPrefix = 'vdaily-room-';
+
 export function VirtualKeysPage({
   draft,
   onToast,
@@ -33,6 +35,10 @@ export function VirtualKeysPage({
   const [saveError, setSaveError] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<VirtualKeyRecord | null>(null);
+  const [roomTab, setRoomTab] = useState(false);
+  const [roomFilter, setRoomFilter] = useState('');
+  const roomPolicy = !!editing?.id.startsWith(roomPrefix);
+  const rooms = keys.filter((k) => k.id.startsWith(roomPrefix));
   const [createdKeys, setCreatedKeys] = useState<{ name: string; raw_key: string }[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -71,15 +77,19 @@ export function VirtualKeysPage({
   const performAction = async (key: VirtualKeyRecord, action: 'delete' | 'reset') => {
     if (actionId) return;
     const deleting = action === 'delete';
-    const question = deleting
+    const revoking = key.id.startsWith(roomPrefix);
+    const question = revoking
+      ? 'Permanently revoke ' + key.name + '? All room chat and MCP grants will stop working. This cannot be undone.'
+      : deleting
       ? 'Delete “' + key.name + '”? Clients using this key will lose access immediately.'
       : 'Reset spend for “' + key.name + '” to $0.00? This takes effect immediately.';
     if (!window.confirm(question)) return;
     setActionId(key.id);
     try {
-      if (deleting) await api.deleteVirtualKey(key.id);
+      if (revoking) await api.updateVirtualKey(key.id, { enabled: false });
+      else if (deleting) await api.deleteVirtualKey(key.id);
       else await api.resetVirtualKeySpend(key.id);
-      onToast(deleting ? 'Deleted ' + key.name : 'Spend reset for ' + key.name);
+      onToast(revoking ? 'Room policy revoked.' : deleting ? 'Deleted ' + key.name : 'Spend reset for ' + key.name);
       await load();
     } catch (error) {
       onToast('Could not update ' + key.name + '. ' + (error as Error).message);
@@ -142,22 +152,28 @@ export function VirtualKeysPage({
     if ([rpm, tpm].some((value) => value !== null && (!Number.isSafeInteger(value) || value < 0))) {
       return setSaveError('Rate limits must be non-negative whole numbers.');
     }
-    const settings = {
+    if (roomPolicy && (models.length !== 1 || models[0].includes('*') || !budget || !rpm || !tpm)) {
+      return setSaveError('Enter one exact model ID and positive budget, RPM and TPM limits.');
+    }
+    const limits = {
       allowed_models: models,
-      allowed_gateways: allowedGateways,
       allowed_mcp_servers: allowedMcpServers,
-      capture: capturePolicy,
       max_budget_usd: budget,
       rpm_limit: rpm,
       tpm_limit: tpm,
+    };
+    const settings = {
+      ...limits,
+      allowed_gateways: allowedGateways,
+      capture: capturePolicy,
       enabled,
     };
     setSaving(true);
     setSaveError('');
     try {
       if (editing) {
-        await api.updateVirtualKey(editing.id, { ...settings, name: name.trim() });
-        onToast('Virtual key updated.');
+        await api.updateVirtualKey(editing.id, roomPolicy ? limits : { ...settings, name: name.trim() });
+        onToast(roomPolicy ? 'Room policy updated.' : 'Virtual key updated.');
       } else {
         const batch = await issueKeys(names, async (keyName) => {
           const res = await api.createVirtualKey({ ...settings, name: keyName });
@@ -216,6 +232,34 @@ export function VirtualKeysPage({
 
   return (
     <div className="space-y-4">
+      <div className="flex gap-2 text-sm">
+        {['Virtual keys', 'Room policies (' + rooms.length + ')'].map((label, i) => (
+          <button
+            type="button"
+            key={i}
+            aria-pressed={roomTab === (i === 1)}
+            className="rounded-lg px-3 py-2 font-medium aria-pressed:bg-[#1155CB] aria-pressed:text-white"
+            onClick={() => setRoomTab(i === 1)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {roomTab ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-slate-500">
+            Web provisions rooms. PDF chat and agents share one model and budget. Only agents can use approved MCP servers.
+          </p>
+          <input
+            type="search"
+            aria-label="Filter by room UUID"
+            placeholder="Filter by room UUID"
+            value={roomFilter}
+            onChange={(e) => setRoomFilter(e.target.value)}
+            className="rounded-lg border border-divider bg-panel px-3 py-2 text-xs"
+          />
+        </div>
+      ) : (
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Virtual API Keys (Consumers)</h2>
@@ -233,10 +277,14 @@ export function VirtualKeysPage({
           Generate Virtual Key(s)
         </button>
       </div>
+      )}
 
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
         <VirtualKeysTable
-          keys={keys}
+          roomPolicies={roomTab}
+          keys={roomTab
+            ? rooms.filter((k) => k.id.includes(roomFilter.trim().toLowerCase()))
+            : keys.filter((k) => !k.id.startsWith(roomPrefix))}
           loading={loading}
           loadError={loadError}
           load={load}
@@ -247,7 +295,7 @@ export function VirtualKeysPage({
       </div>
 
       {/* Quick Connect Client Snippets */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+      {!roomTab && <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Terminal className="w-4 h-4 text-[#1155CB]" />
@@ -304,13 +352,15 @@ export ANTHROPIC_AUTH_TOKEN="sk-og-YOUR_KEY"
 export ANTHROPIC_MODEL="${sampleModel}"`}
           </pre>
         </div>
-      </div>
+      </div>}
 
       {discardDialog}
       <Drawer
         open={drawerOpen}
-        title={editing ? `Edit Key: ${editing.name}` : 'Generate Virtual API Key(s)'}
-        subtitle="Changes take effect immediately. Newly generated keys are shown only once."
+        title={roomPolicy ? `Room: ${editing?.id.slice(roomPrefix.length)}` : editing ? `Edit Key: ${editing.name}` : 'Generate Virtual API Key(s)'}
+        subtitle={roomPolicy
+          ? 'Changes apply on the next request. Only select trusted, room-safe MCP servers.'
+          : 'Changes take effect immediately. Newly generated keys are shown only once.'}
         onClose={closeEditor}
         footer={
           <div className="w-full space-y-2">
@@ -337,7 +387,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
         <fieldset disabled={saving} className="min-w-0">
           <EditorSections
             sections={[
-              {
+              !roomPolicy && {
                 title: 'General',
                 content: (
                   <>
@@ -421,7 +471,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
                 title: 'Access',
                 content: (
                   <>
-                    <fieldset>
+                    <fieldset hidden={roomPolicy}>
                       <legend className="text-xs font-medium text-slate-600 dark:text-slate-300">
                         Allowed Gateways (none checked = all gateways)
                       </legend>
@@ -460,7 +510,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
 
                     <label className="block">
                       <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                        Allowed MCP servers (empty selection denies MCP tools)
+                        {roomPolicy ? 'Agent MCP servers (empty = none)' : 'Allowed MCP servers (empty selection denies MCP tools)'}
                       </span>
                       <MultiSelect
                         aria-label="Allowed MCP servers"
@@ -474,12 +524,12 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
 
                     <label className="block">
                       <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                        Allowed Models (comma-separated, blank = all models)
+                        {roomPolicy ? 'Room model ID' : 'Allowed Models (comma-separated, blank = all models)'}
                       </span>
                       <input
                         value={allowedModels}
                         onChange={(e) => setAllowedModels(e.target.value)}
-                        placeholder="my-combo, gpt-4o"
+                        placeholder={roomPolicy ? 'gpt-4o' : 'my-combo, gpt-4o'}
                         className="mt-1 w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                       />
                     </label>
@@ -535,7 +585,7 @@ export ANTHROPIC_MODEL="${sampleModel}"`}
                   </>
                 ),
               },
-              {
+              !roomPolicy && {
                 title: 'Capture',
                 content: (
                   <>

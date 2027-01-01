@@ -1,12 +1,12 @@
 //! Trusted Web control plane. Each room has one persistent virtual key for
-//! accounting. Its raw secret is discarded; Web receives only short chat grants.
+//! accounting. Its raw secret is discarded; Web receives only short, purpose-bound grants.
 use crate::pg::ops_a::ops_a;
 use crate::storage::{CreateVirtualKeyRequest, UpdateVirtualKeyRequest, VirtualKeyRecord};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
-    routing::{post, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -20,7 +20,8 @@ const TOKEN_TTL: i64 = 300;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/internal/rooms/:room_id", put(provision).delete(revoke))
-        .route("/internal/rooms/:room_id/token", post(issue))
+        .route("/internal/rooms/:room_id/status", get(status))
+        .route("/internal/rooms/:room_id/:grant", post(issue))
 }
 
 fn secret() -> Option<String> {
@@ -49,6 +50,18 @@ fn model() -> Result<String, StatusCode> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s != "*")
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub(crate) fn is_policy(id: &str) -> bool {
+    id.starts_with("vdaily-room-")
+}
+
+// A policy's model can be changed in Admin. The env default is only a seed.
+pub(crate) fn policy_model(key: &VirtualKeyRecord) -> Option<&str> {
+    match key.allowed_models.as_slice() {
+        [model] if !model.trim().is_empty() && model != "*" => Some(model.as_str()),
+        _ => None,
+    }
 }
 
 fn policy_id(room: Uuid) -> String {
@@ -130,49 +143,83 @@ async fn revoke(
     Ok(Json(json!({ "policy_id": key.id, "deleted": true })))
 }
 
-async fn issue(
-    State(state): State<AppState>,
-    Path(room): Path<Uuid>,
-    headers: HeaderMap,
-) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), StatusCode> {
-    let secret = authorize(&headers)?;
-    let key = ops_a(&state.storage)
+async fn load_policy(state: &AppState, room: Uuid) -> Result<VirtualKeyRecord, StatusCode> {
+    ops_a(&state.storage)
         .get_virtual_key(&policy_id(room))
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn status(
+    State(state): State<AppState>,
+    Path(room): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    authorize(&headers)?;
+    let key = load_policy(&state, room).await?;
+    Ok(Json(json!({
+        "policy_id": key.id,
+        "enabled": key.enabled,
+        "spend_usd": key.spend_usd,
+        "budget_usd": key.max_budget_usd,
+        "model": policy_model(&key),
+    })))
+}
+
+async fn issue(
+    State(state): State<AppState>,
+    Path((room, grant)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), StatusCode> {
+    let secret = authorize(&headers)?;
+    let purpose = match grant.as_str() {
+        "token" => "pdf",
+        "agent-token" => "agent",
+        "mcp-token" => "mcp",
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    let key = load_policy(&state, room).await?;
     if !key.enabled {
         return Err(StatusCode::GONE);
     }
-    let model = model()?;
-    if !key.allowed_models.contains(&model) || key.max_budget_usd.is_none() {
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    if purpose == "mcp" && key.allowed_mcp_servers.is_empty() {
+        return Ok((no_store, Json(json!({ "token": null }))));
+    }
+    let model = policy_model(&key).ok_or(StatusCode::FORBIDDEN)?;
+    if key.max_budget_usd.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
     let exp = chrono::Utc::now().timestamp() + TOKEN_TTL;
-    let payload = format!("{PREFIX}{room}.{exp}");
+    let payload = format!("{PREFIX}{purpose}.{room}.{exp}");
     let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let tag = URL_SAFE_NO_PAD.encode(hmac::sign(&mac, payload.as_bytes()).as_ref());
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "token": format!("{payload}.{tag}"), "model": model, "expires_at": exp })),
-    ))
+    let token = format!("{payload}.{tag}");
+    let response = if purpose == "mcp" {
+        json!({ "token": token, "expires_at": exp })
+    } else {
+        json!({ "token": token, "model": model, "expires_at": exp })
+    };
+    Ok((no_store, Json(response)))
 }
 
-/// Only the OpenAI chat entry point recognizes room grants. Other routes see an
+/// Only OpenAI chat and MCP recognize their own purpose-specific grants. Other routes see an
 /// unknown sk-og- key and cannot consume a grant as a normal API credential.
 pub(crate) fn room_token(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?
         .strip_prefix("Bearer ").filter(|t| t.starts_with(PREFIX))
 }
 
-pub(crate) fn verify_chat(token: &str, requested_model: &str) -> Option<String> {
+pub(crate) fn verify(token: &str) -> Option<(&str, String)> {
     let (payload, tag) = token.rsplit_once('.')?;
-    let (room, exp) = payload.strip_prefix(PREFIX)?.split_once('.')?;
+    let (purpose, rest) = payload.strip_prefix(PREFIX)?.split_once('.')?;
+    let (room, exp) = rest.split_once('.')?;
     let secret = secret()?;
     let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     hmac::verify(&mac, payload.as_bytes(), &URL_SAFE_NO_PAD.decode(tag).ok()?).ok()?;
-    if exp.parse::<i64>().ok()? <= chrono::Utc::now().timestamp() || requested_model != model().ok()? {
+    if exp.parse::<i64>().ok()? <= chrono::Utc::now().timestamp() {
         return None;
     }
-    Some(policy_id(Uuid::parse_str(room).ok()?))
+    Some((purpose, policy_id(Uuid::parse_str(room).ok()?)))
 }
